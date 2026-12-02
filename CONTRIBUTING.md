@@ -76,7 +76,7 @@ src/
   cli.ts        stdio server entry + startup wiring
   index-cli.ts  awwwards-index bin (cache priming crawler)
 test/           vitest, offline, committed fixtures
-docs/           design specs and plans
+docs/           local-only scratch: plans, specs, drift snapshots (gitignored)
 ```
 
 Agent skills live in the separate
