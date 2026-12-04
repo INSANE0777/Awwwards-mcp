@@ -112,6 +112,11 @@ describe("databaseHostFromUrl", () => {
     expect(host).not.toContain("secret");
   });
 
+  it("returns unknown for a hostless URL", () => {
+    expect(databaseHostFromUrl("postgres://")).toBe("unknown");
+    expect(databaseHostFromUrl("not a url")).toBe("unknown");
+  });
+
   it("defaults the port when the URL omits it", () => {
     expect(databaseHostFromUrl("postgres://user:secret@db.example/x")).toBe("db.example:5432");
   });
@@ -182,6 +187,19 @@ describe("createPostgresSiteIndex", () => {
     await index.searchSites("alpha", Infinity, 3);
     expect(query.calls[2].params).toEqual(["alpha:*", 3]);
     expect(query.calls[2].sql).toContain("limit $2");
+  });
+
+  it("maps malformed meta JSON to a backend error naming the key", async () => {
+    const index = createPostgresSiteIndex({
+      connectionString: CONNECTION,
+      query: fakeQuery([{ value: "{not json", fetched_at: 950 }]),
+      now: () => 1_000,
+    });
+    await expect(index.getMeta("index:status", 100)).rejects.toMatchObject({
+      name: "IndexBackendError",
+      code: "INDEX_BACKEND_UNAVAILABLE",
+      message: expect.stringContaining("index:status"),
+    });
   });
 
   it("returns null for a query with no tokens without hitting the database", async () => {

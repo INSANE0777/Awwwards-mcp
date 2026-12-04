@@ -46,6 +46,7 @@ export function toTsQuery(input: string, matchMode: "AND" | "OR" = "AND"): strin
 export function databaseHostFromUrl(connectionString: string): string {
   try {
     const url = new URL(connectionString);
+    if (!url.hostname) return "unknown";
     return `${url.hostname}:${url.port || "5432"}`;
   } catch {
     return "unknown";
@@ -205,7 +206,14 @@ export function createPostgresSiteIndex(options: {
       );
       const row = rows[0];
       if (!row || Number(row.fetched_at) <= now() - maxAgeMs) return null;
-      return JSON.parse(String(row.value)) as T;
+      try {
+        return JSON.parse(String(row.value)) as T;
+      } catch {
+        throw new IndexBackendError(
+          "INDEX_BACKEND_UNAVAILABLE",
+          `shared index meta ${key} is not valid JSON`,
+        );
+      }
     },
     async upsertSites() {
       throw new IndexBackendError(

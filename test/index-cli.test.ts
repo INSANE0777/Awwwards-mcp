@@ -275,6 +275,24 @@ describe("index CLI --elements retirement", () => {
 });
 
 describe("index CLI --publish", () => {
+  it("rejects an invalid database URL before creating the cache", () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-cli-url-"));
+    try {
+      const cacheDir = join(dir, "cache");
+      const result = spawnSync(process.execPath, [TSX_CLI, CLI, "--publish-only"], {
+        env: { ...process.env, AWWWARDS_CACHE_DIR: cacheDir, AWWWARDS_MCP_DATABASE_URL: "mysql://secret@h/x" },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("postgres:// or postgresql://");
+      expect(result.stderr).not.toContain("secret");
+      expect(existsSync(cacheDir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("exits non-zero when a publish is skipped by an index lock", () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-cli-lock-"));
     try {

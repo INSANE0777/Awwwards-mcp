@@ -23,15 +23,11 @@ export function redactDatabaseUrl(url: string): string {
   }
 }
 
-export function selectSiteIndex(
-  cache: Cache,
-  env: NodeJS.ProcessEnv = process.env,
-): SiteIndex {
-  const connectionString = env.AWWWARDS_MCP_DATABASE_URL?.trim();
-  if (!connectionString) return sqliteSiteIndex(cache);
+/** Validates a shared-index URL; the message never echoes the value. */
+export function assertPostgresUrl(value: string): URL {
   let parsed: URL | null = null;
   try {
-    parsed = new URL(connectionString);
+    parsed = new URL(value);
   } catch {
     // Unparsable values get the same scheme error; the value is never echoed.
   }
@@ -42,5 +38,15 @@ export function selectSiteIndex(
       "AWWWARDS_MCP_DATABASE_URL must be a postgres:// or postgresql:// URL",
     );
   }
+  return parsed;
+}
+
+export function selectSiteIndex(
+  cache: Cache,
+  env: NodeJS.ProcessEnv = process.env,
+): SiteIndex {
+  const connectionString = env.AWWWARDS_MCP_DATABASE_URL?.trim();
+  if (!connectionString) return sqliteSiteIndex(cache);
+  assertPostgresUrl(connectionString);
   return createPostgresSiteIndex({ connectionString });
 }

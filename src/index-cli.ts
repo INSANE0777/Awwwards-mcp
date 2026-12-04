@@ -6,6 +6,7 @@ import { Cache } from "./cache.js";
 import { parseAtlasCliArgs } from "./atlas/cli.js";
 import { redactCachePath, runAtlasCommand } from "./atlas/cli-run.js";
 import { runIndexer, IndexLockError } from "./indexer.js";
+import { assertPostgresUrl } from "./site-index-select.js";
 import { PublishRefusedError, publishSiteIndex } from "./site-index-publish.js";
 
 // --atlas is validated and dispatched before any cache/client construction.
@@ -71,6 +72,16 @@ if ((publishRequested || publishOnly) && !databaseUrl) {
   const flag = publishOnly ? "--publish-only" : "--publish";
   console.error(`awwwards-index: ${flag} requires AWWWARDS_MCP_DATABASE_URL`);
   process.exit(2);
+}
+if (publishRequested || publishOnly) {
+  // Reject a bad URL before the crawl: a four-minute crawl followed by a
+  // publish that cannot connect is wasted work.
+  try {
+    assertPostgresUrl(databaseUrl);
+  } catch (err) {
+    console.error(`awwwards-index: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
 }
 
 const cacheRoot = process.env.AWWWARDS_CACHE_DIR ?? join(homedir(), ".awwwards-mcp");
