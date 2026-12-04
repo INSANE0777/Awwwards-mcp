@@ -4,7 +4,7 @@ export type SiteIndexBackend = "sqlite" | "postgres";
 
 export class IndexBackendError extends Error {
   constructor(
-    readonly code: "INDEX_BACKEND_UNAVAILABLE" | "INDEX_BACKEND_TIMEOUT",
+    readonly code: "INDEX_BACKEND_UNAVAILABLE" | "INDEX_BACKEND_TIMEOUT" | "INDEX_READ_ONLY",
     message: string,
   ) {
     super(message);
