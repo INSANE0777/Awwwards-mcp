@@ -170,7 +170,7 @@ export function createPostgresSiteIndex(options: {
       const conditions = ["search @@ to_tsquery('english', $1)"];
       if (Number.isFinite(maxAgeMs)) {
         params.push(now() - maxAgeMs);
-        conditions.push(`fetched_at >= $${params.length}`);
+        conditions.push(`fetched_at > $${params.length}`);
       }
       let sql = `select ${SITE_COLUMNS} from awwwards_sites
         where ${conditions.join(" and ")}
@@ -188,7 +188,7 @@ export function createPostgresSiteIndex(options: {
       // fail the bigint comparison, so the predicate is omitted instead.
       if (Number.isFinite(maxAgeMs)) {
         params.push(now() - maxAgeMs);
-        sql += " where fetched_at >= $1";
+        sql += " where fetched_at > $1";
       }
       sql += " order by created_at desc";
       const rows = await run(sql, params);
@@ -204,7 +204,7 @@ export function createPostgresSiteIndex(options: {
         [key],
       );
       const row = rows[0];
-      if (!row || Number(row.fetched_at) < now() - maxAgeMs) return null;
+      if (!row || Number(row.fetched_at) <= now() - maxAgeMs) return null;
       return JSON.parse(String(row.value)) as T;
     },
     async upsertSites() {

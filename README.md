@@ -992,8 +992,11 @@ copy cheaply, and the index is small enough for scale-to-zero compute.
 
 Honest limits:
 
-- Ranking is Postgres `ts_rank`, not SQLite BM25. Result *membership* matches
-  for supported tokens; tie order can differ.
+- Ranking and stopwords differ from the local index: Postgres orders by
+  `ts_rank` (not BM25) and drops English stopwords, so a limited query can
+  return a different subset, and a stopword-only query can match locally but
+  not in Postgres. The main search path is unbounded, so membership stays the
+  same for ordinary terms.
 - A missing table is an error telling you to run `--publish`, never a
   fake-empty index. An unreachable database fails the tool call rather than
   silently reading the local cache.

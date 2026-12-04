@@ -138,7 +138,7 @@ describe("createPostgresSiteIndex", () => {
     const { sql, params } = query.calls[0];
     expect(sql).toContain("from awwwards_sites");
     expect(sql).toContain("search @@ to_tsquery('english', $1)");
-    expect(sql).toContain("fetched_at >= $2");
+    expect(sql).toContain("fetched_at > $2");
     expect(sql).toContain("order by ts_rank(search, to_tsquery('english', $1)) desc");
     expect(sql.toLowerCase()).toContain("limit $3");
     expect(params).toEqual(["bold:* & webgl:*", 900, 5]);
@@ -196,7 +196,7 @@ describe("createPostgresSiteIndex", () => {
     const index = createPostgresSiteIndex({ connectionString: CONNECTION, query, now: () => 1_000 });
     const sites = await index.getSites(100);
     const { sql, params } = query.calls[0];
-    expect(sql).toContain("fetched_at >= $1");
+    expect(sql).toContain("fetched_at > $1");
     expect(sql).toContain("order by created_at desc");
     expect(params).toEqual([900]);
     expect(sites.map((s) => s.slug)).toEqual(["l-i-s-a"]);
