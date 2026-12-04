@@ -37,6 +37,18 @@ describe("bench history", () => {
     expect(result.stderr).toContain("DATABASE_URL");
   });
 
+  it("rejects a misspelled flag instead of running live", () => {
+    const result = run([benchFile, "--dryrun"], { DATABASE_URL: "postgres://unreachable.invalid/db" });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("--dryrun");
+  });
+
+  it("records an empty GITHUB_SHA as null", () => {
+    const result = run([benchFile, "--dry-run"], { GITHUB_SHA: "  " });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).git_sha).toBeNull();
+  });
+
   it("explains its usage when no file is given", () => {
     const result = run([], {});
     expect(result.status).toBe(2);

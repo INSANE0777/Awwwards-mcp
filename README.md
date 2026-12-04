@@ -972,12 +972,15 @@ CI) and an HTTP driver that needs no long-lived connection from a local tool.
 The Neon quickstart will sit next to this section.
 
 What runs today: `npm run bench:history` records Atlas search benchmark
-results in Postgres when `DATABASE_URL` is set, so p50/p95 can be compared
-across releases. It creates the `atlas_search_bench` table on first use.
+results in Neon when `DATABASE_URL` is set to a **Neon connection string**, so
+p50/p95 can be compared across releases. The script queries through
+`@neondatabase/serverless` over Neon's HTTP endpoint, so a generic
+wire-protocol-only Postgres URL will not work here. It creates the
+`atlas_search_bench` table on first use.
 
 ```bash
 npm run atlas:search:bench -- --out bench.json
-DATABASE_URL=postgres://... npm run bench:history -- bench.json
+DATABASE_URL="postgres://...neon.tech/..." npm run bench:history -- bench.json
 ```
 
 Bench history is maintainer tooling — the published package does not ship

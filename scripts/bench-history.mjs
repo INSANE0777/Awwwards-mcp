@@ -1,30 +1,37 @@
 // Records Atlas search benchmark results in Postgres so p50/p95 can be
 // compared across releases instead of living in committed JSON files.
 //
-// Optional: only runs when DATABASE_URL points at a database. The published
-// package does not ship scripts/, so this is maintainer tooling.
+// Optional: only runs when DATABASE_URL is a Neon connection string, because
+// the script queries through @neondatabase/serverless over Neon's HTTP
+// endpoint. A wire-protocol-only Postgres URL will not work here. The
+// published package does not ship scripts/, so this is maintainer tooling.
 //
 // Usage:
 //   npm run atlas:search:bench -- --out bench.json
-//   DATABASE_URL=postgres://... npm run bench:history -- bench.json
+//   DATABASE_URL=postgres://...neon.tech/... npm run bench:history -- bench.json
 //   npm run bench:history -- bench.json --dry-run   # print the row, no network
 import { readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
-const file = args.find((arg) => !arg.startsWith("--"));
+const KNOWN_FLAGS = new Set(["--dry-run"]);
+const unknown = args.filter((arg) => arg.startsWith("--") && !KNOWN_FLAGS.has(arg));
+const positional = args.filter((arg) => !arg.startsWith("--"));
 const dryRun = args.includes("--dry-run");
 
-if (!file) {
+if (unknown.length > 0 || positional.length !== 1) {
+  if (unknown.length > 0) console.error(`bench:history: unknown flag ${unknown.join(", ")}`);
   console.error("usage: npm run bench:history -- <bench.json> [--dry-run]");
   console.error("       create <bench.json> with: npm run atlas:search:bench -- --out bench.json");
   process.exit(2);
 }
 
+const [file] = positional;
 const summary = JSON.parse(readFileSync(file, "utf8"));
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const sha = (process.env.GITHUB_SHA ?? "").trim();
 const row = {
   package_version: version,
-  git_sha: process.env.GITHUB_SHA ?? null,
+  git_sha: sha === "" ? null : sha,
   node_version: process.version,
   platform: `${process.platform}/${process.arch}`,
   summary,
