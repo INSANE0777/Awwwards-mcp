@@ -92,7 +92,7 @@ export function registerCreateDesignBrief(ctx: ToolContext): void {
 export function registerGetIndexStatus(ctx: ToolContext): void {
   ctx.tool(
     "get_index_status",
-    "Read offline index status: cached site count, progress, last successful finish and error, lock state and freshness. No live requests.",
+    "Read offline index status: cached site count, progress, last successful finish and error, lock state and freshness, plus the selected backend (sqlite or postgres) and its host:port. No live requests.",
     {},
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     () => asMcpResult(ctx.handlers.get_index_status()),
