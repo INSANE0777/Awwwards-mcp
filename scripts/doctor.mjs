@@ -20,15 +20,14 @@
 // Every fix is logged with what changed; nothing is deleted without "--fix",
 // and cache fixes never touch live-fetched data — only the local rebuild.
 
+import { checkOptionalModule, checkCacheFile } from "../src/doctor-local.mjs";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
-  statSync,
   mkdirSync,
   renameSync,
   rmSync,
   writeFileSync,
-  readFileSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -190,9 +189,9 @@ function checkDeps() {
   if (!JSON_OUT) console.log("\n[3/5] optional deps — playwright & ffmpeg");
   // playwright: resolvable + chromium actually launches. `playwright install
   // --dry-run` only prints locations (it can't verify), so launch for real.
-  const pwRes = run("node", ["-e", 'import("playwright").then(()=>console.log("ok")).catch(e=>{console.error(e.message);process.exit(1)})']);
-  if (pwRes.code !== 0) {
-    check("playwright", false, "module not resolvable — capture/analyze/motion tools will fail (fixable with --fix: npm i -D playwright)");
+  const playwright = checkOptionalModule("playwright");
+  if (!playwright.ok) {
+    check(playwright.name, false, playwright.detail + " — capture/analyze/motion tools need playwright (fixable with --fix)");
     return;
   }
   const launchScript = 'import { chromium } from "playwright"; const b = await chromium.launch(); await b.close(); console.log("ok");';
@@ -201,8 +200,10 @@ function checkDeps() {
     ? "chromium launches"
     : `chromium launch failed: ${launch.out.slice(0, 200)} (fixable: npm run doctor -- --fix)`);
   // ffmpeg-static: used by record_site_motion; optional
-  const ffRes = run("node", ["-e", 'import("ffmpeg-static").then(()=>console.log("ok")).catch(e=>{console.error(e.message);process.exit(1)})']);
-  check("ffmpeg-static", ffRes.code === 0, ffRes.code === 0 ? "record_site_motion ready" : "not installed — record_site_motion will fail (fixable with --fix)");
+  const ffmpeg = checkOptionalModule("ffmpeg-static");
+  const ffRes = ffmpeg.ok && run("node", ["-e", 'import("ffmpeg-static").then(()=>console.log("ok")).catch(e=>{console.error(e.message);process.exit(1)})']);
+  const ready = ffRes && ffRes.code === 0;
+  check("ffmpeg-static", ready, ready ? "record_site_motion ready" : "not installed — record_site_motion will fail (fixable with --fix)");
 }
 
 function fixDeps() {
@@ -226,33 +227,20 @@ function fixDeps() {
 // ---------- 4. CACHE: SQLite cache usable + index fresh? ----------
 function checkCache() {
   if (!JSON_OUT) console.log("\n[4/5] cache — SQLite usable & index fresh");
-  const stat = existsSync(cacheDb) ? statSync(cacheDb) : null;
-  if (!stat) {
-    check("cache", true, `no cache DB yet at ${cacheDb} — search_sites still serves from polite live scraping; build the index (npm run index) for full depth`, true);
-    return;
-  }
-  // probe the DB with node:sqlite (the same driver src/cache.ts uses);
-  // a corrupt/locked DB fails its first read fast, so a 10s timeout suffices.
-  const probe = run("node", ["--input-type=module", "-e", `
-    import { DatabaseSync } from "node:sqlite";
-    try {
+  const result = checkCacheFile(cacheDb, () => {
+    const probe = run("node", ["--input-type=module", "-e", `
+      import { DatabaseSync } from "node:sqlite";
       const db = new DatabaseSync(${JSON.stringify(cacheDb)}, { readOnly: true });
-      db.prepare("SELECT COUNT(*) AS n FROM sites").get();
-      db.close();
-      console.log("ok");
-    } catch (e) { console.error(e.message); process.exit(1); }
-  `], { timeout: 10000 });
-  if (probe.code === 0) {
-    const ageDays = Math.floor((Date.now() - stat.mtimeMs) / 86400000);
-    check(
-      "cache",
-      ageDays < 30,
-      ageDays < 30 ? `cache DB alive (modified ${ageDays}d ago)` : `cache DB stale (${ageDays}d old) — background re-index should have caught this; force with --fix`,
-      true,
-    );
-  } else {
-    check("cache", false, `cache DB unreadable/locked: ${probe.out.slice(0, 200)} (fixable with --fix: DB moved aside and rebuilt)`, true);
-  }
+      try { db.prepare("SELECT COUNT(*) FROM sites").get(); } finally { db.close(); }
+    `], { timeout: 10000 });
+    if (probe.code !== 0) throw new Error(probe.out);
+  });
+  let detail = result.detail;
+  if (result.state === "missing") detail += ` at ${cacheDb} — build the index (npm run index) for full depth`;
+  if (!result.ok) detail += result.state === "readable"
+    ? " — force a refresh with --fix"
+    : " (fixable with --fix: DB moved aside and rebuilt)";
+  check(result.name, result.ok, detail, true);
 }
 
 function fixCache() {

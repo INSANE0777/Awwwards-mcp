@@ -8,7 +8,7 @@ we accept and how to submit them.
 
 - **Bug reports** — a tool returned wrong data, a parser broke against live
   awwwards.com markup, something crashes. Open an
-  [issue](https://github.com/INSANE0777/Awwwards-mcp/issues/new?template=bug_report.md).
+  [issue](https://github.com/INSANE0777/Awwwards-mcp/issues/new?template=bug_report.yml).
 - **Feature ideas** — new tools, search filters, output formats. Open an
   [issue](https://github.com/INSANE0777/Awwwards-mcp/issues/new?template=feature_request.md)
   first so we can agree on the shape before you code it.
@@ -73,7 +73,7 @@ src/
   capture.ts    Optional playwright: capture_live_site
   structure.ts  Optional playwright: analyze_page_structure
   motion.ts     Optional playwright + ffmpeg: record_site_motion
-  cli.ts        stdio server entry + startup wiring
+  cli.ts        Dispatches local triage or starts the stdio server
   index-cli.ts  awwwards-index bin (cache priming crawler)
 test/           vitest, offline, committed fixtures
 docs/           local-only scratch: plans, specs, drift snapshots (gitignored)

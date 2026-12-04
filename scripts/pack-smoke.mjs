@@ -80,7 +80,8 @@ function main() {
       step("npm pack", run(NPM, ["pack", "--json", "--pack-destination", temp], { cwd: ROOT }))
         .stdout,
     );
-    const tarball = join(temp, packed[0].filename);
+    const [artifact] = Object.values(packed); // npm 12 keys results by package name
+    const tarball = join(temp, artifact.filename);
 
     console.log("pack-smoke: global side-by-side install");
     const prefix = join(temp, "prefix");
@@ -97,11 +98,14 @@ function main() {
       throw new Error(`installed package missing at ${pkgDir}`);
     }
 
+    if (!existsSync(join(pkgDir, "TRIAGE.md"))) throw new Error("installed triage playbook missing");
+
     console.log("pack-smoke: advertised bins");
     const cacheFile = join(temp, "cache-is-a-file");
     writeFileSync(cacheFile, "");
     const env = { ...process.env, AWWWARDS_CACHE_DIR: join(temp, "cache") };
     const cases = [
+      { bin: "awwwards-mcp", args: ["triage", "--json"], status: 0, stdout: '"installKind": "global"' },
       { bin: "awwwards-verify", args: [], status: 4, stdout: "usage: awwwards-verify" },
       { bin: "awwwards-build-project", args: [], status: 2, stdout: "usage: awwwards-build-project" },
       { bin: "awwwards-index", args: ["--elements"], status: 2, stderr: "retired" },
@@ -127,7 +131,7 @@ function main() {
       const result = runBin(binPath, testCase.args, testCase.env ?? env);
       if (result.error) throw new Error(`${testCase.bin}: ${result.error.message}`);
       const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-      if (result.status === 0 || output.trim() === "") {
+      if (output.trim() === "") {
         throw new Error(
           `${testCase.bin}: silent exit ${result.status} (expected ${testCase.status}); ` +
             `the entry guard did not run the CLI`,

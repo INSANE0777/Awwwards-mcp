@@ -1,7 +1,6 @@
 import { fetchNewWinners, addWatch, listWatches, removeWatch, checkWatches, matchesWatch } from "../../feed.js";
 import { prepareSitePage } from "../../atlas/ingest.js";
-import { INDEX_LOCK_STALE_MS, INDEX_STALE_MS } from "../../indexer.js";
-import type { Categories } from "../../types.js";
+import { readIndexStatus } from "../../index-status.js";
 import type { HandlerContext } from "../context.js";
 import {
   AWARD_FILTER_LABELS,
@@ -16,36 +15,7 @@ import type { DirectoryArgs } from "../../directory.js";
 
 export async function get_index_status(ctx: HandlerContext): Promise<ToolResponse> {
   try {
-    const status = ctx.cache.getMeta<{
-      finishedAt?: number; pagesDone: number; pagesTotal: number; lastError?: string;
-    }>("index:status", Number.POSITIVE_INFINITY);
-    const progress = ctx.cache.getMeta<string[]>("index:progress", Number.POSITIVE_INFINITY);
-    const lock = ctx.cache.getMeta<{ startedAt: number }>("index:lock", Number.POSITIVE_INFINITY);
-    const now = Date.now();
-    const finishedAt = status?.finishedAt ?? null;
-    const lockAge = lock ? now - lock.startedAt : null;
-    const indexAge = finishedAt === null ? null : Math.max(0, now - finishedAt);
-    const active = lockAge !== null && lockAge < INDEX_LOCK_STALE_MS;
-    const categoryTotal = ctx.cache.getMeta<Categories>("categories", Number.POSITIVE_INFINITY)?.filters.length;
-    const body = {
-      sitesCount: ctx.cache.countSites(),
-      progress: {
-        pagesDone: progress?.length ?? (active ? 0 : status?.pagesDone ?? 0),
-        pagesTotal: active ? categoryTotal ?? status?.pagesTotal ?? 0 : status?.pagesTotal ?? categoryTotal ?? 0,
-      },
-      lastSuccessfulFinishAt: finishedAt,
-      lastError: status?.lastError ?? null,
-      lock: {
-        startedAt: lock?.startedAt ?? null,
-        active,
-        stale: lockAge !== null && lockAge >= INDEX_LOCK_STALE_MS,
-      },
-      indexFreshness: {
-        stale: indexAge === null || indexAge >= INDEX_STALE_MS,
-        ageMs: indexAge,
-        staleAfterMs: INDEX_STALE_MS,
-      },
-    };
+    const body = readIndexStatus(ctx.cache);
     return { content: [text(JSON.stringify(body, null, 2))], structuredContent: body };
   } catch (err) {
     return errorResponse(err);
