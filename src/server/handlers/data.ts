@@ -29,6 +29,8 @@ export async function get_index_status(ctx: HandlerContext): Promise<ToolRespons
     const categoryTotal = (await ctx.siteIndex.getMeta<Categories>("categories", Number.POSITIVE_INFINITY))?.filters.length;
     const body = {
       sitesCount: await ctx.siteIndex.countSites(),
+      backend: ctx.siteIndex.backend,
+      databaseHost: ctx.siteIndex.databaseHost,
       progress: {
         pagesDone: progress?.length ?? (active ? 0 : status?.pagesDone ?? 0),
         pagesTotal: active ? categoryTotal ?? status?.pagesTotal ?? 0 : status?.pagesTotal ?? categoryTotal ?? 0,

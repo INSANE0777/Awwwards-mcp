@@ -95,7 +95,7 @@ describe("get_index_status via SiteIndex", () => {
     );
     const index: SiteIndex = {
       backend: "postgres",
-      databaseHost: "db.example:5432",
+      databaseHost: "injected.example:6543",
       writable: false,
       searchSites: vi.fn(async () => null),
       getSites: vi.fn(async () => []),
@@ -107,12 +107,17 @@ describe("get_index_status via SiteIndex", () => {
 
     const res = await createHandlers({ client, cache, siteIndex: index }).get_index_status();
 
-    expect(JSON.parse((res.content[0] as { type: "text"; text: string }).text)).toMatchObject({
+    const body = JSON.parse((res.content[0] as { type: "text"; text: string }).text);
+    expect(body).toMatchObject({
       sitesCount: 42,
+      backend: "postgres",
+      databaseHost: "injected.example:6543",
       progress: { pagesDone: 2, pagesTotal: 5 },
       lastSuccessfulFinishAt: finishedAt,
       lastError: "blocked",
     });
+    // Host:port only — a userinfo separator would mean credentials leaked.
+    expect(JSON.stringify(body)).not.toContain("@");
     expect(getMeta).toHaveBeenCalledWith("categories", expect.any(Number));
   });
 });

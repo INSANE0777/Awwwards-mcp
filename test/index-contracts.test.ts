@@ -28,6 +28,8 @@ afterEach(() => {
 // spaces, stats with one. These strings are the compatibility fixture.
 const EMPTY_STATUS_TEXT = `{
   "sitesCount": 0,
+  "backend": "sqlite",
+  "databaseHost": null,
   "progress": {
     "pagesDone": 0,
     "pagesTotal": 0
@@ -178,6 +180,25 @@ describe("index output contracts", () => {
       progress: { pagesDone: 2, pagesTotal: 3 },
       lock: { active: true, stale: false },
     });
+  });
+
+  it("types the optional index backend while keeping older payloads valid", () => {
+    const base = JSON.parse(EMPTY_STATUS_TEXT);
+    const postgres = indexStatusOutputSchema.safeParse({
+      ...base,
+      backend: "postgres",
+      databaseHost: "db.example:5432",
+    });
+    expect(postgres.success).toBe(true);
+    if (postgres.success) {
+      expect(postgres.data.backend).toBe("postgres");
+      expect(postgres.data.databaseHost).toBe("db.example:5432");
+    }
+
+    expect(indexStatusOutputSchema.safeParse({ ...base, backend: "mysql" }).success).toBe(false);
+
+    const { backend: _backend, databaseHost: _databaseHost, ...legacy } = base;
+    expect(indexStatusOutputSchema.safeParse(legacy).success).toBe(true);
   });
 
   it("validates the zero/empty stats result without inventing values", async () => {

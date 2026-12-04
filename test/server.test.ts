@@ -857,7 +857,8 @@ describe("create_design_brief", () => {
     const res = await createHandlers({ client, cache }).get_index_status();
     expect(res.isError).toBeUndefined();
     expect(JSON.parse((res.content[0] as any).text)).toEqual({
-      sitesCount: 0, progress: { pagesDone: 0, pagesTotal: 0 },
+      sitesCount: 0, backend: "sqlite", databaseHost: null,
+      progress: { pagesDone: 0, pagesTotal: 0 },
       lastSuccessfulFinishAt: null, lastError: null,
       lock: { startedAt: null, active: false, stale: false },
       indexFreshness: { stale: true, ageMs: null, staleAfterMs: INDEX_STALE_MS },
