@@ -53,7 +53,7 @@ jobs:
           code=false
           while IFS= read -r file; do
             case "$file" in
-              *.md|LICENSE|.gitattributes|assets/*|showcase/*) ;;
+              *.md|LICENSE|assets/*|showcase/*) ;;
               *) code=true ;;
             esac
           done <<< "$changed"
