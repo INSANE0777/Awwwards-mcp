@@ -51,9 +51,13 @@ jobs:
             exit 0
           fi
           code=false
+          # Explicit allowlist: only documentation that does not ship and
+          # cannot affect the build. README.md, ATLAS.md and assets/ ship in
+          # the npm tarball, so they stay on the full path; unknown paths fail
+          # closed.
           while IFS= read -r file; do
             case "$file" in
-              *.md|LICENSE|assets/*|showcase/*) ;;
+              CHANGELOG.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|README.dev.md|SECURITY.md|docs/*|showcase/*) ;;
               *) code=true ;;
             esac
           done <<< "$changed"
