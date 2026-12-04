@@ -13,6 +13,8 @@ import { runIndexer, shouldAutoIndex } from "./indexer.js";
 import { checkForUpdate } from "./version-check.js";
 import { checkEnvironment } from "./env-check.js";
 import { createServer } from "./server-instance.js";
+import type { SiteIndex } from "./site-index.js";
+import { selectSiteIndex } from "./site-index-select.js";
 
 const cacheRoot = process.env.AWWWARDS_CACHE_DIR ?? join(homedir(), ".awwwards-mcp");
 let cache: Cache;
@@ -26,10 +28,18 @@ try {
   );
   process.exit(1);
 }
+let siteIndex: SiteIndex;
+try {
+  siteIndex = selectSiteIndex(cache);
+} catch (err) {
+  console.error(`awwwards-mcp: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
 const client = new AwwwardsClient({ rateLimiter: SHARED_RATE_LIMITER });
 const handlers = createHandlers({
   client,
   cache,
+  siteIndex,
   // captureLiveSite's third positional is the injectable playwright loader,
   // so the CaptureFn-shaped (url, dir, opts) call is adapted to land opts
   // in the function's fourth (opts) position.
@@ -43,7 +53,9 @@ const pkgJson = JSON.parse(
 
 // Auto-refresh: if the index is stale (or absent) and no crawl is running,
 // re-index in the background. Serving is never blocked; errors are stderr-only.
-if (shouldAutoIndex(cache)) {
+// A shared Postgres index is populated by `awwwards-index --publish`, so a
+// local crawl would write rows nothing reads; skip it.
+if (siteIndex.backend === "sqlite" && shouldAutoIndex(cache)) {
   void runIndexer({ client, cache, log: (m) => console.error(m) }).catch((err) => {
     console.error(
       `awwwards-mcp: background index failed: ${err instanceof Error ? err.message : String(err)}`,
