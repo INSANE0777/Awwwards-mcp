@@ -27,18 +27,31 @@ jobs:
       - id: diff
         shell: bash
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          # Fail closed: if the diff cannot be computed, run the full suite
+          # rather than silently taking the docs-only path.
+          if ! changed=$(git diff --name-only "$base"...HEAD); then
+            echo "::warning::could not diff against $base; running the full suite"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$changed" ]; then
+            echo "::warning::empty pull-request diff; running the full suite"
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           code=false
           while IFS= read -r file; do
-            [ -z "$file" ] && continue
             case "$file" in
               *.md|LICENSE|.gitattributes|assets/*|showcase/*) ;;
               *) code=true ;;
             esac
-          done < <(git diff --name-only "${{ github.event.pull_request.base.sha }}"...HEAD)
+          done <<< "$changed"
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
   test:
