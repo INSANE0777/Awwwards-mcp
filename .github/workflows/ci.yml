@@ -29,14 +29,21 @@ jobs:
           fetch-depth: 0
       - id: diff
         shell: bash
+        env:
+          # Via env, never interpolated into the script: a branch name can
+          # contain shell syntax.
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          base="origin/${{ github.event.pull_request.base.ref }}"
-          if ! git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.ref }}"; then
+          base="refs/remotes/origin/$BASE_REF"
+          # No --depth: a shallow tip becomes a boundary that a later
+          # merge-base cannot cross, which would fail the diff closed on
+          # every run after the base advances.
+          if ! git fetch --no-tags origin "+refs/heads/$BASE_REF:$base"; then
             echo "::warning::could not fetch the base branch; running the full suite"
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
