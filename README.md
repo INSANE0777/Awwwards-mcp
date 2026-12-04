@@ -952,6 +952,40 @@ npm run index
   checkpoints are cleared so each refresh actually revisits the tag pages.
   Run `get_index_status` to inspect progress or the last crawl error.
 
+### Shared index for teams (planned)
+
+The default stays local: every install keeps its own SQLite index and needs no
+backend. For teams that has a real cost — the polite crawl runs at one request
+per second, takes roughly four minutes, and each developer's machine repeats
+it on its own seven-day schedule.
+
+A shared index would let several developers (or CI) read one crawl. The design
+and acceptance criteria are tracked in
+[#91](https://github.com/INSANE0777/Awwwards-mcp/issues/91). **Nothing is
+implemented yet** and no environment variable exists for it today. Captures,
+screenshots and evidence packs stay local in every case; the issue covers the
+index only.
+
+When it ships, the recommended hosted option will be **Neon**: serverless
+Postgres with database branching (one branch per environment, cheap copies for
+CI) and an HTTP driver that needs no long-lived connection from a local tool.
+The Neon quickstart will sit next to this section.
+
+What runs today: `npm run bench:history` records Atlas search benchmark
+results in Neon when `DATABASE_URL` is set to a **Neon connection string**, so
+p50/p95 can be compared across releases. The script queries through
+`@neondatabase/serverless` over Neon's HTTP endpoint, so a generic
+wire-protocol-only Postgres URL will not work here. It creates the
+`atlas_search_bench` table on first use.
+
+```bash
+npm run atlas:search:bench -- --out bench.json
+DATABASE_URL="postgres://...neon.tech/..." npm run bench:history -- bench.json
+```
+
+Bench history is maintainer tooling — the published package does not ship
+`scripts/`.
+
 ### Elements corpus (gallery crawl retired)
 
 The `/elements/*` gallery is robots-disallowed; it has not been fetched since
