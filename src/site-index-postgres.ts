@@ -96,15 +96,16 @@ function parseList(value: unknown, slug: string): string[] {
 
 function rowToSite(r: Record<string, unknown>): SiteSummary {
   const slug = String(r.slug);
+  const text = (value: unknown): string => (value === null || value === undefined ? "" : String(value));
   return {
     slug,
     id: requireNumber(r.id, slug, "id"),
-    title: String(r.title),
+    title: text(r.title),
     createdAt: requireNumber(r.created_at, slug, "created_at"),
     tags: parseList(r.tags, slug),
-    thumbnailPath: String(r.thumbnail_path),
+    thumbnailPath: text(r.thumbnail_path),
     liveUrl: (r.live_url as string | null) ?? null,
-    detailPath: String(r.detail_path),
+    detailPath: text(r.detail_path),
     awards: parseList(r.awards, slug),
     studio: (r.studio as string | null) ?? null,
     nominee: Number(r.nominee) === 1 ? true : undefined,
@@ -205,7 +206,10 @@ export function createPostgresSiteIndex(options: {
         [key],
       );
       const row = rows[0];
-      if (!row || Number(row.fetched_at) <= now() - maxAgeMs) return null;
+      if (!row) return null;
+      const fetchedAt = Number(row.fetched_at);
+      // A nonnumeric timestamp cannot prove freshness; treat it as stale.
+      if (!Number.isFinite(fetchedAt) || fetchedAt <= now() - maxAgeMs) return null;
       try {
         return JSON.parse(String(row.value)) as T;
       } catch {

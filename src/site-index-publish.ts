@@ -44,15 +44,24 @@ function redact(text: string, connectionString: string): string {
 
 function publishError(error: unknown, connectionString: string, host: string): Error {
   const code = (error as { code?: unknown } | null)?.code;
-  const message = redact(
-    error instanceof Error ? error.message : String(error),
-    connectionString,
-  );
+  const raw = errorMessage(error);
+  // A blank driver message must not leave a dangling colon in the CLI output.
+  const message = redact(raw || "connection failed", connectionString);
   // Keep the driver's explanation: a bare code like 28P01 does not tell an
   // operator what to fix, and `message` is already sanitized.
   const detail =
     code === undefined || code === null || code === "" ? message : `${String(code)}: ${message}`;
   return new Error(`publish failed on ${host}: ${detail}`);
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof AggregateError) {
+    const nested = error.errors.map((inner) => errorMessage(inner)).filter((line) => line !== "");
+    if (nested.length > 0) return nested.join("; ");
+  }
+  if (error instanceof Error && error.message.trim() !== "") return error.message;
+  const fallback = String(error).trim();
+  return fallback === "[object Object]" ? "" : fallback;
 }
 
 export async function publishSiteIndex(options: {

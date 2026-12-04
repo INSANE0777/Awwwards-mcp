@@ -221,8 +221,7 @@ describe("publishSiteIndex", () => {
     });
   });
 
-  it("redacts a password with a literal percent that cannot be decoded", async () => {
-    const literal = "postgres://user:p%ssword@db.example:5432/x";
+  it("redacts a password with a literal percent that cannot be decoded", async () => {    const literal = "postgres://user:p%ssword@db.example:5432/x";
     await withCache(async (cache) => {
       cache.upsertSites([site(1)]);
       cache.setMeta("index:status", { finishedAt: NOW, pagesDone: 1, pagesTotal: 1 });
@@ -241,6 +240,30 @@ describe("publishSiteIndex", () => {
       );
 
       expect((error as Error).message).not.toContain("p%ssword");
+    });
+  });
+
+  it("reports a nested cause when an AggregateError has no message", async () => {
+    await withCache(async (cache) => {
+      cache.upsertSites([site(1)]);
+      cache.setMeta("index:status", { finishedAt: NOW, pagesDone: 1, pagesTotal: 1 });
+      const query = fakeQuery({
+        failOn: /^INSERT INTO awwwards_sites/,
+        error: new AggregateError([new Error("connect ECONNREFUSED 127.0.0.1:5432")], ""),
+      });
+
+      const error = await publishSiteIndex({
+        cache,
+        connectionString: CONNECTION,
+        query,
+      }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      const message = (error as Error).message;
+      expect(message).toContain("connect ECONNREFUSED");
+      expect(message).not.toMatch(/:\s*$/);
     });
   });
 

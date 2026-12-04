@@ -257,6 +257,26 @@ describe("createPostgresSiteIndex", () => {
     expect(site.awards).toEqual([]);
   });
 
+  it("maps NULL text columns to empty strings, not the word null", async () => {
+    const index = createPostgresSiteIndex({
+      connectionString: CONNECTION,
+      query: fakeQuery([{ ...row, title: null, thumbnail_path: null, detail_path: null }]),
+    });
+    const [site] = await index.getSites(100);
+    expect(site.title).toBe("");
+    expect(site.thumbnailPath).toBe("");
+    expect(site.detailPath).toBe("");
+  });
+
+  it("treats a nonnumeric meta timestamp as stale", async () => {
+    const index = createPostgresSiteIndex({
+      connectionString: CONNECTION,
+      query: fakeQuery([{ value: '{"hello":"world"}', fetched_at: "not-a-number" }]),
+      now: () => 1_000,
+    });
+    expect(await index.getMeta("index:meta", 100)).toBeNull();
+  });
+
   it("maps malformed tags JSON to an error naming the slug", async () => {
     const index = createPostgresSiteIndex({
       connectionString: CONNECTION,
