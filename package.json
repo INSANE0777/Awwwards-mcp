@@ -14,7 +14,8 @@
   "files": [
     "dist",
     "README.md",
-    "ATLAS.md"
+    "ATLAS.md",
+    "assets/past-icon.svg"
   ],
   "keywords": [
     "mcp",
