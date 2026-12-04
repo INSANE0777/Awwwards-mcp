@@ -1,8 +1,15 @@
+import { writeFileSync } from "node:fs";
 import { runAtlasSearchBenchmark } from "../src/atlas/search-bench.js";
 
 const regions = Number(process.env.ATLAS_BENCH_REGIONS ?? 100_000);
 const claimsPerRegion = Number(process.env.ATLAS_BENCH_CLAIMS_PER_REGION ?? 10);
 const runs = Number(process.env.ATLAS_BENCH_RUNS ?? 50);
+const outIndex = process.argv.indexOf("--out");
+const outPath = outIndex === -1 ? undefined : process.argv[outIndex + 1];
+if (outIndex !== -1 && !outPath) {
+  console.error("--out needs a file path");
+  process.exit(2);
+}
 
 const result = runAtlasSearchBenchmark({ regions, claimsPerRegion, runs });
 
@@ -27,28 +34,25 @@ for (const workload of result.workloads) {
   );
 }
 console.log("");
-console.log(
-  JSON.stringify(
-    {
-      schemaVersion: result.schemaVersion,
-      regions: result.regions,
-      ineligibleRegions: result.ineligibleRegions,
-      staleRegions: result.staleRegions,
-      unknownRegions: result.unknownRegions,
-      claims: result.claims,
-      measuredRuns: result.measuredRuns,
-      p50Ms: Number(result.p50Ms.toFixed(1)),
-      p95Ms: Number(result.p95Ms.toFixed(1)),
-      publishRebuildSeconds: Number((result.publishRebuildMs / 1000).toFixed(2)),
-      coldFirstRunMs: Number(result.coldFirstRunMs.toFixed(1)),
-      additionalRssMiB: Number((result.additionalRssBytes / (1024 * 1024)).toFixed(1)),
-      databaseMiB: Number((result.databaseBytes / (1024 * 1024)).toFixed(1)),
-      deterministicDigest: result.deterministicDigest,
-    },
-    null,
-    2,
-  ),
-);
+const summary = {
+  schemaVersion: result.schemaVersion,
+  regions: result.regions,
+  ineligibleRegions: result.ineligibleRegions,
+  staleRegions: result.staleRegions,
+  unknownRegions: result.unknownRegions,
+  claims: result.claims,
+  measuredRuns: result.measuredRuns,
+  p50Ms: Number(result.p50Ms.toFixed(1)),
+  p95Ms: Number(result.p95Ms.toFixed(1)),
+  publishRebuildSeconds: Number((result.publishRebuildMs / 1000).toFixed(2)),
+  coldFirstRunMs: Number(result.coldFirstRunMs.toFixed(1)),
+  additionalRssMiB: Number((result.additionalRssBytes / (1024 * 1024)).toFixed(1)),
+  databaseMiB: Number((result.databaseBytes / (1024 * 1024)).toFixed(1)),
+  deterministicDigest: result.deterministicDigest,
+};
+const summaryJson = JSON.stringify(summary, null, 2);
+console.log(summaryJson);
+if (outPath) writeFileSync(outPath, `${summaryJson}\n`);
 
 const failures: string[] = [];
 if (result.regions < 100_000) {
