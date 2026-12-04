@@ -13,18 +13,30 @@
 import { readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
-const KNOWN_FLAGS = new Set(["--dry-run"]);
-const unknown = args.filter((arg) => arg.startsWith("--") && !KNOWN_FLAGS.has(arg));
-const positional = args.filter((arg) => !arg.startsWith("--"));
-const dryRun = args.includes("--dry-run");
-
-if (unknown.length > 0 || positional.length !== 1) {
-  if (unknown.length > 0) console.error(`bench:history: unknown flag ${unknown.join(", ")}`);
+const KNOWN_FLAGS = new Set(["--dry-run", "--help", "-h"]);
+const flags = args.filter((arg) => arg.startsWith("-"));
+const unknown = flags.filter((flag) => !KNOWN_FLAGS.has(flag));
+const positional = args.filter((arg) => !arg.startsWith("-"));
+const usage = () => {
   console.error("usage: npm run bench:history -- <bench.json> [--dry-run]");
   console.error("       create <bench.json> with: npm run atlas:search:bench -- --out bench.json");
+};
+
+if (unknown.length > 0) {
+  console.error(`bench:history: unknown flag ${unknown.join(", ")}`);
+  usage();
+  process.exit(2);
+}
+if (args.includes("--help") || args.includes("-h")) {
+  usage();
+  process.exit(0);
+}
+if (positional.length !== 1) {
+  usage();
   process.exit(2);
 }
 
+const dryRun = args.includes("--dry-run");
 const [file] = positional;
 const summary = JSON.parse(readFileSync(file, "utf8"));
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -42,7 +54,7 @@ if (dryRun) {
   process.exit(0);
 }
 
-const url = process.env.DATABASE_URL;
+const url = (process.env.DATABASE_URL ?? "").trim();
 if (!url) {
   console.error("bench:history: set DATABASE_URL (Neon dashboard -> Connect) or pass --dry-run");
   process.exit(2);

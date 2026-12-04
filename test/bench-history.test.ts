@@ -37,6 +37,19 @@ describe("bench history", () => {
     expect(result.stderr).toContain("DATABASE_URL");
   });
 
+  it("treats a blank DATABASE_URL as missing", () => {
+    const result = run([benchFile], { DATABASE_URL: "   " });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("DATABASE_URL");
+  });
+
+  it("prints usage for -h instead of reading it as a file", () => {
+    const result = run(["-h"], {});
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("usage:");
+    expect(result.stderr).not.toContain("ENOENT");
+  });
+
   it("rejects a misspelled flag instead of running live", () => {
     const result = run([benchFile, "--dryrun"], { DATABASE_URL: "postgres://unreachable.invalid/db" });
     expect(result.status).toBe(2);
