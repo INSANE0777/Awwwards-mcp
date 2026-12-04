@@ -273,3 +273,52 @@ describe("index CLI --elements retirement", () => {
     }
   });
 });
+
+describe("index CLI --publish", () => {
+  it("exits non-zero when a publish is skipped by an index lock", () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-cli-lock-"));
+    try {
+      const cacheDir = join(dir, "cache");
+      mkdirSync(cacheDir, { recursive: true });
+      const cache = new Cache(cacheDir);
+      const lock = cache.acquireMetaLock("index:lock", 60_000);
+      expect(lock).not.toBeNull();
+      try {
+        const result = spawnSync(process.execPath, [TSX_CLI, CLI, "--publish"], {
+          env: {
+            ...process.env,
+            AWWWARDS_CACHE_DIR: cacheDir,
+            AWWWARDS_MCP_DATABASE_URL: "postgres://u:p@db.example:5432/x",
+          },
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("publish skipped");
+      } finally {
+        lock?.release();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires AWWWARDS_MCP_DATABASE_URL for --publish-only", () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-cli-publish-"));
+    try {
+      const cacheDir = join(dir, "cache");
+      const env = { ...process.env, AWWWARDS_CACHE_DIR: cacheDir };
+      delete env.AWWWARDS_MCP_DATABASE_URL;
+      const result = spawnSync(process.execPath, [TSX_CLI, CLI, "--publish-only"], {
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("AWWWARDS_MCP_DATABASE_URL");
+      expect(existsSync(cacheDir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
