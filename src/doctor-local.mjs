@@ -6,6 +6,18 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 
+// Both commands use these probes. Triage renders the live probes as skipped
+// and can run the module-resolution and read-only cache checks locally.
+export const liveDoctorChecks = {
+  network: { name: "network", reason: "requires a live request" },
+  listingDrift: { name: "parser-drift", reason: "requires a live request" },
+  elementsDrift: { name: "parser-drift-elements", reason: "requires a live request" },
+  chromium: { name: "playwright-chromium", reason: "requires launching Chromium" },
+  boot: { name: "boot", reason: "requires starting the stdio server" },
+};
+
+export const doctorModules = { playwright: "playwright", ffmpeg: "ffmpeg-static" };
+
 export function checkOptionalModule(name) {
   try {
     require.resolve(name);

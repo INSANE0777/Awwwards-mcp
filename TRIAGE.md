@@ -2,7 +2,9 @@
 
 The triage command reads local diagnostics and prints a report. Nothing is uploaded.
 Run it in the same environment as the failing MCP client so the cache and profile match.
-Use the installed package version that showed the problem.
+Start with the symptom the user described. If details are missing, ask which tool or
+command failed, what they expected, and what they saw. Use the installed package
+version that showed the problem.
 
 1. **Collect the report.** Run `awwwards-mcp triage` for a global install or
    `npx --offline awwwards-mcp triage` for an existing local or npx install.
@@ -15,10 +17,18 @@ Use the installed package version that showed the problem.
    SQLite FTS5 support, counts, freshness, lock and last error. A missing cache is
    normal on a first run. A failed check still exits successfully. Skipped checks
    require a network request, browser launch or server startup. Triage never runs
-   these. Optional log summaries come from the tail of stderr.log, server.log,
-   error.log or awwwards-mcp.log in the cache directory or its logs subdirectory.
-   Unknown error text is redacted.
-3. **Reproduce locally.** Inspect the source matching the reported version.
+   these. The server writes diagnostics to stderr. If the client or user saved
+   stderr as `stderr.log`, `server.log`, `error.log` or `awwwards-mcp.log` in
+   the cache directory or its `logs/` subdirectory, the report summarizes recent
+   errors from those files. If more context is needed, review the relevant MCP
+   client log locally with the user and redact private details before sharing.
+3. **Reproduce locally.** Inspect the `dist/` directory beside the installed
+   package’s `package.json`. For an npm global install, look under
+   `npm root -g` in the `awwwards-mcp` directory. For an npx install, look
+   under `_npx/` in the directory printed by `npm config get cache`. If several
+   copies exist, match the client’s executable and the reported version.
+   For TypeScript source and test fixtures, use a repository checkout at the
+   release tag `v<reported version>`, or the exact commit for a development build.
    Start with an existing fixture in `test/fixtures/` and the smallest relevant
    test. For a listing-parser problem, for example, use `listing.html`.
    For cache problems, seed a temporary cache and set `AWWWARDS_CACHE_DIR` to

@@ -1,9 +1,9 @@
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { checkCacheFile, checkOptionalModule, diagnosticError } from "./doctor-local.mjs";
+import { checkCacheFile, checkOptionalModule, diagnosticError, doctorModules, liveDoctorChecks } from "./doctor-local.mjs";
 import { redactDatabaseUrl } from "./site-index-select.js";
 import { envValue } from "./tool-profile.js";
 import type { Cache } from "./cache.js";
@@ -12,13 +12,34 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const playbook = "See TRIAGE.md in the installed awwwards-mcp package.";
 type Check = { name: string; status: "pass" | "fail" | "skipped"; detail: string };
 
-function installKind() {
-  const path = root.replaceAll("\\", "/");
-  if (/\/_npx\/[^/]+\/node_modules\//.test(path)) return "npx";
-  if (/\/lib\/node_modules\/awwwards-mcp\/$/.test(path)) return "global";
-  // Windows global prefixes keep the npm shim alongside node_modules.
-  if (process.platform === "win32" && existsSync(join(root, "../../awwwards-mcp.cmd"))) return "global";
-  return "local";
+export function installKind(packageRoot: string, cwd = process.cwd(), platform = process.platform) {
+  const path = packageRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (/\/_npx\/[^/]+\/node_modules\/awwwards-mcp$/.test(path)) return "npx";
+
+  // Recognize package-manager global layouts, including pnpm's virtual store.
+  if (/\/(?:yarn\/global|\.bun\/install\/global)\/node_modules\/awwwards-mcp$/i.test(path) ||
+      /\/pnpm\/global\/[^/]+\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?awwwards-mcp$/i.test(path)) return "global";
+  // The Unix npm shim distinguishes a global prefix from a project named lib.
+  if (path.endsWith("/lib/node_modules/awwwards-mcp") &&
+      existsSync(join(packageRoot, "../../../bin/awwwards-mcp"))) return "global";
+  if (platform === "win32" && path.endsWith("/node_modules/awwwards-mcp") &&
+      existsSync(join(packageRoot, "../../awwwards-mcp.cmd"))) return "global";
+
+  // The published tarball excludes the checkout's source. For installed
+  // dependencies, follow project symlinks (including pnpm workspace layouts).
+  if (existsSync(join(packageRoot, "src/cli.ts"))) return "local";
+  for (let project = resolve(cwd); ; project = dirname(project)) {
+    if (existsSync(join(project, "package.json"))) {
+      try {
+        const dependency = join(project, "node_modules", "awwwards-mcp");
+        if (realpathSync(dependency) === realpathSync(packageRoot)) return "local";
+      } catch {
+        // This project may not depend on the running package.
+      }
+    }
+    if (dirname(project) === project) break;
+  }
+  return "unknown";
 }
 
 function databaseConfig(raw: string | undefined) {
@@ -136,24 +157,20 @@ async function inspectCache(cacheRoot: string) {
 
 async function collectReport() {
   const cacheRoot = process.env.AWWWARDS_CACHE_DIR ?? join(homedir(), ".awwwards-mcp");
-  const checks: Check[] = ["network", "parser-drift", "parser-drift-elements"].map(name => ({
-    name, status: "skipped", detail: "requires a live request",
+  const checks: Check[] = Object.values(liveDoctorChecks).map(({ name, reason }) => ({
+    name, status: "skipped", detail: reason,
   }));
-  for (const name of ["playwright", "ffmpeg-static"]) {
+  for (const name of Object.values(doctorModules)) {
     const result = checkOptionalModule(name);
     checks.push({ name: result.name, status: result.ok ? "pass" : "fail", detail: result.detail });
   }
-  checks.push(
-    { name: "playwright-chromium", status: "skipped", detail: "requires launching Chromium" },
-    { name: "boot", status: "skipped", detail: "requires starting the stdio server" },
-  );
 
   const { state, index, checks: cacheChecks } = await inspectCache(cacheRoot);
   checks.push(...cacheChecks);
   const errors = recentErrors(cacheRoot);
   const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
   return {
-    version, node: process.version, os: process.platform, arch: process.arch, installKind: installKind(),
+    version, node: process.version, os: process.platform, arch: process.arch, installKind: installKind(root),
     environment: profileFlags(process.env),
     cache: {
       // A custom path can itself contain a token or a private URL.

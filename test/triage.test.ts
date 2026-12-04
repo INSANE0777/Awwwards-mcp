@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { installKind } from "../src/triage.js";
+import { liveDoctorChecks } from "../src/doctor-local.mjs";
 import { Cache } from "../src/cache.js";
 
 const cli = join(import.meta.dirname, "../dist/cli.js");
@@ -95,6 +97,27 @@ describe("awwwards-mcp triage", () => {
     expect(readdirSync(cacheRoot)).toEqual(before);
   });
 
+  it("covers doctor’s emitted checks while skipping every live probe", () => {
+    const stubs = join(dir, "doctor-stubs.cjs");
+    writeFileSync(stubs, `
+      globalThis.fetch = async () => new Response("", { status: 403 });
+      require("node:child_process").spawnSync = () => ({ status: 0, stdout: "", stderr: "" });
+      require("node:module").syncBuiltinESMExports();
+    `);
+    const doctor = spawnSync(process.execPath, [
+      "--require", guard, "--require", stubs, join(import.meta.dirname, "../scripts/doctor.mjs"), "--json",
+    ], { env: { ...process.env, AWWWARDS_CACHE_DIR: cacheRoot }, encoding: "utf8", timeout: 10_000 });
+    expect(doctor.status, doctor.stderr).toBe(1); // simulated blocked request
+    const triage = run(["--json"]);
+    expect(triage.status).toBe(0);
+    const { checks } = JSON.parse(triage.stdout);
+    const names = checks.map((check: { name: string }) => check.name);
+    for (const check of JSON.parse(doctor.stdout).checks) expect(names).toContain(check.name);
+    for (const { name, reason } of Object.values(liveDoctorChecks)) {
+      expect(checks).toContainEqual({ name, detail: reason, status: "skipped" });
+    }
+  });
+
   it("reports a corrupt index and exits successfully", () => {
     cacheRoot = dir;
     writeFileSync(join(dir, "cache.db"), token.repeat(50));
@@ -129,5 +152,43 @@ describe("awwwards-mcp triage", () => {
   it.each([["--fix"], ["--out"], ["extra"]])("rejects unsupported arguments (%s)", (...args) => {
     expect(run(args).status).toBe(2);
     expect(existsSync(cacheRoot)).toBe(false);
+  });
+});
+
+describe("install kind", () => {
+  it.each([
+    ["npm/_npx/123/node_modules/awwwards-mcp", "npx"],
+    ["prefix/lib/node_modules/awwwards-mcp", "unknown"],
+    ["Library/pnpm/global/5/node_modules/.pnpm/awwwards-mcp@1/node_modules/awwwards-mcp", "global"],
+    [".config/yarn/global/node_modules/awwwards-mcp", "global"],
+    [".bun/install/global/node_modules/awwwards-mcp", "global"],
+    [".yarn/cache/awwwards-mcp", "unknown"],
+    ["custom-prefix/node_modules/awwwards-mcp", "unknown"],
+  ])("classifies %s as %s", (layout, expected) => {
+    expect(installKind(join(dir, layout), dir)).toBe(expected);
+  });
+
+  it("recognizes a Unix npm prefix by its bin directory and shim", () => {
+    const root = join(dir, "lib", "node_modules", "awwwards-mcp");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "awwwards-mcp"), "");
+    expect(installKind(root, dir, "linux")).toBe("global");
+  });
+
+  it("recognizes a Windows npm prefix by its shim", () => {
+    const root = join(dir, "node_modules", "awwwards-mcp");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(dir, "awwwards-mcp.cmd"), "");
+    expect(installKind(root, dir, "win32")).toBe("global");
+  });
+
+  it("recognizes this checkout and a dependency of the working project", () => {
+    expect(installKind(join(import.meta.dirname, ".."), dir)).toBe("local");
+    const dependency = join(dir, "node_modules", "awwwards-mcp");
+    mkdirSync(dependency, { recursive: true });
+    expect(installKind(dependency, dir)).toBe("unknown");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { "awwwards-mcp": "*" } }));
+    expect(installKind(dependency, join(dir, "app"))).toBe("local");
   });
 });
