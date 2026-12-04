@@ -44,7 +44,8 @@ one state label:
 Transitions: unlabeled → `needs-triage` → `needs-info`, `ready-for-agent`,
 `ready-for-human` or `wontfix`. `needs-info` returns to `needs-triage` when the
 reporter replies. Conflicting state labels are resolved with the maintainer
-before anything else.
+before anything else. An approachable issue may also carry `good first issue`;
+the state label stays the source of truth.
 
 ### Agent Brief
 
