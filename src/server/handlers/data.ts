@@ -16,19 +16,19 @@ import type { DirectoryArgs } from "../../directory.js";
 
 export async function get_index_status(ctx: HandlerContext): Promise<ToolResponse> {
   try {
-    const status = ctx.cache.getMeta<{
+    const status = await ctx.siteIndex.getMeta<{
       finishedAt?: number; pagesDone: number; pagesTotal: number; lastError?: string;
     }>("index:status", Number.POSITIVE_INFINITY);
-    const progress = ctx.cache.getMeta<string[]>("index:progress", Number.POSITIVE_INFINITY);
-    const lock = ctx.cache.getMeta<{ startedAt: number }>("index:lock", Number.POSITIVE_INFINITY);
+    const progress = await ctx.siteIndex.getMeta<string[]>("index:progress", Number.POSITIVE_INFINITY);
+    const lock = await ctx.siteIndex.getMeta<{ startedAt: number }>("index:lock", Number.POSITIVE_INFINITY);
     const now = Date.now();
     const finishedAt = status?.finishedAt ?? null;
     const lockAge = lock ? now - lock.startedAt : null;
     const indexAge = finishedAt === null ? null : Math.max(0, now - finishedAt);
     const active = lockAge !== null && lockAge < INDEX_LOCK_STALE_MS;
-    const categoryTotal = ctx.cache.getMeta<Categories>("categories", Number.POSITIVE_INFINITY)?.filters.length;
+    const categoryTotal = (await ctx.siteIndex.getMeta<Categories>("categories", Number.POSITIVE_INFINITY))?.filters.length;
     const body = {
-      sitesCount: ctx.cache.countSites(),
+      sitesCount: await ctx.siteIndex.countSites(),
       progress: {
         pagesDone: progress?.length ?? (active ? 0 : status?.pagesDone ?? 0),
         pagesTotal: active ? categoryTotal ?? status?.pagesTotal ?? 0 : status?.pagesTotal ?? categoryTotal ?? 0,

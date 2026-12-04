@@ -64,7 +64,7 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
     if (args.color) {
       sites = [];
     } else if (args.query) {
-      const ranked = ctx.cache.searchSites(args.query, SITE_TTL_MS);
+      const ranked = await ctx.siteIndex.searchSites(args.query, SITE_TTL_MS);
       if (ranked) {
         ftsEmpty = ranked.length === 0;
         // FTS already applied the query (prefix+stem, bm25-ranked). Re-check
@@ -75,10 +75,10 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
       } else {
         // FTS5 unavailable or no usable tokens: legacy substring path (the
         // documented fallback; only this path re-checks the query text).
-        sites = ctx.cache.getSites(SITE_TTL_MS).filter((s) => ctx.matchesFilters(s, args, false));
+        sites = (await ctx.siteIndex.getSites(SITE_TTL_MS)).filter((s) => ctx.matchesFilters(s, args, false));
       }
     } else {
-      sites = ctx.cache.getSites(SITE_TTL_MS).filter((s) => ctx.matchesFilters(s, args, false));
+      sites = (await ctx.siteIndex.getSites(SITE_TTL_MS)).filter((s) => ctx.matchesFilters(s, args, false));
     }
     // URL filters whose membership no site row can prove (color, winner
     // categories) are pinned to the fetched filter page; every other filter
@@ -89,9 +89,12 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
     // re-run the same FTS query the warm path uses over the full fresh cache.
     // Returns null when FTS is unavailable — callers keep the substring
     // fallback documented above.
-    const requeryFreshCache = (fetched: SiteSummary[]): SiteSummary[] | null => {
+    const requeryFreshCache = async (fetched: SiteSummary[]): Promise<SiteSummary[] | null> => {
       if (!args.query) return null;
-      const ranked = ctx.cache.searchSites(args.query, SITE_TTL_MS);
+      // A read-only index does not hold the rows just scraped, so requerying
+      // it cannot include them; callers keep the substring fallback instead.
+      if (!ctx.siteIndex.writable) return null;
+      const ranked = await ctx.siteIndex.searchSites(args.query, SITE_TTL_MS);
       if (ranked === null) return null;
       const fetchedSlugs = pageBound ? new Set(fetched.map((s) => s.slug)) : null;
       // pageBound rows skip the URL filter they cannot verify (honorUrlSource)
@@ -128,8 +131,8 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
       // Nominees-listing rows are flagged (and the flag persisted) — their
       // cards carry no award tags, so this is the only marker they get.
       if (args.award === "nominees") for (const s of parsed) s.nominee = true;
-      ctx.cache.upsertSites(parsed);
-      sites = requeryFreshCache(parsed) ??
+      if (ctx.siteIndex.writable) await ctx.siteIndex.upsertSites(parsed);
+      sites = (await requeryFreshCache(parsed)) ??
         // Substring fallback: fresh rows carry the URL filter by construction
         // (honorUrlSource: true); serve only those, newest-first like getSites.
         parsed
@@ -145,8 +148,8 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
         const parsed = parseListing(html);
         if (parsed.length > 0) {
           if (args.award === "nominees") for (const s of parsed) s.nominee = true;
-          ctx.cache.upsertSites(parsed);
-          const reranked = requeryFreshCache(parsed);
+          if (ctx.siteIndex.writable) await ctx.siteIndex.upsertSites(parsed);
+          const reranked = await requeryFreshCache(parsed);
           if (reranked) {
             // bm25 order over the full fresh cache: cached rows that still
             // match keep their rank, freshly fetched rows join the ranking.
@@ -174,7 +177,7 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
       // filters are not "loose matches". Up to 3 OR-relaxed slugs.
       let looseHint = "";
       if (ftsEmpty && args.query) {
-        const orSlugs = (ctx.cache.searchSites(args.query, SITE_TTL_MS, 3, "OR") ?? [])
+        const orSlugs = ((await ctx.siteIndex.searchSites(args.query, SITE_TTL_MS, 3, "OR")) ?? [])
           .map((s) => s.slug);
         if (orSlugs.length > 0) {
           looseHint = `\nLoose matches (any token): ${orSlugs.join(", ")}.`;
@@ -184,7 +187,7 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
         // True zero-result search: suggest the closest taxonomy tags. The
         // taxonomy comes from the cache only — never a live fetch just to
         // phrase a suggestion; without a cached taxonomy, keep today's text.
-        const cats = ctx.cache.getMeta<Categories>("categories", CATEGORY_TTL_MS);
+        const cats = await ctx.siteIndex.getMeta<Categories>("categories", CATEGORY_TTL_MS);
         const suggestions = cats
           ? suggestTags(tokenizeQuery(args.query ?? ""), cats.filters)
           : [];
@@ -234,7 +237,7 @@ export async function search_sites(ctx: HandlerContext, args: SearchArgs): Promi
     // itself may be the failure source, so this lookup is guarded too.
     let stale: SiteSummary[] = [];
     try {
-      stale = ctx.cache.getSites(Infinity).filter((s) => ctx.matchesFilters(s, args, false));
+      stale = (await ctx.siteIndex.getSites(Infinity)).filter((s) => ctx.matchesFilters(s, args, false));
     } catch {
       stale = [];
     }

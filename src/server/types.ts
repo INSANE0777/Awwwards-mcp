@@ -41,6 +41,7 @@ import type {
 } from "../atlas/tool-contracts.js";
 import type { AtlasEnvelope } from "../atlas/tool-contracts.js";
 import type { ShortlistInput } from "../shortlist/contracts.js";
+import type { SiteIndex } from "../site-index.js";
 
 export const AWARD_FILTER_LABELS: Record<AwardFilter, string> = {
   sotd: "Site of the Day",
@@ -686,6 +687,8 @@ export const MOTION_DNA_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 export interface CreateHandlersDeps {
   client: AwwwardsClient;
   cache: Cache;
+  // Defaults to the SQLite adapter over `cache`; tests inject a fake index.
+  siteIndex?: SiteIndex;
   captureFn?: CaptureFn;
   analyzeFn?: AnalyzeFn;
   motionFn?: MotionFn;
