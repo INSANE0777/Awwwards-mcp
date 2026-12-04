@@ -6,7 +6,7 @@ sourced from the web's best award-winning websites.
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/insane0777-awwwards-mcp-1ll2az?v=2f46bb2a1c85764573ed2516bfbb1c9b)](https://m8ven.ai/mcp/insane0777-awwwards-mcp-1ll2az?s=readme) [![mcp.market](https://mcp.market/badge/insane0777-awwwards-mcp.svg)](https://mcp.market/server/insane0777-awwwards-mcp) [![Website](https://img.shields.io/badge/Website-awwwards--mcp.vercel.app-2ea44f)](https://awwwards-mcp.vercel.app) [![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa)](https://github.com/sponsors/INSANE0777)
 
-Project site: **https://awwwards-mcp.vercel.app**
+<img src="assets/past-icon.svg" alt="past.dev" width="20" height="20" align="absmiddle"> Shared memory for Claude Code, Codex and OpenCode, by **[past.dev](https://past.dev)**.
 
 <p align="center">
   <picture>
