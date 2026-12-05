@@ -899,18 +899,16 @@ Install them with the [`skills` CLI](https://skills.sh):
 npx skills add INSANE0777/awwwards-skills
 ```
 
-Documented pairing: **`awwwards-mcp@1.22.0` + [`skills-v2026.11.23`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.11.23)**.
-`1.22.1` was a request-identity hotfix and `1.23.0` adds a local triage report
-and the opt-in shared Postgres index without changing the MCP surface, so the
-same skills remain compatible.
-The tag was checked manually on **2026-11-23**: all nine routing copies are
-byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.22.0, the
-skills structural validator passes, and both local skill directories were
-refreshed from the tag. It covers **42 / 14 / 15** (**46 / 14 / 16** with
+Documented pairing: **`awwwards-mcp@1.23.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
+The tag was checked manually on **2026-12-05**: all nine routing copies are
+byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.23.0, and the
+skills structural validator passes against the live v1.23.0 fixture. It covers
+**42 / 14 / 15** (**46 / 14 / 16** with
 `AWWWARDS_MCP_ATLAS=1`), `shortlist_references` in full/core, the 3D rebuild
-dossier, and the unchanged v2 surface. This is a one-time manual catalog/routing
-check, not an automated cross-repo test or a replay of every skill workflow;
-rerun it before a later release changes either side.
+dossier, the local triage report, and the unchanged v2 surface. This is a
+one-time manual catalog/routing check, not an automated cross-repo test or a
+replay of every skill workflow; rerun it before a later release changes either
+side.
 
 The CLI detects your agents and lets you choose a project or user-level
 install, then links each skill into that agent's skills directory. Useful
