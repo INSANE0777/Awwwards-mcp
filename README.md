@@ -821,6 +821,14 @@ qualification. Add `--integrity <registry-SRI>` when gating an already-published
 version. A report only qualifies the exact bytes it names; the gate must pass
 before the same path is published.
 
+### Troubleshooting
+
+Run `npx awwwards-mcp triage` to print a local support report. With a global
+install, use `awwwards-mcp triage`. In a checkout, use `npm run triage`.
+The report includes version, environment, cache and doctor checks. Nothing is
+uploaded. Use `--json` for JSON or `--out <file>` to save the same output.
+For fixture-based reproduction and bug reporting, follow the [agent triage playbook](./TRIAGE.md).
+
 ### Resource limits and diagnostics
 
 All optional and read at startup:

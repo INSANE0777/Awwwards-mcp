@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a failure or unexpected result from a tool or command.
+title: "[bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: What happened?
+      description: Name the affected command or tool and give steps to reproduce with a public fixture or synthetic input.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: triage
+    attributes:
+      label: Local triage output
+      description: Run awwwards-mcp triage using the affected install. Review the report and remove private details before pasting. Enter “unavailable” if the package cannot start. Omit secrets and private URLs.
+      render: text
+    validations:
+      required: true

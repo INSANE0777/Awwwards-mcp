@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { registerCaptureScene3d } from "../src/tools/scene.js";
+import { findSection } from "../scripts/changelog-gate.mjs";
 import { shortlistInputSchema } from "../src/shortlist/contracts.js";
 
 // Documentation guard: browser tools import playwright/ffmpeg-static from the
@@ -32,24 +33,22 @@ const normalize = (text: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
-// Isolates the current notes (Unreleased during development, the package
-// version at release time): pins must not be satisfied by an older section.
-const unreleasedSection = (text: string, version = PKG.version): string => {
-  const lines = text.split(/\r?\n/);
-  const heading = `## v${version}`;
-  const start = lines.findIndex((line) => {
-    const value = line.trim();
-    return value === "## Unreleased" || value === heading || value.startsWith(`${heading} `);
-  });
-  if (start === -1) {
-    throw new Error(`CHANGELOG.md has no ## Unreleased or ${heading} section`);
-  }
-  let end = start + 1;
-  while (end < lines.length && !lines[end].startsWith("## ")) end += 1;
-  return lines.slice(start + 1, end).join("\n");
-};
-
 describe("install documentation", () => {
+  it("links the shipped playbook from README troubleshooting", () => {
+    const troubleshooting = README.split(/^### Troubleshooting\r?$/m)[1]?.split(/^#{1,3} /m, 1)[0];
+    expect(troubleshooting).toContain("(./TRIAGE.md)");
+  });
+
+  it("requires the triage textarea and explains what to enter when the CLI cannot start", () => {
+    const form = readFileSync(new URL("../.github/ISSUE_TEMPLATE/bug_report.yml", import.meta.url), "utf8");
+    const fields = form.split(/^  - type: /m);
+    const triage = fields.find(field => /^    id: triage\s*$/m.test(field));
+    expect(triage).toBeDefined();
+    expect(triage).toMatch(/^textarea\r?\n/);
+    expect(triage).toMatch(/^    validations:\s*\n      required: true\s*$/m);
+    expect(triage).toContain("unavailable");
+  });
+
   it("README warns that npx is the core no-browser path", () => {
     expect(flatten(README)).toContain("is the core, no-browser path");
     expect(flatten(README)).toContain("isolated cache that does not contain Playwright");
@@ -241,7 +240,7 @@ describe("install documentation", () => {
 
   it("CHANGELOG 1.22.0 notes pin the reference-shortlist claims", () => {
     // A patch release (1.22.1+) need not restate the 1.22.0 feature claims.
-    const section = unreleasedSection(CHANGELOG, "1.22.0");
+    const section = findSection(CHANGELOG, "1.22.0") ?? "";
     expect(section).toContain("### Reference shortlist");
     expect(section).not.toContain("## v1.21.1");
 
