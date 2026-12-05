@@ -1,4 +1,11 @@
-/** "postgres://***@host:port/path" — diagnostics only, never credentials. */
+import type { Cache } from "./cache.js";
+import type { SiteIndex } from "./site-index.js";
+import { createPostgresSiteIndex } from "./site-index-postgres.js";
+import { sqliteSiteIndex } from "./site-index-sqlite.js";
+
+export { databaseHostFromUrl } from "./site-index-postgres.js";
+
+/** "postgres://***@host:port/path" ΓÇö diagnostics only, never credentials. */
 export function redactDatabaseUrl(url: string): string {
   try {
     const parsed = new URL(url);
@@ -14,4 +21,32 @@ export function redactDatabaseUrl(url: string): string {
   } catch {
     return "postgres://***";
   }
+}
+
+/** Validates a shared-index URL; the message never echoes the value. */
+export function assertPostgresUrl(value: string): URL {
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(value);
+  } catch {
+    // Unparsable values get the same scheme error; the value is never echoed.
+  }
+  // A host-less value ("postgres://", "postgres:foo") parses but cannot name a
+  // shared index, so it is rejected with the same scheme-only message.
+  if (!parsed || (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") || parsed.host === "") {
+    throw new Error(
+      "AWWWARDS_MCP_DATABASE_URL must be a postgres:// or postgresql:// URL",
+    );
+  }
+  return parsed;
+}
+
+export function selectSiteIndex(
+  cache: Cache,
+  env: NodeJS.ProcessEnv = process.env,
+): SiteIndex {
+  const connectionString = env.AWWWARDS_MCP_DATABASE_URL?.trim();
+  if (!connectionString) return sqliteSiteIndex(cache);
+  assertPostgresUrl(connectionString);
+  return createPostgresSiteIndex({ connectionString });
 }

@@ -838,6 +838,7 @@ All optional and read at startup:
 | `AWWWARDS_MCP_PROFILE` | `full` | `core` registers only the 14 build-loop tools, brief to verify (`search_sites`, `get_site_details`, `analyze_page_structure`, `analyze_scroll_map`, `capture_component`, `verify_build`, `build_project`, `get_motion_dna`, `analyze_stack`, `capture_live_site`, `get_annual_categories`, `get_annual_nominees`, `get_collections`, `shortlist_references`); `full` keeps all 42 (46 with `AWWWARDS_MCP_ATLAS=1`); `v2` (beta) replaces the list with the 15-tool consolidated surface (16 with `AWWWARDS_MCP_ATLAS=1`). The old → new v2 mapping is in [awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). |
 | `AWWWARDS_MCP_ATLAS` | off | `1` adds the experimental Atlas tools and v2 branches; `full` = 46 and `v2` = 16, `core` stays 14. Read once at startup. See [ATLAS.md](./ATLAS.md). |
 | `AWWWARDS_MCP_MAX_RESPONSE_BYTES` | `32000000` | Full serialized tool-result bytes (text, inline images, `structuredContent` and `_meta`). Every larger result is replaced by `isError: true` with only a `{truncated:true, tool, bytes, limit, note}` text notice - no `structuredContent`, payload or `_meta` survives. The notice is a fixed recovery envelope (about 200 bytes; at most 1 KiB for every registered tool name), so a configured limit below it still returns a slightly larger error envelope. |
+| `AWWWARDS_MCP_DATABASE_URL` | unset | `postgres://` or `postgresql://` URL. When set, `search_sites` and `get_index_status` read a shared Postgres index (read-only; publish with `awwwards-index --publish`). See [Shared index for teams](#shared-index-for-teams-postgres). |
 | `AWWWARDS_MCP_DEBUG_MEMORY` | unset | `1` logs one JSON line per tool call (duration, rss, heap) to stderr - never stdout. |
 | `AWWWARDS_MCP_IMAGE_RETENTION_DAYS` | `0` (off) | A positive N prunes cached `images/` files older than N days once at startup. |
 | `AWWWARDS_MCP_IMAGE_MAX_BYTES` | `26214400` (25 MB) | Maximum size of one cached CDN image/asset download; larger responses (declared or streamed) are aborted before they are fully buffered. |
@@ -960,39 +961,68 @@ npm run index
   checkpoints are cleared so each refresh actually revisits the tag pages.
   Run `get_index_status` to inspect progress or the last crawl error.
 
-### Shared index for teams (planned)
+### Shared index for teams (Postgres)
 
 The default stays local: every install keeps its own SQLite index and needs no
 backend. For teams that has a real cost — the polite crawl runs at one request
 per second, takes roughly four minutes, and each developer's machine repeats
 it on its own seven-day schedule.
 
-A shared index would let several developers (or CI) read one crawl. The design
-and acceptance criteria are tracked in
-[#91](https://github.com/INSANE0777/Awwwards-mcp/issues/91). **Nothing is
-implemented yet** and no environment variable exists for it today. Captures,
-screenshots and evidence packs stay local in every case; the issue covers the
-index only.
+Set `AWWWARDS_MCP_DATABASE_URL` to a Postgres connection string and
+`search_sites` / `get_index_status` read one shared index instead. The server
+is **read-only**: it never writes to the database. Publishing is a CLI step,
+and it refuses when the local crawl is incomplete, failed, or still running.
 
-When it ships, the recommended hosted option will be **Neon**: serverless
-Postgres with database branching (one branch per environment, cheap copies for
-CI) and an HTTP driver that needs no long-lived connection from a local tool.
-The Neon quickstart will sit next to this section.
+```bash
+export AWWWARDS_MCP_DATABASE_URL="postgres://user:pass@host:5432/db"
+awwwards-index --publish          # crawl, then publish the completed index
+awwwards-index --publish-only     # publish an existing complete local index
+```
 
-What runs today: `npm run bench:history` records Atlas search benchmark
-results in Neon when `DATABASE_URL` is set to a **Neon connection string**, so
-p50/p95 can be compared across releases. The script queries through
-`@neondatabase/serverless` over Neon's HTTP endpoint, so a generic
-wire-protocol-only Postgres URL will not work here. It creates the
-`atlas_search_bench` table on first use.
+Publish replaces the shared snapshot in one transaction (`DELETE`, batched
+inserts, meta), so readers keep the previous dataset until it commits. It
+creates the `awwwards_sites` table (with a generated `tsvector` index) and
+`awwwards_meta` on first use. Only the site index is shared; captures,
+screenshots and evidence packs stay local.
+
+**Neon quickstart** (the recommended hosted option, and what bench history
+uses):
+
+1. Create a project at [neon.tech](https://neon.tech) and copy its connection
+   string (`postgres://…neon.tech/…`).
+2. `export AWWWARDS_MCP_DATABASE_URL="<that string>"`
+3. `awwwards-index --publish`
+4. Restart the MCP server with the same variable set. `get_index_status`
+   reports `backend: "postgres"` and `databaseHost` as `host:port` only.
+
+Neon fits because database branching gives each environment or CI run its own
+copy cheaply, and the index is small enough for scale-to-zero compute.
+
+Honest limits:
+
+- Ranking and stopwords differ from the local index: Postgres orders by
+  `ts_rank` (not BM25) and drops English stopwords, so a limited query can
+  return a different subset, and a stopword-only query can match locally but
+  not in Postgres. The main search path is unbounded, so membership stays the
+  same for ordinary terms.
+- A missing table is an error telling you to run `--publish`, never a
+  fake-empty index. An unreachable database fails the tool call rather than
+  silently reading the local cache.
+- Host-less values (`postgres://`) are rejected at startup; the URL is never
+  echoed in errors, only `host:port`.
+- Publishing is manual: a shared index does not refresh itself.
+
+Bench history is separate maintainer tooling: `npm run bench:history` records
+Atlas search benchmark results in Neon when `DATABASE_URL` is a **Neon
+connection string** (the script uses `@neondatabase/serverless` over Neon's
+HTTP endpoint, so a wire-protocol-only URL will not work).
 
 ```bash
 npm run atlas:search:bench -- --out bench.json
 DATABASE_URL="postgres://...neon.tech/..." npm run bench:history -- bench.json
 ```
 
-Bench history is maintainer tooling — the published package does not ship
-`scripts/`.
+The published package does not ship `scripts/`.
 
 ### Elements corpus (gallery crawl retired)
 

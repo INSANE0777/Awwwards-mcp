@@ -6,6 +6,8 @@ import { Cache } from "./cache.js";
 import { parseAtlasCliArgs } from "./atlas/cli.js";
 import { redactCachePath, runAtlasCommand } from "./atlas/cli-run.js";
 import { runIndexer, IndexLockError } from "./indexer.js";
+import { assertPostgresUrl } from "./site-index-select.js";
+import { PublishRefusedError, publishSiteIndex } from "./site-index-publish.js";
 
 // --atlas is validated and dispatched before any cache/client construction.
 const atlasCommand = parseAtlasCliArgs(process.argv.slice(2));
@@ -56,6 +58,32 @@ if (elementsRequested) {
   process.exit(2);
 }
 
+// --publish writes the completed local index to AWWWARDS_MCP_DATABASE_URL;
+// --publish-only skips the crawl and publishes the existing cache instead.
+// Both are validated before the cache is constructed.
+const publishRequested = process.argv.includes("--publish");
+const publishOnly = process.argv.includes("--publish-only");
+if (publishRequested && publishOnly) {
+  console.error("awwwards-index: use either --publish or --publish-only, not both");
+  process.exit(2);
+}
+const databaseUrl = (process.env.AWWWARDS_MCP_DATABASE_URL ?? "").trim();
+if ((publishRequested || publishOnly) && !databaseUrl) {
+  const flag = publishOnly ? "--publish-only" : "--publish";
+  console.error(`awwwards-index: ${flag} requires AWWWARDS_MCP_DATABASE_URL`);
+  process.exit(2);
+}
+if (publishRequested || publishOnly) {
+  // Reject a bad URL before the crawl: a four-minute crawl followed by a
+  // publish that cannot connect is wasted work.
+  try {
+    assertPostgresUrl(databaseUrl);
+  } catch (err) {
+    console.error(`awwwards-index: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+}
+
 const cacheRoot = process.env.AWWWARDS_CACHE_DIR ?? join(homedir(), ".awwwards-mcp");
 let cache: Cache;
 try {
@@ -65,6 +93,31 @@ try {
   process.exit(1);
 }
 
+const publishLocalIndex = async (): Promise<void> => {
+  try {
+    const published = await publishSiteIndex({
+      cache,
+      connectionString: databaseUrl,
+      log: (line) => console.error(line),
+    });
+    console.error(
+      `awwwards-index: published ${published.rows} sites to ${published.host} in ${published.durationMs}ms`,
+    );
+  } catch (err) {
+    if (err instanceof PublishRefusedError) {
+      console.error(`awwwards-index: ${err.message}`);
+      process.exit(2);
+    }
+    console.error(`awwwards-index: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+};
+
+if (publishOnly) {
+  await publishLocalIndex();
+  process.exit(0);
+}
+
 const client = new AwwwardsClient();
 try {
   const result = await runIndexer({ client, cache, log: (m) => console.error(m) });
@@ -72,10 +125,16 @@ try {
     `awwwards-index: done — ${result.pagesDone} pages crawled, ${result.skipped} skipped, ` +
       `${result.sitesIndexed} site rows upserted (${result.pagesTotal} tags total)`,
   );
+  if (publishRequested) await publishLocalIndex();
   process.exit(0);
 } catch (err) {
   if (err instanceof IndexLockError) {
     console.error(`awwwards-index: ${err.message}`);
+    // A requested publish did not happen: exiting 0 would look like success.
+    if (publishRequested) {
+      console.error("awwwards-index: publish skipped; rerun when the index lock is free");
+      process.exit(1);
+    }
     process.exit(0);
   }
   console.error(`awwwards-index aborted: ${err instanceof Error ? err.message : String(err)}`);

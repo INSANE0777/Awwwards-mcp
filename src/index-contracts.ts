@@ -39,6 +39,12 @@ const elementCorpusSchema = z.object({
 
 export const indexStatusOutputSchema = z.object({
   sitesCount: z.number().int().nonnegative(),
+  // Optional here so payloads from earlier versions keep validating; the
+  // current implementation always emits both. The v2 get_index status branch
+  // requires every derived key, so a custom Handlers override returning an
+  // older shape would fail there — no such producer exists.
+  backend: z.enum(["sqlite", "postgres"]).optional(),
+  databaseHost: z.string().nullable().optional(),
   progress: z.object({
     pagesDone: z.number().int().nonnegative(),
     pagesTotal: z.number().int().nonnegative(),

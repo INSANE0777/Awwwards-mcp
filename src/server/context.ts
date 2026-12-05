@@ -2,6 +2,8 @@ import { AWARD_FILTERS, BlockedError } from "../awwwards.js";
 import type { AwardFilter } from "../awwwards.js";
 import type { SiteSummary, SiteDetails } from "../types.js";
 import { isAllEmptyDetail, prepareSitePage } from "../atlas/ingest.js";
+import { sqliteSiteIndex } from "../site-index-sqlite.js";
+import type { SiteIndex } from "../site-index.js";
 import {
   AWARD_FILTER_LABELS,
   SITE_TTL_MS,
@@ -23,6 +25,7 @@ import type {
 export interface HandlerContext {
   client: CreateHandlersDeps["client"];
   cache: CreateHandlersDeps["cache"];
+  siteIndex: SiteIndex;
   deps: CreateHandlersDeps;
   nowMs: () => number;
   matchesFilters: (
@@ -67,6 +70,7 @@ function matchesFacet(s: SiteSummary, requested: string): boolean {
 
 export function createHandlerContext(deps: CreateHandlersDeps): HandlerContext {
   const { client, cache } = deps;
+  const siteIndex = deps.siteIndex ?? sqliteSiteIndex(cache);
   const nowMs = deps.now ?? Date.now;
 
   // Which filter wins the URL (combined filter URLs 404 on awwwards.com).
@@ -253,6 +257,7 @@ export function createHandlerContext(deps: CreateHandlersDeps): HandlerContext {
   return {
     client,
     cache,
+    siteIndex,
     deps,
     nowMs,
     matchesFilters,

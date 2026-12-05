@@ -130,7 +130,7 @@ async function inspectCache(cacheRoot: string) {
   if (cacheCheck.state === "readable" && cache) {
     try {
       const { readIndexStatus } = await import("./index-status.js");
-      const status = readIndexStatus(cache);
+      const status = await readIndexStatus(cache);
       const finished = status.lastSuccessfulFinishAt;
       if ((finished !== null && !Number.isSafeInteger(finished)) ||
           (status.lock.startedAt !== null && !Number.isSafeInteger(status.lock.startedAt))) {
