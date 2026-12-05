@@ -827,6 +827,9 @@ Run `npx awwwards-mcp triage` to print a local support report. With a global
 install, use `awwwards-mcp triage`. In a checkout, use `npm run triage`.
 The report includes version, environment, cache and doctor checks. Nothing is
 uploaded. Use `--json` for JSON or `--out <file>` to save the same output.
+In an interactive terminal it then offers to open the report with a detected
+agent (Claude Code, Codex or OpenCode); `--json`, `--out` and piped runs never
+prompt.
 For fixture-based reproduction and bug reporting, follow the [agent triage playbook](./TRIAGE.md).
 
 ### Resource limits and diagnostics

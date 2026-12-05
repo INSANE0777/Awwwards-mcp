@@ -1,10 +1,11 @@
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { checkCacheFile, checkOptionalModule, diagnosticError, doctorModules, liveDoctorChecks } from "./doctor-local.mjs";
 import { redactDatabaseUrl } from "./site-index-select.js";
+import { findTriageAgents, pickTriageAgent, spawnTriageAgent, triagePrompt, writeTriageSession } from "./triage-agents.js";
 import { envValue } from "./tool-profile.js";
 import type { Cache } from "./cache.js";
 
@@ -243,6 +244,40 @@ export async function runTriage(args: string[]) {
       console.error("awwwards-mcp triage could not write the output file");
       return 1;
     }
+  }
+  // The picker only exists for a human at a terminal; --json/--out and pipes
+  // keep the command non-interactive. AWWWARDS_TRIAGE_MENU forces it for tests.
+  const interactive = process.stdin.isTTY && process.stdout.isTTY;
+  if (!options.json && !options.out && (interactive || process.env.AWWWARDS_TRIAGE_MENU === "1")) {
+    const agents = findTriageAgents();
+    if (agents.length === 0) {
+      console.error(
+        "awwwards-mcp triage: no supported coding agent found on PATH (claude, codex, opencode)",
+      );
+      return 0;
+    }
+    const agent = await pickTriageAgent(agents);
+    if (!agent) return 0;
+    const sessionDir = join(tmpdir(), `awwwards-mcp-triage-${process.pid}-${Date.now()}`);
+    let playbook = "See TRIAGE.md in the installed awwwards-mcp package.";
+    try {
+      playbook = readFileSync(join(root, "TRIAGE.md"), "utf8");
+    } catch {
+      // A missing playbook is survivable; the prompt still names the package.
+    }
+    let files;
+    try {
+      files = writeTriageSession(sessionDir, output, playbook);
+    } catch {
+      console.error("awwwards-mcp triage could not write the session files");
+      return 1;
+    }
+    const result = spawnTriageAgent(agent, triagePrompt(files.reportPath, files.playbookPath));
+    if (result.error) {
+      console.error(`awwwards-mcp triage: could not start ${agent.label}: ${result.error.message}`);
+      return 1;
+    }
+    return result.status === 0 ? 0 : 1;
   }
   return 0;
 }

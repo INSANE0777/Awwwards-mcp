@@ -11,8 +11,13 @@ version that showed the problem.
    In a checkout with dependencies installed, run `npm run triage`.
    Add `--json` for machine-readable output or `--out report.md` to save a copy.
    For example, `npm run --silent triage -- --json --out report.json` prints and
-   saves the same JSON. If the package cannot start, record “unavailable” and the
-   failure category.
+   saves the same JSON. In an interactive terminal the command then shows an
+   arrow-key menu (↑/↓, Enter, Esc) of the coding agents it found on PATH
+   (Claude Code, Codex, OpenCode); picking one writes the report and a copy of
+   this playbook to a timestamped session folder and starts the agent on those
+   files.
+   Pipes, `--json` and `--out` never prompt. If the package cannot start, record
+   “unavailable” and the failure category.
 2. **Interpret the evidence.** Check the package and Node versions, profile flags,
    SQLite FTS5 support, counts, freshness, lock and last error. A missing cache is
    normal on a first run. A failed check still exits successfully. Skipped checks
