@@ -160,7 +160,8 @@ Hard constraints the codebase enforces (keep them in new code):
 - **Offline tests**: no test may touch the network. Capture network-shaped
   behavior behind the existing injectable seams (`loader`, `ffmpegFn`,
   `client`).
-- **No native deps**: runtime deps are the MCP SDK + zod; the cache is
+- **No native deps**: runtime deps are the MCP SDK, entities, zod and `pg`
+  (pure JS, imported lazily only when a shared index is configured); the cache is
   `node:sqlite`. Don't add anything needing compilation.
 - **playwright stays optional**: every browser-backed tool must fail with an
   install hint when playwright or Chromium is absent, never crash the server.

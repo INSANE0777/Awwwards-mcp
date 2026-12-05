@@ -3,6 +3,36 @@
 > **Versioning note:** every release through v1.6.0 was an **alpha**;
 > `v1.0.0-beta.1` was the beta. `v1.0.0` is the first **stable** release.
 
+## v1.23.0 - 2026-12-05
+
+### Local triage report
+
+- New `awwwards-mcp triage` (and `npm run triage` in a checkout) prints a local support report and exits without starting the stdio server: package version, Node/OS/arch, install kind (npx, global, local, unknown), profile flags, cache location and FTS5 availability, site and cached-detail counts, index success/error/lock/freshness, the doctor checks and recent redacted error lines when logs exist.
+- `--json` emits the same report for machines and `--out <file>` writes exactly the bytes printed, with owner-only permissions on POSIX when it overwrites an existing file. Unsupported arguments print usage and exit 2.
+- Local only: nothing is uploaded and no live probe runs. Network, parser-drift, Chromium and boot checks are reported as `skipped` with the reason. `AWWWARDS_MCP_DATABASE_URL` is reduced to `host:port` (or `present (host unavailable)`); unrecognised error text is replaced by a fixed label rather than echoed.
+- A failed collection still produces a minimal report with a failing `report` check and exits 0. `TRIAGE.md` ships as an agent playbook, the bug report form requires reviewed triage output (or "unavailable"), and the README links both.
+
+### Shared index for teams on Postgres
+
+- New `AWWWARDS_MCP_DATABASE_URL` (`postgres://` or `postgresql://`) makes `search_sites` and `get_index_status` read one shared Postgres index. Invalid, host-less or credential-bearing values are rejected at startup without echoing them, the local auto-crawl is skipped, and there is no silent fallback to SQLite.
+- `awwwards-index --publish` and `--publish-only` copy a completed local index in one transaction (500-row batches), refuse a partial, failed or locked crawl with exit 2, and create the read-only schema first. Publish diagnostics name the host only.
+- `get_index_status` gains `backend` (`sqlite`/`postgres`) and `databaseHost` (`host:port` or `null`); every other field keeps its order and meaning. The 1.x schema treats both as optional, the v2 status branch requires them.
+- Adapter hardening: idle pool errors are handled instead of killing the stdio server, a missing table points at `--publish`, a NULL or nonnumeric `fetched_at` is treated as stale, malformed metadata JSON maps to `INDEX_BACKEND_UNAVAILABLE`, and nullable text/array columns map to empty values.
+- Documented limits: Postgres `english` drops stopwords that FTS5 indexes and ranks with `ts_rank` rather than BM25, so a limit-bounded query can return a different subset; freshness boundaries match SQLite. A parity suite runs only when `AWWWARDS_TEST_DATABASE_URL` points at a disposable database.
+- `pg` is the only new runtime dependency. It is imported lazily, so a default install never loads it.
+
+### Benchmark history
+
+- `npm run bench:history` records Atlas search benchmark summaries in Postgres (Neon's serverless driver) when `DATABASE_URL` is set, and validates its flags before touching the database.
+
+### Fixes and maintenance
+
+- `pack:smoke` spawns absolute executables directly on Windows; a Node install under `C:\Program Files` no longer breaks the layout probe.
+- CI classifies documentation-only pull requests against the fetched base ref, fails closed on a failed or empty diff, treats renames and `.gitattributes` as code, and allows only documentation that does not ship. `test (22)` and `test (24)` still report on every pull request.
+- README credits past.dev with a local icon, and CONTRIBUTING documents issue triage states, Agent Briefs and out-of-scope decisions.
+
+The MCP surface is unchanged: **42 full / 14 core / 15 v2** (**46 / 14 / 16** with `AWWWARDS_MCP_ATLAS=1`). No tool names, inputs or outputs change apart from the two additive `get_index_status` fields.
+
 ## v1.22.1 - 2026-11-28
 
 ### Requests identify as Awwwards MCP
