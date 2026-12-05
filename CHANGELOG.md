@@ -3,6 +3,13 @@
 > **Versioning note:** every release through v1.6.0 was an **alpha**;
 > `v1.0.0-beta.1` was the beta. `v1.0.0` is the first **stable** release.
 
+## Unreleased
+
+### Triage opens with a coding agent
+
+- `awwwards-mcp triage` now offers a menu in an interactive terminal: print only, or open the report with a detected Claude Code, Codex or OpenCode on `PATH`. The chosen agent starts with the report path and the `TRIAGE.md` playbook in its first message.
+- Only those three binaries are launched, by absolute path; Windows `.cmd`/`.bat` shims go through `cmd.exe` with quoted arguments, and PowerShell-only shims are ignored. `--json`, `--out` and non-interactive runs never prompt.
+
 ## v1.23.0 - 2026-12-05
 
 ### Local triage report

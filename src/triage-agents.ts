@@ -1,0 +1,116 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { createInterface } from "node:readline/promises";
+
+export type TriageAgent = {
+  id: "claude" | "codex" | "opencode";
+  label: string;
+  bin: string;
+  args: (prompt: string) => string[];
+};
+
+const AGENTS: TriageAgent[] = [
+  { id: "claude", label: "Claude Code", bin: "claude", args: (prompt) => [prompt] },
+  { id: "codex", label: "Codex", bin: "codex", args: (prompt) => [prompt] },
+  { id: "opencode", label: "OpenCode", bin: "opencode", args: (prompt) => ["run", prompt] },
+];
+
+const isFile = (path: string) => {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
+// Windows prefers a directly spawnable .exe, then the npm .cmd shim. A PowerShell
+// shim (.ps1) is skipped: spawning it would need a shell we do not control.
+function candidates(bin: string, platform: NodeJS.Platform): string[] {
+  return platform === "win32"
+    ? [`${bin}.exe`, `${bin}.cmd`, `${bin}.bat`]
+    : [bin];
+}
+
+export function findTriageAgents(
+  pathValue = process.env.PATH,
+  platform: NodeJS.Platform = process.platform,
+  exists: (path: string) => boolean = isFile,
+): TriageAgent[] {
+  const dirs = (pathValue ?? "").split(delimiter).filter(Boolean);
+  return AGENTS.flatMap((agent) => {
+    for (const dir of dirs) {
+      for (const name of candidates(agent.bin, platform)) {
+        const full = join(dir, name);
+        if (exists(full)) return [{ ...agent, bin: full }];
+      }
+    }
+    return [];
+  });
+}
+
+export function menuChoice(answer: string, agentCount: number): number | null {
+  const value = Number(answer.trim());
+  if (!Number.isInteger(value) || value < 1 || value > agentCount + 1) return null;
+  return value;
+}
+
+export async function pickTriageAgent(
+  agents: TriageAgent[],
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+): Promise<TriageAgent | null> {
+  const rl = createInterface({ input, output });
+  try {
+    output.write("\nOpen with:\n  1) Print only\n");
+    agents.forEach((agent, index) => output.write(`  ${index + 2}) ${agent.label}\n`));
+    for (;;) {
+      const answer = await rl.question(`Choice [1-${agents.length + 1}]: `);
+      const choice = menuChoice(answer, agents.length);
+      if (choice !== null) return choice === 1 ? null : agents[choice - 2];
+      output.write(`Enter a number between 1 and ${agents.length + 1}.\n`);
+    }
+  } finally {
+    rl.close();
+  }
+}
+
+export function triagePrompt(reportPath: string, playbookPath: string): string {
+  return [
+    "You are triaging an awwwards-mcp problem.",
+    `Read the local triage report at ${reportPath} and follow the playbook at ${playbookPath}.`,
+    "Read local logs and the installed package version, check existing GitHub issues, and draft a GitHub issue.",
+    "Ask before posting, editing files, installing anything, or changing the user's cache.",
+  ].join(" ");
+}
+
+const quoteWin = (arg: string) => (/[\s"]/.test(arg) ? `"${arg.replaceAll('"', '""')}"` : arg);
+
+export type AgentCommand = {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+};
+
+export function triageAgentCommand(
+  agent: TriageAgent,
+  prompt: string,
+  platform: NodeJS.Platform = process.platform,
+  comspec = process.env.ComSpec ?? "cmd.exe",
+): AgentCommand {
+  const args = agent.args(prompt);
+  // .cmd/.bat are not executable images; cmd.exe is the only launch path.
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(agent.bin)) {
+    return {
+      command: comspec,
+      args: ["/d", "/s", "/c", `""${agent.bin}" ${args.map(quoteWin).join(" ")}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { command: agent.bin, args };
+}
+
+export function spawnTriageAgent(agent: TriageAgent, prompt: string) {
+  const { command, args, windowsVerbatimArguments } = triageAgentCommand(agent, prompt);
+  return spawnSync(command, args, { stdio: "inherit", windowsVerbatimArguments });
+}
