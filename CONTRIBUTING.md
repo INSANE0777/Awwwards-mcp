@@ -74,6 +74,9 @@ src/
   structure.ts  Optional playwright: analyze_page_structure
   motion.ts     Optional playwright + ffmpeg: record_site_motion
   cli.ts        Dispatches local triage or starts the stdio server
+  stdio.ts      Starts the MCP server on stdio
+  triage.ts     Collects local diagnostics and writes Markdown or JSON reports
+  doctor-local.mjs  Defines local probes and diagnostic messages shared by doctor and triage
   index-cli.ts  awwwards-index bin (cache priming crawler)
 test/           vitest, offline, committed fixtures
 docs/           local-only scratch: plans, specs, drift snapshots (gitignored)

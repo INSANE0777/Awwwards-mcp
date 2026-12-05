@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,11 +182,13 @@ async function collectReport() {
   };
 }
 
-function markdown(report: Awaited<ReturnType<typeof collectReport>>) {
+type FullReport = Awaited<ReturnType<typeof collectReport>>;
+type MinimalReport = Pick<FullReport, "checks" | "playbook">;
+
+function markdownSummary(report: FullReport) {
   const { environment, index, cache } = report;
   const { AWWWARDS_MCP_DATABASE_URL: db, ...flags } = environment;
   return [
-    "# awwwards-mcp triage", "",
     `Version ${report.version} · Node ${report.node} · ${report.os}/${report.arch} · ${report.installKind} install`,
     "", "## Environment", "",
     ...Object.entries(flags).map(([name, value]) => `- ${name}: ${value}`),
@@ -198,8 +200,16 @@ function markdown(report: Awaited<ReturnType<typeof collectReport>>) {
       `- Last successful finish (Unix ms): ${index.lastSuccessfulFinishAt ?? "none"}`,
       `- Last error: ${index.lastError ?? "none"}`, `- Lock: ${index.lock} · Freshness: ${index.freshness}`,
     ] : ["- Index status unavailable (see cache and index checks below)."]),
-    "", "## Doctor checks", "", ...report.checks.map(c => `- [${c.status}] ${c.name}: ${c.detail}`),
-    ...(report.recentErrors ? ["", "## Recent errors", "", ...report.recentErrors.map(line => `- ${line}`)] : []),
+    "",
+  ];
+}
+
+function markdown(report: FullReport | MinimalReport) {
+  return [
+    "# awwwards-mcp triage", "",
+    ...("environment" in report ? markdownSummary(report) : []),
+    "## Doctor checks", "", ...report.checks.map(c => `- [${c.status}] ${c.name}: ${c.detail}`),
+    ...("recentErrors" in report && report.recentErrors ? ["", "## Recent errors", "", ...report.recentErrors.map(line => `- ${line}`)] : []),
     "", report.playbook,
   ].join("\n");
 }
@@ -213,12 +223,22 @@ export async function runTriage(args: string[]) {
     console.error("Usage: awwwards-mcp triage [--json] [--out <file>]");
     return 2;
   }
-  const report = await collectReport();
+  const report = await collectReport().catch((): MinimalReport => ({
+    checks: [{ name: "report", status: "fail", detail: "Could not collect local diagnostics." }],
+    playbook,
+  }));
   const output = (options.json ? JSON.stringify(report, null, 2) : markdown(report)) + "\n";
   process.stdout.write(output);
   if (options.out) {
     try {
-      writeFileSync(options.out, output, { mode: 0o600 });
+      const fd = openSync(options.out, "w", 0o600);
+      try {
+        // Creation mode does not restrict an existing report.
+        if (process.platform !== "win32" && fstatSync(fd).isFile()) fchmodSync(fd, 0o600);
+        writeFileSync(fd, output);
+      } finally {
+        closeSync(fd);
+      }
     } catch {
       console.error("awwwards-mcp triage could not write the output file");
       return 1;

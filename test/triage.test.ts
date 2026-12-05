@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -95,6 +95,46 @@ describe("awwwards-mcp triage", () => {
       }
     }
     expect(readdirSync(cacheRoot)).toEqual(before);
+  });
+
+  it.skipIf(process.platform === "win32")("restricts an existing report to its owner on overwrite", () => {
+    const file = join(dir, "report.md");
+    writeFileSync(file, "previous report");
+    chmodSync(file, 0o644);
+
+    const result = run(["--out", file]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readFileSync(file, "utf8")).toBe(result.stdout);
+  });
+
+  it("emits a minimal report in both formats when collection throws", () => {
+    const manifest = join(import.meta.dirname, "../package.json");
+    appendFileSync(guard, `
+      const fs = require("node:fs");
+      const read = fs.readFileSync;
+      fs.readFileSync = function (path, ...args) {
+        if (path === ${JSON.stringify(manifest)}) throw new Error(process.env.TRIAGE_TEST_TOKEN);
+        return read.call(this, path, ...args);
+      };
+      require("node:module").syncBuiltinESMExports();
+    `);
+
+    const file = join(dir, "report");
+    for (const json of [true, false]) {
+      const result = run([...(json ? ["--json"] : []), "--out", file]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(result.stdout);
+      if (json) {
+        expect(JSON.parse(result.stdout)).toEqual({
+          checks: [{ name: "report", status: "fail", detail: expect.any(String) }],
+          playbook: expect.stringContaining("TRIAGE.md"),
+        });
+      } else {
+        expect(result.stdout).toContain("- [fail] report:");
+        expect(result.stdout).toContain("TRIAGE.md");
+      }
+    }
   });
 
   it("covers doctor’s emitted checks while skipping every live probe", () => {
