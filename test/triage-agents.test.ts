@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, PassThrough, Writable } from "node:stream";
@@ -10,6 +10,7 @@ import {
   pickTriageAgent,
   triageAgentCommand,
   triagePrompt,
+  writeTriageSession,
   type TriageAgent,
 } from "../src/triage-agents.js";
 
@@ -141,9 +142,17 @@ describe("triage agent command", () => {
   });
 
   it("names the report, the playbook and the no-action rules in the prompt", () => {
-    const prompt = triagePrompt("/tmp/report.md", "/pkg/TRIAGE.md");
+    const prompt = triagePrompt("/tmp/report.md", "/pkg/playbook.md");
     expect(prompt).toContain("/tmp/report.md");
-    expect(prompt).toContain("/pkg/TRIAGE.md");
-    expect(prompt).toContain("Ask before posting");
+    expect(prompt).toContain("/pkg/playbook.md");
+    expect(prompt).toContain("explicit yes before posting");
+    expect(prompt).toContain("commenting on an existing issue");
+    expect(prompt).toContain("Ask before editing files");
+  });
+
+  it("writes an inspectable session directory with both files", () => {
+    const session = writeTriageSession(join(dir, "session"), "# report", "# playbook");
+    expect(readFileSync(session.reportPath, "utf8")).toBe("# report");
+    expect(readFileSync(session.playbookPath, "utf8")).toBe("# playbook");
   });
 });

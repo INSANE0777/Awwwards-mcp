@@ -7,7 +7,7 @@
 
 ### Triage opens with a coding agent
 
-- `awwwards-mcp triage` now offers an arrow-key menu in an interactive terminal — ↑/↓ then Enter, Esc to cancel — with Print only plus each detected Claude Code, Codex or OpenCode on `PATH`. The chosen agent starts with the report path and the `TRIAGE.md` playbook in its first message.
+- `awwwards-mcp triage` now offers an arrow-key menu in an interactive terminal — ↑/↓ then Enter, Esc to cancel — with Print only plus each detected Claude Code, Codex or OpenCode on `PATH`. The chosen agent starts with the report path and the `TRIAGE.md` playbook in its first message. The report and a copy of the playbook are written to a timestamped session folder so the exact files handed over stay inspectable.
 - Only those three binaries are launched, by absolute path; Windows `.cmd`/`.bat` shims go through `cmd.exe` with quoted arguments, and PowerShell-only shims are ignored. `--json`, `--out` and non-interactive runs never prompt.
 
 ## v1.23.0 - 2026-12-05

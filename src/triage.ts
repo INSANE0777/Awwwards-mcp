@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { checkCacheFile, checkOptionalModule, diagnosticError, doctorModules, liveDoctorChecks } from "./doctor-local.mjs";
 import { redactDatabaseUrl } from "./site-index-select.js";
-import { findTriageAgents, pickTriageAgent, spawnTriageAgent, triagePrompt } from "./triage-agents.js";
+import { findTriageAgents, pickTriageAgent, spawnTriageAgent, triagePrompt, writeTriageSession } from "./triage-agents.js";
 import { envValue } from "./tool-profile.js";
 import type { Cache } from "./cache.js";
 
@@ -258,14 +258,21 @@ export async function runTriage(args: string[]) {
     }
     const agent = await pickTriageAgent(agents);
     if (!agent) return 0;
-    const reportFile = join(tmpdir(), `awwwards-mcp-triage-${process.pid}-${Date.now()}.md`);
+    const sessionDir = join(tmpdir(), `awwwards-mcp-triage-${process.pid}-${Date.now()}`);
+    let playbook = "See TRIAGE.md in the installed awwwards-mcp package.";
     try {
-      writeFileSync(reportFile, output, { mode: 0o600 });
+      playbook = readFileSync(join(root, "TRIAGE.md"), "utf8");
     } catch {
-      console.error("awwwards-mcp triage could not write the report file");
+      // A missing playbook is survivable; the prompt still names the package.
+    }
+    let files;
+    try {
+      files = writeTriageSession(sessionDir, output, playbook);
+    } catch {
+      console.error("awwwards-mcp triage could not write the session files");
       return 1;
     }
-    const result = spawnTriageAgent(agent, triagePrompt(reportFile, join(root, "TRIAGE.md")));
+    const result = spawnTriageAgent(agent, triagePrompt(files.reportPath, files.playbookPath));
     if (result.error) {
       console.error(`awwwards-mcp triage: could not start ${agent.label}: ${result.error.message}`);
       return 1;

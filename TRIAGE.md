@@ -13,8 +13,9 @@ version that showed the problem.
    For example, `npm run --silent triage -- --json --out report.json` prints and
    saves the same JSON. In an interactive terminal the command then shows an
    arrow-key menu (↑/↓, Enter, Esc) of the coding agents it found on PATH
-   (Claude Code, Codex, OpenCode); picking one starts it with the report path
-   and this playbook in its first message.
+   (Claude Code, Codex, OpenCode); picking one writes the report and a copy of
+   this playbook to a timestamped session folder and starts the agent on those
+   files.
    Pipes, `--json` and `--out` never prompt. If the package cannot start, record
    “unavailable” and the failure category.
 2. **Interpret the evidence.** Check the package and Node versions, profile flags,

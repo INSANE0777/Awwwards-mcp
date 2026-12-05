@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface as createPromptInterface } from "node:readline/promises";
@@ -155,10 +155,22 @@ export async function pickTriageAgent(
 export function triagePrompt(reportPath: string, playbookPath: string): string {
   return [
     "You are triaging an awwwards-mcp problem.",
-    `Read the local triage report at ${reportPath} and follow the playbook at ${playbookPath}.`,
-    "Read local logs and the installed package version, check existing GitHub issues, and draft a GitHub issue.",
-    "Ask before posting, editing files, installing anything, or changing the user's cache.",
+    `Read the triage report at ${reportPath} and the playbook at ${playbookPath}, and follow the playbook exactly.`,
+    "Read local logs and the installed package version, reproduce where you can, and check existing GitHub issues first.",
+    "Draft the issue in the repository's bug-form fields, show the complete final text, and get an explicit yes before posting; prefer commenting on an existing issue over opening a duplicate.",
+    "Ask before editing files, installing anything, or changing the user's cache.",
   ].join(" ");
+}
+
+// One directory per session: an inspectable record of exactly what was shared,
+// and a one-line handoff that survives Windows .cmd argv limits.
+export function writeTriageSession(dir: string, report: string, playbook: string) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const reportPath = join(dir, "report.md");
+  const playbookPath = join(dir, "playbook.md");
+  writeFileSync(reportPath, report, { mode: 0o600 });
+  writeFileSync(playbookPath, playbook, { mode: 0o600 });
+  return { reportPath, playbookPath };
 }
 
 const quoteWin = (arg: string) => (/[\s"]/.test(arg) ? `"${arg.replaceAll('"', '""')}"` : arg);
