@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { emitKeypressEvents } from "node:readline";
+import { createInterface as createPromptInterface } from "node:readline/promises";
 
 export type TriageAgent = {
   id: "claude" | "codex" | "opencode";
@@ -55,12 +56,78 @@ export function menuChoice(answer: string, agentCount: number): number | null {
   return value;
 }
 
-export async function pickTriageAgent(
+export function moveSelection(current: number, delta: number, count: number): number {
+  return (current + delta + count) % count;
+}
+
+type TtyInput = NodeJS.ReadableStream & {
+  isTTY?: boolean;
+  setRawMode?: (mode: boolean) => void;
+};
+
+type MenuOption = { label: string };
+
+// Arrow-key picker: redraws in place and resolves on Enter. Esc or Ctrl-C
+// leaves the report printed and returns to the shell.
+function arrowMenu(
   agents: TriageAgent[],
-  input: NodeJS.ReadableStream = process.stdin,
-  output: NodeJS.WritableStream = process.stdout,
+  input: TtyInput,
+  output: NodeJS.WritableStream,
 ): Promise<TriageAgent | null> {
-  const rl = createInterface({ input, output });
+  const options: MenuOption[] = [{ label: "Print only" }, ...agents];
+  const height = options.length + 1;
+  let index = 0;
+
+  const draw = (first: boolean) => {
+    if (!first) output.write(`\x1b[${height}A`);
+    output.write(`\x1b[2KOpen with: ↑/↓ then Enter, Esc to cancel\n`);
+    for (const [position, option] of options.entries()) {
+      const marker = position === index ? "❯" : " ";
+      output.write(`\x1b[2K${marker} ${option.label}\n`);
+    }
+  };
+
+  return new Promise((resolve) => {
+    emitKeypressEvents(input);
+    input.setRawMode?.(true);
+    input.resume();
+    output.write("\x1b[?25l");
+    draw(true);
+
+    const finish = (result: TriageAgent | null) => {
+      input.setRawMode?.(false);
+      input.removeListener("keypress", onKeypress);
+      input.pause();
+      output.write("\x1b[2K\x1b[?25h");
+      resolve(result);
+    };
+
+    const onKeypress = (_text: string, key: { name?: string; ctrl?: boolean }) => {
+      if (key.name === "up") {
+        index = moveSelection(index, -1, options.length);
+        draw(false);
+      } else if (key.name === "down") {
+        index = moveSelection(index, 1, options.length);
+        draw(false);
+      } else if (key.name === "return" || key.name === "enter") {
+        finish(index === 0 ? null : agents[index - 1]);
+      } else if (key.name === "escape" || key.name === "q" || (key.ctrl && key.name === "c")) {
+        finish(null);
+      }
+    };
+
+    input.on("keypress", onKeypress);
+  });
+}
+
+// Pipes, CI and non-TTY runners keep the line-based prompt: numbering is the
+// only input a stream without raw mode can offer.
+async function lineMenu(
+  agents: TriageAgent[],
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream,
+): Promise<TriageAgent | null> {
+  const rl = createPromptInterface({ input, output });
   try {
     output.write("\nOpen with:\n  1) Print only\n");
     agents.forEach((agent, index) => output.write(`  ${index + 2}) ${agent.label}\n`));
@@ -73,6 +140,16 @@ export async function pickTriageAgent(
   } finally {
     rl.close();
   }
+}
+
+export async function pickTriageAgent(
+  agents: TriageAgent[],
+  input: TtyInput = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+): Promise<TriageAgent | null> {
+  return input.isTTY && typeof input.setRawMode === "function"
+    ? arrowMenu(agents, input, output)
+    : lineMenu(agents, input, output);
 }
 
 export function triagePrompt(reportPath: string, playbookPath: string): string {

@@ -1,11 +1,12 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { Readable, PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   findTriageAgents,
   menuChoice,
+  moveSelection,
   pickTriageAgent,
   triageAgentCommand,
   triagePrompt,
@@ -77,6 +78,40 @@ describe("triage agent menu", () => {
     const { stream } = capture();
     const agent: TriageAgent = { id: "codex", label: "Codex", bin: "codex", args: (prompt) => [prompt] };
     expect(await pickTriageAgent([agent], Readable.from(["1\n"]), stream)).toBeNull();
+  });
+
+  it("wraps the arrow-key selection in both directions", () => {
+    expect(moveSelection(0, -1, 3)).toBe(2);
+    expect(moveSelection(2, 1, 3)).toBe(0);
+    expect(moveSelection(1, 1, 3)).toBe(2);
+  });
+
+  it("selects an agent with arrow-down and Enter on a TTY", async () => {
+    const input = new PassThrough() as PassThrough & { isTTY: boolean; setRawMode: (mode: boolean) => void };
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const { stream, text } = capture();
+    const agents: TriageAgent[] = [
+      { id: "claude", label: "Claude Code", bin: "claude", args: (prompt) => [prompt] },
+      { id: "codex", label: "Codex", bin: "codex", args: (prompt) => [prompt] },
+    ];
+    const picked = pickTriageAgent(agents, input, stream);
+    input.write("\x1b[B\x1b[B\r");
+    expect((await picked)?.label).toBe("Codex");
+    expect(text()).toContain("Print only");
+    expect(text()).toContain("Claude Code");
+    expect(text()).toContain("❯ Codex");
+  });
+
+  it("returns null when the TTY picker is cancelled", async () => {
+    const input = new PassThrough() as PassThrough & { isTTY: boolean; setRawMode: (mode: boolean) => void };
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const { stream } = capture();
+    const agents: TriageAgent[] = [{ id: "codex", label: "Codex", bin: "codex", args: (prompt) => [prompt] }];
+    const picked = pickTriageAgent(agents, input, stream);
+    input.write("\x1b");
+    expect(await picked).toBeNull();
   });
 });
 
