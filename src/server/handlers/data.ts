@@ -15,10 +15,12 @@ import type { DirectoryArgs } from "../../directory.js";
 
 export async function get_index_status(ctx: HandlerContext): Promise<ToolResponse> {
   try {
+    const { sitesCount, ...rest } = await readIndexStatus(ctx.siteIndex);
     const body = {
-      ...(await readIndexStatus(ctx.siteIndex)),
+      sitesCount,
       backend: ctx.siteIndex.backend,
       databaseHost: ctx.siteIndex.databaseHost,
+      ...rest,
     };
     return { content: [text(JSON.stringify(body, null, 2))], structuredContent: body };
   } catch (err) {
