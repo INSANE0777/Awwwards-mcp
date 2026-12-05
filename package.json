@@ -14,7 +14,9 @@
   "files": [
     "dist",
     "README.md",
-    "ATLAS.md"
+    "ATLAS.md",
+    "TRIAGE.md",
+    "assets/past-icon.svg"
   ],
   "keywords": [
     "mcp",
@@ -51,6 +53,7 @@
     "qualify:installed": "node scripts/qualify-installed.mjs",
     "registry:gate": "node scripts/registry-gate.mjs",
     "drift": "node scripts/parser-drift-probe.mjs",
+    "triage": "node --import tsx src/cli.ts triage",
     "doctor": "node scripts/doctor.mjs",
     "perf:bench": "node scripts/perf-bench.mjs",
     "atlas:search:bench": "tsx scripts/atlas-search-bench.ts",

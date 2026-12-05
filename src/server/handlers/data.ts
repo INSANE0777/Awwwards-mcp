@@ -1,7 +1,6 @@
 import { fetchNewWinners, addWatch, listWatches, removeWatch, checkWatches, matchesWatch } from "../../feed.js";
 import { prepareSitePage } from "../../atlas/ingest.js";
-import { INDEX_LOCK_STALE_MS, INDEX_STALE_MS } from "../../indexer.js";
-import type { Categories } from "../../types.js";
+import { readIndexStatus } from "../../index-status.js";
 import type { HandlerContext } from "../context.js";
 import {
   AWARD_FILTER_LABELS,
@@ -16,37 +15,10 @@ import type { DirectoryArgs } from "../../directory.js";
 
 export async function get_index_status(ctx: HandlerContext): Promise<ToolResponse> {
   try {
-    const status = await ctx.siteIndex.getMeta<{
-      finishedAt?: number; pagesDone: number; pagesTotal: number; lastError?: string;
-    }>("index:status", Number.POSITIVE_INFINITY);
-    const progress = await ctx.siteIndex.getMeta<string[]>("index:progress", Number.POSITIVE_INFINITY);
-    const lock = await ctx.siteIndex.getMeta<{ startedAt: number }>("index:lock", Number.POSITIVE_INFINITY);
-    const now = Date.now();
-    const finishedAt = status?.finishedAt ?? null;
-    const lockAge = lock ? now - lock.startedAt : null;
-    const indexAge = finishedAt === null ? null : Math.max(0, now - finishedAt);
-    const active = lockAge !== null && lockAge < INDEX_LOCK_STALE_MS;
-    const categoryTotal = (await ctx.siteIndex.getMeta<Categories>("categories", Number.POSITIVE_INFINITY))?.filters.length;
     const body = {
-      sitesCount: await ctx.siteIndex.countSites(),
+      ...(await readIndexStatus(ctx.siteIndex)),
       backend: ctx.siteIndex.backend,
       databaseHost: ctx.siteIndex.databaseHost,
-      progress: {
-        pagesDone: progress?.length ?? (active ? 0 : status?.pagesDone ?? 0),
-        pagesTotal: active ? categoryTotal ?? status?.pagesTotal ?? 0 : status?.pagesTotal ?? categoryTotal ?? 0,
-      },
-      lastSuccessfulFinishAt: finishedAt,
-      lastError: status?.lastError ?? null,
-      lock: {
-        startedAt: lock?.startedAt ?? null,
-        active,
-        stale: lockAge !== null && lockAge >= INDEX_LOCK_STALE_MS,
-      },
-      indexFreshness: {
-        stale: indexAge === null || indexAge >= INDEX_STALE_MS,
-        ageMs: indexAge,
-        staleAfterMs: INDEX_STALE_MS,
-      },
     };
     return { content: [text(JSON.stringify(body, null, 2))], structuredContent: body };
   } catch (err) {

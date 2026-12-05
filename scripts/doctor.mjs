@@ -20,15 +20,14 @@
 // Every fix is logged with what changed; nothing is deleted without "--fix",
 // and cache fixes never touch live-fetched data — only the local rebuild.
 
+import { checkOptionalModule, checkCacheFile, doctorModules, liveDoctorChecks } from "../src/doctor-local.mjs";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
-  statSync,
   mkdirSync,
   renameSync,
   rmSync,
   writeFileSync,
-  readFileSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -43,7 +42,7 @@ const cacheDb = join(cacheRoot, "cache.db");
 
 const report = { healthy: true, checks: [], fixes: [] };
 
-function check(name, ok, detail, fixable) {
+function check({ name }, ok, detail, fixable) {
   report.checks.push({ name, ok, detail, fixable: fixable ?? false });
   if (!ok) report.healthy = false;
   if (!JSON_OUT) {
@@ -85,7 +84,7 @@ async function checkNetwork() {
     });
     const html = await res.text().catch(() => "");
     const challenge = res.status !== 200 || html.includes("cf-chl") || html.includes("Assert Your Humanity");
-    check("network", !challenge, challenge ? `blocked (HTTP ${res.status}${html.includes("cf-chl") ? ", challenge page" : ""}) — retry later; the client never retries through blocks; for deployment, egress IPs may need allowlisting` : `reachable (HTTP ${res.status})`);
+    check(liveDoctorChecks.network, !challenge, challenge ? `blocked (HTTP ${res.status}${html.includes("cf-chl") ? ", challenge page" : ""}) — retry later; the client never retries through blocks; for deployment, egress IPs may need allowlisting` : `reachable (HTTP ${res.status})`);
     // Detail page, fetched 1 s later (politeness: 1 req/s, same as client & probe).
     let detailHtml = "";
     if (!challenge) {
@@ -104,7 +103,7 @@ async function checkNetwork() {
     }
     return { html, detailHtml, challenge };
   } catch (err) {
-    check("network", false, `unreachable: ${err instanceof Error ? err.message : String(err)} — check DNS/proxy/firewall`);
+    check(liveDoctorChecks.network, false, `unreachable: ${err instanceof Error ? err.message : String(err)} — check DNS/proxy/firewall`);
     return { html: "", detailHtml: "", challenge: true };
   }
 }
@@ -120,7 +119,7 @@ async function checkDrift(liveHtml, detailHtml) {
   ];
   const drifted = anchors.filter((a) => !liveHtml || liveHtml.indexOf(a.anchor) < 0);
   const listingOk = drifted.length === 0;
-  check("parser-drift", listingOk, listingOk
+  check(liveDoctorChecks.listingDrift, listingOk, listingOk
     ? "all listing anchors present on live page"
     : driftFixHint(drifted), true);
 
@@ -132,7 +131,7 @@ async function checkDrift(liveHtml, detailHtml) {
   const blocked = !detailHtml || detailHtml.includes("cf-chl") || detailHtml.includes("Assert Your Humanity");
   let elementsOk = true;
   if (blocked) {
-    check("parser-drift-elements", true, "detail page not captured (blocked/challenge or fetch failed) — Elements-section verdict inconclusive");
+    check(liveDoctorChecks.elementsDrift, true, "detail page not captured (blocked/challenge or fetch failed) — Elements-section verdict inconclusive");
   } else {
     const start = detailHtml.indexOf(">Elements</h2>");
     const end = start < 0 ? -1 : detailHtml.indexOf(">Color Palette</h2>", start);
@@ -143,7 +142,7 @@ async function checkDrift(liveHtml, detailHtml) {
       for (let i = section.indexOf(BLOB); i >= 0; i = section.indexOf(BLOB, i + BLOB.length)) blobs++;
     }
     elementsOk = section === null || blobs > 0;
-    check("parser-drift-elements", elementsOk, section === null
+    check(liveDoctorChecks.elementsDrift, elementsOk, section === null
       ? "no elements section (legitimate)"
       : blobs > 0
         ? `elements blobs present (${blobs})`
@@ -190,19 +189,21 @@ function checkDeps() {
   if (!JSON_OUT) console.log("\n[3/5] optional deps — playwright & ffmpeg");
   // playwright: resolvable + chromium actually launches. `playwright install
   // --dry-run` only prints locations (it can't verify), so launch for real.
-  const pwRes = run("node", ["-e", 'import("playwright").then(()=>console.log("ok")).catch(e=>{console.error(e.message);process.exit(1)})']);
-  if (pwRes.code !== 0) {
-    check("playwright", false, "module not resolvable — capture/analyze/motion tools will fail (fixable with --fix: npm i -D playwright)");
+  const playwright = checkOptionalModule(doctorModules.playwright);
+  if (!playwright.ok) {
+    check(playwright, false, playwright.detail + " — capture/analyze/motion tools need playwright (fixable with --fix)");
     return;
   }
   const launchScript = 'import { chromium } from "playwright"; const b = await chromium.launch(); await b.close(); console.log("ok");';
   const launch = run("node", ["--input-type=module", "-e", launchScript], { timeout: 30000 });
-  check("playwright-chromium", launch.code === 0, launch.code === 0
+  check(liveDoctorChecks.chromium, launch.code === 0, launch.code === 0
     ? "chromium launches"
     : `chromium launch failed: ${launch.out.slice(0, 200)} (fixable: npm run doctor -- --fix)`);
   // ffmpeg-static: used by record_site_motion; optional
-  const ffRes = run("node", ["-e", 'import("ffmpeg-static").then(()=>console.log("ok")).catch(e=>{console.error(e.message);process.exit(1)})']);
-  check("ffmpeg-static", ffRes.code === 0, ffRes.code === 0 ? "record_site_motion ready" : "not installed — record_site_motion will fail (fixable with --fix)");
+  const ffmpeg = checkOptionalModule(doctorModules.ffmpeg);
+  const ffRes = ffmpeg.ok && run("node", ["-e", 'import("ffmpeg-static").then(()=>console.log("ok")).catch(e=>{console.error(e.message);process.exit(1)})']);
+  const ready = ffRes && ffRes.code === 0;
+  check(ffmpeg, ready, ready ? "record_site_motion ready" : "not installed — record_site_motion will fail (fixable with --fix)");
 }
 
 function fixDeps() {
@@ -226,33 +227,20 @@ function fixDeps() {
 // ---------- 4. CACHE: SQLite cache usable + index fresh? ----------
 function checkCache() {
   if (!JSON_OUT) console.log("\n[4/5] cache — SQLite usable & index fresh");
-  const stat = existsSync(cacheDb) ? statSync(cacheDb) : null;
-  if (!stat) {
-    check("cache", true, `no cache DB yet at ${cacheDb} — search_sites still serves from polite live scraping; build the index (npm run index) for full depth`, true);
-    return;
-  }
-  // probe the DB with node:sqlite (the same driver src/cache.ts uses);
-  // a corrupt/locked DB fails its first read fast, so a 10s timeout suffices.
-  const probe = run("node", ["--input-type=module", "-e", `
-    import { DatabaseSync } from "node:sqlite";
-    try {
+  const result = checkCacheFile(cacheDb, () => {
+    const probe = run("node", ["--input-type=module", "-e", `
+      import { DatabaseSync } from "node:sqlite";
       const db = new DatabaseSync(${JSON.stringify(cacheDb)}, { readOnly: true });
-      db.prepare("SELECT COUNT(*) AS n FROM sites").get();
-      db.close();
-      console.log("ok");
-    } catch (e) { console.error(e.message); process.exit(1); }
-  `], { timeout: 10000 });
-  if (probe.code === 0) {
-    const ageDays = Math.floor((Date.now() - stat.mtimeMs) / 86400000);
-    check(
-      "cache",
-      ageDays < 30,
-      ageDays < 30 ? `cache DB alive (modified ${ageDays}d ago)` : `cache DB stale (${ageDays}d old) — background re-index should have caught this; force with --fix`,
-      true,
-    );
-  } else {
-    check("cache", false, `cache DB unreadable/locked: ${probe.out.slice(0, 200)} (fixable with --fix: DB moved aside and rebuilt)`, true);
-  }
+      try { db.prepare("SELECT COUNT(*) FROM sites").get(); } finally { db.close(); }
+    `], { timeout: 10000 });
+    if (probe.code !== 0) throw new Error(probe.out);
+  });
+  let detail = result.detail;
+  if (result.state === "missing") detail += ` at ${cacheDb} — build the index (npm run index) for full depth`;
+  if (!result.ok) detail += result.state === "readable"
+    ? " — force a refresh with --fix"
+    : " (fixable with --fix: DB moved aside and rebuilt)";
+  check(result, result.ok, detail, true);
 }
 
 function fixCache() {
@@ -297,7 +285,7 @@ function checkBoot() {
   if (!JSON_OUT) console.log("\n[5/5] program — MCP server boots");
   const r = run("node", ["-e", 'import("./dist/cli.js").then(()=>{setTimeout(()=>process.exit(0),500)}).catch(e=>{console.error(e.message);process.exit(1)})'], { timeout: 8000, cwd: root });
   if (r.code !== 0 && !existsSync(join(root, "dist", "cli.js"))) {
-    check("boot", false, "dist/cli.js missing — run npm run build (fixable with --fix)");
+    check(liveDoctorChecks.boot, false, "dist/cli.js missing — run npm run build (fixable with --fix)");
     if (FIX) {
       const b = run("npm", ["run", "build"]);
       if (b.code === 0) applied("program", "built dist/ — MCP entry ready");
@@ -305,7 +293,7 @@ function checkBoot() {
     }
     return;
   }
-  check("boot", r.code === 0, r.code === 0 ? "dist/cli.js boots (server transport waits for client)" : `boot failed: ${r.out.slice(0, 200)}`);
+  check(liveDoctorChecks.boot, r.code === 0, r.code === 0 ? "dist/cli.js boots (server transport waits for client)" : `boot failed: ${r.out.slice(0, 200)}`);
 }
 
 // ---------- main ----------

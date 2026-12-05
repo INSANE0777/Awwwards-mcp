@@ -13,7 +13,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether a change touches code. The test jobs stay in the matrix so
+  # the required `test (22)` / `test (24)` contexts keep reporting; a docs-only
+  # change just runs the doc/gate suites instead of the full matrix work.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      # Only a pull request needs history; push and manual runs set code=true
+      # without reading the diff.
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: diff
+        shell: bash
+        env:
+          # Via env, never interpolated into the script: a branch name can
+          # contain shell syntax.
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="refs/remotes/origin/$BASE_REF"
+          # No --depth: a shallow tip becomes a boundary that a later
+          # merge-base cannot cross, which would fail the diff closed on
+          # every run after the base advances.
+          if ! git fetch --no-tags origin "+refs/heads/$BASE_REF:$base"; then
+            echo "::warning::could not fetch the base branch; running the full suite"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Fail closed: if the diff cannot be computed, run the full suite
+          # rather than silently taking the docs-only path.
+          # --no-renames keeps both sides of a rename, so a code file moved to a
+          # docs-looking path is still classified as code.
+          # Comparing against the fetched base ref, not the event's base sha:
+          # the checkout is the PR merge commit, and an older base sha makes
+          # the diff include everything main gained since.
+          if ! changed=$(git diff --name-only --no-renames "$base"...HEAD); then
+            echo "::warning::could not diff against $base; running the full suite"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$changed" ]; then
+            echo "::warning::empty pull-request diff; running the full suite"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=false
+          # Explicit allowlist: only documentation that does not ship and
+          # cannot affect the build. README.md, ATLAS.md and assets/ ship in
+          # the npm tarball, so they stay on the full path; unknown paths fail
+          # closed.
+          while IFS= read -r file; do
+            case "$file" in
+              CHANGELOG.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|README.dev.md|SECURITY.md|docs/*|showcase/*) ;;
+              *) code=true ;;
+            esac
+          done <<< "$changed"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
     # `main`'s protection requires the contexts `test (22)` and `test (24)`,
     # so the ubuntu rows keep those exact labels; extra platforms get their own.
     name: test (${{ matrix.label }})
@@ -74,16 +140,21 @@ jobs:
           done
           echo "npm ci failed after 3 attempts"
           exit 1
+      - name: Docs and release gates (docs-only change)
+        if: needs.changes.outputs.code == 'false'
+        run: npx vitest run test/install-docs.test.ts test/atlas-docs.test.ts test/v2-routing-doc.test.ts test/changelog-gate.test.ts test/release-version-gate.test.ts
       - run: npm run typecheck
+        if: needs.changes.outputs.code != 'false'
       # Build before tests: protocol-catalog spawns dist/cli.js, and the
       # release workflow tests the same compiled candidate it ships.
       - run: npm run build
+        if: needs.changes.outputs.code != 'false'
       # Chromium only where the browser smoke runs. Ubuntu runners already
       # carry the distro libraries Playwright's bundled build links against;
       # installing them again with --with-deps makes CI depend on apt mirror
       # DNS. Download only, then prove the browser really launches.
       - name: Install Chromium (Linux)
-        if: matrix.browser && runner.os == 'Linux'
+        if: needs.changes.outputs.code != 'false' && matrix.browser && runner.os == 'Linux'
         shell: bash
         run: |
           for attempt in 1 2 3; do
@@ -96,10 +167,10 @@ jobs:
           echo "Chromium install failed after 3 attempts"
           exit 1
       - name: Install Chromium (macOS/Windows)
-        if: matrix.browser && runner.os != 'Linux'
+        if: needs.changes.outputs.code != 'false' && matrix.browser && runner.os != 'Linux'
         run: npx playwright install chromium
       - name: Assert Chromium launches
-        if: matrix.browser
+        if: needs.changes.outputs.code != 'false' && matrix.browser
         shell: bash
         run: |
           node --input-type=module <<'NODE'
@@ -117,16 +188,20 @@ jobs:
           }
           NODE
       - run: npm test -- --maxWorkers=2
-        if: runner.os == 'Windows'
+        if: needs.changes.outputs.code != 'false' && runner.os == 'Windows'
       - run: npm test
-        if: runner.os != 'Windows'
+        if: needs.changes.outputs.code != 'false' && runner.os != 'Windows'
       # Isolated from the parallel suite: one fixture page, no external network.
       - name: Real-Chromium fixture smoke
-        if: matrix.browser
+        if: needs.changes.outputs.code != 'false' && matrix.browser
         run: npm run test:browser
       - run: npm run registry:gate
+        if: needs.changes.outputs.code != 'false'
       - run: npm run protocol:smoke
+        if: needs.changes.outputs.code != 'false'
       - run: npm pack --dry-run
+        if: needs.changes.outputs.code != 'false'
       # pack:smoke installs the tarball into a throwaway --prefix (no global
       # state) and handles Windows .cmd shims, so every entry runs it as-is.
       - run: npm run pack:smoke
+        if: needs.changes.outputs.code != 'false'

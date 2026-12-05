@@ -5,7 +5,7 @@ import { sqliteSiteIndex } from "./site-index-sqlite.js";
 
 export { databaseHostFromUrl } from "./site-index-postgres.js";
 
-/** "postgres://***@host:port/path" — diagnostics only, never credentials. */
+/** "postgres://***@host:port/path" ΓÇö diagnostics only, never credentials. */
 export function redactDatabaseUrl(url: string): string {
   try {
     const parsed = new URL(url);
