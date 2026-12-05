@@ -277,6 +277,15 @@ describe("createPostgresSiteIndex", () => {
     expect(await index.getMeta("index:meta", 100)).toBeNull();
   });
 
+  it("treats a NULL meta timestamp as stale even with no age limit", async () => {
+    const index = createPostgresSiteIndex({
+      connectionString: CONNECTION,
+      query: fakeQuery([{ value: '{"hello":"world"}', fetched_at: null }]),
+      now: () => 1_000,
+    });
+    expect(await index.getMeta("index:meta", Number.POSITIVE_INFINITY)).toBeNull();
+  });
+
   it("maps malformed tags JSON to an error naming the slug", async () => {
     const index = createPostgresSiteIndex({
       connectionString: CONNECTION,

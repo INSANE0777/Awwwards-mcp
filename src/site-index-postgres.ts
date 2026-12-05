@@ -207,6 +207,8 @@ export function createPostgresSiteIndex(options: {
       );
       const row = rows[0];
       if (!row) return null;
+      // A NULL timestamp cannot prove freshness; Number(null) would read as 0.
+      if (row.fetched_at === null || row.fetched_at === undefined) return null;
       const fetchedAt = Number(row.fetched_at);
       // A nonnumeric timestamp cannot prove freshness; treat it as stale.
       if (!Number.isFinite(fetchedAt) || fetchedAt <= now() - maxAgeMs) return null;
