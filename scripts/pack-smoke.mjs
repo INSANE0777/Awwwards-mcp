@@ -28,7 +28,9 @@ const quoteWin = (args) => args.map((arg) => (/[\s"]/.test(arg) ? `"${arg}"` : a
 function run(cmd, args, opts = {}) {
   // npm/npx are .cmd shims on Windows: run one explicit cmd.exe line.
   // (Passing an args array with shell:true triggers Node's DEP0190 warning.)
-  if (WIN) {
+  // An absolute executable such as node spawns directly, so a path with
+  // spaces ("C:\Program Files\...") is quoted by spawnSync, not cmd.exe.
+  if (WIN && /\.(cmd|bat)$/i.test(cmd)) {
     const line = [cmd, ...quoteWin(args)].join(" ");
     return spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", line], {
       encoding: "utf8",
