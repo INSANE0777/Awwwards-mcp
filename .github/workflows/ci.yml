@@ -29,17 +29,32 @@ jobs:
           fetch-depth: 0
       - id: diff
         shell: bash
+        env:
+          # Via env, never interpolated into the script: a branch name can
+          # contain shell syntax.
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          base="${{ github.event.pull_request.base.sha }}"
+          base="refs/remotes/origin/$BASE_REF"
+          # No --depth: a shallow tip becomes a boundary that a later
+          # merge-base cannot cross, which would fail the diff closed on
+          # every run after the base advances.
+          if ! git fetch --no-tags origin "+refs/heads/$BASE_REF:$base"; then
+            echo "::warning::could not fetch the base branch; running the full suite"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Fail closed: if the diff cannot be computed, run the full suite
           # rather than silently taking the docs-only path.
           # --no-renames keeps both sides of a rename, so a code file moved to a
           # docs-looking path is still classified as code.
+          # Comparing against the fetched base ref, not the event's base sha:
+          # the checkout is the PR merge commit, and an older base sha makes
+          # the diff include everything main gained since.
           if ! changed=$(git diff --name-only --no-renames "$base"...HEAD); then
             echo "::warning::could not diff against $base; running the full suite"
             echo "code=true" >> "$GITHUB_OUTPUT"
