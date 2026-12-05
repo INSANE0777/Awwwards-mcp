@@ -229,10 +229,10 @@ describe("install documentation", () => {
 
   it("README names the shipped skills pairing and its manual check", () => {
     const text = flatten(README);
-    expect(text).toContain("Documented pairing: **`awwwards-mcp@1.22.0`");
-    expect(text).toContain("skills-v2026.11.23");
+    expect(text).toContain("Documented pairing: **`awwwards-mcp@1.23.0`");
+    expect(text).toContain("skills-v2026.12.05");
     expect(text).toContain(
-      "all nine routing copies are byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.22.0",
+      "all nine routing copies are byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.23.0",
     );
     expect(text).toContain("skills structural validator passes");
     expect(text).not.toContain("predates `shortlist_references`");
