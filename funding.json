@@ -1,0 +1,121 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Afjal Hussien",
+    "email": "insaneafjal@gmail.com",
+    "description": "Independent open-source developer based in India. Maintains Awwwards MCP, a free, MIT-licensed, local-first MCP server that gives AI coding agents design inspiration and rebuild evidence from award-winning websites.",
+    "webpageUrl": {
+      "url": "https://github.com/INSANE0777"
+    }
+  },
+  "projects": [
+    {
+      "guid": "awwwards-mcp",
+      "name": "Awwwards MCP",
+      "description": "Free, MIT-licensed, local-first MCP server that gives AI coding agents (Claude Code, Codex, Cursor, OpenCode and others) design inspiration from award-winning websites: search with real screenshots, pull design DNA, and capture or record live sites. Needs no API key or account and is published on npm. Design choices: no telemetry, a polite crawl of at most 1 request per second within robots.txt-allowed paths, an optional Atlas feature that is off by default and returns candidates only, and an opt-in shared Postgres index that is read-only. Funding keeps the project maintained: keeping parsers working as target sites change, tests, security and compliance review, documentation and regular releases.",
+      "webpageUrl": {
+        "url": "https://www.npmjs.com/package/awwwards-mcp"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/INSANE0777/Awwwards-mcp"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "mcp",
+        "model-context-protocol",
+        "ai-agents",
+        "coding-agent",
+        "design-inspiration",
+        "web-design",
+        "developer-tools",
+        "typescript",
+        "local-first",
+        "privacy"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/INSANE0777",
+        "description": "Recurring or one-time sponsorship through GitHub Sponsors."
+      },
+      {
+        "guid": "bank-transfer",
+        "type": "bank",
+        "address": "Bank details on request",
+        "description": "Direct bank transfer or wire to the maintainer in India. Email insaneafjal@gmail.com for details after a funding decision."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "supporter-monthly",
+        "status": "active",
+        "name": "Individual supporter",
+        "description": "A small monthly contribution that covers part of the time spent on maintenance, issue triage and releases.",
+        "amount": 5,
+        "currency": "USD",
+        "frequency": "monthly",
+        "channels": [
+          "github-sponsors"
+        ]
+      },
+      {
+        "guid": "company-sponsor-monthly",
+        "status": "active",
+        "name": "Company sponsor",
+        "description": "Monthly sponsorship from teams that use Awwwards MCP in their agent workflows. Sponsors can be listed in the README. No influence over the roadmap or license.",
+        "amount": 250,
+        "currency": "USD",
+        "frequency": "monthly",
+        "channels": [
+          "github-sponsors"
+        ]
+      },
+      {
+        "guid": "annual-maintenance",
+        "status": "active",
+        "name": "Twelve months of maintenance",
+        "description": "One year of focused maintenance: keeping the crawler working as target sites change, expanding tests and adversarial compliance checks, security and dependency review, documentation, and regular releases of the MCP server and its companion skills.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank-transfer",
+          "github-sponsors"
+        ]
+      },
+      {
+        "guid": "foss-united-grant",
+        "status": "active",
+        "name": "FOSS United project grant",
+        "description": "A grant in INR for a defined milestone: a documented security and request-footprint review of the crawler, a larger automated test suite, and contributor-friendly docs.",
+        "amount": 150000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "bank-transfer"
+        ]
+      },
+      {
+        "guid": "any-amount",
+        "status": "active",
+        "name": "Any amount",
+        "description": "Contribute any amount to support ongoing development.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "github-sponsors"
+        ]
+      }
+    ]
+  }
+}
