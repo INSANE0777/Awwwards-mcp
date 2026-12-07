@@ -75,6 +75,28 @@ describe("HOVER_RULES_SNIPPET / HOVER_SNAPSHOT_SNIPPET", () => {
     expect(String(HOVER_RULES_SNIPPET)).toMatch(/replace\(\s*\/:hover\/g\s*,\s*""\s*\)/);
   });
 
+  it("keeps walking past a cross-origin sheet and counts it", () => {
+    const blocked = Object.defineProperty({}, "cssRules", {
+      get() {
+        throw new Error("cross-origin");
+      },
+    });
+    const own = { cssRules: [{ selectorText: "a:hover", cssText: "" }] };
+    const previous = (globalThis as any).document;
+    (globalThis as any).document = {
+      styleSheets: [blocked, own],
+      querySelectorAll: () => [],
+    };
+    try {
+      const out = HOVER_RULES_SNIPPET();
+      expect(out.rules).toContain("a:hover");
+      expect(out.skippedSheets).toBe(1);
+    } finally {
+      if (previous === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = previous;
+    }
+  });
+
   it("reads computed props via camelCase IDL access with kebab fallback", () => {
     expect(String(HOVER_SNAPSHOT_SNIPPET)).toMatch(/String\(\s*cs\[p\][^)]*getPropertyValue/);
   });

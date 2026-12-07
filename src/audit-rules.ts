@@ -233,12 +233,43 @@ interface Decl {
   line: number;
 }
 
-function scanDeclarations(code: string): Decl[] {
+/**
+ * Properties a CSS/HTML input actually animates: declarations inside
+ * `@keyframes` blocks plus the properties named by `transition` /
+ * `transition-property`. Static declarations are not animations, and a report
+ * that calls them one is false evidence.
+ */
+function animatedProperties(code: string): Set<string> {
+  const out = new Set<string>();
+  const KEYFRAMES_RE = /@(?:-webkit-)?keyframes\s+[^{]*\{/gi;
+  for (let m = KEYFRAMES_RE.exec(code); m; m = KEYFRAMES_RE.exec(code)) {
+    const start = m.index + m[0].length;
+    let depth = 1;
+    let i = start;
+    for (; i < code.length && depth > 0; i++) {
+      if (code[i] === "{") depth++;
+      else if (code[i] === "}") depth--;
+    }
+    const body = code.slice(start, depth === 0 ? i - 1 : code.length);
+    DECL_RE.lastIndex = 0;
+    for (let d = DECL_RE.exec(body); d; d = DECL_RE.exec(body)) out.add(d[1].toLowerCase());
+  }
+  const TRANSITION_RE = /(?:^|[;{\s])transition(?:-property)?\s*:\s*([^;}]+)/gi;
+  for (let m = TRANSITION_RE.exec(code); m; m = TRANSITION_RE.exec(code)) {
+    for (const token of m[1].toLowerCase().split(/[\s,]+/)) out.add(token);
+  }
+  return out;
+}
+
+function scanDeclarations(code: string, source: AuditSource): Decl[] {
   const drivers = detectDrivers(code);
   const prefer: Driver = drivers.includes("gsap") ? "gsap" : drivers.includes("waapi") ? "waapi" : "css";
+  // JS input is animation config by construction; CSS/HTML need real evidence.
+  const animated = source === "js" ? null : animatedProperties(code);
   const out: Decl[] = [];
   const seen = new Set<string>();
   const push = (prop: string, line: number) => {
+    if (animated && !animated.has(prop)) return; // static declaration, not an animation
     const tier = PROPERTY_TIERS[prop];
     if (!tier) return; // unknown properties are ignored, not guessed
     const key = prop + ":" + prefer;
@@ -260,7 +291,7 @@ function scanDeclarations(code: string): Decl[] {
 }
 
 function propertyFindings(code: string, source: AuditSource): AntiPatternFinding[] {
-  return scanDeclarations(code).map(({ prop, tier, driver, line }) => ({
+  return scanDeclarations(code, source).map(({ prop, tier, driver, line }) => ({
     ruleId: "animated-property",
     tier: effectiveTier(tier, driver),
     driver,

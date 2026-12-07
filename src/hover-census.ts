@@ -36,6 +36,8 @@ export interface HoverCensus {
   candidates: number;
   samples: HoverSample[];
   reducedMotion: boolean;
+  /** Stylesheets whose rules could not be read (usually cross-origin). */
+  skippedSheets?: number;
   /** B4: touch-only viewports skip the hover loop (pointer events don't reliably fire); records why samples is empty. */
   note?: string;
 }
@@ -88,17 +90,19 @@ export type HoverCensusFn = (
 export const HOVER_RULES_SNIPPET = function (): {
   rules: string[];
   candidates: string[];
+  skippedSheets: number;
 } {
   const g = globalThis as any;
   const doc = g.document;
 
   // Bounded recursion: slice(0..800) at every level so a toxic stylesheet
   // can't stall the census; recurses into grouping rules (media/supports/
-  // nested CSS) via .cssRules.
+  // nested CSS) via .cssRules. A cross-origin sheet throws on access, so each
+  // sheet - not the whole walk - is guarded and its failure is counted.
   function collect(ruleList: any, out: string[]): string[] {
-    try {
-      const arr: any[] = Array.from(ruleList ?? []).slice(0, 800);
-      for (const r of arr) {
+    const arr: any[] = Array.from(ruleList ?? []).slice(0, 800);
+    for (const r of arr) {
+      try {
         const sel = r?.selectorText;
         if (typeof sel === "string" && sel.indexOf(":hover") !== -1) {
           const parts = sel.split(",");
@@ -107,14 +111,32 @@ export const HOVER_RULES_SNIPPET = function (): {
             if (out.length >= 400) return out;
           }
         }
-        if (r && r.cssRules) collect(r.cssRules, out);
+        if (r && r.cssRules && r.cssRules.length) collect(r.cssRules, out);
         if (out.length >= 400) return out;
+      } catch {
+        /* one hostile rule must not end the walk */
       }
-    } catch {}
+    }
     return out;
   }
 
-  const rules: string[] = collect(doc.styleSheets, []);
+  const sheets: any[] = [];
+  try {
+    const list = Array.from(doc.styleSheets ?? []);
+    for (const sheet of list.slice(0, 200)) sheets.push(sheet);
+  } catch {
+    /* stylesheet list unavailable */
+  }
+  let skippedSheets = 0;
+  const rules: string[] = [];
+  for (const sheet of sheets) {
+    try {
+      collect(sheet.cssRules, rules);
+    } catch {
+      skippedSheets++; // cross-origin sheet: cssRules is unreadable
+    }
+    if (rules.length >= 400) break;
+  }
 
   const candidates: string[] = [];
   try {
@@ -144,7 +166,7 @@ export const HOVER_RULES_SNIPPET = function (): {
       candidates.push(String(el.tagName || "*").toLowerCase());
     }
   } catch {}
-  return { rules, candidates };
+  return { rules, candidates, skippedSheets };
 };
 
 // Runs IN THE PAGE via page.evaluate(HOVER_SNAPSHOT_SNIPPET, idx). Returns the
@@ -328,6 +350,7 @@ export async function captureHoverCensus(
       const scan = (await page.evaluate(HOVER_RULES_SNIPPET)) as {
         rules: string[];
         candidates: string[];
+        skippedSheets: number;
       };
       // Touch-only viewport (mobile): synthetic pointer hover doesn't reliably
       // fire there, so the interaction loop is skipped entirely and the census
@@ -340,6 +363,7 @@ export async function captureHoverCensus(
           candidates: scan.rules.length,
           samples: [],
           reducedMotion: !!opts?.reducedMotion,
+          ...(scan.skippedSheets ? { skippedSheets: scan.skippedSheets } : {}),
           note: "touch-only context — hover interactions skipped",
         };
       }
@@ -415,6 +439,7 @@ export async function captureHoverCensus(
         candidates: scan.rules.length,
         samples,
         reducedMotion: !!opts?.reducedMotion,
+        ...(scan.skippedSheets ? { skippedSheets: scan.skippedSheets } : {}),
       };
     } finally {
       try {

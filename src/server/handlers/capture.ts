@@ -430,7 +430,7 @@ export async function analyze_images(ctx: HandlerContext, args: {
     const maxImages = args.maxImages ?? 200;
     const scan = await analyze(args.url, { viewport, maxImages });
     if ("error" in scan) return { content: [text(scan.error)], isError: true };
-    const report = summarizeImages(scan.rows, maxImages);
+    const report = summarizeImages(scan.rows, maxImages, scan.devicePixelRatio);
     return {
       content: [
         text(

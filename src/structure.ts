@@ -868,8 +868,8 @@ export const SCAN_SNIPPET = function (args: { responsive?: boolean }): ScanResul
         return parts;
       }
 
-      function snapshot(el: any, detail: string): RawResponsiveElement {
-        const r = el.getBoundingClientRect();
+      function snapshot(el: any, detail: string, box?: any): RawResponsiveElement {
+        const r = box || el.getBoundingClientRect();
         return {
           parts: selectorParts(el),
           x: Math.round(r.left + g.scrollX),
@@ -948,7 +948,22 @@ export const SCAN_SNIPPET = function (args: { responsive?: boolean }): ScanResul
       const taps = doc.querySelectorAll("a[href], button, input, select, textarea, [role=button]");
       for (let i = 0; i < taps.length; i++) {
         const el = taps[i];
-        const r = el.getBoundingClientRect();
+        let r = el.getBoundingClientRect();
+        // A control inside a label is tapped through the label: measure the
+        // real hit area instead of the 16px input box.
+        const tag = String(el.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "select" || tag === "textarea") {
+          let label = null;
+          try {
+            label = el.labels && el.labels.length ? el.labels[0] : el.closest("label");
+          } catch {
+            label = null;
+          }
+          if (label) {
+            const lr = label.getBoundingClientRect();
+            if (lr.width > r.width || lr.height > r.height) r = lr;
+          }
+        }
         if (!isVisible(el, r)) continue;
         const isInlineLink =
           String(el.tagName || "").toLowerCase() === "a" &&
@@ -958,7 +973,7 @@ export const SCAN_SNIPPET = function (args: { responsive?: boolean }): ScanResul
         counts.smallTapTarget++;
         if (smallTapTarget.length < 10) {
           smallTapTarget.push(
-            snapshot(el, Math.round(r.width) + "×" + Math.round(r.height) + "px < 24px"),
+            snapshot(el, Math.round(r.width) + "×" + Math.round(r.height) + "px < 24px", r),
           );
         }
       }
