@@ -743,3 +743,25 @@ if (REQUIRED && !browser) {
     );
   });
 }
+
+describe("responsive tap targets", () => {
+  it.skipIf(!browser)(
+    "measures a control inside a label by the label's hit area",
+    async () => {
+      const page = await openPage(`<!doctype html><html><head><style>
+html,body{margin:0}
+label{display:inline-flex;align-items:center;padding:20px;font:16px sans-serif}
+input[type=radio]{width:16px;height:16px;margin:0}
+button{width:16px;height:16px;padding:0;border:0;overflow:hidden}
+</style></head><body>
+<label><input type="radio" name="r"> Choice</label>
+<button>x</button>
+</body></html>`);
+      const scan = (await page.evaluate(SCAN_SNIPPET, { responsive: true })) as ScanResult;
+      // The 16px radio is tapped through its 56px label; only the bare button
+      // is a real small target.
+      expect(scan.responsive?.counts.smallTapTarget).toBe(1);
+    },
+    60_000,
+  );
+});

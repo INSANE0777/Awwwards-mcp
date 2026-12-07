@@ -168,6 +168,18 @@ describe("scanAntiPatterns — animated-property tiers", () => {
     expect(out2.find((x) => x.message.includes('"opacity"'))?.tier).toBe("S");
   });
 
+  it("reports only properties an animation or transition actually drives", () => {
+    const staticOnly = scanAntiPatterns({
+      css: ".a { transform: rotate(2deg); width: 300px; color: red } @media (max-width: 900px) { .b { max-width: 100px } }",
+    }).filter((x) => x.ruleId === "animated-property");
+    expect(staticOnly).toHaveLength(0);
+
+    const mixed = scanAntiPatterns({
+      css: ".a { transition: transform 200ms ease; width: 300px; }",
+    }).filter((x) => x.ruleId === "animated-property");
+    expect(mixed.map((x) => x.message)).toEqual(['Animates "transform" (css)']);
+  });
+
   it("gsap compositor props demote S→A; width stays D regardless of driver", () => {
     const out = scanAntiPatterns({ js: "gsap.to('.box', { x: 100, width: 300, duration: 1 });" }).filter(
       (x) => x.ruleId === "animated-property",

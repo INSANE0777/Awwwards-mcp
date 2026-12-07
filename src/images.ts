@@ -25,6 +25,8 @@ export interface RawImageScan {
   /** document.images.length before the 500-row scan cap. */
   total: number;
   rows: RawImage[];
+  /** Page devicePixelRatio when the scan ran; 1 when absent. */
+  devicePixelRatio: number;
 }
 
 // Runs IN THE PAGE via page.evaluate: one pass over document.images. The row
@@ -76,7 +78,7 @@ export const IMAGE_SCAN_SNIPPET = function (): RawImageScan {
       heightAttr: img.getAttribute("height"),
     });
   }
-  return { total, rows };
+  return { total, rows, devicePixelRatio: Number(g.devicePixelRatio) || 1 };
 };
 
 export type ImageIssue =
@@ -192,18 +194,21 @@ function isPresentational(row: RawImage): boolean {
   );
 }
 
-function issueFor(row: RawImage): ImageIssue | undefined {
+function isOversized(row: RawImage, devicePixelRatio: number): boolean {
+  const dpr = Number(devicePixelRatio);
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return (
+    row.naturalWidth > 2 * row.displayWidth * scale ||
+    row.naturalHeight > 2 * row.displayHeight * scale
+  );
+}
+
+function issueFor(row: RawImage, devicePixelRatio: number): ImageIssue | undefined {
   const loaded = row.complete && row.naturalWidth > 0;
   const zeroRect = row.complete && (row.displayWidth <= 0 || row.displayHeight <= 0);
 
   if (row.complete && row.naturalWidth === 0) return "broken";
-  if (
-    loaded &&
-    !zeroRect &&
-    (row.naturalWidth > 2 * row.displayWidth || row.naturalHeight > 2 * row.displayHeight)
-  ) {
-    return "oversized";
-  }
+  if (loaded && !zeroRect && isOversized(row, devicePixelRatio)) return "oversized";
   if (loaded && !zeroRect && (row.displayWidth < 32 || row.displayHeight < 32)) return "tiny";
   if (!isPresentational(row) && row.altAttr === null) return "missing-alt";
   if (row.complete && (row.widthAttr === null || row.heightAttr === null)) {
@@ -213,7 +218,11 @@ function issueFor(row: RawImage): ImageIssue | undefined {
   return undefined;
 }
 
-export function summarizeImages(rows: RawImage[], maxImages: number): ImageReport {
+export function summarizeImages(
+  rows: RawImage[],
+  maxImages: number,
+  devicePixelRatio = 1,
+): ImageReport {
   const total = rows.length;
   const cap = Number.isFinite(maxImages) ? Math.max(0, Math.floor(maxImages)) : total;
   const scanned = Math.min(total, cap);
@@ -263,10 +272,7 @@ export function summarizeImages(rows: RawImage[], maxImages: number): ImageRepor
     const loaded = row.complete && row.naturalWidth > 0;
     const zeroRect = row.complete && (row.displayWidth <= 0 || row.displayHeight <= 0);
     if (loaded && !zeroRect) {
-      if (
-        row.naturalWidth > 2 * row.displayWidth ||
-        row.naturalHeight > 2 * row.displayHeight
-      ) {
+      if (isOversized(row, devicePixelRatio)) {
         dimensions.oversized++;
       }
       if (row.displayWidth < 32 || row.displayHeight < 32) dimensions.tiny++;
@@ -276,7 +282,7 @@ export function summarizeImages(rows: RawImage[], maxImages: number): ImageRepor
     else if (row.altAttr.trim() === "") alt.empty++;
     else alt.present++;
 
-    const issue = issueFor(row);
+    const issue = issueFor(row, devicePixelRatio);
     if (issue) candidates.push({ row, source, issue });
   }
 

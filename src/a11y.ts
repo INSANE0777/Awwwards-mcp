@@ -60,7 +60,8 @@ export interface RawA11yScan {
   };
   headings: {
     total: number;
-    multipleH1: number;
+    h1Count: number;
+    multipleH1: boolean;
     order: number[];
     skipped: { level: number; previous: number; selector: string }[];
   };
@@ -207,7 +208,7 @@ export const A11Y_SNIPPET = function (args: { limit?: number }): RawA11yScan {
   }
 
   // ---- headings ----
-  const headings = { total: 0, multipleH1: 0, order: [] as number[], skipped: [] as { level: number; previous: number; selector: string }[] };
+  const headings = { total: 0, h1Count: 0, multipleH1: false, order: [] as number[], skipped: [] as { level: number; previous: number; selector: string }[] };
   try {
     const hs = doc.querySelectorAll("h1,h2,h3,h4,h5,h6");
     headings.total = hs.length;
@@ -215,13 +216,14 @@ export const A11Y_SNIPPET = function (args: { limit?: number }): RawA11yScan {
     for (let i = 0; i < hs.length; i++) {
       const level = Number(String(hs[i].tagName || "").charAt(1));
       if (!level) continue;
-      if (level === 1) headings.multipleH1++;
+      if (level === 1) headings.h1Count++;
       if (headings.order.length < 100) headings.order.push(level);
       if (prev > 0 && level > prev + 1 && headings.skipped.length < 10) {
         headings.skipped.push({ level, previous: prev, selector: selectorFor(hs[i]) });
       }
       prev = level;
     }
+    headings.multipleH1 = headings.h1Count > 1;
   } catch {
     /* no headings */
   }
@@ -258,20 +260,19 @@ export const A11Y_SNIPPET = function (args: { limit?: number }): RawA11yScan {
       inspected++;
       const rule = rules[i];
       if (!rule) continue;
-      if (rule.cssRules) {
-        collectRules(rule.cssRules, depth + 1);
-        continue;
-      }
-      const cssText = String(rule.cssText || "");
-      if (/outline\s*:\s*(none|0(?:px)?)\s*(?:;|\}|$|!important)/i.test(cssText)) {
+      // Read the rule's own declarations even when it exposes cssRules:
+      // Chrome now gives every style rule an (often empty) cssRules list.
+      const own = typeof rule.selectorText === "string" ? String(rule.style?.cssText || "") : "";
+      if (/outline\s*:\s*(none|0(?:px)?)\s*(?:;|\}|$|!important)/i.test(own)) {
         focus.outlineRuleCount++;
         if (focus.outlineRules.length < 25) {
           focus.outlineRules.push({
             selector: String(rule.selectorText || "").slice(0, 120),
-            css: cssText.slice(0, 200),
+            css: String(rule.cssText || own).slice(0, 200),
           });
         }
       }
+      if (rule.cssRules && rule.cssRules.length) collectRules(rule.cssRules, depth + 1);
     }
   }
   try {

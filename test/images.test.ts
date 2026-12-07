@@ -258,6 +258,23 @@ describe("summarizeImages dimensions and load state", () => {
     expect(report.dimensions.tiny).toBe(1);
     expect(report.samples.map((sample) => sample.issue)).toEqual(["oversized", "tiny"]);
   });
+
+  it("measures resolution against the device pixel ratio", () => {
+    const row = img({
+      naturalWidth: 1500,
+      naturalHeight: 1500,
+      displayWidth: 500,
+      displayHeight: 500,
+      srcset: "x 1x",
+    });
+
+    // The same 1500px asset is fine at 3x (needs 1500) and oversized at 1x.
+    const retina = summarizeImages([row], 200, 3);
+    expect(retina.dimensions.oversized).toBe(0);
+    const standard = summarizeImages([row], 200, 1);
+    expect(standard.dimensions.oversized).toBe(1);
+    expect(standard.samples.map((sample) => sample.issue)).toEqual(["oversized"]);
+  });
 });
 
 describe("summarizeImages alt policy", () => {

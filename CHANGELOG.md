@@ -10,6 +10,14 @@
 - `awwwards-mcp triage` now offers an arrow-key menu in an interactive terminal — ↑/↓ then Enter, Esc to cancel — with Print only plus each detected Claude Code, Codex or OpenCode on `PATH`. The chosen agent starts with the report path and the `TRIAGE.md` playbook in its first message. The report and a copy of the playbook are written to a timestamped session folder so the exact files handed over stay inspectable.
 - Only those three binaries are launched, by absolute path; Windows `.cmd`/`.bat` shims go through `cmd.exe` with quoted arguments, and PowerShell-only shims are ignored. `--json`, `--out` and non-interactive runs never prompt.
 
+### Evidence-tool fixes
+
+- `analyze_accessibility` reads a style rule's own declarations even when Chrome exposes `cssRules` on it (CSS nesting), so `outlineRuleCount` is no longer always 0. `headings.multipleH1` is now a boolean and the h1 count moved to `headings.h1Count`.
+- `analyze_hover_census` guards each stylesheet, so one cross-origin sheet no longer ends the hover-rule walk; `skippedSheets` reports how many were unreadable.
+- `analyze_images` measures `oversized` against the capture's `devicePixelRatio`, so a correct 3x asset on a phone is no longer flagged.
+- `analyze_page_structure`'s mobile responsive pass measures a control inside a label by the label's hit area, not the 16px input box.
+- `audit_url`'s animated-property rule reports only properties an animation or transition actually drives; static declarations no longer produce tier findings.
+
 ## v1.23.0 - 2026-12-05
 
 ### Local triage report
