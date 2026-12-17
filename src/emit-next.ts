@@ -390,7 +390,7 @@ const jsxInlineScript = (js: string): string =>
 // text escaping (CSS `>` selectors and JS would otherwise break JSX parsing).
 const sectionJsx = (html: string): string => {
   const scripts: string[] = [];
-  const styles: string[] = [];
+  const styles: Array<{ css: string; media: string }> = [];
   const marked = html
     .replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi, (full, open: string, body: string) => {
       if (scriptSrc(open) !== "") return rewriteLocalUrlTag(full);
@@ -399,16 +399,22 @@ const sectionJsx = (html: string): string => {
       scripts.push(body.trim());
       return `@@AW_INLINE_${scripts.length - 1}@@`;
     })
-    .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (_, body: string) => {
-      styles.push(body);
+    .replace(/<style\b([^>]*)>([\s\S]*?)<\/style\s*>/gi, (_, attrs: string, body: string) => {
+      const mx = /\bmedia\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      const media = (mx?.[1] ?? mx?.[2] ?? mx?.[3] ?? "").trim();
+      styles.push({ css: body, media });
       return `@@AW_STYLE_${styles.length - 1}@@`;
     });
   let out = htmlToJsx(marked);
   scripts.forEach((js, i) => {
     out = out.replace(`@@AW_INLINE_${i}@@`, jsxInlineScript(js));
   });
-  styles.forEach((css, i) => {
-    out = out.replace(`@@AW_STYLE_${i}@@`, jsxInlineScript(css).replace("<script", "<style"));
+  styles.forEach(({ css, media }, i) => {
+    const mediaAttr = media === "" ? "" : ` media={${JSON.stringify(media)}}`;
+    out = out.replace(
+      `@@AW_STYLE_${i}@@`,
+      jsxInlineScript(css).replace("<script", `<style${mediaAttr}`),
+    );
   });
   return out;
 };

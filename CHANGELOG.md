@@ -10,6 +10,12 @@
 - `awwwards-mcp triage` now offers an arrow-key menu in an interactive terminal — ↑/↓ then Enter, Esc to cancel — with Print only plus each detected Claude Code, Codex or OpenCode on `PATH`. The chosen agent starts with the report path and the `TRIAGE.md` playbook in its first message. The report and a copy of the playbook are written to a timestamped session folder so the exact files handed over stay inspectable.
 - Only those three binaries are launched, by absolute path; Windows `.cmd`/`.bat` shims go through `cmd.exe` with quoted arguments, and PowerShell-only shims are ignored. `--json`, `--out` and non-interactive runs never prompt.
 
+### Conditional `<style media>` fidelity (S1)
+
+- `build_project` keeps supported `<style media="…">` conditions through the split: each rule is wrapped in its `@media` query and stays in source order within its shared or per-section bucket, so a conditional override lands after its unconditional base rule in Vite, Astro and Next output.
+- Next section markup preserves a `<style>` tag's `media` attribute (other style attributes such as `on*` are still dropped). Nested conditional at-rules keep their combined conditions; `media="all"` and empty values stay unconditional.
+- Limits: unsupported media-attribute syntax falls back to the legacy unconditional rules; `@import` inside a media-tagged block keeps its own condition when that condition uses `layer()`, `supports()`, `not`/`only` or a comma list; stylesheet `<link media>` tags are not folded. New fixture `test/fixtures/build-project/media-rebuild.html` / `media-rehost.html` with Vite rendered parity on both sides of a 700px breakpoint.
+
 ### Parser-drift probe stops reporting false health
 
 - `scripts/parser-drift-probe.mjs` and `scripts/doctor.mjs` now send the same identifying `awwwards-mcp/<version> (+repo)` User-Agent as the runtime client instead of the legacy browser-impersonating header that Awwwards answers with 403.
