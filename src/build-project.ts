@@ -284,6 +284,10 @@ const parseRules = (css: string): string[] => {
       }
       continue;
     }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       quote = ch;
       continue;

@@ -104,6 +104,13 @@ describe("S1 conditional CSS: <style media>", () => {
     );
   });
 
+  it("keeps escaped semicolons in selectors intact", () => {
+    const styles = splitStyles(
+      '<style>.name\\;part { color: red; } .next { color: blue; }</style>',
+    );
+    expect(styles.siteCss).toBe(".name\\;part { color: red; }\n.next { color: blue; }");
+  });
+
   it("keeps anonymous @layer blocks whole and keeps braces in quoted declarations", () => {
     const anonymous = splitStyles(
       '<style media="(min-width: 700px)">@layer { .c-0 .hero { color: red; } .c-0 .other { color: blue; } }</style>',
