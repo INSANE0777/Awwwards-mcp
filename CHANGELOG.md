@@ -14,7 +14,7 @@
 
 - `build_project` keeps supported `<style media="…">` conditions through the split: each rule is wrapped in its `@media` query and stays in source order within its shared or per-section bucket, so a conditional override lands after its unconditional base rule in Vite, Astro and Next output.
 - Next section markup preserves a `<style>` tag's `media` attribute (other style attributes such as `on*` are still dropped). Nested conditional at-rules keep their combined conditions; `media="all"` and empty values stay unconditional.
-- Limits: unsupported media-attribute syntax falls back to the legacy unconditional rules; `@import` inside a media-tagged block keeps its own condition when that condition uses `layer()`, `supports()`, `not`/`only` or a comma list; stylesheet `<link media>` tags are not folded. New fixture `test/fixtures/build-project/media-rebuild.html` / `media-rehost.html` with Vite rendered parity on both sides of a 700px breakpoint.
+- Limits: unsupported unbalanced media-attribute syntax falls back to the legacy unconditional rules; `@import` inside a media-tagged block keeps its own condition when that condition uses `layer()`, `supports()`, `not`/`only`, a comma list or a conflicting media type; stylesheet `<link media>` tags are not folded; anonymous `@layer` blocks stay intact and brace-less at-rules (`@layer a, b;`) or quoted braces are preserved. New fixture `test/fixtures/build-project/media-rebuild.html` / `media-rehost.html` with Vite rendered parity on both sides of a 700px breakpoint.
 
 ### Parser-drift probe stops reporting false health
 

@@ -388,6 +388,42 @@ const jsxInlineScript = (js: string): string =>
 // Inline scripts/styles nested inside a section survive conversion as
 // executable/raw SSR tags. Token passes keep their bodies out of htmlToJsx's
 // text escaping (CSS `>` selectors and JS would otherwise break JSX parsing).
+const styleMediaAttr = (attrs: string): string => {
+  let i = 0;
+  while (i < attrs.length) {
+    while (i < attrs.length && /[\s/]/.test(attrs[i] ?? "")) i += 1;
+    let name = "";
+    while (i < attrs.length && !/[\s=/>]/.test(attrs[i] ?? "")) {
+      name += attrs[i] ?? "";
+      i += 1;
+    }
+    if (name === "") {
+      i += 1;
+      continue;
+    }
+    while (i < attrs.length && /\s/.test(attrs[i] ?? "")) i += 1;
+    let value = "";
+    if (attrs[i] === "=") {
+      i += 1;
+      while (i < attrs.length && /\s/.test(attrs[i] ?? "")) i += 1;
+      const q = attrs[i];
+      if (q === '"' || q === "'") {
+        i += 1;
+        const begin = i;
+        while (i < attrs.length && attrs[i] !== q) i += 1;
+        value = attrs.slice(begin, i);
+        if (attrs[i] === q) i += 1;
+      } else {
+        const begin = i;
+        while (i < attrs.length && !/[\s>]/.test(attrs[i] ?? "")) i += 1;
+        value = attrs.slice(begin, i);
+      }
+    }
+    if (name.toLowerCase() === "media") return decodeHTMLAttribute(value).trim();
+  }
+  return "";
+};
+
 const sectionJsx = (html: string): string => {
   const scripts: string[] = [];
   const styles: Array<{ css: string; media: string }> = [];
@@ -399,9 +435,8 @@ const sectionJsx = (html: string): string => {
       scripts.push(body.trim());
       return `@@AW_INLINE_${scripts.length - 1}@@`;
     })
-    .replace(/<style\b([^>]*)>([\s\S]*?)<\/style\s*>/gi, (_, attrs: string, body: string) => {
-      const mx = /\bmedia\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-      const media = (mx?.[1] ?? mx?.[2] ?? mx?.[3] ?? "").trim();
+    .replace(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi, (_, attrs: string, body: string) => {
+      const media = styleMediaAttr(attrs);
       styles.push({ css: body, media });
       return `@@AW_STYLE_${styles.length - 1}@@`;
     });

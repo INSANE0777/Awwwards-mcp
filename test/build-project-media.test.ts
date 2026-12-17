@@ -92,15 +92,75 @@ describe("S1 conditional CSS: <style media>", () => {
     expect(next["app/layout.tsx"]).toContain('import "../styles/site.css";');
   });
 
-  it("Next section markup preserves media on inline style tags and drops other style attributes", () => {
-    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><style media="(min-width: 700px)" onload="window.__pwned=1">.c-0 .hero { color: rgb(9, 8, 7); }</style><h1 class="hero">Hero</h1></section></body></html>`;
+  it("Next section markup preserves style media attributes without misreading data-media", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><style data-media="print" media="screen and (min-width&#58; 700px)" onload="window.__pwned=1">.c-0 .hero { color: rgb(9, 8, 7); }</style><h1 class="hero">Hero</h1></section></body></html>`;
     const files = byPath(emitNext(splitBuild(html), "unused", "x").files);
     const section = files["components/Section01.tsx"] ?? "";
-    expect(section).toContain('media={"(min-width: 700px)"}');
+    expect(section).toContain('media={"screen and (min-width: 700px)"}');
+    expect(section).not.toContain('media={"print"}');
     expect(section).not.toContain("onload");
     expect(files["app/globals.css"]).toContain(
-      "@media (min-width: 700px) { .c-0 .hero { color: rgb(9, 8, 7); } }",
+      "@media screen and (min-width: 700px) { .c-0 .hero { color: rgb(9, 8, 7); } }",
     );
+  });
+
+  it("keeps anonymous @layer blocks whole and keeps braces in quoted declarations", () => {
+    const anonymous = splitStyles(
+      '<style media="(min-width: 700px)">@layer { .c-0 .hero { color: red; } .c-0 .other { color: blue; } }</style>',
+      ["c-0"],
+    );
+    expect(anonymous.siteCss).toBe(
+      "@media (min-width: 700px) { @layer { .c-0 .hero { color: red; } .c-0 .other { color: blue; } } }",
+    );
+    expect(anonymous.perSection.get("c-0")).toBeUndefined();
+
+    const quoted = splitStyles(
+      '<style>.a::after { content: "{"; color: red; } .b { color: blue; } @layer base, theme;</style>',
+    );
+    expect(quoted.siteCss).toContain('.a::after { content: "{"; color: red; }');
+    expect(quoted.siteCss).toContain(".b { color: blue; }");
+    expect(quoted.siteCss).toContain("@layer base, theme;");
+  });
+
+  it("keeps media-tagged :root rules in tokensCss order relative to unconditional :root", () => {
+    const styles = splitStyles(
+      '<style media="(max-width: 600px)">:root { --ink: blue; }</style><style>:root { --ink: red; }</style>',
+    );
+    const conditional = styles.tokensCss.indexOf("@media (max-width: 600px) { :root { --ink: blue; } }");
+    const unconditional = styles.tokensCss.indexOf(":root { --ink: red; }");
+    expect(conditional).toBeGreaterThanOrEqual(0);
+    expect(unconditional).toBeGreaterThan(conditional);
+    expect(styles.siteCss).not.toContain(":root");
+  });
+
+  it("does not rebucket pre-existing @media rules from plain <style> blocks", () => {
+    const styles = splitStyles(
+      '<style>@media (min-width: 700px) { .c-0 .hero { color: red; } } .c-0 .tail { color: blue; }</style>',
+      ["c-0"],
+    );
+    expect(styles.perSection.get("c-0")).toContain(".c-0 .tail { color: blue; }");
+    expect(styles.perSection.get("c-0")).not.toContain("@media");
+    expect(styles.sharedCss).toContain("@media (min-width: 700px) { .c-0 .hero { color: red; } }");
+  });
+
+  it("combines import media with the style media type first", () => {
+    const screen = splitStyles(
+      '<style media="screen">@import "theme.css" (min-width: 700px); .x { color: red; }</style>',
+    );
+    expect(screen.siteCss).toContain('@import "theme.css" screen and (min-width: 700px);');
+    const feature = splitStyles(
+      '<style media="(max-width: 600px)">@import "a.css" print; .x { color: red; }</style>',
+    );
+    expect(feature.siteCss).toContain('@import "a.css" print and (max-width: 600px);');
+    const plain = splitStyles('<style media="screen">@import "plain.css"; .x { color: red; }</style>');
+    expect(plain.siteCss).toContain('@import "plain.css" screen;');
+  });
+
+  it("falls back to unconditional for unbalanced media attributes", () => {
+    for (const media of ["(min-width: 700px", "(min-width: 700px))", '"(min-width: 700px)']) {
+      const styles = splitStyles(`<style media='${media}'>.x { color: red; }</style>`);
+      expect(styles.siteCss).toBe(".x { color: red; }");
+    }
   });
 
   it("treats media=all and empty values as unconditional", () => {
