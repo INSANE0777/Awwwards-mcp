@@ -29,6 +29,12 @@
 - `analyze_page_structure`'s mobile responsive pass measures a control inside a label by the label's hit area, not the 16px input box.
 - `audit_url`'s animated-property rule reports only properties an animation or transition actually drives; static declarations no longer produce tier findings.
 
+### Fixes and maintenance
+
+- Added `funding.json` at the repository root for FLOSS/fund (schema-valid v1.1.0 manifest with five funding plans; 10 tags).
+- Updated the dev dependency `vite` from 8.3.5 to 8.4.4 to clear the critical development-server RCE advisory (published runtime is unaffected).
+- README skills pairing updated to `1.24.0` + `skills-v2026.12.05`, noting no MCP surface change.
+
 The MCP surface is unchanged: **42 full / 14 core / 15 v2** (**46 / 14 / 16** with `AWWWARDS_MCP_ATLAS=1`). No tool names or inputs change; `headings.multipleH1` is now a boolean with the count in `headings.h1Count`, and `analyze_hover_census` adds `skippedSheets`.
 
 ## v1.23.0 - 2026-12-05
