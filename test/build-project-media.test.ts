@@ -143,6 +143,44 @@ describe("S1 conditional CSS: <style media>", () => {
     expect(styles.sharedCss).toContain("@media (min-width: 700px) { .c-0 .hero { color: red; } }");
   });
 
+  it("keeps nested conditional at-rules inside media-tagged blocks in shared order", () => {
+    const styles = splitStyles(
+      '<style media="screen">@supports (display: grid) { .c-0 .hero { color: green; } } .after { color: red; }</style>',
+      ["c-0"],
+    );
+    expect(styles.perSection.get("c-0")).toBeUndefined();
+    const nested = "@media screen { @supports (display: grid) { .c-0 .hero { color: green; } } }";
+    const positions = order(styles.sharedCss, [nested, ".after { color: red; }"]);
+    expect(positions.every((p, i) => p >= 0 && (i === 0 || p > (positions[i - 1] ?? -1)))).toBe(true);
+  });
+
+  it("reads style media only from real attributes, not quoted attribute values", () => {
+    const quoted = splitStyles(
+      `<style data-label="preview media='print'" data-note="x media=screen">.x { color: red; }</style>`,
+    );
+    expect(quoted.siteCss).toBe(".x { color: red; }");
+
+    const real = splitStyles(
+      `<style data-label="preview media='print'" media="screen">.x { color: red; }</style>`,
+    );
+    expect(real.siteCss).toBe("@media screen { .x { color: red; } }");
+  });
+
+  it("parenthesizes compound or conditions when combining import media", () => {
+    const screen = splitStyles(
+      '<style media="screen">@import "a.css" (min-width: 700px) or (orientation: landscape); .x { color: red; }</style>',
+    );
+    expect(screen.siteCss).toContain(
+      '@import "a.css" screen and ((min-width: 700px) or (orientation: landscape));',
+    );
+    const outerOr = splitStyles(
+      '<style media="(min-width: 700px) or (orientation: landscape)">@import "b.css" print; .x { color: red; }</style>',
+    );
+    expect(outerOr.siteCss).toContain(
+      '@import "b.css" print and ((min-width: 700px) or (orientation: landscape));',
+    );
+  });
+
   it("combines import media with the style media type first", () => {
     const screen = splitStyles(
       '<style media="screen">@import "theme.css" (min-width: 700px); .x { color: red; }</style>',

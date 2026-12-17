@@ -385,7 +385,8 @@ const mediaQueryBalanced = (value: string): boolean => {
   return depth === 0 && quote === "";
 };
 const styleMediaCondition = (openTag: string): string => {
-  const raw = decodeHTMLAttribute(attr(openTag, "media")).trim();
+  const media = scanTagAttrs(openTag).find(([name]) => name === "media")?.[1] ?? "";
+  const raw = decodeHTMLAttribute(media).trim();
   if (raw === "" || raw.toLowerCase() === "all") return "";
   return STYLE_MEDIA_ATTR.test(raw) && mediaQueryBalanced(raw) ? raw : "";
 };
@@ -405,6 +406,30 @@ const splitMediaQuery = (query: string): { type: string; cond: string } | null =
   return trimmed.startsWith("(") ? { type: "", cond: trimmed } : null;
 };
 
+const hasTopLevelOr = (cond: string): boolean => {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < cond.length; i++) {
+    const ch = cond[i] ?? "";
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth > 0) depth -= 1;
+    } else if (depth === 0 && /\s/.test(ch)) {
+      const rest = cond.slice(i).trimStart();
+      const word = /^or(?:\s|$)/i.exec(rest);
+      if (word) return true;
+    }
+  }
+  return false;
+};
+
 const combineMediaQueries = (a: string, b: string): string | null => {
   const pa = splitMediaQuery(a);
   const pb = splitMediaQuery(b);
@@ -416,7 +441,8 @@ const combineMediaQueries = (a: string, b: string): string | null => {
   } else {
     type = pa.type || pb.type;
   }
-  const cond = [pa.cond, pb.cond].filter(Boolean).join(" and ");
+  const group = (cond: string) => (cond !== "" && hasTopLevelOr(cond) ? `(${cond})` : cond);
+  const cond = [group(pa.cond), group(pb.cond)].filter(Boolean).join(" and ");
   if (/^not\b/i.test(type) && cond !== "") return null;
   return [type, cond].filter(Boolean).join(" and ");
 };
@@ -437,33 +463,6 @@ const appendImportMedia = (raw: string, media: string): string => {
   const base = (existing === "" ? withoutSemicolon : withoutSemicolon.slice(0, withoutSemicolon.length - rawCondition.length)).trimEnd();
   return `${base} ${combined};`;
 };
-
-// Anonymous `@layer { ... }` must stay one unit: splitting creates distinct
-// layers and changes cascade priority. Named layers and the other conditional
-// at-rules can be split per leaf rule safely.
-const CONDITIONAL_AT_RULE = /^(?:@(?:media|supports|container|scope|document)\b|@layer\s+[^\s{;]+)/i;
-
-interface CssLeaf {
-  wrappers: string[];
-  leaf: string;
-}
-
-// Splits a top-level conditional at-rule into its leaf rules with the enclosing
-// preludes recorded, so each rule can be bucketed by its own selector while
-// keeping its condition (and source order within that bucket).
-const flattenCssRule = (rule: string, wrappers: string[] = []): CssLeaf[] => {
-  const trimmed = rule.trim();
-  const brace = trimmed.indexOf("{");
-  if (brace === -1 || !trimmed.endsWith("}")) return [{ wrappers, leaf: trimmed }];
-  const prelude = trimmed.slice(0, brace).trim();
-  if (!CONDITIONAL_AT_RULE.test(prelude)) return [{ wrappers, leaf: trimmed }];
-  const inner = parseRules(trimmed.slice(brace + 1, -1));
-  if (inner.length === 0) return [{ wrappers, leaf: trimmed }];
-  return inner.flatMap((child) => flattenCssRule(child, [...wrappers, prelude]));
-};
-
-const wrapCssRule = ({ wrappers, leaf }: CssLeaf): string =>
-  wrappers.reduceRight((inner, wrapper) => `${wrapper} { ${inner} }`, leaf);
 
 const ruleSelector = (leaf: string): string => {
   const brace = leaf.indexOf("{");
@@ -491,7 +490,7 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     }
   };
 
-  for (const m of html.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style\s*>/gi)) {
+  for (const m of html.matchAll(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi)) {
     const open = `<style${m[1] ?? ""}>`;
     const media = styleMediaCondition(open);
     let css = stripCssComments(m[2] ?? "");
@@ -510,16 +509,11 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
       return "";
     });
     for (const rule of parseRules(css)) {
-      if (media === "") {
-        // Preserve pre-existing conditional at-rules in plain <style> as one
-        // unit in shared CSS (the legacy bucket/order contract).
-        const wrapped = rule.trim();
-        addRule(wrapped, ruleSelector(wrapped));
-        continue;
-      }
-      for (const leaf of flattenCssRule(rule, [`@media ${media}`])) {
-        addRule(wrapCssRule(leaf), ruleSelector(leaf.leaf));
-      }
+      const trimmed = rule.trim();
+      // Pre-existing conditional at-rules (and anonymous @layer) stay one
+      // unit in shared CSS, preserving the legacy bucket/order contract.
+      const wrapped = media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
+      addRule(wrapped, ruleSelector(trimmed));
     }
   }
 
