@@ -29,6 +29,8 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { USER_AGENT } from "./user-agent.mjs";
+import { exitCodeForVerdict, verdictFor } from "./parser-drift-status.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -244,6 +246,7 @@ function taxonomyVerdictRows(url, html, pageOk, mode) {
         url,
         count: 0,
         drift: false,
+        inconclusive: true,
         note: mode === "fixture"
           ? `parser not loadable${parserLoadError ? ` (${parserLoadError.message})` : ""} — run npm install (tsx) or npm run build`
           : `parser not loadable${parserLoadError ? ` (${parserLoadError.message})` : ""} — inconclusive`,
@@ -262,6 +265,7 @@ function taxonomyVerdictRows(url, html, pageOk, mode) {
         url,
         count: 0,
         drift: false,
+        inconclusive: true,
         note: `parseCategories threw (${err instanceof Error ? err.message : String(err)}) — inconclusive`,
       }],
       drifts: 0,
@@ -367,6 +371,7 @@ function probeFixtures() {
   const probes = [];
   const pages = [];
   let driftCount = 0;
+  let taxonomyInconclusive = false;
   for (const group of groups) {
     const p = resolve(root, group.url);
     if (!existsSync(p)) {
@@ -378,14 +383,15 @@ function probeFixtures() {
     const { rows, drifts } = probePage(group, html, true, "fixture");
     probes.push(...rows);
     driftCount += drifts;
+    if (rows.some((row) => row.inconclusive)) taxonomyInconclusive = true;
   }
-  const status = { at: new Date().toISOString(), mode: "fixture", pages, probes, driftCount, verdict: driftCount > 0 ? "drift" : "ok" };
+  const verdict = verdictFor(driftCount, false, taxonomyInconclusive);
+  const status = { at: new Date().toISOString(), mode: "fixture", pages, probes, driftCount, verdict };
   render(status, groups);
-  process.exit(driftCount > 0 ? 1 : 0);
+  process.exit(exitCodeForVerdict(status.verdict));
 }
 
 async function probeLive() {
-  const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 awwwards-mcp/1.1 parser-probe";
   const groups = [listingGroup(), ...PINNED_DETAIL_SLUGS.map((slug) => detailGroup(SITE_DETAIL_URL(slug), "pinned"))];
 
   const indexSlugs = loadIndexSlugs();
@@ -406,7 +412,7 @@ async function probeLive() {
     if (i > 0) await new Promise((r) => setTimeout(r, 1000));
     let page;
     try {
-      const res = await fetch(group.url, { headers: { "user-agent": UA } });
+      const res = await fetch(group.url, { headers: { "user-agent": USER_AGENT } });
       const html = await res.text();
       const blocked = res.status !== 200 || html.includes("Your Humanity") || html.includes("cf-chl");
       page = { html, status: res.status, ok: !blocked };
@@ -425,11 +431,13 @@ async function probeLive() {
 
   const probes = [];
   let driftCount = 0;
+  let taxonomyInconclusive = false;
   for (const group of groups) {
     const page = pages[group.url];
     const { rows, drifts } = probePage(group, page.html, page.ok, "live");
     probes.push(...rows);
     driftCount += drifts;
+    if (rows.some((row) => row.inconclusive)) taxonomyInconclusive = true;
   }
 
   // per-anchor diff against the previous run's verdicts (cosmetic context)
@@ -452,7 +460,7 @@ async function probeLive() {
     const { status, ok } = pages[g.url];
     return { url: g.url, status, ok };
   });
-  const verdict = driftCount > 0 ? "drift" : fetchFailed ? "fetch-fail" : "ok";
+  const verdict = verdictFor(driftCount, fetchFailed, taxonomyInconclusive);
   const status = { at: new Date().toISOString(), mode: "live", pages: pagesArr, probes, driftCount, verdict };
 
   mkdirSync(dirname(STATUS_FILE), { recursive: true });
@@ -460,12 +468,12 @@ async function probeLive() {
   render(status, groups);
   // Network blocks (status 0 / challenge) are INCONCLUSIVE, not drift — from
   // datacenter runners Cloudflare may refuse every fetch while parsers are
-  // fine (issue #20, Oct 2026). Real anchor drift still exits 1 → issue.
+  // fine (issue #20, Oct 2026). Real anchor drift exits 1 and opens an issue;
+  // fetch-fail exits 2 so the workflow can never mistake it for a healthy run.
   if (verdict === "fetch-fail") {
     console.error("NETWORK BLOCKED - all failed probes were fetch-class (inconclusive); not a drift signal. Re-run from a residential IP when needed.");
-    process.exit(0);
   }
-  process.exit(verdict === "drift" ? 1 : 0);
+  process.exit(exitCodeForVerdict(verdict));
 }
 
 function render(status, groups) {

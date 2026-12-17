@@ -6,7 +6,11 @@ name: parser-drift
 # politeness as the client. Status is uploaded as a 30-day artifact every run;
 # that artifact bucket is the only history (the workflow never writes to the
 # repository). Failures are reported to a single tracking issue that stays open
-# until the parsers catch up and a subsequent run passes.
+# until the parsers catch up and a subsequent verified healthy run passes.
+#
+# Exit codes: 0 ok / 1 drift / 2 fetch-fail (blocked, inconclusive).
+# Only 0 may close the tracking issue. A blocked run never opens a drift issue,
+# never clears an open one, and fails the job so it cannot look healthy.
 
 on:
   schedule:
@@ -40,7 +44,7 @@ jobs:
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           echo "## parser-drift probe $(date -u +%FT%TZ)" > .drift/report.md
           cat .drift/status.json >> .drift/report.md 2>/dev/null || true
-          exit 0 # the reporter step reads exit_code; never fail the job here
+          exit 0 # later steps read exit_code; this step must not hide the verdict
       - name: Upload probe status (always)
         if: always()
         uses: actions/upload-artifact@v4
@@ -48,22 +52,36 @@ jobs:
           name: parser-drift-status
           path: .drift/status.json
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 30
-      - name: Report (open or update tracking issue on drift/fetch-fail)
-        if: steps.probe.outputs.exit_code != '0'
+      - name: Write verdict summary
+        if: always()
+        run: |
+          if [ -f .drift/status.json ]; then
+            node scripts/parser-drift-status.mjs summary .drift/status.json >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Parser-drift probe: NO STATUS RECORDED" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          case "${{ steps.probe.outputs.exit_code }}" in
+            0) echo "Probe exit code 0: verified healthy anchor check." ;;
+            1) echo "::error title=Parser drift detected::One or more anchors drifted; tracking issue opened or updated." ;;
+            2) echo "::warning title=Parser-drift probe inconclusive::One or more pages failed to fetch or were blocked; anchors were not fully verified. Open drift issues stay open." ;;
+            *) echo "::warning title=Parser-drift probe did not complete::Unrecognized probe exit code." ;;
+          esac
+      - name: Report drift (open or update tracking issue)
+        if: always() && steps.probe.outputs.exit_code == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CODE: ${{ steps.probe.outputs.exit_code }}
         run: |
           TITLE="parser-drift: awwwards.com markup changed - parsers need updating"
           LABEL="parser-drift"
-          KIND=$([ "$CODE" = "1" ] && echo "drift" || echo "fetch-fail")
-          BODY=$(printf 'Automated probe failed (exit %s, kind: %s).\n\nRun: <a href="%s">%s</a>\n\n```\n' \
-            "$CODE" "$KIND" \
+          SUMMARY=$(node scripts/parser-drift-status.mjs summary .drift/status.json)
+          BODY=$(printf 'Automated probe detected real markup drift (exit %s, kind: drift).\n\nRun: <a href="%s">%s</a>\n\n%s' \
+            "$CODE" \
             "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            "${{ github.workflow }} #${{ github.run_number }}")
-          BODY="$BODY$(node -e 'const s=require("fs").readFileSync(".drift/status.json","utf8");const j=JSON.parse(s);console.log(j.verdict+" - "+j.driftCount+" drifted anchors of "+j.probes.length);for(const p of j.probes){if(p.drift)console.log("DRIFT  "+p.name+" ("+p.parser+") - "+p.note)}for(const p of j.pages){if(!p.ok)console.log("PAGE   "+p.url+" status "+p.status)}console.log("")')"
-          BODY="$BODY\`\`\`"
+            "${{ github.workflow }} #${{ github.run_number }}" \
+            "$SUMMARY")
           gh label create "$LABEL" --color D93F0B --description "awwwards.com markup drift" --force 2>/dev/null || true
           NUMBER=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
           if [ -z "$NUMBER" ]; then
@@ -71,13 +89,30 @@ jobs:
           else
             gh issue comment "$NUMBER" --body "$BODY"
           fi
+      - name: Note blocked run on open drift issue
+        if: always() && steps.probe.outputs.exit_code == '2'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LABEL="parser-drift"
+          NUMBER=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$NUMBER" ]; then
+            NOTICE=$(node scripts/parser-drift-status.mjs blocked-notice .drift/status.json)
+            BODY="$NOTICE"$'\n'"Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            gh issue comment "$NUMBER" --body "$BODY"
+          fi
       - name: Auto-close tracking issue when probe is green again
-        if: steps.probe.outputs.exit_code == '0'
+        if: always() && steps.probe.outputs.exit_code == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LABEL: parser-drift
         run: |
           NUMBER=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
           if [ -n "$NUMBER" ]; then
-            gh issue close "$NUMBER" --comment "Probe is green again on schedule - parsers catch up with current awwwards.com markup. Closing automatically."
+            gh issue close "$NUMBER" --comment "Probe is green again on schedule - verified anchors pass against current awwwards.com markup. Closing automatically."
           fi
+      - name: Fail job when probe did not verify anchors
+        if: always() && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1'
+        run: |
+          echo "Probe exit ${{ steps.probe.outputs.exit_code }} is not a verified anchor check (2 = blocked/inconclusive). See the job summary."
+          exit 1
