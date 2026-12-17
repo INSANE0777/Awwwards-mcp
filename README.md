@@ -902,9 +902,12 @@ Install them with the [`skills` CLI](https://skills.sh):
 npx skills add INSANE0777/awwwards-skills
 ```
 
-Documented pairing: **`awwwards-mcp@1.23.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
+Documented pairing: **`awwwards-mcp@1.24.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
+`1.24.0` adds conditional CSS fidelity, the parser-drift request fix,
+evidence-tool fixes and the triage agent picker without changing the MCP
+surface, so the same skills remain compatible.
 The tag was checked manually on **2026-12-05**: all nine routing copies are
-byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.23.0, and the
+byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.24.0, and the
 skills structural validator passes against the live v1.23.0 fixture. It covers
 **42 / 14 / 15** (**46 / 14 / 16** with
 `AWWWARDS_MCP_ATLAS=1`), `shortlist_references` in full/core, the 3D rebuild
