@@ -10,6 +10,11 @@
 - `awwwards-mcp triage` now offers an arrow-key menu in an interactive terminal — ↑/↓ then Enter, Esc to cancel — with Print only plus each detected Claude Code, Codex or OpenCode on `PATH`. The chosen agent starts with the report path and the `TRIAGE.md` playbook in its first message. The report and a copy of the playbook are written to a timestamped session folder so the exact files handed over stay inspectable.
 - Only those three binaries are launched, by absolute path; Windows `.cmd`/`.bat` shims go through `cmd.exe` with quoted arguments, and PowerShell-only shims are ignored. `--json`, `--out` and non-interactive runs never prompt.
 
+### Parser-drift probe stops reporting false health
+
+- `scripts/parser-drift-probe.mjs` and `scripts/doctor.mjs` now send the same identifying `awwwards-mcp/<version> (+repo)` User-Agent as the runtime client instead of the legacy browser-impersonating header that Awwwards answers with 403.
+- An inconclusive blocked fetch exits 2 (not 0). The workflow summary states OK / DRIFT / FETCH-FAIL (INCONCLUSIVE), fails the job when anchors were not verified, opens the tracking issue only on real drift, keeps an open issue open on a blocked run, and closes it only on a verified healthy run.
+
 ### Evidence-tool fixes
 
 - `analyze_accessibility` reads a style rule's own declarations even when Chrome exposes `cssRules` on it (CSS nesting), so `outlineRuleCount` is no longer always 0. `headings.multipleH1` is now a boolean and the h1 count moved to `headings.h1Count`.

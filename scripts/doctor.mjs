@@ -21,6 +21,7 @@
 // and cache fixes never touch live-fetched data — only the local rebuild.
 
 import { checkOptionalModule, checkCacheFile, doctorModules, liveDoctorChecks } from "../src/doctor-local.mjs";
+import { USER_AGENT } from "./user-agent.mjs";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -66,9 +67,6 @@ function run(cmd, args, opts = {}) {
   return { code: r.status ?? 1, out: (r.stdout ?? "") + (r.stderr ?? "") };
 }
 
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 awwwards-mcp/1.1 doctor";
-
 // Pinned detail page (the same stable target the drift probe pins), fetched
 // 1 s after the listing so the doctor keeps the client's 1 request/second
 // politeness promise.
@@ -79,7 +77,7 @@ async function checkNetwork() {
   if (!JSON_OUT) console.log("\n[1/5] network — reachability");
   try {
     const res = await fetch("https://www.awwwards.com/websites/", {
-      headers: { "user-agent": UA },
+      headers: { "user-agent": USER_AGENT },
       signal: AbortSignal.timeout(15000),
     });
     const html = await res.text().catch(() => "");
@@ -91,7 +89,7 @@ async function checkNetwork() {
       await new Promise((r) => setTimeout(r, 1000));
       try {
         const dres = await fetch(DETAIL_URL, {
-          headers: { "user-agent": UA },
+          headers: { "user-agent": USER_AGENT },
           signal: AbortSignal.timeout(15000),
         });
         detailHtml = await dres.text().catch(() => "");
