@@ -7,6 +7,7 @@ import { USER_AGENT } from "../src/awwwards.js";
 import { USER_AGENT as SCRIPT_USER_AGENT } from "../scripts/user-agent.mjs";
 import {
   exitCodeForVerdict,
+  renderBlockedNotice,
   renderProbeSummary,
   trackingAction,
 } from "../scripts/parser-drift-status.mjs";
@@ -136,9 +137,78 @@ describe("parser-drift 403 / drift / healthy fixtures", () => {
     const summary = renderProbeSummary(mixed);
     expect(summary).toContain("real-drifted-anchor");
     expect(summary).not.toContain("blocked-anchor-0");
-    expect(summary).toContain("14 rows on blocked pages are inconclusive");
-    expect(summary).toContain("Blocked pages (not verified this run)");
-    expect(summary).toContain(`- ${blockedUrl} (HTTP 403)`);
+    expect(summary).toContain("14 rows on failed pages are inconclusive");
+    expect(summary).toContain("Failed pages (not verified this run)");
+    expect(summary).toContain(`- ${blockedUrl} — HTTP 403 (blocked/challenge)`);
+  });
+
+  it("formats network errors and partial failures without claiming HTTP 0 or no verification", () => {
+    const network = {
+      mode: "live",
+      verdict: "fetch-fail",
+      driftCount: 0,
+      pages: [
+        { url: "https://www.awwwards.com/websites/", status: 0, ok: false },
+        { url: "https://www.awwwards.com/sites/emergence-magazine", status: 200, ok: true },
+      ],
+      probes: [{ name: "parseListing[award tag]", parser: "parseListing", drift: false, count: 0 }],
+    };
+    const summary = renderProbeSummary(network);
+    expect(summary).toContain("Partial failure: 1/2 pages failed");
+    expect(summary).toContain("1 healthy page(s) were checked without drift");
+    expect(summary).not.toContain("No anchor verification happened");
+    expect(summary).toContain("network error");
+    expect(summary).not.toContain("HTTP 0");
+
+    const notice = renderBlockedNotice(network);
+    expect(notice).toContain("1/2 page(s) failed to fetch; 1 healthy page(s) checked");
+    expect(notice).toContain("https://www.awwwards.com/websites/ — network error");
+    expect(notice).toContain("stays open");
+    expect(notice).not.toContain("403");
+
+    const allNetwork = renderProbeSummary({
+      verdict: "fetch-fail",
+      driftCount: 0,
+      pages: [{ url: "https://www.awwwards.com/websites/", status: 0, ok: false }],
+      probes: [],
+    });
+    expect(allNetwork).toContain("No anchor verification happened: 1/1 pages failed");
+    expect(allNetwork).toContain("network error");
+    expect(allNetwork).not.toContain("HTTP 0");
+  });
+
+  it("lists blocked pages separately in a mixed drift/blocked summary", () => {
+    const blockedUrl = "https://www.awwwards.com/sites/blocked-page";
+    const mixed = {
+      at: "2026-12-18T04:20:00.000Z",
+      mode: "live",
+      verdict: "drift",
+      driftCount: 1,
+      pages: [{ url: blockedUrl, status: 403, ok: false }, ...drifted.pages],
+      probes: [
+        {
+          name: "blocked-anchor",
+          parser: "parseListing",
+          url: blockedUrl,
+          drift: true,
+          count: 0,
+          note: "page fetch blocked/challenge — inconclusive",
+        },
+        {
+          name: "real-drifted-anchor",
+          parser: "parseListing",
+          url: "https://www.awwwards.com/websites/",
+          drift: true,
+          count: 0,
+          note: "anchor gone from live page — parser drift",
+        },
+      ],
+    };
+    const summary = renderProbeSummary(mixed);
+    expect(summary).toContain("real-drifted-anchor");
+    expect(summary).not.toContain("- blocked-anchor");
+    expect(summary).toContain("Failed pages (not verified this run)");
+    expect(summary).toContain(`- ${blockedUrl} — HTTP 403 (blocked/challenge)`);
   });
 
   it("CLI prints the summary and the tracking action used by the workflow", () => {
@@ -152,6 +222,13 @@ describe("parser-drift 403 / drift / healthy fixtures", () => {
       expect(summary.status).toBe(0);
       expect(summary.stdout).toContain("FETCH-FAIL");
       expect(summary.stdout).toContain("INCONCLUSIVE");
+
+      const notice = spawnSync(process.execPath, [STATUS_CLI, "blocked-notice", file], {
+        encoding: "utf8",
+      });
+      expect(notice.status).toBe(0);
+      expect(notice.stdout).toContain("2/2 page(s) failed to fetch");
+      expect(notice.stdout).toContain("HTTP 403 (blocked/challenge)");
 
       const note = spawnSync(process.execPath, [STATUS_CLI, "action", "2"], { encoding: "utf8" });
       expect(note.status).toBe(0);
@@ -195,9 +272,12 @@ describe("parser-drift workflow alert policy", () => {
     expect(closeStep).toContain("exit_code == '0'");
     const driftStep = yml.slice(yml.indexOf("Report drift"), yml.indexOf("Note blocked run"));
     expect(driftStep).toContain("exit_code == '1'");
+    expect(driftStep).toContain("parser-drift-status.mjs summary");
+    expect(driftStep).not.toContain("if(p.drift)");
     const blockStep = yml.slice(yml.indexOf("Note blocked run"), yml.indexOf("Auto-close tracking issue"));
     expect(blockStep).toContain("exit_code == '2'");
-    expect(blockStep).toContain("stays open");
+    expect(blockStep).toContain("parser-drift-status.mjs blocked-notice");
+    expect(blockStep).not.toContain("403");
     expect(blockStep).not.toContain("gh issue close");
     expect(yml).not.toContain("if: steps.probe.outputs.exit_code != '0'");
   });

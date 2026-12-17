@@ -19,11 +19,24 @@ export function trackingAction(exitCode) {
   return "none";
 }
 
+function pageFailureReason(page) {
+  const status = Number(page?.status);
+  if (!status) return "network error";
+  if (status === 403) return "HTTP 403 (blocked/challenge)";
+  if (status === 200) return "HTTP 200 (challenge page)";
+  return `HTTP ${status}`;
+}
+
+function blockedPageLines(blocked) {
+  return blocked.slice(0, 10).map((page) => `- ${page.url} — ${pageFailureReason(page)}`);
+}
+
 export function renderProbeSummary(status) {
   const verdict = String(status?.verdict || "unknown").toLowerCase();
   const pages = Array.isArray(status?.pages) ? status.pages : [];
   const probes = Array.isArray(status?.probes) ? status.probes : [];
   const blocked = pages.filter((page) => !page.ok);
+  const healthy = pages.filter((page) => page.ok);
   const blockedUrls = new Set(blocked.map((page) => page.url));
   const driftCount = Number.isFinite(status?.driftCount)
     ? Number(status.driftCount)
@@ -47,24 +60,27 @@ export function renderProbeSummary(status) {
       lines.push(`- … and ${realDrift.length - 12} more real drift rows (see status.json)`);
     }
     if (inconclusiveDrift.length > 0) {
-      lines.push("", `${inconclusiveDrift.length} rows on blocked pages are inconclusive, not counted as drift.`);
+      lines.push("", `${inconclusiveDrift.length} rows on failed pages are inconclusive, not counted as drift.`);
     }
     if (blocked.length > 0) {
-      lines.push("", "Blocked pages (not verified this run):");
-      for (const page of blocked.slice(0, 10)) {
-        lines.push(`- ${page.url} (HTTP ${page.status})`);
-      }
+      lines.push("", `Failed pages (not verified this run):`);
+      lines.push(...blockedPageLines(blocked));
     }
     return lines.join("\n") + "\n";
   }
   if (verdict === "fetch-fail") {
-    const lines = [
-      "### Parser-drift probe: FETCH-FAIL — INCONCLUSIVE (not a healthy run)",
-      "",
-      `No anchor verification happened: ${blocked.length}/${pages.length} pages were blocked/challenged.`,
-    ];
-    for (const page of blocked.slice(0, 10)) {
-      lines.push(`- blocked: ${page.url} (HTTP ${page.status})`);
+    const lines = ["### Parser-drift probe: FETCH-FAIL — INCONCLUSIVE (not a healthy run)", ""];
+    if (healthy.length === 0) {
+      lines.push(`No anchor verification happened: ${blocked.length}/${pages.length} pages failed to fetch.`);
+    } else {
+      lines.push(
+        `Partial failure: ${blocked.length}/${pages.length} pages failed to fetch. ` +
+          `${healthy.length} healthy page(s) were checked without drift, but anchors on failed pages are unverified.`,
+      );
+    }
+    if (blocked.length > 0) {
+      lines.push("", "Failed pages:");
+      lines.push(...blockedPageLines(blocked));
     }
     lines.push("", "Open drift issues stay open; this run cannot clear them.");
     return lines.join("\n") + "\n";
@@ -72,18 +88,41 @@ export function renderProbeSummary(status) {
   return `### Parser-drift probe: UNKNOWN verdict (${verdict})\n\nNo anchor verification result was recorded.\n`;
 }
 
+// Body for a comment on an already-open drift issue when a run is blocked or
+// partly failed. Read from status.json so the reason is never hardcoded.
+export function renderBlockedNotice(status) {
+  const pages = Array.isArray(status?.pages) ? status.pages : [];
+  const blocked = pages.filter((page) => !page.ok);
+  const healthy = pages.filter((page) => page.ok);
+  const lines = [
+    "Probe run was blocked/inconclusive (exit 2, kind: fetch-fail), so anchors were not fully verified.",
+    "",
+    `${blocked.length}/${pages.length} page(s) failed to fetch; ${healthy.length} healthy page(s) checked with no verified drift counted.`,
+  ];
+  if (blocked.length > 0) {
+    lines.push("", "Failed pages:");
+    lines.push(...blockedPageLines(blocked));
+  }
+  lines.push("", "This issue stays open until a verified healthy run passes.");
+  return lines.join("\n") + "\n";
+}
+
 const invokedDirectly =
   process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (invokedDirectly) {
   const [command, arg] = process.argv.slice(2);
-  if (command === "summary" && arg) {
+  if ((command === "summary" || command === "blocked-notice") && arg) {
     const status = JSON.parse(readFileSync(arg, "utf8"));
-    process.stdout.write(renderProbeSummary(status));
+    process.stdout.write(
+      command === "summary" ? renderProbeSummary(status) : renderBlockedNotice(status),
+    );
   } else if (command === "action" && arg !== undefined) {
     process.stdout.write(trackingAction(arg) + "\n");
   } else {
-    console.error("Usage: parser-drift-status.mjs summary <status.json> | action <exit-code>");
+    console.error(
+      "Usage: parser-drift-status.mjs summary|blocked-notice <status.json> | action <exit-code>",
+    );
     process.exit(2);
   }
 }

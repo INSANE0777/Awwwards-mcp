@@ -64,7 +64,7 @@ jobs:
           case "${{ steps.probe.outputs.exit_code }}" in
             0) echo "Probe exit code 0: verified healthy anchor check." ;;
             1) echo "::error title=Parser drift detected::One or more anchors drifted; tracking issue opened or updated." ;;
-            2) echo "::warning title=Parser-drift probe inconclusive::Awwwards blocked the probe; no anchor verification happened. Open drift issues stay open." ;;
+            2) echo "::warning title=Parser-drift probe inconclusive::One or more pages failed to fetch or were blocked; anchors were not fully verified. Open drift issues stay open." ;;
             *) echo "::warning title=Parser-drift probe did not complete::Unrecognized probe exit code." ;;
           esac
       - name: Report drift (open or update tracking issue)
@@ -75,12 +75,12 @@ jobs:
         run: |
           TITLE="parser-drift: awwwards.com markup changed - parsers need updating"
           LABEL="parser-drift"
-          BODY=$(printf 'Automated probe detected real markup drift (exit %s, kind: drift).\n\nRun: <a href="%s">%s</a>\n\n```\n' \
+          SUMMARY=$(node scripts/parser-drift-status.mjs summary .drift/status.json)
+          BODY=$(printf 'Automated probe detected real markup drift (exit %s, kind: drift).\n\nRun: <a href="%s">%s</a>\n\n%s' \
             "$CODE" \
             "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            "${{ github.workflow }} #${{ github.run_number }}")
-          BODY="$BODY$(node -e 'const s=require("fs").readFileSync(".drift/status.json","utf8");const j=JSON.parse(s);console.log(j.verdict+" - "+j.driftCount+" drifted anchors of "+j.probes.length);for(const p of j.probes){if(p.drift)console.log("DRIFT  "+p.name+" ("+p.parser+") - "+p.note)}console.log("")')"
-          BODY="$BODY\`\`\`"
+            "${{ github.workflow }} #${{ github.run_number }}" \
+            "$SUMMARY")
           gh label create "$LABEL" --color D93F0B --description "awwwards.com markup drift" --force 2>/dev/null || true
           NUMBER=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
           if [ -z "$NUMBER" ]; then
@@ -96,7 +96,9 @@ jobs:
           LABEL="parser-drift"
           NUMBER=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
           if [ -n "$NUMBER" ]; then
-            gh issue comment "$NUMBER" --body "Probe run was blocked/inconclusive (exit 2, kind: fetch-fail): awwwards.com returned 403/challenge pages, so no anchor verification happened. This issue stays open until a verified healthy run passes. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            NOTICE=$(node scripts/parser-drift-status.mjs blocked-notice .drift/status.json)
+            BODY="$NOTICE"$'\n'"Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            gh issue comment "$NUMBER" --body "$BODY"
           fi
       - name: Auto-close tracking issue when probe is green again
         if: always() && steps.probe.outputs.exit_code == '0'
