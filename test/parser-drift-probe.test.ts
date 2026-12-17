@@ -102,6 +102,45 @@ describe("parser-drift 403 / drift / healthy fixtures", () => {
     expect(driftSummary).toContain("parseListing[award tag]");
   });
 
+  it("keeps blocked-page rows from crowding real drift out of the summary", () => {
+    const blockedUrl = "https://www.awwwards.com/sites/blocked-page";
+    const mixed = {
+      at: "2026-12-18T04:20:00.000Z",
+      mode: "live",
+      verdict: "drift",
+      driftCount: 1,
+      pages: [
+        { url: blockedUrl, status: 403, ok: false },
+        ...drifted.pages,
+      ],
+      probes: [
+        // 14 inconclusive rows on the blocked page would fill a naive slice(0, 12)
+        ...Array.from({ length: 14 }, (_, index) => ({
+          name: `blocked-anchor-${index}`,
+          parser: "parseListing",
+          url: blockedUrl,
+          drift: true,
+          count: 0,
+          note: "page fetch blocked/challenge — inconclusive",
+        })),
+        {
+          name: "real-drifted-anchor",
+          parser: "parseListing",
+          url: "https://www.awwwards.com/websites/",
+          drift: true,
+          count: 0,
+          note: "anchor gone from live page — parser drift",
+        },
+      ],
+    };
+    const summary = renderProbeSummary(mixed);
+    expect(summary).toContain("real-drifted-anchor");
+    expect(summary).not.toContain("blocked-anchor-0");
+    expect(summary).toContain("14 rows on blocked pages are inconclusive");
+    expect(summary).toContain("Blocked pages (not verified this run)");
+    expect(summary).toContain(`- ${blockedUrl} (HTTP 403)`);
+  });
+
   it("CLI prints the summary and the tracking action used by the workflow", () => {
     const dir = mkdtempSync(join(tmpdir(), "drift-status-"));
     try {

@@ -24,9 +24,12 @@ export function renderProbeSummary(status) {
   const pages = Array.isArray(status?.pages) ? status.pages : [];
   const probes = Array.isArray(status?.probes) ? status.probes : [];
   const blocked = pages.filter((page) => !page.ok);
+  const blockedUrls = new Set(blocked.map((page) => page.url));
   const driftCount = Number.isFinite(status?.driftCount)
     ? Number(status.driftCount)
-    : probes.filter((probe) => probe.drift).length;
+    : probes.filter((probe) => probe.drift && !blockedUrls.has(probe.url)).length;
+  const realDrift = probes.filter((probe) => probe.drift && !blockedUrls.has(probe.url));
+  const inconclusiveDrift = probes.filter((probe) => probe.drift && blockedUrls.has(probe.url));
 
   if (verdict === "ok") {
     return `### Parser-drift probe: OK — anchors verified\n\nAll ${probes.length} anchors verified against ${pages.length} live pages.\n`;
@@ -37,8 +40,20 @@ export function renderProbeSummary(status) {
       "",
       `${driftCount}/${probes.length} anchors drifted across ${pages.length} pages.`,
     ];
-    for (const probe of probes.filter((row) => row.drift).slice(0, 12)) {
+    for (const probe of realDrift.slice(0, 12)) {
       lines.push(`- ${probe.name} (${probe.parser})${probe.note ? ` — ${probe.note}` : ""}`);
+    }
+    if (realDrift.length > 12) {
+      lines.push(`- … and ${realDrift.length - 12} more real drift rows (see status.json)`);
+    }
+    if (inconclusiveDrift.length > 0) {
+      lines.push("", `${inconclusiveDrift.length} rows on blocked pages are inconclusive, not counted as drift.`);
+    }
+    if (blocked.length > 0) {
+      lines.push("", "Blocked pages (not verified this run):");
+      for (const page of blocked.slice(0, 10)) {
+        lines.push(`- ${page.url} (HTTP ${page.status})`);
+      }
     }
     return lines.join("\n") + "\n";
   }
