@@ -19,6 +19,12 @@ export function trackingAction(exitCode) {
   return "none";
 }
 
+export function verdictFor(driftCount, fetchFailed, taxonomyInconclusive = false) {
+  if (driftCount > 0) return "drift";
+  if (fetchFailed || taxonomyInconclusive) return "fetch-fail";
+  return "ok";
+}
+
 function pageFailureReason(page) {
   const status = Number(page?.status);
   if (!status) return "network error";
@@ -43,9 +49,20 @@ export function renderProbeSummary(status) {
     : probes.filter((probe) => probe.drift && !blockedUrls.has(probe.url)).length;
   const realDrift = probes.filter((probe) => probe.drift && !blockedUrls.has(probe.url));
   const inconclusiveDrift = probes.filter((probe) => probe.drift && blockedUrls.has(probe.url));
+  const inconclusiveProbes = probes.filter((probe) => probe.inconclusive);
 
   if (verdict === "ok") {
-    return `### Parser-drift probe: OK — anchors verified\n\nAll ${probes.length} anchors verified against ${pages.length} live pages.\n`;
+    if (blocked.length === 0) {
+      return `### Parser-drift probe: OK — anchors verified\n\nAll ${probes.length} anchors verified against ${pages.length} live pages.\n`;
+    }
+    const verifiedProbes = probes.filter((probe) => !blockedUrls.has(probe.url)).length;
+    const lines = [
+      "### Parser-drift probe: OK — required anchors verified; some pages unverified",
+      "",
+      `${verifiedProbes} anchors verified on ${healthy.length} of ${pages.length} live pages; ${blocked.length} failed page(s) are unverified:`,
+      ...blockedPageLines(blocked),
+    ];
+    return lines.join("\n") + "\n";
   }
   if (verdict === "drift") {
     const lines = [
@@ -53,14 +70,17 @@ export function renderProbeSummary(status) {
       "",
       `${driftCount}/${probes.length} anchors drifted across ${pages.length} pages.`,
     ];
-    for (const probe of realDrift.slice(0, 12)) {
+    for (const probe of realDrift) {
       lines.push(`- ${probe.name} (${probe.parser})${probe.note ? ` — ${probe.note}` : ""}`);
-    }
-    if (realDrift.length > 12) {
-      lines.push(`- … and ${realDrift.length - 12} more real drift rows (see status.json)`);
     }
     if (inconclusiveDrift.length > 0) {
       lines.push("", `${inconclusiveDrift.length} rows on failed pages are inconclusive, not counted as drift.`);
+    }
+    if (inconclusiveProbes.length > 0) {
+      lines.push("", "Inconclusive checks:");
+      for (const probe of inconclusiveProbes) {
+        lines.push(`- ${probe.name}${probe.note ? ` — ${probe.note}` : ""}`);
+      }
     }
     if (blocked.length > 0) {
       lines.push("", `Failed pages (not verified this run):`);
@@ -70,13 +90,21 @@ export function renderProbeSummary(status) {
   }
   if (verdict === "fetch-fail") {
     const lines = ["### Parser-drift probe: FETCH-FAIL — INCONCLUSIVE (not a healthy run)", ""];
-    if (healthy.length === 0) {
+    if (blocked.length === 0) {
+      lines.push(`${healthy.length}/${pages.length} healthy page(s) were checked, but a required parser check was inconclusive.`);
+    } else if (healthy.length === 0) {
       lines.push(`No anchor verification happened: ${blocked.length}/${pages.length} pages failed to fetch.`);
     } else {
       lines.push(
         `Partial failure: ${blocked.length}/${pages.length} pages failed to fetch. ` +
           `${healthy.length} healthy page(s) were checked without drift, but anchors on failed pages are unverified.`,
       );
+    }
+    if (inconclusiveProbes.length > 0) {
+      lines.push("", "Inconclusive checks:");
+      for (const probe of inconclusiveProbes) {
+        lines.push(`- ${probe.name}${probe.note ? ` — ${probe.note}` : ""}`);
+      }
     }
     if (blocked.length > 0) {
       lines.push("", "Failed pages:");
@@ -92,13 +120,29 @@ export function renderProbeSummary(status) {
 // partly failed. Read from status.json so the reason is never hardcoded.
 export function renderBlockedNotice(status) {
   const pages = Array.isArray(status?.pages) ? status.pages : [];
+  const probes = Array.isArray(status?.probes) ? status.probes : [];
   const blocked = pages.filter((page) => !page.ok);
   const healthy = pages.filter((page) => page.ok);
+  const inconclusiveProbes = probes.filter((probe) => probe.inconclusive);
   const lines = [
     "Probe run was blocked/inconclusive (exit 2, kind: fetch-fail), so anchors were not fully verified.",
     "",
-    `${blocked.length}/${pages.length} page(s) failed to fetch; ${healthy.length} healthy page(s) checked with no verified drift counted.`,
   ];
+  if (blocked.length > 0) {
+    lines.push(
+      `${blocked.length}/${pages.length} page(s) failed to fetch; ${healthy.length} healthy page(s) checked with no verified drift counted.`,
+    );
+  } else {
+    lines.push(
+      `${healthy.length}/${pages.length} healthy page(s) checked, but a required parser check was inconclusive.`,
+    );
+  }
+  if (inconclusiveProbes.length > 0) {
+    lines.push("", "Inconclusive checks:");
+    for (const probe of inconclusiveProbes) {
+      lines.push(`- ${probe.name}${probe.note ? ` — ${probe.note}` : ""}`);
+    }
+  }
   if (blocked.length > 0) {
     lines.push("", "Failed pages:");
     lines.push(...blockedPageLines(blocked));

@@ -30,7 +30,7 @@ import { execFileSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { USER_AGENT } from "./user-agent.mjs";
-import { exitCodeForVerdict } from "./parser-drift-status.mjs";
+import { exitCodeForVerdict, verdictFor } from "./parser-drift-status.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -246,6 +246,7 @@ function taxonomyVerdictRows(url, html, pageOk, mode) {
         url,
         count: 0,
         drift: false,
+        inconclusive: true,
         note: mode === "fixture"
           ? `parser not loadable${parserLoadError ? ` (${parserLoadError.message})` : ""} — run npm install (tsx) or npm run build`
           : `parser not loadable${parserLoadError ? ` (${parserLoadError.message})` : ""} — inconclusive`,
@@ -264,6 +265,7 @@ function taxonomyVerdictRows(url, html, pageOk, mode) {
         url,
         count: 0,
         drift: false,
+        inconclusive: true,
         note: `parseCategories threw (${err instanceof Error ? err.message : String(err)}) — inconclusive`,
       }],
       drifts: 0,
@@ -369,6 +371,7 @@ function probeFixtures() {
   const probes = [];
   const pages = [];
   let driftCount = 0;
+  let taxonomyInconclusive = false;
   for (const group of groups) {
     const p = resolve(root, group.url);
     if (!existsSync(p)) {
@@ -380,8 +383,10 @@ function probeFixtures() {
     const { rows, drifts } = probePage(group, html, true, "fixture");
     probes.push(...rows);
     driftCount += drifts;
+    if (rows.some((row) => row.inconclusive)) taxonomyInconclusive = true;
   }
-  const status = { at: new Date().toISOString(), mode: "fixture", pages, probes, driftCount, verdict: driftCount > 0 ? "drift" : "ok" };
+  const verdict = verdictFor(driftCount, false, taxonomyInconclusive);
+  const status = { at: new Date().toISOString(), mode: "fixture", pages, probes, driftCount, verdict };
   render(status, groups);
   process.exit(exitCodeForVerdict(status.verdict));
 }
@@ -426,11 +431,13 @@ async function probeLive() {
 
   const probes = [];
   let driftCount = 0;
+  let taxonomyInconclusive = false;
   for (const group of groups) {
     const page = pages[group.url];
     const { rows, drifts } = probePage(group, page.html, page.ok, "live");
     probes.push(...rows);
     driftCount += drifts;
+    if (rows.some((row) => row.inconclusive)) taxonomyInconclusive = true;
   }
 
   // per-anchor diff against the previous run's verdicts (cosmetic context)
@@ -453,7 +460,7 @@ async function probeLive() {
     const { status, ok } = pages[g.url];
     return { url: g.url, status, ok };
   });
-  const verdict = driftCount > 0 ? "drift" : fetchFailed ? "fetch-fail" : "ok";
+  const verdict = verdictFor(driftCount, fetchFailed, taxonomyInconclusive);
   const status = { at: new Date().toISOString(), mode: "live", pages: pagesArr, probes, driftCount, verdict };
 
   mkdirSync(dirname(STATUS_FILE), { recursive: true });

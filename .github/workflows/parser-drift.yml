@@ -52,6 +52,7 @@ jobs:
           name: parser-drift-status
           path: .drift/status.json
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 30
       - name: Write verdict summary
         if: always()

@@ -10,6 +10,7 @@ import {
   renderBlockedNotice,
   renderProbeSummary,
   trackingAction,
+  verdictFor,
 } from "../scripts/parser-drift-status.mjs";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -177,6 +178,79 @@ describe("parser-drift 403 / drift / healthy fixtures", () => {
     expect(allNetwork).not.toContain("HTTP 0");
   });
 
+  it("does not claim full verification when a sampled page failed", () => {
+    const sampledUrl = "https://www.awwwards.com/sites/sampled-gone";
+    const partialOk = {
+      mode: "live",
+      verdict: "ok",
+      driftCount: 0,
+      pages: [
+        { url: "https://www.awwwards.com/websites/", status: 200, ok: true },
+        { url: sampledUrl, status: 404, ok: false },
+      ],
+      probes: [
+        { name: "parseListing[award tag]", parser: "parseListing", url: "https://www.awwwards.com/websites/", drift: false, count: 3 },
+        { name: "parseListing[award tag]", parser: "parseListing", url: sampledUrl, drift: false, count: 0, note: "sampled page inconclusive (fetch/removed)" },
+      ],
+    };
+    const summary = renderProbeSummary(partialOk);
+    expect(summary).toContain("required anchors verified; some pages unverified");
+    expect(summary).toContain("1 anchors verified on 1 of 2 live pages; 1 failed page(s) are unverified");
+    expect(summary).toContain(`- ${sampledUrl} — HTTP 404`);
+    expect(summary).not.toContain("All 2 anchors verified against 2 live pages");
+  });
+
+  it("treats an inconclusive taxonomy check as non-healthy", () => {
+    expect(verdictFor(0, false, true)).toBe("fetch-fail");
+    expect(exitCodeForVerdict(verdictFor(0, false, true))).toBe(2);
+    expect(verdictFor(0, false, false)).toBe("ok");
+    expect(verdictFor(1, false, true)).toBe("drift");
+
+    const inconclusive = {
+      mode: "live",
+      verdict: "fetch-fail",
+      driftCount: 0,
+      pages: [{ url: "https://www.awwwards.com/websites/", status: 200, ok: true }],
+      probes: [{
+        name: "parseCategories[shape]",
+        parser: "parseCategories",
+        url: "https://www.awwwards.com/websites/",
+        count: 0,
+        drift: false,
+        inconclusive: true,
+        note: "parseCategories threw (boom) — inconclusive",
+      }],
+    };
+    const summary = renderProbeSummary(inconclusive);
+    expect(summary).toContain("INCONCLUSIVE");
+    expect(summary).toContain("a required parser check was inconclusive");
+    expect(summary).toContain("parseCategories[shape] — parseCategories threw (boom) — inconclusive");
+    expect(summary).not.toContain("No anchor verification happened");
+    const notice = renderBlockedNotice(inconclusive);
+    expect(notice).toContain("a required parser check was inconclusive");
+    expect(notice).toContain("parseCategories[shape]");
+  });
+
+  it("lists every verified drift row, not only the first 12", () => {
+    const many = {
+      mode: "live",
+      verdict: "drift",
+      driftCount: 15,
+      pages: [{ url: "https://www.awwwards.com/websites/", status: 200, ok: true }],
+      probes: Array.from({ length: 15 }, (_, index) => ({
+        name: `drifted-anchor-${index}`,
+        parser: "parseListing",
+        url: "https://www.awwwards.com/websites/",
+        drift: true,
+        count: 0,
+      })),
+    };
+    const summary = renderProbeSummary(many);
+    expect(summary).toContain("- drifted-anchor-0 ");
+    expect(summary).toContain("- drifted-anchor-14 ");
+    expect(summary).not.toContain("more real drift rows");
+  });
+
   it("lists blocked pages separately in a mixed drift/blocked summary", () => {
     const blockedUrl = "https://www.awwwards.com/sites/blocked-page";
     const mixed = {
@@ -268,6 +342,7 @@ describe("parser-drift workflow alert policy", () => {
   });
 
   it("closes the tracking issue only on exit 0, opens only on drift, and keeps it open on 403", () => {
+    expect(yml).toContain("include-hidden-files: true");
     const closeStep = yml.slice(yml.indexOf("Auto-close tracking issue"));
     expect(closeStep).toContain("exit_code == '0'");
     const driftStep = yml.slice(yml.indexOf("Report drift"), yml.indexOf("Note blocked run"));
