@@ -261,31 +261,56 @@ export function parseRebuildSections(html: string): ParsedSections {
 const autoSectionClasses = (html: string): string[] =>
   parseRebuildSections(html).sections?.map((s) => s.className) ?? [];
 
-// Top-level rule split by brace depth; comments are skipped whole (their
-// braces must not split rules) and nested at-rule bodies (the reduced-motion
-// guard) stay inside one rule.
+// Top-level rule split by brace depth; comments and quoted strings are skipped
+// whole (braces in `content: "{"` must not split rules) and nested at-rule
+// bodies stay inside one rule. Brace-less top-level at-rules (`@layer a, b;`)
+// are kept as their own chunks.
 const parseRules = (css: string): string[] => {
   const rules: string[] = [];
+  const push = (chunk: string) => {
+    const rule = chunk.trim();
+    if (rule && !/^;+$/.test(rule)) rules.push(rule);
+  };
   let depth = 0;
   let start = 0;
+  let quote = "";
   for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (quote !== "") {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
     if (css.startsWith("/*", i)) {
       const j = css.indexOf("*/", i + 2);
       i = j === -1 ? css.length : j + 1;
       continue;
     }
-    const ch = css[i];
     if (ch === "{") {
       depth += 1;
     } else if (ch === "}" && depth > 0) {
       depth -= 1;
       if (depth === 0) {
-        const rule = css.slice(start, i + 1).trim();
-        if (rule) rules.push(rule);
+        push(css.slice(start, i + 1));
         start = i + 1;
       }
+    } else if (ch === ";" && depth === 0) {
+      push(css.slice(start, i + 1));
+      start = i + 1;
     }
   }
+  push(css.slice(start));
   return rules;
 };
 
@@ -338,58 +363,179 @@ export const stripCssComments = (css: string): string => {
   return out;
 };
 
-const hoistCssImports = (css: string): { css: string; hoisted: string[] } => {
-  const matches = [...css.matchAll(CSS_IMPORT_AT)];
-  if (matches.length === 0) return { css, hoisted: [] };
-  const firstBrace = css.indexOf("{");
-  const hoisted = matches
-    .filter((m) => firstBrace !== -1 && (m.index ?? 0) > firstBrace)
-    .map((m) => m[0]);
-  const imports = matches.map((m) => m[0]);
-  const rest = css.replace(CSS_IMPORT_AT, "").trim();
-  return { css: [...imports, rest].filter(Boolean).join("\n"), hoisted };
+// shortcut: style media attributes are supported only for standard media-query
+// syntax (safe chars, balanced parentheses/quotes); unsupported values keep the
+// legacy unconditional fallback. Imports whose existing condition uses
+// layer()/supports() or a comma list keep their own condition only.
+const STYLE_MEDIA_ATTR = /^[A-Za-z0-9\s(),.:/%+\-_='"]+$/;
+const mediaQueryBalanced = (value: string): boolean => {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth === 0) return false;
+      depth -= 1;
+    }
+  }
+  return depth === 0 && quote === "";
+};
+const styleMediaCondition = (openTag: string): string => {
+  const media = scanTagAttrs(openTag).find(([name]) => name === "media")?.[1] ?? "";
+  const raw = decodeHTMLAttribute(media).trim();
+  if (raw === "" || raw.toLowerCase() === "all") return "";
+  return STYLE_MEDIA_ATTR.test(raw) && mediaQueryBalanced(raw) ? raw : "";
 };
 
-// shortcut: <style media="…"> scoping is not carried — bodies are folded as
-// unconditional rules; keep media on stylesheet links when a site relies on it.
+// Splits a single media query into its optional type prefix and feature
+// condition so two constraints can be combined as `<type> and <a> and <b>`.
+const splitMediaQuery = (query: string): { type: string; cond: string } | null => {
+  const trimmed = query.trim();
+  if (trimmed === "" || trimmed.includes(",")) return null;
+  if (/^(?:not|only)\s*\(/i.test(trimmed)) return null;
+  const m = /^(?:(not|only)\s+)?([A-Za-z][\w-]*)(?=\s|$)([\s\S]*)$/i.exec(trimmed);
+  if (m) {
+    const type = `${m[1] ? `${m[1].toLowerCase()} ` : ""}${m[2]}`;
+    const cond = (m[3] ?? "").trim().replace(/^and\b/i, "").trim();
+    return { type, cond };
+  }
+  return trimmed.startsWith("(") ? { type: "", cond: trimmed } : null;
+};
+
+const hasTopLevelOr = (cond: string): boolean => {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < cond.length; i++) {
+    const ch = cond[i] ?? "";
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth > 0) depth -= 1;
+    } else if (depth === 0 && /\s/.test(ch)) {
+      const rest = cond.slice(i).trimStart();
+      const word = /^or(?:\s|$)/i.exec(rest);
+      if (word) return true;
+    }
+  }
+  return false;
+};
+
+const combineMediaQueries = (a: string, b: string): string | null => {
+  const pa = splitMediaQuery(a);
+  const pb = splitMediaQuery(b);
+  if (!pa || !pb) return null;
+  let type = "";
+  if (pa.type !== "" && pb.type !== "") {
+    if (pa.type.toLowerCase() !== pb.type.toLowerCase()) return null;
+    type = pa.type;
+  } else {
+    type = pa.type || pb.type;
+  }
+  const group = (cond: string) => (cond !== "" && hasTopLevelOr(cond) ? `(${cond})` : cond);
+  const cond = [group(pa.cond), group(pb.cond)].filter(Boolean).join(" and ");
+  if (/^not\b/i.test(type) && cond !== "") return null;
+  return [type, cond].filter(Boolean).join(" and ");
+};
+
+const appendImportMedia = (raw: string, media: string): string => {
+  const m = new RegExp(CSS_IMPORT_ONE.source, "i").exec(raw);
+  if (!m) return raw;
+  const rawCondition = m[5] ?? "";
+  const existing = rawCondition.trim();
+  const combined =
+    existing === ""
+      ? media
+      : /\b(?:layer|supports)\b/i.test(existing) || existing.includes(",")
+        ? null
+        : combineMediaQueries(existing, media);
+  if (combined === null || combined === "") return raw;
+  const withoutSemicolon = raw.replace(/;\s*$/, "");
+  const base = (existing === "" ? withoutSemicolon : withoutSemicolon.slice(0, withoutSemicolon.length - rawCondition.length)).trimEnd();
+  return `${base} ${combined};`;
+};
+
+const ruleSelector = (leaf: string): string => {
+  const brace = leaf.indexOf("{");
+  return brace === -1 ? leaf : leaf.slice(0, brace);
+};
+
 export function splitStyles(html: string, classNames: string[] = autoSectionClasses(html)): SplitStyles {
-  const allCss = stripCssComments(
-    [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]).join("\n"),
-  );
   const rootRe = /:root\s*\{[^{}]*\}/g;
-  const tokens = [...allCss.matchAll(rootRe)].map((m) => m[0]);
-  const hoistedCss = hoistCssImports(allCss.replace(rootRe, ""));
-  const rest = hoistedCss.css;
+  const tokens: string[] = [];
+  const imports: string[] = [];
+  const hoisted: string[] = [];
+  const shared: string[] = [];
+  const buckets = new Map<string, string[]>();
+  const siteRules: string[] = [];
+
+  const addRule = (wrapped: string, selector: string) => {
+    siteRules.push(wrapped);
+    const owner = classNames.find((cls) => cls !== "" && mentions(selector, cls));
+    if (owner) {
+      const bucket = buckets.get(owner) ?? [];
+      bucket.push(wrapped);
+      buckets.set(owner, bucket);
+    } else {
+      shared.push(wrapped);
+    }
+  };
+
+  for (const m of html.matchAll(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi)) {
+    const open = `<style${m[1] ?? ""}>`;
+    const media = styleMediaCondition(open);
+    let css = stripCssComments(m[2] ?? "");
+    // All :root rules move to tokens.css in source order; a media-tagged one
+    // keeps its @media wrapper so it cannot override a later unconditional
+    // :root rule by loading out of order.
+    const roots = [...css.matchAll(rootRe)].map((root) => root[0].trim());
+    if (roots.length > 0) {
+      tokens.push(...roots.map((root) => (media !== "" ? `@media ${media} { ${root} }` : root)));
+      css = css.replace(rootRe, "");
+    }
+    const firstBrace = css.indexOf("{");
+    css = css.replace(CSS_IMPORT_AT, (raw: string, offset: number) => {
+      if (firstBrace !== -1 && offset > firstBrace) hoisted.push(raw);
+      imports.push(media !== "" ? appendImportMedia(raw, media) : raw);
+      return "";
+    });
+    for (const rule of parseRules(css)) {
+      const trimmed = rule.trim();
+      // Pre-existing conditional at-rules (and anonymous @layer) stay one
+      // unit in shared CSS, preserving the legacy bucket/order contract.
+      const wrapped = media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
+      addRule(wrapped, ruleSelector(trimmed));
+    }
+  }
+
   const headLinks: string[] = [];
   const { start: hStart, end: hEnd } = headBounds(html);
   const headHtml = hEnd > hStart ? html.slice(hStart, hEnd) : "";
   for (const m of headHtml.matchAll(/<link\s[^>]*rel\s*=\s*["']?stylesheet["']?[^>]*>/gi)) {
     if (!headLinks.includes(m[0])) headLinks.push(m[0]);
   }
-  const buckets = new Map<string, string[]>();
-  const shared: string[] = [];
-  const rulesText = rest.replace(CSS_IMPORT_AT, "");
-  for (const rule of parseRules(rulesText)) {
-    const selector = rule.slice(0, Math.max(0, rule.indexOf("{")));
-    const owner = classNames.find((cls) => cls !== "" && mentions(selector, cls));
-    if (owner) {
-      const bucket = buckets.get(owner) ?? [];
-      bucket.push(rule);
-      buckets.set(owner, bucket);
-    } else {
-      shared.push(rule);
-    }
-  }
   const perSection = new Map<string, string>();
   for (const [cls, bucket] of buckets) perSection.set(cls, bucket.join("\n"));
-  const imports = rest.match(CSS_IMPORT_AT) ?? [];
   return {
     tokensCss: tokens.join("\n"),
     headLinks,
     perSection,
     sharedCss: [...imports, shared.join("\n")].filter(Boolean).join("\n"),
-    siteCss: rest.trim(),
-    hoistedImports: hoistedCss.hoisted,
+    siteCss: [...imports, ...siteRules].filter(Boolean).join("\n").trim(),
+    hoistedImports: hoisted,
   };
 }
 

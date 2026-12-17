@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conditional CSS rebuild</title>
+<style>
+.c-0 .hero { color: rgb(1, 2, 3); }
+.c-0 .tail { color: rgb(40, 40, 40); }
+</style>
+<style media="(min-width: 700px)">
+.c-0 .hero { color: rgb(9, 8, 7); }
+</style>
+<style>
+.c-0 .tail { color: rgb(50, 50, 50); }
+</style>
+</head>
+<body>
+<section class="c-0"><h1 class="hero">Hero</h1><p class="tail">Tail</p></section>
+</body>
+</html>

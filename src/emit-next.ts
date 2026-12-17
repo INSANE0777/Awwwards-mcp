@@ -388,9 +388,45 @@ const jsxInlineScript = (js: string): string =>
 // Inline scripts/styles nested inside a section survive conversion as
 // executable/raw SSR tags. Token passes keep their bodies out of htmlToJsx's
 // text escaping (CSS `>` selectors and JS would otherwise break JSX parsing).
+const styleMediaAttr = (attrs: string): string => {
+  let i = 0;
+  while (i < attrs.length) {
+    while (i < attrs.length && /[\s/]/.test(attrs[i] ?? "")) i += 1;
+    let name = "";
+    while (i < attrs.length && !/[\s=/>]/.test(attrs[i] ?? "")) {
+      name += attrs[i] ?? "";
+      i += 1;
+    }
+    if (name === "") {
+      i += 1;
+      continue;
+    }
+    while (i < attrs.length && /\s/.test(attrs[i] ?? "")) i += 1;
+    let value = "";
+    if (attrs[i] === "=") {
+      i += 1;
+      while (i < attrs.length && /\s/.test(attrs[i] ?? "")) i += 1;
+      const q = attrs[i];
+      if (q === '"' || q === "'") {
+        i += 1;
+        const begin = i;
+        while (i < attrs.length && attrs[i] !== q) i += 1;
+        value = attrs.slice(begin, i);
+        if (attrs[i] === q) i += 1;
+      } else {
+        const begin = i;
+        while (i < attrs.length && !/[\s>]/.test(attrs[i] ?? "")) i += 1;
+        value = attrs.slice(begin, i);
+      }
+    }
+    if (name.toLowerCase() === "media") return decodeHTMLAttribute(value).trim();
+  }
+  return "";
+};
+
 const sectionJsx = (html: string): string => {
   const scripts: string[] = [];
-  const styles: string[] = [];
+  const styles: Array<{ css: string; media: string }> = [];
   const marked = html
     .replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi, (full, open: string, body: string) => {
       if (scriptSrc(open) !== "") return rewriteLocalUrlTag(full);
@@ -399,16 +435,21 @@ const sectionJsx = (html: string): string => {
       scripts.push(body.trim());
       return `@@AW_INLINE_${scripts.length - 1}@@`;
     })
-    .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (_, body: string) => {
-      styles.push(body);
+    .replace(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi, (_, attrs: string, body: string) => {
+      const media = styleMediaAttr(attrs);
+      styles.push({ css: body, media });
       return `@@AW_STYLE_${styles.length - 1}@@`;
     });
   let out = htmlToJsx(marked);
   scripts.forEach((js, i) => {
     out = out.replace(`@@AW_INLINE_${i}@@`, jsxInlineScript(js));
   });
-  styles.forEach((css, i) => {
-    out = out.replace(`@@AW_STYLE_${i}@@`, jsxInlineScript(css).replace("<script", "<style"));
+  styles.forEach(({ css, media }, i) => {
+    const mediaAttr = media === "" ? "" : ` media={${JSON.stringify(media)}}`;
+    out = out.replace(
+      `@@AW_STYLE_${i}@@`,
+      jsxInlineScript(css).replace("<script", `<style${mediaAttr}`),
+    );
   });
   return out;
 };
