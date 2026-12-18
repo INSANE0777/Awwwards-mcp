@@ -1478,9 +1478,26 @@ indexer uses:
  </picture>
 </a>
 
-## Sponsor
+## Sponsors & credits
 
-awwwards-mcp is free and MIT-licensed. If it saves you time, you can
+**Cloud infrastructure — [Vultr](https://www.vultr.com/)**
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/vultr-logo-on-dark.svg">
+    <img src="assets/vultr-logo-on-white.svg" alt="Vultr" width="120">
+  </picture>
+</p>
+
+Vultr provides cloud infrastructure support for the project.
+
+**Shared memory partner — [past.dev](https://past.dev)**
+
+<img src="assets/past-icon.svg" alt="past.dev" width="24" height="24" align="absmiddle"> Shared memory for Claude Code, Codex and OpenCode.
+
+**Maintainer:** [@INSANE0777](https://github.com/INSANE0777)
+
+**Support the project:** awwwards-mcp is free and MIT-licensed. If it saves you time, you can
 [sponsor development on GitHub](https://github.com/sponsors/INSANE0777).
 Sponsorship is optional and does not change the licence or the tool contracts.
 
