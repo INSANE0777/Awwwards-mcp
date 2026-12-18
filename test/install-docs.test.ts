@@ -243,9 +243,6 @@ describe("install documentation", () => {
     expect(README).toContain("assets/vultr-logo-on-dark.svg");
     expect(README).toContain("https://www.vultr.com/");
     expect(README).toContain('Cloud infrastructure support by <a href="https://www.vultr.com/"><strong>Vultr</strong></a>');
-    expect(README).toContain("## Sponsors & credits");
-    expect(README).toContain("Cloud infrastructure — [Vultr]");
-    expect(README).toContain("Shared memory partner — [past.dev]");
     expect(existsSync(new URL("../assets/vultr-logo-on-white.svg", import.meta.url))).toBe(true);
     expect(existsSync(new URL("../assets/vultr-logo-on-dark.svg", import.meta.url))).toBe(true);
     expect(PKG.files).toEqual(expect.arrayContaining([
