@@ -7,7 +7,9 @@ import { shortlistInputSchema } from "../src/shortlist/contracts.js";
 // Documentation guard: browser tools import playwright/ffmpeg-static from the
 // package's install location, so `npx` alone cannot support them. The README
 // must keep saying so, or users will file "playwright missing" bugs forever.
-const README = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+const README_RAW = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+const REFERENCE = readFileSync(new URL("../REFERENCE.md", import.meta.url), "utf8");
+const README = `${README_RAW}\n${REFERENCE}`;
 const CHANGELOG = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
 const DEV = readFileSync(new URL("../README.dev.md", import.meta.url), "utf8");
 const CONTRIBUTING = readFileSync(new URL("../CONTRIBUTING.md", import.meta.url), "utf8");
@@ -34,6 +36,13 @@ const normalize = (text: string) =>
     .trim();
 
 describe("install documentation", () => {
+  it("README links the shipped long-form reference", () => {
+    expect(README_RAW).toContain("./REFERENCE.md");
+    expect(REFERENCE).toContain("## Tools");
+    expect(REFERENCE).toContain("## Setup");
+    expect(PKG.files).toContain("REFERENCE.md");
+  });
+
   it("links the shipped playbook from README troubleshooting", () => {
     const troubleshooting = README.split(/^### Troubleshooting\r?$/m)[1]?.split(/^#{1,3} /m, 1)[0];
     expect(troubleshooting).toContain("(./TRIAGE.md)");

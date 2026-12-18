@@ -6,7 +6,10 @@ import { describe, expect, it } from "vitest";
 // claims that are easy to drop. Executable checks belong to the tool-surface
 // tests added at integration.
 const ATLAS_DOC = readFileSync(new URL("../ATLAS.md", import.meta.url), "utf8");
-const README_DOC = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+const README_DOC = [
+  readFileSync(new URL("../README.md", import.meta.url), "utf8"),
+  readFileSync(new URL("../REFERENCE.md", import.meta.url), "utf8"),
+].join("\n");
 const README_ATLAS = README_DOC.slice(README_DOC.indexOf("## Atlas (experimental, opt-in)"));
 const README_ATLAS_FLAT = README_ATLAS.replace(/\s+/g, " ");
 const F9_GATE = ATLAS_DOC.slice(
