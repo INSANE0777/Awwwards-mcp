@@ -8,6 +8,14 @@ sourced from the web's best award-winning websites.
 
 <img src="assets/past-icon.svg" alt="past.dev" width="20" height="20" align="absmiddle"> Shared memory for Claude Code, Codex and OpenCode, by **[past.dev](https://past.dev)**.
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/vultr-logo-on-dark.svg">
+    <img src="assets/vultr-logo-on-white.svg" alt="Vultr" width="76" height="18" align="absmiddle">
+  </picture>
+  Cloud infrastructure support by <a href="https://www.vultr.com/"><strong>Vultr</strong></a>.
+</p>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/White%20awwwards-mcp%20logo%20on%20transparent.png">

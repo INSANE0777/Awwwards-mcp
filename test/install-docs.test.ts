@@ -238,6 +238,19 @@ describe("install documentation", () => {
     expect(text).not.toContain("predates `shortlist_references`");
   });
 
+  it("README credits Vultr with its media-kit logo and the package ships both variants", () => {
+    expect(README).toContain("assets/vultr-logo-on-white.svg");
+    expect(README).toContain("assets/vultr-logo-on-dark.svg");
+    expect(README).toContain("https://www.vultr.com/");
+    expect(README).toContain('Cloud infrastructure support by <a href="https://www.vultr.com/"><strong>Vultr</strong></a>');
+    expect(existsSync(new URL("../assets/vultr-logo-on-white.svg", import.meta.url))).toBe(true);
+    expect(existsSync(new URL("../assets/vultr-logo-on-dark.svg", import.meta.url))).toBe(true);
+    expect(PKG.files).toEqual(expect.arrayContaining([
+      "assets/vultr-logo-on-white.svg",
+      "assets/vultr-logo-on-dark.svg",
+    ]));
+  });
+
   it("CHANGELOG 1.22.0 notes pin the reference-shortlist claims", () => {
     // A patch release (1.22.1+) need not restate the 1.22.0 feature claims.
     const section = findSection(CHANGELOG, "1.22.0") ?? "";
