@@ -46,7 +46,8 @@ const rawScan = (over: Partial<RawA11yScan> = {}): RawA11yScan => ({
   headings: {
     total: 3,
     h1Count: 1,
-    multipleH1: false,
+    multipleH1: 1,
+    hasMultipleH1: false,
     order: [1, 3, 2],
     skipped: [{ level: 3, previous: 1, selector: "#jump" }],
   },
