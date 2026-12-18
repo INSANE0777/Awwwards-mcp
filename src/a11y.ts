@@ -61,7 +61,8 @@ export interface RawA11yScan {
   headings: {
     total: number;
     h1Count: number;
-    multipleH1: boolean;
+    multipleH1: number;
+    hasMultipleH1: boolean;
     order: number[];
     skipped: { level: number; previous: number; selector: string }[];
   };
@@ -208,7 +209,7 @@ export const A11Y_SNIPPET = function (args: { limit?: number }): RawA11yScan {
   }
 
   // ---- headings ----
-  const headings = { total: 0, h1Count: 0, multipleH1: false, order: [] as number[], skipped: [] as { level: number; previous: number; selector: string }[] };
+  const headings = { total: 0, h1Count: 0, multipleH1: 0, hasMultipleH1: false, order: [] as number[], skipped: [] as { level: number; previous: number; selector: string }[] };
   try {
     const hs = doc.querySelectorAll("h1,h2,h3,h4,h5,h6");
     headings.total = hs.length;
@@ -223,7 +224,8 @@ export const A11Y_SNIPPET = function (args: { limit?: number }): RawA11yScan {
       }
       prev = level;
     }
-    headings.multipleH1 = headings.h1Count > 1;
+    headings.multipleH1 = headings.h1Count;
+    headings.hasMultipleH1 = headings.h1Count > 1;
   } catch {
     /* no headings */
   }

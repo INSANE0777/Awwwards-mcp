@@ -36,12 +36,13 @@ describe("A11Y_SNIPPET style and heading walk", () => {
         );
         const raw = (await page.evaluate(A11Y_SNIPPET, { limit: 10 })) as {
           focus: { outlineRuleCount: number; outlineRules: { selector: string }[] };
-          headings: { h1Count: number; multipleH1: boolean };
+          headings: { h1Count: number; multipleH1: number; hasMultipleH1: boolean };
         };
         expect(raw.focus.outlineRuleCount).toBe(2);
         expect(raw.focus.outlineRules.map((rule) => rule.selector)).toContain(".x:focus");
         expect(raw.headings.h1Count).toBe(1);
-        expect(raw.headings.multipleH1).toBe(false);
+        expect(raw.headings.multipleH1).toBe(1);
+        expect(raw.headings.hasMultipleH1).toBe(false);
       } finally {
         await page.close();
       }

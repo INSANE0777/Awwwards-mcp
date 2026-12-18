@@ -3,7 +3,7 @@
 > **Versioning note:** every release through v1.6.0 was an **alpha**;
 > `v1.0.0-beta.1` was the beta. `v1.0.0` is the first **stable** release.
 
-## Unreleased
+## v1.24.0 - 2026-12-17
 
 ### Triage opens with a coding agent
 
@@ -23,11 +23,19 @@
 
 ### Evidence-tool fixes
 
-- `analyze_accessibility` reads a style rule's own declarations even when Chrome exposes `cssRules` on it (CSS nesting), so `outlineRuleCount` is no longer always 0. `headings.multipleH1` is now a boolean and the h1 count moved to `headings.h1Count`.
+- `analyze_accessibility` reads a style rule's own declarations even when Chrome exposes `cssRules` on it (CSS nesting), so `outlineRuleCount` is no longer always 0. `headings.multipleH1` keeps its numeric h1 count for compatibility, the count is also available as `headings.h1Count`, and the new boolean `headings.hasMultipleH1` reports the finding.
 - `analyze_hover_census` guards each stylesheet, so one cross-origin sheet no longer ends the hover-rule walk; `skippedSheets` reports how many were unreadable.
 - `analyze_images` measures `oversized` against the capture's `devicePixelRatio`, so a correct 3x asset on a phone is no longer flagged.
 - `analyze_page_structure`'s mobile responsive pass measures a control inside a label by the label's hit area, not the 16px input box.
 - `audit_url`'s animated-property rule reports only properties an animation or transition actually drives; static declarations no longer produce tier findings.
+
+### Fixes and maintenance
+
+- Added `funding.json` at the repository root for FLOSS/fund (schema-valid v1.1.0 manifest with five funding plans; 10 tags).
+- Updated the dev dependency `vite` from 8.3.5 to 8.4.4 to clear the critical development-server RCE advisory (published runtime is unaffected).
+- README skills pairing updated to `1.24.0` + `skills-v2026.12.05`, noting no MCP surface change.
+
+The MCP surface is unchanged: **42 full / 14 core / 15 v2** (**46 / 14 / 16** with `AWWWARDS_MCP_ATLAS=1`). No tool names or inputs change; `analyze_accessibility` adds `headings.h1Count` and boolean `headings.hasMultipleH1` while `headings.multipleH1` keeps its numeric count, and `analyze_hover_census` adds `skippedSheets`.
 
 ## v1.23.0 - 2026-12-05
 
