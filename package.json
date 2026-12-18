@@ -14,9 +14,12 @@
   "files": [
     "dist",
     "README.md",
+    "REFERENCE.md",
     "ATLAS.md",
     "TRIAGE.md",
-    "assets/past-icon.svg"
+    "assets/past-icon.svg",
+    "assets/vultr-logo-on-white.svg",
+    "assets/vultr-logo-on-dark.svg"
   ],
   "keywords": [
     "mcp",

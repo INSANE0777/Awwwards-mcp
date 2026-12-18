@@ -24,7 +24,10 @@ const ROUTING_DOC = readFileSync(
   new URL("./fixtures/v2-routing.md", import.meta.url),
   "utf8",
 );
-const README_DOC = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+const README_DOC = [
+  readFileSync(new URL("../README.md", import.meta.url), "utf8"),
+  readFileSync(new URL("../REFERENCE.md", import.meta.url), "utf8"),
+].join("\n");
 const README_TEXT = README_DOC.replace(/\s+/g, " ");
 
 // The 10 consolidated tools, each with the schema that defines its branches.
