@@ -49,6 +49,7 @@ import {
 } from "./build.js";
 import { registerCaptureScene3d } from "./scene.js";
 import { registerShortlistReferences } from "./shortlist.js";
+import { registerCaptureWebglProgram, registerDumpComputed, registerProbePage } from "./probe.js";
 import {
   registerCaptureAtlas,
   registerExportEvidencePack,
@@ -109,8 +110,11 @@ export function registerAllTools(
   registerNewWinners(ctx);
   registerWatchSite(ctx);
   registerShortlistReferences(ctx);
-  // Experimental Atlas surface: appended after the 41 historical tools and
-  // shortlist so all of them keep their order.
+  registerProbePage(ctx);
+  registerDumpComputed(ctx);
+  registerCaptureWebglProgram(ctx);
+  // Experimental Atlas surface: appended after the 41 historical tools,
+  // shortlist and rebuild probes so all of them keep their order.
   if (options.atlas ?? atlasEnabled()) {
     registerSearchAtlas(ctx);
     registerGetAtlas(ctx);

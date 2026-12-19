@@ -48,7 +48,7 @@ const MODERN = "2026-07-28";
 const LEGACY = "2025-06-18";
 const ATLAS = process.env.AWWWARDS_MCP_ATLAS === "1";
 const PKG = JSON.parse(readFileSync("package.json", "utf8"));
-const SURFACES = { full: ATLAS ? 46 : 42, core: 14, v2: ATLAS ? 16 : 15 };
+const SURFACES = { full: ATLAS ? 49 : 45, core: 14, v2: ATLAS ? 16 : 15 };
 const ATLAS_FLAT = ["search_atlas", "get_atlas", "capture_atlas", "export_evidence_pack"];
 const ANNOTATIONS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
 const BUDGET = 200;

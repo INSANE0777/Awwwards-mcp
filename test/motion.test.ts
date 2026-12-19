@@ -10,8 +10,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Cache } from "../src/cache.js";
 import { recordSiteMotion } from "../src/motion.js";
+import type { UnifiedMotionDna } from "../src/motion-dna.js";
+import { createHandlers, MOTION_DNA_TTL_MS } from "../src/server.js";
+import { registerGetMotionDna } from "../src/tools/build.js";
 
 const dirs: string[] = [];
 const tmpDir = () => {
@@ -638,5 +642,171 @@ describe("recordSiteMotion", () => {
     expect(contextOpts[0].deviceScaleFactor).toBeUndefined();
     expect(contextOpts[0].isMobile).toBeUndefined();
     expect(contextOpts[0].hasTouch).toBeUndefined();
+  });
+});
+
+describe("get_motion_dna cache hygiene", () => {
+  const NOW = 1_800_000_000_000;
+  const DNA_URL = "https://example.com/motion";
+
+  function validDna(url: string, capturedAt: number, registryCount = 2): UnifiedMotionDna {
+    return {
+      url,
+      stack: { libs: ["gsap", "scrolltrigger"], render: [], scrollModel: "native" },
+      scroll: { triggerCount: 2, scrubCount: 1, pinCount: 0, scrubRatio: 0.5, sample: [] },
+      easingVocab: [{ token: "power2.out", bezier: null, uses: 1 }],
+      durationVocab: { p25: 400, median: 700, p75: 1200 },
+      capturedAt,
+      censusSummary: { counts: { "gsap-scrolltrigger": registryCount }, gsapRegistryCount: registryCount },
+    };
+  }
+
+  function handlersFor(
+    cache: Cache,
+    capture: (url: string) => Promise<UnifiedMotionDna>,
+    now: () => number = () => NOW,
+  ) {
+    return createHandlers({ client: {} as any, cache, motionDnaFn: capture as any, now });
+  }
+
+  const bodyOf = (res: any) => JSON.parse(res.content[0].text);
+
+  it("exposes cached:true and cacheAgeMs on a warm cache hit", async () => {
+    const cache = new Cache(tmpDir());
+    cache.upsertMotionDna(validDna(DNA_URL, NOW - 12_345));
+    const capture = vi.fn(async (url: string) => validDna(url, NOW));
+    const h = handlersFor(cache, capture);
+    const res = await h.get_motion_dna({ url: DNA_URL });
+    expect(res.isError).toBeUndefined();
+    const body = bodyOf(res);
+    expect(capture).not.toHaveBeenCalled();
+    expect(body.url).toBe(DNA_URL);
+    expect(body.cached).toBe(true);
+    expect(body.cacheAgeMs).toBe(12_345);
+  });
+
+  it("serves a structurally complete zero-motion record from cache without recapturing", async () => {
+    const cache = new Cache(tmpDir());
+    cache.upsertMotionDna({
+      url: DNA_URL,
+      stack: { libs: [], render: [], scrollModel: "unknown" },
+      scroll: { triggerCount: 0, scrubCount: 0, pinCount: 0, scrubRatio: 0, sample: [] },
+      easingVocab: [],
+      durationVocab: null,
+      capturedAt: NOW - 1000,
+      censusSummary: { counts: {}, gsapRegistryCount: 0 },
+    });
+    const capture = vi.fn(async (url: string) => validDna(url, NOW));
+    const h = handlersFor(cache, capture);
+    const body = bodyOf(await h.get_motion_dna({ url: DNA_URL }));
+    expect(capture).not.toHaveBeenCalled();
+    expect(body.cached).toBe(true);
+    expect(body.cacheAgeMs).toBe(1000);
+  });
+
+  it("fresh capture returns cached:false / cacheAgeMs:0 and upserts the record", async () => {
+    const cache = new Cache(tmpDir());
+    const fresh = validDna(DNA_URL, NOW, 7);
+    const capture = vi.fn(async () => fresh);
+    const h = handlersFor(cache, capture);
+    const body = bodyOf(await h.get_motion_dna({ url: DNA_URL }));
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(body.cached).toBe(false);
+    expect(body.cacheAgeMs).toBe(0);
+    expect(body.censusSummary).toEqual({ counts: { "gsap-scrolltrigger": 7 }, gsapRegistryCount: 7 });
+    expect(cache.getMotionDna(DNA_URL)).toEqual(fresh);
+  });
+
+  it("forceRefresh bypasses a valid cached row and upserts the fresh capture", async () => {
+    const cache = new Cache(tmpDir());
+    cache.upsertMotionDna(validDna(DNA_URL, NOW - 5000, 2));
+    const fresh = validDna(DNA_URL, NOW, 9);
+    const capture = vi.fn(async () => fresh);
+    const h = handlersFor(cache, capture);
+    const forced = bodyOf(await h.get_motion_dna({ url: DNA_URL, forceRefresh: true }));
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(forced.cached).toBe(false);
+    expect(forced.cacheAgeMs).toBe(0);
+    expect(cache.getMotionDna(DNA_URL)?.censusSummary).toEqual({
+      counts: { "gsap-scrolltrigger": 9 },
+      gsapRegistryCount: 9,
+    });
+    // The overwritten row now serves the next read from cache.
+    const warm = bodyOf(await h.get_motion_dna({ url: DNA_URL }));
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(warm.cached).toBe(true);
+    expect(warm.censusSummary?.gsapRegistryCount).toBe(9);
+  });
+
+  it("keeps recapture working as a cache bypass", async () => {
+    const cache = new Cache(tmpDir());
+    cache.upsertMotionDna(validDna(DNA_URL, NOW - 5000, 2));
+    const capture = vi.fn(async (url: string) => validDna(url, NOW, 3));
+    const h = handlersFor(cache, capture);
+    const body = bodyOf(await h.get_motion_dna({ url: DNA_URL, recapture: true }));
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(body.cached).toBe(false);
+    expect(cache.getMotionDna(DNA_URL)?.censusSummary?.gsapRegistryCount).toBe(3);
+  });
+
+  it("recaptures expired, old-version, and structurally incomplete cached rows", async () => {
+    const cache = new Cache(tmpDir());
+    const cases: Array<{ name: string; row: any }> = [
+      { name: "expired", row: validDna("https://example.com/expired", NOW - MOTION_DNA_TTL_MS - 1) },
+      { name: "no-census-summary", row: { ...validDna("https://example.com/no-summary", NOW), censusSummary: undefined } },
+      { name: "old-summary", row: { ...validDna("https://example.com/old-summary", NOW), censusSummary: { counts: {} } } },
+      { name: "empty-row", row: { url: "https://example.com/empty", capturedAt: NOW } },
+      { name: "missing-scroll", row: { ...validDna("https://example.com/no-scroll", NOW), scroll: undefined } },
+    ];
+    const capture = vi.fn(async (url: string) => validDna(url, NOW, 4));
+    const h = handlersFor(cache, capture);
+    for (const [i, { name, row }] of cases.entries()) {
+      cache.upsertMotionDna(row);
+      const res = await h.get_motion_dna({ url: row.url });
+      expect(res.isError, name).toBeUndefined();
+      const body = bodyOf(res);
+      expect(capture, name).toHaveBeenCalledTimes(i + 1);
+      expect(body.cached, name).toBe(false);
+      expect(body.censusSummary?.gsapRegistryCount, name).toBe(4);
+    }
+  });
+
+  it("treats a malformed cache row as a miss and recaptures instead of failing", async () => {
+    const cache = new Cache(tmpDir());
+    cache.withDbForTest((db) => {
+      db.prepare("INSERT INTO motion_dna (url, data, capturedAt) VALUES (?, ?, ?)").run(DNA_URL, "{not json", NOW);
+    });
+    const capture = vi.fn(async (url: string) => validDna(url, NOW, 5));
+    const h = handlersFor(cache, capture);
+    const res = await h.get_motion_dna({ url: DNA_URL });
+    expect(res.isError).toBeUndefined();
+    const body = bodyOf(res);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(body.cached).toBe(false);
+    expect(cache.getMotionDna(DNA_URL)?.censusSummary?.gsapRegistryCount).toBe(5);
+  });
+
+  it("registers forceRefresh alongside recapture and documents cache metadata", () => {
+    const tools: Array<{ name: string; description: string; schema: any }> = [];
+    registerGetMotionDna({
+      handlers: {} as any,
+      tool: (name: string, description: string, schema: any) => {
+        tools.push({ name, description, schema });
+      },
+      registerTool: () => {},
+    });
+    expect(tools).toHaveLength(1);
+    const { name, description, schema } = tools[0];
+    expect(name).toBe("get_motion_dna");
+    expect(schema.recapture).toBeDefined();
+    expect(schema.forceRefresh).toBeDefined();
+    expect(schema.forceRefresh.parse(undefined)).toBe(false);
+    expect(schema.forceRefresh.parse(true)).toBe(true);
+    expect(schema.recapture.parse(undefined)).toBe(false);
+    expect(description).toMatch(/recapture/);
+    expect(description).toMatch(/forceRefresh/);
+    expect(description).toMatch(/cached/);
+    expect(description).toMatch(/cacheAgeMs/);
+    expect(schema.forceRefresh.description).toMatch(/recapture/i);
   });
 });

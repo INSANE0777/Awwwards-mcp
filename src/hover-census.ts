@@ -14,14 +14,30 @@ export interface ActiveAnimsResult {
   rect: { x: number; y: number; width: number; height: number } | null;
   transform: string | null;
   anims: ActiveAnim[];
+  /** CSS :hover match while probed; omitted when the page cannot check it. */
+  hovered?: boolean;
 }
 
-/** One element's measured :hover response. */
-export interface HoverSample {
-  selector: string;
+/** One descendant element that changed while its hover trigger was hovered. */
+export interface HoverTargetChange {
+  /** Stable per-snapshot label (tag + id/first class + descendant index). */
+  label: string;
   changedProps: string[];
   transitionMs: number | null;
   easing: string | null;
+}
+
+/** One hover response measured on a trigger (and its changed descendants). */
+export interface HoverSample {
+  selector: string;
+  /** Union of changed HOVER_PROPS on the trigger and its changed descendants. */
+  changedProps: string[];
+  /** Largest transition duration across the trigger and its changed descendants. */
+  transitionMs: number | null;
+  /** First non-default transition timing function across the trigger/descendants. */
+  easing: string | null;
+  /** Descendant changes triggered by descendant-hover rules (e.g. .card:hover .title). Additive, non-empty only. */
+  targets?: HoverTargetChange[];
   /** Running CSS animations while hovered (L5). Pushed only when non-empty. */
   activeAnims?: ActiveAnim[];
   /** Inline transform samples across the micro-move sweep (L5, ≤4 entries). */
@@ -32,8 +48,11 @@ export interface HoverSample {
 export interface HoverCensus {
   url: string;
   capturedAt: number;
+  /** :hover rule selector parts harvested from readable stylesheets (comma-split, capped). */
   hoverRuleCount: number;
+  /** Trigger elements actually labeled and offered to the hover loop (capped at 20). */
   candidates: number;
+  /** One sample per reacting trigger; descendant-only responses are included (see HoverSample.targets). */
   samples: HoverSample[];
   reducedMotion: boolean;
   /** Stylesheets whose rules could not be read (usually cross-origin). */
@@ -45,6 +64,14 @@ export interface HoverCensus {
 /** Serialized getComputedStyle row: the 13 watched props + transition metadata. */
 export interface HoverStyleRow {
   [key: string]: string | null;
+}
+
+/** One descendant's serialized style row from HOVER_TARGETS_SNAPSHOT_SNIPPET. */
+export interface HoverTargetRow {
+  label: string;
+  row: HoverStyleRow;
+  /** True when hidden or zero-rect at snapshot time (kept as a resting baseline). */
+  hidden?: boolean;
 }
 
 /** The 13 computed-style properties the census watches across a hover. */
@@ -65,6 +92,7 @@ export const HOVER_PROPS = [
 ];
 
 const MAX_SAMPLES = 20;
+const MAX_TARGETS = 40; // descendants snapshotted per candidate (20 × 40 bounds total work)
 
 // Task 4 wiring contract: server.ts createHandlers deps get an optional
 // hoverCensusFn of this shape (peers: AnalyzeFn/ScrollMapFn in server.ts).
@@ -79,14 +107,15 @@ export type HoverCensusFn = (
 
 // Runs IN THE PAGE via page.evaluate. Pass 1: bounded recursive walk over the
 // CSSOM harvesting every rule whose selector mentions ":hover" (split on ","
-// so compound selector lists count per-part). Pass 2: label up to MAX_SAMPLES
-// hover-candidate elements that match a harvested rule with data-__hidx so the
-// orchestrator can page.hover them one at a time. Must be a plain `function`
-// expression (no arrow — page.evaluate re-serializes the source) with zero
-// outer references: helpers live inside the body, browser globals go through
-// globalThis (Node tsconfig has no DOM lib), and every probe is try/caught so
-// a hostile page still yields a partial census. Mirrors SCROLL_CENSUS_SNIPPET
-// (census.ts).
+// so compound selector lists count per-part). Pass 2: derive each rule's
+// trigger selector (the part before ":hover", so ".card:hover .title" hovers
+// ".card"), query matching elements from the whole DOM, dedupe them and label
+// up to 20 triggers with data-__hidx so the orchestrator can page.hover them
+// one at a time. Must be a plain `function` expression (no arrow — page.evaluate
+// re-serializes the source) with zero outer references: helpers live inside
+// the body, browser globals go through globalThis (Node tsconfig has no DOM
+// lib), and every probe is try/caught so a hostile page still yields a partial
+// census. Mirrors SCROLL_CENSUS_SNIPPET (census.ts).
 export const HOVER_RULES_SNIPPET = function (): {
   rules: string[];
   candidates: string[];
@@ -138,32 +167,129 @@ export const HOVER_RULES_SNIPPET = function (): {
     if (rules.length >= 400) break;
   }
 
-  const candidates: string[] = [];
-  try {
-    const pool = doc.querySelectorAll(
-      "a,button,[role='button'],input[type='submit'],label,[data-hover]",
-    );
-    const arr: any[] = Array.from(pool ?? []).slice(0, 120);
-    for (const el of arr) {
-      if (candidates.length >= 20) break;
-      let matched = false;
-      for (const sel of rules) {
-        try {
-          // ":hover" never matches at rest (live hover state is inactive), so
-          // candidates are matched with :hover stripped. Residual limitation:
-          // descendant-hover rules (.card:hover .title) label the target
-          // element (.title), not the trigger (.card).
-          if (el.matches(sel.replace(/:hover/g, ""))) {
-            matched = true;
-            break;
-          }
-        } catch {}
+  // Trigger selectors: the part of each :hover selector BEFORE ":hover".
+  // ".card:hover .title" labels and hovers ".card" (the element the pointer
+  // must enter to fire the rule), not the descendant target ".title".
+  // Comma lists were already split by collect. Triggers are deduped and
+  // capped so a hostile page cannot fan out unbounded DOM queries.
+  const MAX_TRIGGERS = 120;
+  const MAX_CANDIDATES = 20;
+  const MAX_SCANNED = 120; // total nodes inspected across all triggers
+  const MAX_PER_TURN = 4; // round-robin fairness across hover rules
+  const triggers: string[] = [];
+  for (const rule of rules) {
+    const cut = rule.indexOf(":hover");
+    if (cut <= 0) continue; // bare ":hover" has no concrete trigger
+    let trig = rule.slice(0, cut).trim();
+    if (!trig) continue;
+    const last = trig.charAt(trig.length - 1);
+    if (last === ">" || last === "+" || last === "~") trig = trig + " *";
+    if (triggers.indexOf(trig) === -1) triggers.push(trig);
+    if (triggers.length >= MAX_TRIGGERS) break;
+  }
+
+  function measurable(el: any): boolean {
+    try {
+      // Bracket keys keep the rules snippet free of the ACTIVE_ANIMS and
+      // HOVER_SNAPSHOT routing markers used by the offline test harness, which
+      // routes evaluate() calls by source text.
+      const rectFn = el["getBounding" + "ClientRect"];
+      if (typeof rectFn === "function") {
+        const r = rectFn.call(el);
+        if (r && (Number(r.width) <= 0 || Number(r.height) <= 0)) return false;
       }
-      if (!matched) continue;
+      if (typeof el.getClientRects === "function") {
+        const rects = el.getClientRects();
+        if (rects && typeof rects.length === "number" && rects.length === 0) return false;
+      }
+      const csFn = g["getComputed" + "Style"];
+      if (typeof csFn === "function") {
+        let cs: any = null;
+        try {
+          cs = csFn.call(g, el);
+        } catch {
+          cs = null;
+        }
+        if (cs) {
+          const display = String(cs.display ?? "");
+          const visibility = String(cs.visibility ?? "");
+          if (display === "none" || visibility === "hidden" || visibility === "collapse") {
+            return false;
+          }
+          const opacity = parseFloat(String(cs.opacity ?? ""));
+          if (!Number.isNaN(opacity) && opacity <= 0.05) return false;
+        }
+        // Opacity composites down the tree; visibility can be overridden by a
+        // child, so ancestors only check opacity (bounded at 16 levels).
+        let parent: any = el.parentElement;
+        let depth = 0;
+        while (parent && depth < 16) {
+          try {
+            const pcs = csFn.call(g, parent);
+            if (pcs) {
+              const opacity = parseFloat(String(pcs.opacity ?? ""));
+              if (!Number.isNaN(opacity) && opacity <= 0.05) return false;
+            }
+          } catch {}
+          parent = parent.parentElement;
+          depth++;
+        }
+      }
+    } catch {}
+    return true;
+  }
+
+  const candidates: string[] = [];
+  const picked: any[] = [];
+  try {
+    // Query every trigger across all DOM elements (not just links/buttons),
+    // then round-robin so several distinct hover rules get sampled even when
+    // one rule matches a long nav list. Duplicate elements are labeled once.
+    const pools: any[] = [];
+    for (const trig of triggers) {
+      let pool: any = null;
       try {
-        el.setAttribute("data-__hidx", String(candidates.length));
-      } catch {}
-      candidates.push(String(el.tagName || "*").toLowerCase());
+        pool = doc.querySelectorAll(trig);
+      } catch {
+        pool = null;
+      }
+      pools.push(pool);
+    }
+    const pos: number[] = [];
+    for (let i = 0; i < pools.length; i++) pos.push(0);
+    let scanned = 0;
+    let more = pools.length > 0;
+    while (more && candidates.length < MAX_CANDIDATES && scanned < MAX_SCANNED) {
+      more = false;
+      for (let t = 0; t < pools.length; t++) {
+        if (candidates.length >= MAX_CANDIDATES || scanned >= MAX_SCANNED) break;
+        const pool = pools[t];
+        if (!pool) continue;
+        const len = typeof pool.length === "number" ? pool.length : 0;
+        let inspected = 0;
+        let added = false;
+        while (
+          pos[t] < len &&
+          !added &&
+          inspected < MAX_PER_TURN &&
+          scanned < MAX_SCANNED
+        ) {
+          const el = pool[pos[t]];
+          pos[t]++;
+          inspected++;
+          scanned++;
+          if (!el) continue;
+          if (picked.indexOf(el) !== -1) continue;
+          if (!measurable(el)) continue;
+          picked.push(el);
+          try {
+            el.setAttribute("data-__hidx", String(candidates.length));
+          } catch {}
+          candidates.push(String(el.tagName || "*").toLowerCase());
+          added = true;
+        }
+        if (pos[t] < len) more = true;
+      }
     }
   } catch {}
   return { rules, candidates, skippedSheets };
@@ -171,9 +297,10 @@ export const HOVER_RULES_SNIPPET = function (): {
 
 // Runs IN THE PAGE via page.evaluate(HOVER_SNAPSHOT_SNIPPET, idx). Returns the
 // 13 watched computed-style props (plus transition duration/timing-function)
-// for the element labeled data-__hidx="idx", or null when the element is
-// missing (the orchestrator skips the index). Plain `function` expression, no
-// arrows, browser globals via globalThis.
+// for the trigger labeled data-__hidx="idx", or null when the element is
+// missing (the orchestrator skips the index). Descendants are snapshotted by
+// HOVER_TARGETS_SNAPSHOT_SNIPPET. Plain `function` expression, no arrows,
+// browser globals via globalThis.
 export const HOVER_SNAPSHOT_SNIPPET = function (idx: number): HoverStyleRow | null {
   const g = globalThis as any;
   const doc = g.document;
@@ -224,6 +351,192 @@ export const HOVER_SNAPSHOT_SNIPPET = function (idx: number): HoverStyleRow | nu
   }
 };
 
+// Runs IN THE PAGE via page.evaluate(HOVER_TARGETS_SNAPSHOT_SNIPPET, idx).
+// Bounded descendant scan for a labeled trigger: inspects at most 120 nodes
+// and returns the 13 HOVER_PROPS (+ transition metadata) for up to 40
+// descendants, labeled deterministically so resting and hovered snapshots line
+// up. Hidden/zero-rect descendants are kept as baseline rows (marked hidden)
+// so an element that is display:none/visibility:hidden/zero-rect at rest and
+// becomes visible on hover can still be diffed. Never reads text/HTML. Bracket
+// keys for getComputedStyle and getBoundingClientRect keep this snippet clear
+// of the ACTIVE_ANIMS / HOVER_SNAPSHOT routing markers used by offline fakes.
+// Plain `function` expression, no arrows, browser globals via globalThis,
+// every probe caught.
+export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
+  idx: number,
+): HoverTargetRow[] | null {
+  const g = globalThis as any;
+  const doc = g.document;
+  const MAX_TARGETS = 40;
+  const MAX_SCAN = 120;
+  try {
+    const trigger = doc.querySelector("[data-__hidx='" + idx + "']");
+    if (!trigger) return null;
+    const csFn = g["getComputed" + "Style"];
+    const props = [
+      "transform",
+      "color",
+      "backgroundColor",
+      "opacity",
+      "filter",
+      "boxShadow",
+      "letterSpacing",
+      "borderRadius",
+      "clipPath",
+      "scale",
+      "translate",
+      "fill",
+      "stroke",
+    ];
+    function readRow(
+      el: any,
+    ): { row: HoverStyleRow; hidden: boolean } | null {
+      try {
+        let cs: any = null;
+        try {
+          if (typeof csFn === "function") cs = csFn.call(g, el);
+        } catch {
+          cs = null;
+        }
+        let hidden = false;
+        try {
+          if (cs) {
+            const display = String(cs.display ?? "");
+            const visibility = String(cs.visibility ?? "");
+            if (
+              display === "none" ||
+              visibility === "hidden" ||
+              visibility === "collapse"
+            ) {
+              hidden = true;
+            }
+          }
+        } catch {}
+        try {
+          const rectFn = el["getBounding" + "ClientRect"];
+          if (typeof rectFn === "function") {
+            const r = rectFn.call(el);
+            if (r && (Number(r.width) <= 0 || Number(r.height) <= 0)) {
+              hidden = true;
+            }
+          }
+        } catch {}
+        const row: HoverStyleRow = {};
+        for (const p of props) {
+          try {
+            const v = cs ? String(cs[p] ?? cs.getPropertyValue(p) ?? "") : null;
+            row[p] = v === "" ? null : v;
+          } catch {
+            row[p] = null;
+          }
+        }
+        try {
+          row.__transitionDuration = cs ? String(cs.transitionDuration) : null;
+        } catch {
+          row.__transitionDuration = null;
+        }
+        try {
+          row.__transitionTimingFunction = cs
+            ? String(cs.transitionTimingFunction)
+            : null;
+        } catch {
+          row.__transitionTimingFunction = null;
+        }
+        return { row: row, hidden: hidden };
+      } catch {
+        return null;
+      }
+    }
+    function labelFor(el: any, index: number): string {
+      let label = "*";
+      try {
+        label = String(el.tagName || "*").toLowerCase().slice(0, 24);
+      } catch {}
+      try {
+        const id = el.id ? String(el.id).slice(0, 40) : "";
+        if (id) {
+          label += "#" + id;
+        } else if (typeof el.getAttribute === "function") {
+          const cls = el.getAttribute("class");
+          if (cls) {
+            const parts = String(cls).trim().split(/\s+/);
+            if (parts[0]) label += "." + parts[0].slice(0, 40);
+          }
+        }
+      } catch {}
+      return label + "[" + index + "]";
+    }
+    const out: HoverTargetRow[] = [];
+    let nodes: any = null;
+    try {
+      if (typeof trigger.getElementsByTagName === "function") {
+        nodes = trigger.getElementsByTagName("*");
+      } else if (typeof trigger.querySelectorAll === "function") {
+        nodes = trigger.querySelectorAll("*");
+      }
+    } catch {
+      nodes = null;
+    }
+    if (nodes) {
+      let len = 0;
+      try {
+        len = Number(nodes.length) || 0;
+      } catch {}
+      const cap = len < MAX_SCAN ? len : MAX_SCAN;
+      for (let n = 0; n < cap && out.length < MAX_TARGETS; n++) {
+        try {
+          const el = nodes[n];
+          if (!el) continue;
+          const read = readRow(el);
+          if (!read) continue;
+          const entry: HoverTargetRow = {
+            label: labelFor(el, n),
+            row: read.row,
+          };
+          if (read.hidden) entry.hidden = true;
+          out.push(entry);
+        } catch {}
+      }
+      return out;
+    }
+    // Fallback for DOM-like nodes without getElementsByTagName/querySelectorAll:
+    // bounded breadth-first walk over children.
+    const queue: any[] = [];
+    try {
+      const kids = trigger.children;
+      if (kids) {
+        const count = Math.min(Number(kids.length) || 0, MAX_SCAN);
+        for (let c = 0; c < count; c++) queue.push(kids[c]);
+      }
+    } catch {}
+    let head = 0;
+    let scanned = 0;
+    while (head < queue.length && scanned < MAX_SCAN && out.length < MAX_TARGETS) {
+      const el = queue[head++];
+      scanned++;
+      try {
+        const read = readRow(el);
+        if (read) {
+          const entry: HoverTargetRow = {
+            label: labelFor(el, head - 1),
+            row: read.row,
+          };
+          if (read.hidden) entry.hidden = true;
+          out.push(entry);
+        }
+        const kids = el.children;
+        if (kids) {
+          const count = Math.min(Number(kids.length) || 0, MAX_SCAN);
+          for (let c = 0; c < count; c++) queue.push(kids[c]);
+        }
+      } catch {}
+    }
+    return out;
+  } catch {
+    return [];
+  }
+};
+
 // Runs IN THE PAGE via page.evaluate(ACTIVE_ANIMS_SNIPPET, idx). L5 precision:
 // while the pointer is on the element, returns its live geometry, the inline
 // transform (mid-flight translate/scale, sliced to 60 chars) and up to 6
@@ -237,6 +550,12 @@ export const ACTIVE_ANIMS_SNIPPET = function (idx: number): ActiveAnimsResult {
   const doc = g.document;
   const el = doc.querySelector("[data-__hidx='" + idx + "']");
   const r = el ? el.getBoundingClientRect() : null;
+  let hovered: boolean | null = null;
+  try {
+    if (el && typeof (el as any).matches === "function") {
+      hovered = !!(el as any).matches(":hover");
+    }
+  } catch {}
   let transform: string | null = null;
   try {
     transform =
@@ -271,11 +590,13 @@ export const ACTIVE_ANIMS_SNIPPET = function (idx: number): ActiveAnimsResult {
       } catch {}
     }
   } catch {}
-  return {
+  const out: ActiveAnimsResult = {
     rect: r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null,
     transform: transform,
     anims: anims,
   };
+  if (hovered !== null) out.hovered = hovered;
+  return out;
 };
 
 // PURE. Resting-vs-hovered snapshot diff: changedProps are HOVER_PROPS whose
@@ -306,6 +627,57 @@ export function diffHoverStyles(
   const ease = String(after.__transitionTimingFunction ?? "").trim();
   const easing = ease && ease !== "ease" && ease !== "normal" ? ease : null;
   return { changedProps, transitionMs, easing };
+}
+
+// Bounded descendant read for one candidate: non-arrays (e.g. older fakes)
+// degrade to no targets, and every row is validated/try-caught.
+async function readHoverTargets(page: any, idx: number): Promise<HoverTargetRow[]> {
+  try {
+    const raw = await page.evaluate(HOVER_TARGETS_SNAPSHOT_SNIPPET, idx);
+    if (!Array.isArray(raw)) return [];
+    const out: HoverTargetRow[] = [];
+    for (const item of raw) {
+      if (out.length >= MAX_TARGETS) break;
+      try {
+        if (!item || typeof item !== "object") continue;
+        const row = (item as any).row;
+        if (!row || typeof row !== "object") continue;
+        const label = String((item as any).label ?? "").slice(0, 80) || "target";
+        const hidden = (item as any).hidden === true;
+        out.push(
+          hidden
+            ? { label, row: row as HoverStyleRow, hidden: true }
+            : { label, row: row as HoverStyleRow },
+        );
+      } catch {}
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function unionChangedProps(lists: string[][]): string[] {
+  const seen: Record<string, boolean> = {};
+  for (const list of lists) {
+    for (const p of list) seen[p] = true;
+  }
+  return HOVER_PROPS.filter((p) => seen[p]);
+}
+
+function matchTarget(
+  before: HoverTargetRow[],
+  at: HoverTargetRow,
+  index: number,
+): HoverTargetRow | undefined {
+  const same = before[index];
+  if (same && same.label === at.label) return same;
+  for (const b of before) {
+    if (b.label === at.label) return b;
+  }
+  // Never fall back to before[index]: a differently labeled element is not
+  // the same target and diffing against it misattributes the change.
+  return undefined;
 }
 
 // Playwright orchestrator for the hover census. Same pattern as
@@ -360,7 +732,7 @@ export async function captureHoverCensus(
           url,
           capturedAt: Date.now(),
           hoverRuleCount: scan.rules.length,
-          candidates: scan.rules.length,
+          candidates: scan.candidates.length,
           samples: [],
           reducedMotion: !!opts?.reducedMotion,
           ...(scan.skippedSheets ? { skippedSheets: scan.skippedSheets } : {}),
@@ -376,8 +748,11 @@ export async function captureHoverCensus(
           continue;
         }
         if (!before) continue;
+        const beforeTargets = await readHoverTargets(page, i);
         let hovered = false;
         try {
+          // No force:true — Playwright's actionability/intersection checks must
+          // pass, so a failed hover is reported as no sample rather than faked.
           await page.hover("[data-__hidx='" + i + "']", { timeout: 2000 });
           hovered = true;
         } catch {
@@ -393,39 +768,99 @@ export async function captureHoverCensus(
           try {
             active0 = (await page.evaluate(ACTIVE_ANIMS_SNIPPET, i)) as ActiveAnimsResult | null;
           } catch {}
-          if (active0?.transform) trail.push(active0.transform);
-          try {
-            const rect = active0?.rect;
-            if (rect && rect.width > 0 && rect.height > 0) {
-              // Sweep left-half → right-half → center to wake pointermove-path
-              // effects, then resample.
-              await page.mouse.move(rect.x + rect.width * 0.35, rect.y + rect.height * 0.5);
-              await page.waitForTimeout(80);
-              await page.mouse.move(rect.x + rect.width * 0.7, rect.y + rect.height * 0.5);
-              await page.waitForTimeout(80);
-              await page.mouse.move(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-              await page.waitForTimeout(80);
-            }
-          } catch {}
-          let active1: ActiveAnimsResult | null = null;
-          try {
-            active1 = (await page.evaluate(ACTIVE_ANIMS_SNIPPET, i)) as ActiveAnimsResult | null;
-          } catch {}
-          if (active1?.transform && trail.length < 4) trail.push(active1.transform);
-          anims = active1 && active1.anims.length > 0 ? active1.anims : active0?.anims ?? [];
-          await page.waitForTimeout(450);
+          // The CSS :hover match is authoritative when the page can report it
+          // (e.g. an overlay swallowed the pointer after page.hover resolved).
+          if (active0 && active0.hovered === false) hovered = false;
+          if (hovered) {
+            if (active0?.transform) trail.push(active0.transform);
+            try {
+              const rect = active0?.rect;
+              if (rect && rect.width > 0 && rect.height > 0) {
+                // Sweep left-half → right-half → center to wake pointermove-path
+                // effects, then resample.
+                await page.mouse.move(rect.x + rect.width * 0.35, rect.y + rect.height * 0.5);
+                await page.waitForTimeout(80);
+                await page.mouse.move(rect.x + rect.width * 0.7, rect.y + rect.height * 0.5);
+                await page.waitForTimeout(80);
+                await page.mouse.move(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+                await page.waitForTimeout(80);
+              }
+            } catch {}
+            let active1: ActiveAnimsResult | null = null;
+            try {
+              active1 = (await page.evaluate(ACTIVE_ANIMS_SNIPPET, i)) as ActiveAnimsResult | null;
+            } catch {}
+            if (active1?.transform && trail.length < 4) trail.push(active1.transform);
+            anims = active1 && active1.anims.length > 0 ? active1.anims : active0?.anims ?? [];
+            await page.waitForTimeout(450);
+          }
         }
         let after: HoverStyleRow | null = before;
         try {
           after = (await page.evaluate(HOVER_SNAPSHOT_SNIPPET, i)) as HoverStyleRow | null;
         } catch {}
+        let afterTargets: HoverTargetRow[] = [];
+        if (hovered) afterTargets = await readHoverTargets(page, i);
         try {
           await page.mouse.move(0, 0);
           await page.waitForTimeout(250);
         } catch {}
         const d = diffHoverStyles(before, after);
-        if (d.changedProps.length > 0) {
-          const sample: HoverSample = { selector: "hover-candidate-" + i, ...d };
+        const targetChanges: HoverTargetChange[] = [];
+        if (hovered) {
+          for (let t = 0; t < afterTargets.length; t++) {
+            try {
+              const at = afterTargets[t];
+              if (at.hidden) continue;
+              const bt = matchTarget(beforeTargets, at, t);
+              if (!bt) continue;
+              const td = diffHoverStyles(bt.row, at.row);
+              if (td.changedProps.length > 0) {
+                targetChanges.push({ label: at.label, ...td });
+              } else if (bt.hidden) {
+                // Hidden baseline revealed on hover with identical watched
+                // props (e.g. a pure display/visibility/zero-rect toggle):
+                // the appearance itself is the hover response.
+                targetChanges.push({
+                  label: at.label,
+                  changedProps: [...HOVER_PROPS],
+                  transitionMs: td.transitionMs,
+                  easing: td.easing,
+                });
+              }
+            } catch {}
+          }
+        }
+        const changedProps = unionChangedProps([
+          d.changedProps,
+          ...targetChanges.map((t) => t.changedProps),
+        ]);
+        if (hovered && changedProps.length > 0) {
+          let transitionMs: number | null = null;
+          let easing: string | null = null;
+          const changedDiffs: Array<{
+            transitionMs: number | null;
+            easing: string | null;
+          }> = [
+            ...(d.changedProps.length > 0 ? [d] : []),
+            ...targetChanges,
+          ];
+          for (const diff of changedDiffs) {
+            if (
+              diff.transitionMs !== null &&
+              (transitionMs === null || diff.transitionMs > transitionMs)
+            ) {
+              transitionMs = diff.transitionMs;
+            }
+            if (easing === null && diff.easing !== null) easing = diff.easing;
+          }
+          const sample: HoverSample = {
+            selector: "hover-candidate-" + i,
+            changedProps,
+            transitionMs,
+            easing,
+          };
+          if (targetChanges.length > 0) sample.targets = targetChanges;
           // Lean packs: enrich only pushed samples, only with non-empty data.
           if (anims.length > 0) sample.activeAnims = anims;
           if (trail.length > 0) sample.styleTrail = trail;
@@ -436,7 +871,7 @@ export async function captureHoverCensus(
         url,
         capturedAt: Date.now(),
         hoverRuleCount: scan.rules.length,
-        candidates: scan.rules.length,
+        candidates: scan.candidates.length,
         samples,
         reducedMotion: !!opts?.reducedMotion,
         ...(scan.skippedSheets ? { skippedSheets: scan.skippedSheets } : {}),

@@ -80,7 +80,7 @@ describe("install documentation", () => {
     expect(text).toContain("npm run build && npm run smoke:browser");
     expect(text).toContain("127.0.0.1");
     expect(text).toContain("browser-smoke: pack + global install");
-    expect(text).toContain("browser-smoke: connected to awwwards-mcp, 42 tools");
+    expect(text).toContain("browser-smoke: connected to awwwards-mcp, 45 tools");
     expect(text).toContain("browser-smoke: analyze_page_structure -> 4 bands");
     expect(text).toContain("browser-smoke: capture_live_site -> image/png");
     expect(text).toContain("browser-smoke: PASS");
@@ -316,29 +316,93 @@ describe("install documentation", () => {
     expect(text).toContain("**46 / 14 / 16**");
   });
 
+  it("README and REFERENCE document the rebuild probe tools and their limits", () => {
+    const text = flatten(README);
+    for (const name of ["probe_page", "dump_computed", "capture_webgl_program"]) {
+      expect(text).toContain(`\`${name}\``);
+    }
+    expect(text).toContain("No arbitrary JavaScript is accepted");
+    expect(text).toContain("measured computed evidence, not authored CSS provenance");
+    expect(text).toContain("main-thread WebGL1/WebGL2");
+    expect(text).toContain("workers, OffscreenCanvas, iframe realms and WebGPU");
+    expect(text).toContain("best-effort and tamperable");
+    expect(text).toContain("safe overlay dismissal");
+    expect(text).toContain("non-near-zero-opacity");
+    expect(text).toContain("hidden/`display:none`/`visibility:hidden`/zero-rect resting baselines");
+    expect(text).toContain("pure visibility/display reveal");
+    expect(text).toContain("all resource types");
+    expect(text).toContain("bodies are never read or returned");
+    expect(text).toContain("media.domError");
+    expect(text).toContain("Scroll height is re-measured during sampling");
+    expect(text).toContain("explicit `scroll.steps` keeps its sample count fixed");
+    expect(text).toContain("canvasesTruncated");
+    expect(text).toContain("detachShader");
+    expect(text).toContain("full-source hash");
+    expect(text).toContain("`outerHTML`-like serialization");
+    expect(text).toContain("leaves overlays untouched");
+    expect(text).toContain("root heuristic");
+    expect(text).toContain("AREA");
+    expect(text).toContain("data:<mime>");
+    expect(text).not.toContain("leaves the page untouched");
+    expect(text).not.toContain("bodies are never downloaded");
+    expect(text).not.toContain("no bodies downloaded");
+  });
+
+  it("CHANGELOG Unreleased documents the rebuild probes and motion fixes", () => {
+    const section = CHANGELOG.slice(0, CHANGELOG.indexOf("## v1.24.0"));
+    expect(section).toContain("## Unreleased");
+    for (const token of [
+      "probe_page",
+      "dump_computed",
+      "capture_webgl_program",
+      "forceRefresh",
+      "cacheAgeMs",
+      "candidates",
+    ]) {
+      expect(section).toContain(token);
+    }
+    expect(section).toContain("**45 full / 14 core / 15 v2**");
+    expect(section).toContain("**49 / 14 / 16**");
+    expect(section).toContain("leaves overlays untouched");
+    expect(section).toContain("non-near-zero-opacity");
+    expect(section).toContain("bodies are never read or returned");
+    expect(section).toContain("canvasesTruncated");
+    expect(section).toContain("rootsDumped");
+    expect(section).not.toContain("leaves the page untouched");
+    expect(section).not.toContain("bodies are never downloaded");
+    expect(section).not.toContain("no bodies downloaded");
+  });
+
   it("README.dev and CONTRIBUTING pin the current surface counts", () => {
     const dev = flatten(DEV);
     expect(dev).toContain("`core` registers only the 14 build-loop tools");
-    expect(dev).toContain("`full` keeps all 42 (46 with `AWWWARDS_MCP_ATLAS=1`)");
+    expect(dev).toContain("`full` keeps all 45 (49 with `AWWWARDS_MCP_ATLAS=1`)");
     expect(dev).toContain("the 15-tool consolidated surface (16 with Atlas)");
     expect(dev).toContain(
-      "`build` (project/stubs/manifest/stack), `shortlist` (discovery/evidence/dossier), `atlas` (ingest/collector/search/components/states/evidence packs)",
+      "`build` (project/stubs/manifest/stack), `shortlist` (discovery/evidence/dossier), `atlas` (ingest/collector/search/components/states/evidence packs), `probe` (declarative page probe, computed dump, WebGL program capture)",
     );
-    expect(dev).toContain("47-method `Handlers` object");
+    expect(dev).toContain("50-method `Handlers` object");
     expect(dev).toContain("`shortlist/` | ~1,020");
     expect(dev).toContain(
       "The 41 historical `tool()` / `registerTool()` registrations",
     );
     expect(dev).toContain("`tools/shortlist.ts` is the 42nd registration");
+    expect(dev).toContain("`tools/probe.ts` adds the 43rd–45th");
+    expect(dev).toContain("non-near-zero-opacity");
+    expect(dev).toContain("hidden/display:none/visibility-hidden/zero-rect baselines");
+    expect(dev).toContain("full-source hash");
+    expect(dev).toContain("canvasesTruncated");
+    expect(dev).toContain("all resource types");
+    expect(dev).toContain("sticky never takes the large-z branch");
 
     const contributing = flatten(CONTRIBUTING);
     expect(contributing).toContain(
-      "42 base MCP tool registrations (46 with AWWWARDS_MCP_ATLAS=1)",
+      "45 base MCP tool registrations (49 with AWWWARDS_MCP_ATLAS=1)",
     );
     expect(contributing).not.toContain("AWWARDS_MCP_ATLAS");
-    expect(contributing).toContain("**46 full / 14 core / 16 v2**");
-    expect(contributing).toContain("**42 full / 14 core / 15 v2**");
-    expect(contributing).toContain("shortlist, atlas");
+    expect(contributing).toContain("**49 full / 14 core / 16 v2**");
+    expect(contributing).toContain("**45 full / 14 core / 15 v2**");
+    expect(contributing).toContain("shortlist, atlas, probe");
   });
 
   it("README.dev documents the supported layout and the entry guard", () => {

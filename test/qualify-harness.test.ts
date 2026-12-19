@@ -57,7 +57,7 @@ function skip(id: string, required: boolean) {
 }
 
 function fail(id: string) {
-  return { id, group: "g", required: true, status: "FAIL", reason: "expected 46, got 42" };
+  return { id, group: "g", required: true, status: "FAIL", reason: "expected 49, got 45" };
 }
 
 // A realistic profile list: contract anchors followed by unique fillers.
@@ -107,7 +107,7 @@ describe("qualification report", () => {
     const report = reportWith([pass("artifact.pack"), fail("surface.full.flag_on"), skip("cli.reindex.refusal", true)]);
     expect(report.summary).toMatchObject({ fail: 1, status: "FAIL", exitCode: 1 });
     expect(report.summary.blockers).toEqual([
-      { id: "surface.full.flag_on", reason: "expected 46, got 42" },
+      { id: "surface.full.flag_on", reason: "expected 49, got 45" },
     ]);
     expect(report.summary.unqualified).toHaveLength(1);
   });
@@ -150,10 +150,10 @@ describe("qualification report", () => {
 
 describe("surface expectations", () => {
   it("freezes the flag-off and flag-on counts", () => {
-    expect(expectedCount(false, "full")).toBe(42);
+    expect(expectedCount(false, "full")).toBe(45);
     expect(expectedCount(false, "core")).toBe(14);
     expect(expectedCount(false, "v2")).toBe(15);
-    expect(expectedCount(true, "full")).toBe(46);
+    expect(expectedCount(true, "full")).toBe(49);
     expect(expectedCount(true, "core")).toBe(14);
     expect(expectedCount(true, "v2")).toBe(16);
   });
@@ -166,25 +166,25 @@ describe("surface expectations", () => {
   });
 
   it("accepts the default surface and rejects an early Atlas tool", () => {
-    expect(analyzeSurface({ flagOn: false, profile: "full", names: surfaceNames("full", 42) }).ok).toBe(true);
+    expect(analyzeSurface({ flagOn: false, profile: "full", names: surfaceNames("full", 45) }).ok).toBe(true);
     const analysis = analyzeSurface({
       flagOn: false,
       profile: "full",
-      names: surfaceNames("full", 42, ["search_atlas"]),
+      names: surfaceNames("full", 45, ["search_atlas"]),
     });
     expect(analysis.ok).toBe(false);
     expect(analysis.problems.join("\n")).toMatch(/unexpected Atlas tool/);
   });
 
   it("requires the four full tools only when the flag is on", () => {
-    const enabled = surfaceNames("full", 46, [
+    const enabled = surfaceNames("full", 49, [
       "search_atlas",
       "get_atlas",
       "capture_atlas",
       "export_evidence_pack",
     ]);
     expect(analyzeSurface({ flagOn: true, profile: "full", names: enabled }).ok).toBe(true);
-    const missing = analyzeSurface({ flagOn: true, profile: "full", names: surfaceNames("full", 46) });
+    const missing = analyzeSurface({ flagOn: true, profile: "full", names: surfaceNames("full", 49) });
     expect(missing.ok).toBe(false);
     expect(missing.problems.join("\n")).toMatch(/missing Atlas tool: search_atlas/);
   });
@@ -200,7 +200,7 @@ describe("surface expectations", () => {
   });
 
   it("rejects duplicate tool names", () => {
-    const list = surfaceNames("full", 42);
+    const list = surfaceNames("full", 45);
     list[list.length - 1] = list[0]!;
     const analysis = analyzeSurface({ flagOn: false, profile: "full", names: list });
     expect(analysis.duplicates).toEqual([list[0]]);
@@ -208,7 +208,7 @@ describe("surface expectations", () => {
   });
 
   it("rejects a swapped baseline tool even when the count matches", () => {
-    const list = surfaceNames("full", 42);
+    const list = surfaceNames("full", 45);
     list[0] = "filler_replacement";
     const analysis = analyzeSurface({ flagOn: false, profile: "full", names: list });
     expect(analysis.ok).toBe(false);
@@ -216,18 +216,18 @@ describe("surface expectations", () => {
   });
 
   it("requires flag-on to equal flag-off plus the Atlas tools", () => {
-    const off = surfaceNames("full", 42);
+    const off = surfaceNames("full", 45);
     const on = [...off, ...ATLAS_FULL_TOOLS];
     expect(analyzeSurface({ flagOn: true, profile: "full", names: on }).ok).toBe(true);
     expect(analyzeSurfaceDelta({ profile: "full", offNames: off, onNames: on }).ok).toBe(true);
   });
 
   it("rejects a non-anchor swap that the count and anchors cannot see", () => {
-    const off = surfaceNames("full", 42);
+    const off = surfaceNames("full", 45);
     const on = [...off, ...ATLAS_FULL_TOOLS];
     const filler = on.findIndex((name) => name.startsWith("filler_"));
     on[filler] = "non_anchor_replacement";
-    // Count (46) and the 14 anchors still pass; only the delta check catches it.
+    // Count (49) and the 14 anchors still pass; only the delta check catches it.
     expect(analyzeSurface({ flagOn: true, profile: "full", names: on }).ok).toBe(true);
     const delta = analyzeSurfaceDelta({ profile: "full", offNames: off, onNames: on });
     expect(delta.ok).toBe(false);

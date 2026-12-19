@@ -90,7 +90,7 @@ export function registerAnalyzeScrollMap(ctx: ToolContext): void {
 export function registerAnalyzeHoverCensus(ctx: ToolContext): void {
   ctx.tool(
     "analyze_hover_census",
-    ":hover interaction census of a live page: counts hover rules, samples up to 20 interactive elements, and reports which CSS properties change on hover with transition duration and easing. Use it to reproduce micro-interactions and verify interaction-state coverage. On mobile the hover loop is skipped and a note is returned. compact=true returns a token-diet summary. Runs on any URL — does not fetch awwwards.com.",
+    ":hover interaction census of a live page: extracts :hover rules from readable stylesheets, derives each rule's trigger selector (the part before :hover, so .card:hover .title hovers .card) and queries matching DOM elements across the page; labels up to 20 visible non-zero-rect triggers, samples hover before/after diffs for trigger styles and bounded descendant targets (including hidden-to-visible reveals), reports changed properties with transition duration/easing, unions descendant changes into changedProps and adds changed targets[] details. Use it to reproduce micro-interactions and verify interaction-state coverage. On mobile the hover loop is skipped and a note is returned. compact=true returns a token-diet summary. Runs on any URL — does not fetch awwwards.com.",
     {
       url: z.string().url().describe("Absolute page URL to census"),
       // Inline optional enum, not waitStrategySchema: that schema's .default("load")

@@ -40,17 +40,337 @@ export function captureProvenance(
   };
 }
 
-function redactUrl(value: string): string {
+function trimUrlInput(value: unknown): string {
+  return String(value ?? "")
+    .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+    .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+}
+
+function redactBareUrl(value: string): string {
+  let out = value.replace(/[?#][\s\S]*$/, "");
+  out = out.replace(/\/\/[^/\s?#]*@/g, "//");
+  return out;
+}
+
+function redactOpaqueUrl(scheme: string, rest: string): string {
+  const body = rest.trim();
+  if (!body) return `${scheme}:`;
+  if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+    return `${scheme}:${redactUrl(body)}`;
+  }
+  const httpIndex = body.search(/https?:\/\//i);
+  if (httpIndex !== -1) {
+    return `${scheme}:${redactUrl(body.slice(httpIndex))}`;
+  }
+  const cleaned = redactBareUrl(body).replace(/^[^/@\s]+@/, "");
+  return `${scheme}:${cleaned}`;
+}
+
+export function redactUrl(value: string): string {
+  const raw = trimUrlInput(value);
+  if (/^data:/i.test(raw)) {
+    const match = /^data:([^;,#?]*)/i.exec(raw);
+    let mime = match && match[1] ? match[1].trim().toLowerCase() : "";
+    mime = mime.replace(/[\s\u0000-\u001f\u007f]/g, "").slice(0, 120);
+    return mime ? `data:${mime}` : "data:";
+  }
+  const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+  if (opaque) {
+    return redactOpaqueUrl(opaque[1].toLowerCase(), opaque[2]);
+  }
   try {
-    const url = new URL(value);
+    const url = new URL(raw);
     url.username = "";
     url.password = "";
     url.search = "";
     url.hash = "";
     return url.toString();
   } catch {
-    return value.replace(/[?#].*$/, "").replace(/\/\/[^/@]*@/, "//");
+    return redactBareUrl(raw);
   }
+}
+
+const URL_START_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:)/i;
+
+function findDataUrlEnd(text: string, start: number): number {
+  const len = text.length;
+  const previous = start > 0 ? text.charAt(start - 1) : "";
+  if (previous === '"' || previous === "'" || previous === "`") {
+    let i = start;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === previous) {
+        const next = text.charAt(i + 1);
+        if (!next || /[\s),;.:?!>/\}\]`]/.test(next)) {
+          let nextQuote = -1;
+          for (let j = i + 1; j < len; j++) {
+            const jc = text.charAt(j);
+            if (jc === "\\") {
+              j++;
+              continue;
+            }
+            if (jc === previous) {
+              nextQuote = j;
+              break;
+            }
+          }
+          if (nextQuote === -1) return i;
+          if (!/[?#<>]/.test(text.slice(i + 1, nextQuote))) return i;
+        }
+      }
+      i++;
+    }
+    return len;
+  }
+  let i = start;
+  while (i < len) {
+    const c = text.charAt(i);
+    if (c === "\n" || c === "\r" || c === ")") return i;
+    i++;
+  }
+  return len;
+}
+
+/** Redact every URL embedded in free text (errors, logs) via redactUrl. */
+export function redactUrlsInText(value: string): string {
+  const text = String(value ?? "");
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    const rest = text.slice(cursor);
+    const match = URL_START_RE.exec(rest);
+    if (!match) {
+      out += rest;
+      break;
+    }
+    const start = cursor + match.index;
+    out += text.slice(cursor, start);
+    if (/^data:/i.test(match[0])) {
+      const end = findDataUrlEnd(text, start);
+      out += redactUrl(text.slice(start, end));
+      cursor = end;
+      continue;
+    }
+    let end = start + match[0].length;
+    while (end < text.length && !/[\s"'<>`]/.test(text.charAt(end))) end++;
+    let trimmed = end;
+    while (trimmed > start && /[),.;:\]}]$/.test(text.charAt(trimmed - 1))) trimmed--;
+    if (trimmed <= start) {
+      out += text.slice(start, end);
+    } else {
+      out += redactUrl(text.slice(start, trimmed)) + text.slice(trimmed, end);
+    }
+    cursor = end;
+  }
+  return out;
+}
+
+/**
+ * Redact URL-bearing CSS values (including relative and protocol-relative
+ * url(...) references) while preserving quotes and non-URL tokens.
+ */
+export function redactCssUrls(value: string): string {
+  const text = redactUrlsInText(String(value ?? ""));
+  return text.replace(
+    /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi,
+    (match, doubleQuoted: string | undefined, singleQuoted: string | undefined, bare: string | undefined) => {
+      const inner = doubleQuoted !== undefined ? doubleQuoted : singleQuoted !== undefined ? singleQuoted : bare;
+      const trimmed = String(inner ?? "").trim();
+      if (!trimmed || trimmed.charAt(0) === "#") return match;
+      const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+      let redacted = trimmed;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
+        redacted = redactUrl(trimmed);
+      } else if (/[?#]/.test(trimmed)) {
+        redacted = redactBareUrl(trimmed);
+      }
+      return "url(" + quote + redacted + quote + ")";
+    },
+  );
+}
+
+/**
+ * Redact URL-like values in bounded HTML serialization: embedded text URLs,
+ * CSS url(...) references, common URL-bearing attributes (including relative
+ * and protocol-relative values), and srcset candidate lists.
+ */
+function redactHtmlTag(tag: string): string {
+  return tag.replace(
+    /(\b(?:src|href|poster|action|formaction|data|cite|background|xlink:href|srcset|style)\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi,
+    (
+      match,
+      prefix: string,
+      doubleQuoted: string | undefined,
+      singleQuoted: string | undefined,
+    ) => {
+      const raw = String(doubleQuoted !== undefined ? doubleQuoted : singleQuoted);
+      const quote = doubleQuoted !== undefined ? '"' : "'";
+      if (/\bsrcset\s*=\s*$/i.test(prefix)) {
+        return prefix + quote + redactSrcset(raw) + quote;
+      }
+      if (/\bstyle\s*=\s*$/i.test(prefix)) {
+        return prefix + quote + redactCssUrls(raw) + quote;
+      }
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.charAt(0) === "#") return match;
+      let redacted = trimmed;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
+        redacted = redactUrl(trimmed);
+      } else if (trimmed.charAt(0) === "&") {
+        const unwrapped = trimmed
+          .replace(/^(?:&quot;|&#34;|&#39;|&apos;)+/i, "")
+          .replace(/(?:&quot;|&#34;|&#39;|&apos;)+$/i, "")
+          .trim();
+        if (/^data:/i.test(unwrapped)) redacted = redactUrl(unwrapped);
+        else if (/[?#]/.test(trimmed)) redacted = redactBareUrl(trimmed);
+      } else if (/[?#]/.test(trimmed)) {
+        redacted = redactBareUrl(trimmed);
+      }
+      return prefix + quote + redacted + quote;
+    },
+  );
+}
+
+export function redactHtmlUrls(value: string): string {
+  const text = String(value ?? "");
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const lt = text.indexOf("<", i);
+    if (lt === -1) {
+      out += redactCssUrls(text.slice(i));
+      break;
+    }
+    if (lt > i) out += redactCssUrls(text.slice(i, lt));
+    let quote = "";
+    let gt = -1;
+    for (let j = lt + 1; j < text.length; j++) {
+      const c = text.charAt(j);
+      if (quote) {
+        if (c === quote) quote = "";
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        continue;
+      }
+      if (c === ">") {
+        gt = j;
+        break;
+      }
+    }
+    if (gt === -1) {
+      out += redactHtmlTag(text.slice(lt));
+      break;
+    }
+    out += redactHtmlTag(text.slice(lt, gt + 1));
+    i = gt + 1;
+  }
+  return out;
+}
+
+function isStandardSrcsetDescriptor(token: string): boolean {
+  const width = /^([1-9]\d*)w$/i.exec(token);
+  if (width) return width[1].length <= 10;
+  const density = /^(\d+(?:\.\d+)?|\.\d+)[xX]$/.exec(token);
+  if (!density) return false;
+  const n = Number(token.slice(0, -1));
+  return Number.isFinite(n) && n > 0;
+}
+
+function normalizeSrcsetDescriptor(rawDescriptor: string): string {
+  const tokens = rawDescriptor.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length !== 1) return "";
+  const token = tokens[0];
+  if (!isStandardSrcsetDescriptor(token)) return "";
+  if (/w$/i.test(token)) return token.slice(0, -1) + "w";
+  return token.slice(0, -1) + "x";
+}
+
+/**
+ * Strict srcset parser: quoted URLs (including quoted data URLs with commas
+ * and spaces) and unquoted data URLs are parsed as whole candidates; invalid
+ * or URL-bearing descriptors are dropped; every emitted URL is redacted.
+ */
+export function redactSrcset(value: string): string {
+  const raw = String(value ?? "");
+  if (!raw.trim()) return "";
+  const out: string[] = [];
+  const len = raw.length;
+  let i = 0;
+
+  function skipSeparators(): void {
+    while (i < len && (/\s/.test(raw.charAt(i)) || raw.charAt(i) === ",")) i++;
+  }
+
+  while (i < len && out.length < 50) {
+    skipSeparators();
+    if (i >= len) break;
+    let url = "";
+    let expectDescriptor = false;
+    const first = raw.charAt(i);
+    if (first === '"' || first === "'" || first === "`") {
+      const quote = first;
+      i++;
+      const start = i;
+      let closed = false;
+      let escaped = false;
+      while (i < len) {
+        const c = raw.charAt(i);
+        if (escaped) {
+          escaped = false;
+          i++;
+          continue;
+        }
+        if (c === "\\") {
+          escaped = true;
+          i++;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      url = raw.slice(start, i).slice(0, 8000);
+      if (closed) i++;
+      if (closed) expectDescriptor = true;
+    } else {
+      const start = i;
+      while (i < len && !/\s/.test(raw.charAt(i))) i++;
+      url = raw.slice(start, i);
+      if (url.endsWith(",")) {
+        while (url.endsWith(",")) url = url.slice(0, -1);
+      } else {
+        expectDescriptor = true;
+      }
+    }
+    if (!url) {
+      if (!expectDescriptor) continue;
+      // Quoted empty URL: still consume possible descriptor/comma below.
+    }
+    let descriptor = "";
+    if (expectDescriptor) {
+      let j = i;
+      while (j < len && /\s/.test(raw.charAt(j))) j++;
+      if (j < len && raw.charAt(j) !== ",") {
+        const descStart = j;
+        while (j < len && raw.charAt(j) !== ",") j++;
+        descriptor = normalizeSrcsetDescriptor(raw.slice(descStart, j));
+      }
+      i = j < len && raw.charAt(j) === "," ? j + 1 : j;
+    }
+    if (!url) continue;
+    const redacted = redactUrlsInText(redactUrl(url));
+    if (!redacted) continue;
+    out.push(redacted + (descriptor ? " " + descriptor : ""));
+  }
+  return out.join(", ");
 }
 
 /**
@@ -71,7 +391,7 @@ export async function startPublicNetworkGuard(
   if (!allowed) {
     return {
       error:
-        `Refusing to load ${url}: publicOnly accepts http(s) URLs whose host resolves only to public addresses. ` +
+        `Refusing to load ${redactUrl(url)}: publicOnly accepts http(s) URLs whose host resolves only to public addresses. ` +
         "Loopback, link-local, private, metadata and reserved destinations are blocked.",
     };
   }

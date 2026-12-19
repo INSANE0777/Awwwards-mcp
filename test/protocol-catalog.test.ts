@@ -45,12 +45,12 @@ describe("protocol catalog baseline", () => {
     expect(baseline.package).toBe(`${PKG.name}@${PKG.version}`);
     expect(Object.keys(baseline.surfaces).sort()).toEqual(["off", "on"]);
     expect(Object.fromEntries(Object.entries(baseline.surfaces.off).map(([k, v]) => [k, v.length]))).toEqual({
-      full: 42,
+      full: 45,
       core: 14,
       v2: 15,
     });
     expect(Object.fromEntries(Object.entries(baseline.surfaces.on).map(([k, v]) => [k, v.length]))).toEqual({
-      full: 46,
+      full: 49,
       core: 14,
       v2: 16,
     });
@@ -170,7 +170,7 @@ describe("candidate CLI path", () => {
       expect(result.status).toBe(0);
       const document = JSON.parse(readFileSync(out, "utf8"));
       expect(document.package).toBe(`${PKG.name}@${PKG.version}`);
-      expect(document.surfaces.off.full).toHaveLength(42);
+      expect(document.surfaces.off.full).toHaveLength(45);
       expect(document.surfaces.off.core).toHaveLength(14);
       expect(document.surfaces.off.v2).toHaveLength(15);
       expect(readdirSync(dir).filter((name) => name.includes(".tmp-"))).toEqual([]);

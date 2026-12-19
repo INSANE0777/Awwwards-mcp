@@ -42,6 +42,8 @@ import type {
 import type { AtlasEnvelope } from "../atlas/tool-contracts.js";
 import type { ShortlistInput } from "../shortlist/contracts.js";
 import type { SiteIndex } from "../site-index.js";
+import type { DumpComputedOptions, DumpComputedResult, ProbePageOptions, ProbePageResult } from "../page-probe.js";
+import type { WebglProgramOptions, WebglProgramResult } from "../webgl-program.js";
 
 export const AWARD_FILTER_LABELS: Record<AwardFilter, string> = {
   sotd: "Site of the Day",
@@ -494,6 +496,36 @@ export function errorResponse(err: unknown): ToolResponse {
   return { content: [text(message)], isError: true };
 }
 
+// Tool-level arguments for the rebuild probes. Internal launch knobs
+// (loader, timeoutMs, settleMs, proxyServer) stay on the library option types
+// and are never exposed to or forwarded from MCP callers.
+export interface ProbePageArgs {
+  url: string;
+  selectors?: string[];
+  props?: string[];
+  scroll?: { from?: number; to?: number; step?: number; steps?: number };
+  hover?: Array<{ selector: string; index?: number }>;
+  media?: boolean;
+  sticky?: boolean;
+  overlays?: "dismiss" | "keep";
+  viewport?: ViewportName;
+  waitStrategy?: WaitStrategy;
+  publicOnly?: boolean;
+}
+
+export interface DumpComputedArgs {
+  url: string;
+  selector: string;
+  depth?: number;
+  maxNodes?: number;
+  props?: string[];
+  includeHtml?: boolean;
+  overlays?: "dismiss" | "keep";
+  viewport?: ViewportName;
+  waitStrategy?: WaitStrategy;
+  publicOnly?: boolean;
+}
+
 export interface Handlers {
   search_sites(args: SearchArgs): Promise<ToolResponse>;
   get_site_details(args: { slug?: string; slugs?: string[]; compact?: boolean }): Promise<ToolResponse>;
@@ -564,7 +596,7 @@ export interface Handlers {
     waitStrategy?: WaitStrategy;
     viewport?: ViewportName;
   }): Promise<ToolResponse>;
-  get_motion_dna(args: { url: string; recapture?: boolean }): Promise<ToolResponse>;
+  get_motion_dna(args: { url: string; recapture?: boolean; forceRefresh?: boolean }): Promise<ToolResponse>;
   analyze_scroll_map(args: {
     url: string;
     waitStrategy?: WaitStrategy;
@@ -674,6 +706,14 @@ export interface Handlers {
     note?: string;
   }): Promise<ToolResponse>;
   shortlist_references(args: ShortlistInput): Promise<ToolResponse>;
+  probe_page(args: ProbePageArgs): Promise<ToolResponse>;
+  dump_computed(args: DumpComputedArgs): Promise<ToolResponse>;
+  capture_webgl_program(args: {
+    url: string;
+    viewport?: ViewportName;
+    waitStrategy?: WebglProgramOptions["waitStrategy"];
+    publicOnly?: boolean;
+  }): Promise<ToolResponse>;
   search_atlas(args: SearchAtlasToolInput): Promise<ToolResponse>;
   get_atlas(args: GetAtlasInput): Promise<ToolResponse>;
   capture_atlas(args: CaptureAtlasInput, signal?: AbortSignal): Promise<ToolResponse>;
@@ -704,6 +744,9 @@ export interface CreateHandlersDeps {
   captureComponentFn?: CaptureComponentFn;
   analyzeImagesFn?: AnalyzeImagesFn;
   pose3dFn?: Pose3dFn;
+  probePageFn?: (url: string, opts?: ProbePageOptions) => Promise<ProbePageResult | { error: string }>;
+  dumpComputedFn?: (url: string, opts: DumpComputedOptions) => Promise<DumpComputedResult | { error: string }>;
+  captureWebglProgramFn?: (url: string, opts?: WebglProgramOptions) => Promise<WebglProgramResult | { error: string }>;
   captureSceneFn?: CaptureSceneFn;
   downloadSceneAssetsFn?: DownloadSceneAssetsFn;
   sceneStubFn?: SceneStubFn;

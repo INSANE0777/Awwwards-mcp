@@ -4,7 +4,7 @@
 
 // The 14 tool core an agent needs for the brief -> capture -> analyze -> build
 // -> verify loop, discovery included. AWWWARDS_MCP_PROFILE=core registers only
-// these; default full has all 42.
+// these; default full has all 45.
 export const CORE_TOOL_NAMES: readonly string[] = [
   "search_sites",
   "get_site_details",

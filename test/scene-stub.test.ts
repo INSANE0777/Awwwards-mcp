@@ -1145,15 +1145,15 @@ describe("v2 scene_stub branch", () => {
     });
   });
 
-  it("keeps the profile counts at 42 full, 14 core and 15 v2", () => {
+  it("keeps the profile counts at 45 full, 14 core and 15 v2", () => {
     const names: string[] = [];
     registerAllTools({
       handlers: {} as never,
       tool: ((name: string) => names.push(name)) as never,
       registerTool: ((name: string) => names.push(name)) as never,
     }, { atlas: false });
-    expect(names).toHaveLength(42);
-    expect(new Set(names).size).toBe(42);
+    expect(names).toHaveLength(45);
+    expect(new Set(names).size).toBe(45);
     expect(names).toContain("build_scene_stub");
     expect(CORE_TOOL_NAMES).toHaveLength(14);
     expect(CORE_TOOL_NAMES).not.toContain("build_scene_stub");
