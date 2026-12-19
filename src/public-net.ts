@@ -176,8 +176,14 @@ export function redactUrlsInText(value: string): string {
 export function redactCssUrls(value: string): string {
   const text = redactUrlsInText(String(value ?? ""));
   return text.replace(
-    /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi,
-    (match, doubleQuoted: string | undefined, singleQuoted: string | undefined, bare: string | undefined) => {
+    /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+    (
+      match,
+      doubleQuoted: string | undefined,
+      singleQuoted: string | undefined,
+      bare: string | undefined,
+      closer: string | undefined,
+    ) => {
       const inner = doubleQuoted !== undefined ? doubleQuoted : singleQuoted !== undefined ? singleQuoted : bare;
       const trimmed = String(inner ?? "").trim();
       if (!trimmed || trimmed.charAt(0) === "#") return match;
@@ -188,51 +194,125 @@ export function redactCssUrls(value: string): string {
       } else if (/[?#]/.test(trimmed)) {
         redacted = redactBareUrl(trimmed);
       }
-      return "url(" + quote + redacted + quote + ")";
+      return "url(" + quote + redacted + quote + (closer === ")" ? ")" : "");
     },
   );
+}
+
+const HTML_URL_ATTRS = new Set([
+  "src",
+  "href",
+  "poster",
+  "action",
+  "formaction",
+  "data",
+  "cite",
+  "background",
+  "xlink:href",
+  "srcset",
+  "style",
+]);
+
+function htmlUrlAttrKind(name: string): string {
+  const lower = name.toLowerCase();
+  if (HTML_URL_ATTRS.has(lower)) return lower;
+  const sep = Math.max(lower.lastIndexOf("-"), lower.lastIndexOf(":"));
+  if (sep !== -1) {
+    const suffix = lower.slice(sep + 1);
+    if (HTML_URL_ATTRS.has(suffix)) return suffix;
+  }
+  return "";
+}
+
+function redactHtmlAttributeValue(kind: string, raw: string): string {
+  if (kind === "srcset") return redactSrcset(raw);
+  if (kind === "style") return redactCssUrls(raw);
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.charAt(0) === "#") return raw;
+  let redacted = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
+    redacted = redactUrl(trimmed);
+  } else if (trimmed.charAt(0) === "&") {
+    const unwrapped = trimmed
+      .replace(/^(?:&quot;|&#34;|&#39;|&apos;)+/i, "")
+      .replace(/(?:&quot;|&#34;|&#39;|&apos;)+$/i, "")
+      .trim();
+    if (/^data:/i.test(unwrapped)) redacted = redactUrl(unwrapped);
+    else if (/[?#]/.test(trimmed)) redacted = redactBareUrl(trimmed);
+  } else if (/[?#]/.test(trimmed)) {
+    redacted = redactBareUrl(trimmed);
+  }
+  return redacted;
 }
 
 /**
  * Redact URL-like values in bounded HTML serialization: embedded text URLs,
  * CSS url(...) references, common URL-bearing attributes (including relative
- * and protocol-relative values), and srcset candidate lists.
+ * and protocol-relative values), and srcset candidate lists. Parses attributes
+ * linearly so truncated tags with unclosed quotes or unquoted values are
+ * redacted too.
  */
 function redactHtmlTag(tag: string): string {
-  return tag.replace(
-    /(\b(?:src|href|poster|action|formaction|data|cite|background|xlink:href|srcset|style)\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi,
-    (
-      match,
-      prefix: string,
-      doubleQuoted: string | undefined,
-      singleQuoted: string | undefined,
-    ) => {
-      const raw = String(doubleQuoted !== undefined ? doubleQuoted : singleQuoted);
-      const quote = doubleQuoted !== undefined ? '"' : "'";
-      if (/\bsrcset\s*=\s*$/i.test(prefix)) {
-        return prefix + quote + redactSrcset(raw) + quote;
+  const len = tag.length;
+  let out = "";
+  let i = 0;
+  if (tag.charAt(0) === "<") {
+    let j = 1;
+    if (tag.charAt(j) === "/") j++;
+    while (j < len && !/[\s/>]/.test(tag.charAt(j))) j++;
+    out += tag.slice(0, j);
+    i = j;
+  }
+  while (i < len) {
+    const ch = tag.charAt(i);
+    if (/\s/.test(ch) || ch === "/" || ch === ">" || ch === "<") {
+      out += ch;
+      i++;
+      continue;
+    }
+    const nameStart = i;
+    while (i < len && !/[\s=/>"'<]/.test(tag.charAt(i))) i++;
+    if (i === nameStart) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const name = tag.slice(nameStart, i);
+    const afterName = i;
+    let k = i;
+    while (k < len && /\s/.test(tag.charAt(k))) k++;
+    if (tag.charAt(k) !== "=") {
+      out += name + tag.slice(afterName, k);
+      i = k;
+      continue;
+    }
+    k++;
+    while (k < len && /\s/.test(tag.charAt(k))) k++;
+    out += name + tag.slice(afterName, k);
+    i = k;
+    if (i >= len) break;
+    const kind = htmlUrlAttrKind(name);
+    const quote = tag.charAt(i);
+    if (quote === '"' || quote === "'") {
+      const valueStart = i + 1;
+      const close = tag.indexOf(quote, valueStart);
+      if (close === -1) {
+        const raw = tag.slice(valueStart);
+        out += quote + (kind ? redactHtmlAttributeValue(kind, raw) : raw);
+        i = len;
+      } else {
+        const raw = tag.slice(valueStart, close);
+        out += quote + (kind ? redactHtmlAttributeValue(kind, raw) : raw) + quote;
+        i = close + 1;
       }
-      if (/\bstyle\s*=\s*$/i.test(prefix)) {
-        return prefix + quote + redactCssUrls(raw) + quote;
-      }
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed.charAt(0) === "#") return match;
-      let redacted = trimmed;
-      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
-        redacted = redactUrl(trimmed);
-      } else if (trimmed.charAt(0) === "&") {
-        const unwrapped = trimmed
-          .replace(/^(?:&quot;|&#34;|&#39;|&apos;)+/i, "")
-          .replace(/(?:&quot;|&#34;|&#39;|&apos;)+$/i, "")
-          .trim();
-        if (/^data:/i.test(unwrapped)) redacted = redactUrl(unwrapped);
-        else if (/[?#]/.test(trimmed)) redacted = redactBareUrl(trimmed);
-      } else if (/[?#]/.test(trimmed)) {
-        redacted = redactBareUrl(trimmed);
-      }
-      return prefix + quote + redacted + quote;
-    },
-  );
+    } else {
+      const valueStart = i;
+      while (i < len && !/[\s>"']/.test(tag.charAt(i))) i++;
+      const raw = tag.slice(valueStart, i);
+      out += kind ? redactHtmlAttributeValue(kind, raw) : raw;
+    }
+  }
+  return out;
 }
 
 export function redactHtmlUrls(value: string): string {

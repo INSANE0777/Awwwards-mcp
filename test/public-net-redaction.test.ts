@@ -176,4 +176,60 @@ describe("redactHtmlUrls", () => {
       expect(out).not.toContain(secret);
     }
   });
+
+  it("redacts unclosed quoted and unquoted truncated URL attributes", () => {
+    expect(
+      redactHtmlUrls('<img src="https://user:pass@example.com/a.png?token=SECRET#frag'),
+    ).toBe('<img src="https://example.com/a.png');
+    expect(
+      redactHtmlUrls("<img src='https://user:pass@example.com/a.png?token=SECRET#frag"),
+    ).toBe("<img src='https://example.com/a.png");
+    expect(redactHtmlUrls("<img src=https://user:pass@example.com/a.png?token=SECRET")).toBe(
+      "<img src=https://example.com/a.png",
+    );
+    expect(
+      redactHtmlUrls("<img src=https://user:pass@example.com/a.png?token=SECRET>"),
+    ).toBe("<img src=https://example.com/a.png>");
+    expect(
+      redactHtmlUrls('<img src="https://user:pass@example.com/a.png?token=SECRET" alt="ok">'),
+    ).toBe('<img src="https://example.com/a.png" alt="ok">');
+    expect(
+      redactHtmlUrls('<img src = "https://user:pass@example.com/a.png?token=SECRET" alt="ok">'),
+    ).toBe('<img src = "https://example.com/a.png" alt="ok">');
+    expect(
+      redactHtmlUrls("<img src=https://user:pass@example.com/a.png?token=SECRET alt='ok'>"),
+    ).toBe("<img src=https://example.com/a.png alt='ok'>");
+    expect(redactHtmlUrls('<img src="//user:pass@cdn.example/a.png?token=SECRET')).toBe(
+      '<img src="//cdn.example/a.png',
+    );
+    expect(redactHtmlUrls("<a href=/go?token=SECRET#frag>Close")).toBe("<a href=/go>Close");
+    expect(redactHtmlUrls('<div style="background:url(/img/bg.png?token=SECRET')).toBe(
+      '<div style="background:url(/img/bg.png',
+    );
+    const truncatedStyle = redactHtmlUrls(
+      "<div style='background:url(\"https://user:pass@cdn.example/bg.png?token=SECRET",
+    );
+    expect(truncatedStyle).not.toContain("user:pass");
+    expect(truncatedStyle).not.toContain("token=");
+    expect(truncatedStyle).not.toContain("SECRET");
+  });
+
+  it("redacts data URLs truncated mid-attribute with whitespace and quotes", () => {
+    const cases = [
+      '<img src="data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'><text>hi there</text> ?token=SECRET',
+      "<img src='data:text/html,<b class=\"x\">hi there</b>?token=SECRET",
+      '<img src="data:image/png;base64,AAA BBB?token=SECRET#frag',
+      '<img src="data:image/png;base64,AAA BBB?token=SECRET#frag">',
+      '<img src="data:text/html,&quot;hi there&quot;?token=SECRET',
+      "<img src=data:image/png;base64,SECRET?token=SECRET",
+    ];
+    for (const html of cases) {
+      const out = redactHtmlUrls(html);
+      expect(out, html).not.toContain("SECRET");
+      expect(out, html).not.toContain("token=");
+      expect(out, html).not.toContain("base64");
+      expect(out, html).not.toContain("hi there");
+      expect(out, html).toMatch(/^<img src=['"]?data:(?:image\/svg\+xml|text\/html|image\/png)/);
+    }
+  });
 });

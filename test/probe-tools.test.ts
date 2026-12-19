@@ -712,6 +712,132 @@ describe("new probe tool handlers", () => {
     expect(dumpComputedFn).not.toHaveBeenCalled();
     expect(captureWebglProgramFn).not.toHaveBeenCalled();
   });
+
+  it("rejects disallowed URL schemes before runtime and keeps file:// allowed", async () => {
+    const fileUrl = "file:///tmp/page.html";
+    const probePageFn = vi.fn(async () => ({
+      url: fileUrl,
+      viewport: { width: 1440, height: 900 },
+      devicePixelRatio: 1,
+      scrollWidth: 1440,
+      scrollHeight: 900,
+      scrollMode: "document",
+      overlaysDismissed: [],
+      selectorErrors: [],
+      selectorsTruncated: false,
+      scrollSamples: [],
+      scrollSamplesTruncated: false,
+      stickyCount: 0,
+      stickyTruncated: false,
+      hoverSamples: [],
+      hoverSamplesTruncated: false,
+    }));
+    const dumpComputedFn = vi.fn(async () => ({
+      url: fileUrl,
+      selector: ".x",
+      count: 1,
+      rootsDumped: 1,
+      truncated: false,
+      overlaysDismissed: [],
+      nodes: [],
+    }));
+    const captureWebglProgramFn = vi.fn(async () => ({
+      url: fileUrl,
+      shaders: [],
+      programs: [],
+      canvases: [],
+      shadersTruncated: false,
+      programsTruncated: false,
+    }));
+
+    for (const badUrl of [
+      "data:text/html,<script>alert(1)</script>",
+      "javascript:alert(1)",
+      "ftp://example.com/x",
+      "blob:https://example.com/id",
+      "mailto:test@example.com",
+    ]) {
+      const responses = [
+        await probe_page(ctxWith({ probePageFn }), { url: badUrl }),
+        await dump_computed(ctxWith({ dumpComputedFn }), { url: badUrl, selector: ".x" }),
+        await capture_webgl_program(ctxWith({ captureWebglProgramFn }), { url: badUrl }),
+      ];
+      for (const response of responses) {
+        expect(response.isError).toBe(true);
+        const message = response.content[0].text as string;
+        expect(message).toContain("Unsupported URL scheme");
+        expect(message.length).toBeLessThanOrEqual(500);
+      }
+      expect(probePageFn).not.toHaveBeenCalled();
+      expect(dumpComputedFn).not.toHaveBeenCalled();
+      expect(captureWebglProgramFn).not.toHaveBeenCalled();
+    }
+
+    const publicOnlyBad = await probe_page(ctxWith({ probePageFn }), {
+      url: "data:text/html,x",
+      publicOnly: true,
+    });
+    expect(publicOnlyBad.isError).toBe(true);
+    expect(publicOnlyBad.content[0].text).toContain("Unsupported URL scheme");
+    expect(publicOnlyBad.content[0].text).not.toContain("Refusing to load");
+    expect(probePageFn).not.toHaveBeenCalled();
+
+    const invalid = await probe_page(ctxWith({ probePageFn }), { url: "not a url" });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.content[0].text).toContain("Invalid URL");
+    expect(probePageFn).not.toHaveBeenCalled();
+
+    const fileProbe = await probe_page(ctxWith({ probePageFn }), { url: fileUrl });
+    expect((fileProbe as any).isError).toBeUndefined();
+    expect(probePageFn).toHaveBeenCalledWith(fileUrl, expect.any(Object));
+    const fileDump = await dump_computed(ctxWith({ dumpComputedFn }), {
+      url: fileUrl,
+      selector: ".x",
+    });
+    expect((fileDump as any).isError).toBeUndefined();
+    expect(dumpComputedFn).toHaveBeenCalledWith(fileUrl, expect.any(Object));
+    const fileWebgl = await capture_webgl_program(ctxWith({ captureWebglProgramFn }), {
+      url: fileUrl,
+    });
+    expect((fileWebgl as any).isError).toBeUndefined();
+    expect(captureWebglProgramFn).toHaveBeenCalledWith(fileUrl, expect.any(Object));
+  });
+});
+
+describe("probe tool URL schemas", () => {
+  it("accepts only http/https/file schemes and documents the allowlist", () => {
+    const regs: any[][] = [];
+    const collect = (...args: any[]) => regs.push(args);
+    registerAllTools({ handlers: {} as any, tool: collect, registerTool: collect }, { atlas: false });
+    for (const name of ["probe_page", "dump_computed", "capture_webgl_program"]) {
+      const block = regs.find((args) => args[0] === name);
+      expect(block, name).toBeDefined();
+      const urlSchema = block![2].url;
+      for (const allowed of [
+        "https://example.com/page",
+        "http://example.com/page",
+        "file:///tmp/page.html",
+        "HTTPS://EXAMPLE.COM/PAGE",
+      ]) {
+        expect(urlSchema.safeParse(allowed).success, `${name} ${allowed}`).toBe(true);
+      }
+      for (const rejected of [
+        "data:text/html,<script>alert(1)</script>",
+        "javascript:alert(1)",
+        "ftp://example.com/x",
+        "blob:https://example.com/id",
+        "mailto:test@example.com",
+        "about:blank",
+      ]) {
+        expect(urlSchema.safeParse(rejected).success, `${name} ${rejected}`).toBe(false);
+      }
+      expect(block![1]).toContain("http://, https://, and file://");
+      expect(block![1]).toContain("data:, javascript:");
+      const urlDescription = String(urlSchema.description ?? "");
+      expect(urlDescription).toContain("http://, https://, and file://");
+      expect(urlDescription).toContain("data:, javascript:");
+    }
+  });
 });
 
 describe("probe tool annotations", () => {

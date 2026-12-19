@@ -6,6 +6,7 @@ import {
   HOVER_PROPS,
   HOVER_RULES_SNIPPET,
   HOVER_SNAPSHOT_SNIPPET,
+  HOVER_TARGETS_CLEANUP_SNIPPET,
   HOVER_TARGETS_SNAPSHOT_SNIPPET,
   diffHoverStyles,
   captureHoverCensus,
@@ -66,9 +67,16 @@ function makeEl(tag: string, opts?: { rect?: { width: number; height: number } }
   const attrs: Record<string, string> = {};
   const el: any = {
     tagName: tag.toUpperCase(),
+    id: "",
     attrs,
     setAttribute(name: string, value: string) {
       attrs[name] = value;
+    },
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+    },
+    removeAttribute(name: string) {
+      delete attrs[name];
     },
   };
   if (opts?.rect) el.getBoundingClientRect = () => opts.rect;
@@ -134,6 +142,114 @@ describe("HOVER_RULES_SNIPPET / HOVER_SNAPSHOT_SNIPPET", () => {
     expect(calls).toEqual([".parent .card", ".card"]);
     expect(out.candidates).toEqual(["div"]);
     expect(card.attrs["data-__hidx"]).toBe("0");
+  });
+
+  it("keeps trailing qualifiers after :hover so button:hover.primary matches only primary", () => {
+    const primary = makeEl("button");
+    const secondary = makeEl("button");
+    const { doc, calls } = rulesDoc(["button:hover.primary", ".card:hover.is-open"], {
+      "button.primary": [primary],
+      button: [primary, secondary],
+    });
+    const out = withDocument(doc, () => HOVER_RULES_SNIPPET());
+    expect(calls).toEqual(["button.primary", ".card.is-open"]);
+    expect(out.candidates).toEqual(["button"]);
+    expect(primary.attrs["data-__hidx"]).toBe("0");
+    expect(secondary.attrs["data-__hidx"]).toBeUndefined();
+  });
+
+  it("handles trailing attribute/pseudo-class qualifiers, pseudo-elements and repeated :hover", () => {
+    const btn = makeEl("button");
+    const card = makeEl("div");
+    const link = makeEl("a");
+    const combo = makeEl("span");
+    const { doc, calls } = rulesDoc(
+      [
+        'button:hover[aria-expanded="true"]',
+        ".card:hover:not(.disabled)",
+        ".card:hover .title",
+        "a:hover::before",
+        "a:hover:after",
+        ".combo:hover.on:hover",
+      ],
+      {
+        'button[aria-expanded="true"]': [btn],
+        ".card:not(.disabled)": [card],
+        a: [link],
+        ".combo.on": [combo],
+      },
+    );
+    const out = withDocument(doc, () => HOVER_RULES_SNIPPET());
+    expect(calls).toEqual([
+      'button[aria-expanded="true"]',
+      ".card:not(.disabled)",
+      ".card",
+      "a",
+      ".combo.on",
+    ]);
+    expect(out.candidates).toEqual(["button", "div", "a", "span"]);
+    expect(btn.attrs["data-__hidx"]).toBe("0");
+    expect(card.attrs["data-__hidx"]).toBe("1");
+    expect(link.attrs["data-__hidx"]).toBe("2");
+    expect(combo.attrs["data-__hidx"]).toBe("3");
+  });
+
+  it("keeps trigger extraction across combinators and multiple :hover compounds", () => {
+    const a = makeEl("div");
+    const card = makeEl("div");
+    const c = makeEl("div");
+    const e = makeEl("div");
+    const g = makeEl("div");
+    const i = makeEl("div");
+    const o = makeEl("div");
+    const { doc, calls } = rulesDoc(
+      [
+        ".a:hover .b:hover",
+        ".parent .card:hover .title",
+        ".c:hover > .d",
+        ".e:hover + .f",
+        ".g:hover ~ .h",
+        ".i:hover>.j",
+        ".o:hover .p:hover .q",
+      ],
+      {
+        ".a": [a],
+        ".parent .card": [card],
+        ".c": [c],
+        ".e": [e],
+        ".g": [g],
+        ".i": [i],
+        ".o": [o],
+      },
+    );
+    const out = withDocument(doc, () => HOVER_RULES_SNIPPET());
+    expect(calls).toEqual([
+      ".a",
+      ".parent .card",
+      ".c",
+      ".e",
+      ".g",
+      ".i",
+      ".o",
+    ]);
+    expect(out.candidates).toEqual(["div", "div", "div", "div", "div", "div", "div"]);
+    expect(a.attrs["data-__hidx"]).toBe("0");
+    expect(card.attrs["data-__hidx"]).toBe("1");
+    expect(o.attrs["data-__hidx"]).toBe("6");
+  });
+
+  it("bounds qualified trigger queries from many rules", () => {
+    const rules: string[] = [];
+    const pools: Record<string, any[]> = {};
+    for (let i = 0; i < 150; i++) {
+      rules.push(".t" + i + ":hover.p" + i);
+      pools[".t" + i + ".p" + i] = [makeEl("div")];
+    }
+    const { doc, calls } = rulesDoc(rules, pools);
+    const out = withDocument(doc, () => HOVER_RULES_SNIPPET());
+    expect(out.rules.length).toBe(150);
+    expect(calls.length).toBeLessThanOrEqual(120);
+    expect(out.candidates.length).toBe(20);
   });
 
   it("splits comma selectors into separate triggers and labels each element", () => {
@@ -602,6 +718,100 @@ describe("HOVER_TARGETS_SNAPSHOT_SNIPPET", () => {
     );
     expect(missing).toBeNull();
   });
+
+  it("assigns stable per-element keys across first-class toggles and sibling insertion", () => {
+    const target = makeEl("h2");
+    target.setAttribute("class", "title");
+    const sibling = makeEl("p");
+    sibling.setAttribute("class", "body");
+    const inserted = makeEl("div");
+    inserted.setAttribute("class", "note");
+    let nodes: any[] = [target, sibling];
+    const trigger = {
+      getElementsByTagName(tag: string) {
+        expect(tag).toBe("*");
+        return nodes;
+      },
+    };
+    const doc = { querySelector: () => trigger };
+    const globals = {
+      document: doc,
+      getComputedStyle: () =>
+        fakeComputedStyle({
+          ...baseRow(),
+          display: "block",
+          visibility: "visible",
+          transitionDuration: "0s",
+          transitionTimingFunction: "ease",
+        }),
+    };
+    const before = withWindowGlobals(globals, () => HOVER_TARGETS_SNAPSHOT_SNIPPET(0)!);
+    expect(before.map((r) => r.label)).toEqual(["h2.title[0]", "p.body[1]"]);
+    const titleKey = before[0].key;
+    const bodyKey = before[1].key;
+    expect(titleKey).toBeTruthy();
+    expect(bodyKey).toBeTruthy();
+    expect(titleKey).not.toBe(bodyKey);
+    expect(target.attrs["data-__hkey"]).toBe(titleKey);
+    expect(sibling.attrs["data-__hkey"]).toBe(bodyKey);
+
+    target.setAttribute("class", "active");
+    nodes = [inserted, target, sibling];
+    const after = withWindowGlobals(globals, () => HOVER_TARGETS_SNAPSHOT_SNIPPET(0)!);
+    expect(after.map((r) => r.label)).toEqual(["div.note[0]", "h2.active[1]", "p.body[2]"]);
+    expect(after[1].key).toBe(titleKey);
+    expect(after[2].key).toBe(bodyKey);
+    expect(after[0].key).toBeTruthy();
+    expect(after[0].key).not.toBe(titleKey);
+    expect(after[0].key).not.toBe(bodyKey);
+
+    const cleaned = withWindowGlobals(globals, () => HOVER_TARGETS_CLEANUP_SNIPPET(0));
+    expect(cleaned).toBe(true);
+    for (const el of nodes) {
+      expect(el.attrs["data-__hkey"]).toBeUndefined();
+      expect((el as any).__awwwardsHoverKey).toBeUndefined();
+    }
+  });
+
+  it("is an arrow-free self-contained cleanup function bounded at 120 nodes", () => {
+    const src = String(HOVER_TARGETS_CLEANUP_SNIPPET);
+    expect(typeof HOVER_TARGETS_CLEANUP_SNIPPET).toBe("function");
+    expect(src).not.toContain("=>");
+
+    const nodes: any[] = [];
+    for (let i = 0; i < 200; i++) {
+      const el = makeEl("div");
+      el.setAttribute("class", "item");
+      el.removeCalls = 0;
+      const original = el.removeAttribute;
+      el.removeAttribute = (name: string) => {
+        el.removeCalls++;
+        original(name);
+      };
+      nodes.push(el);
+    }
+    const trigger = { getElementsByTagName: () => nodes };
+    const globals = {
+      document: { querySelector: () => trigger },
+      getComputedStyle: () =>
+        fakeComputedStyle({
+          ...baseRow(),
+          display: "block",
+          visibility: "visible",
+          transitionDuration: "0s",
+          transitionTimingFunction: "ease",
+        }),
+    };
+    const rows = withWindowGlobals(globals, () => HOVER_TARGETS_SNAPSHOT_SNIPPET(0)!);
+    expect(rows.length).toBe(40);
+    expect(new Set(rows.map((r) => r.key)).size).toBe(40);
+    expect(nodes.filter((el) => el.attrs["data-__hkey"]).length).toBe(40);
+
+    expect(withWindowGlobals(globals, () => HOVER_TARGETS_CLEANUP_SNIPPET(0))).toBe(true);
+    const removed = nodes.reduce((sum, el) => sum + el.removeCalls, 0);
+    expect(removed).toBe(120);
+    expect(nodes.filter((el) => el.attrs["data-__hkey"]).length).toBe(0);
+  });
 });
 
 // Offline orchestrator harness. The fake page routes evaluate calls by source:
@@ -623,6 +833,7 @@ function harness(opts?: {
     idx: number,
     hovered: boolean,
   ) => Array<{
+    key?: string;
     label: string;
     row: Record<string, string | null>;
     hidden?: boolean;
@@ -631,6 +842,7 @@ function harness(opts?: {
   let hoveredIdx: number | null = null;
   let activeCalls = 0;
   let targetCalls = 0;
+  let cleanupCalls = 0;
   const hoverSelectors: string[] = [];
   const scan = {
     rules: opts?.rules ?? ["a:hover", "button:hover"],
@@ -687,6 +899,11 @@ function harness(opts?: {
     },
     evaluate: async (fn: unknown, arg?: unknown) => {
       const src = String(fn);
+      // Cleanup snippet routes first: it also uses getElementsByTagName.
+      if (src.indexOf("removeAttribute") !== -1) {
+        cleanupCalls++;
+        return true;
+      }
       // HOVER_TARGETS_SNAPSHOT_SNIPPET routes on getElementsByTagName (its
       // unique marker; bracket-concatenated getComputedStyle/getBoundingClientRect
       // keep it out of the two legacy branches below).
@@ -731,6 +948,7 @@ function harness(opts?: {
     loader,
     hoverSelectors,
     targetCalls: () => targetCalls,
+    cleanupCalls: () => cleanupCalls,
     getPageOpts: () => (fakeBrowser as any).__pageOpts,
   };
 }
@@ -762,7 +980,7 @@ describe("captureHoverCensus", () => {
   });
 
   it("continues when page.hover times out", async () => {
-    const { loader, hoverSelectors } = harness({ hoverThrowIdx: 1 });
+    const { loader, hoverSelectors, cleanupCalls } = harness({ hoverThrowIdx: 1 });
     const result = await captureHoverCensus("https://example.com", { loader });
     expect("error" in result).toBe(false);
     if ("error" in result) return;
@@ -771,6 +989,8 @@ describe("captureHoverCensus", () => {
     // nonempty").
     expect(result.samples.map((s) => s.selector)).toEqual(["hover-candidate-0"]);
     expect(hoverSelectors).toEqual(["[data-__hidx='0']", "[data-__hidx='1']"]);
+    // Target keys are cleaned up even when the hover call fails.
+    expect(cleanupCalls()).toBe(2);
   });
 
   it("emits no samples when the page has no hover candidates", async () => {
@@ -825,7 +1045,7 @@ describe("captureHoverCensus", () => {
       candidates: ["div"],
       triggerChanges: false,
       targetRows: (_idx, hovered) => [
-        { label: "h2.title[0]", row: hovered ? titleHover : titleRest },
+        { key: "title", label: "h2.title[0]", row: hovered ? titleHover : titleRest },
       ],
     });
     const result = await captureHoverCensus("https://example.com", { loader });
@@ -858,6 +1078,7 @@ describe("captureHoverCensus", () => {
       candidates: ["a"],
       targetRows: (_idx, hovered) => [
         {
+          key: "label",
           label: "span.label[0]",
           row: hovered
             ? baseRow({ color: "rgb(0, 0, 255)", opacity: "0.5" })
@@ -891,12 +1112,14 @@ describe("captureHoverCensus", () => {
         hovered
           ? [
               {
+                key: "menu",
                 label: "ul.menu[0]",
                 row: baseRow({ opacity: "1", __transitionDuration: "0.2s" }),
               },
             ]
           : [
               {
+                key: "menu",
                 label: "ul.menu[0]",
                 row: baseRow({ opacity: "0" }),
                 hidden: true,
@@ -928,8 +1151,8 @@ describe("captureHoverCensus", () => {
       triggerChanges: false,
       targetRows: (_idx, hovered) =>
         hovered
-          ? [{ label: "div.menu[0]", row: baseRow() }]
-          : [{ label: "div.menu[0]", row: baseRow(), hidden: true }],
+          ? [{ key: "menu", label: "div.menu[0]", row: baseRow() }]
+          : [{ key: "menu", label: "div.menu[0]", row: baseRow(), hidden: true }],
     });
     const result = await captureHoverCensus("https://example.com", { loader });
     expect("error" in result).toBe(false);
@@ -954,8 +1177,8 @@ describe("captureHoverCensus", () => {
       triggerChanges: false,
       targetRows: (_idx, hovered) =>
         hovered
-          ? [{ label: "p.body[0]", row: baseRow({ color: "rgb(255, 0, 0)" }) }]
-          : [{ label: "h2.title[0]", row: baseRow() }],
+          ? [{ key: "body", label: "p.body[0]", row: baseRow({ color: "rgb(255, 0, 0)" }) }]
+          : [{ key: "title", label: "h2.title[0]", row: baseRow() }],
     });
     const result = await captureHoverCensus("https://example.com", { loader });
     expect("error" in result).toBe(false);
@@ -974,12 +1197,12 @@ describe("captureHoverCensus", () => {
       targetRows: (_idx, hovered) =>
         hovered
           ? [
-              { label: "p.b[1]", row: baseRow({ color: "rgb(0, 0, 255)" }) },
-              { label: "h2.a[0]", row: baseRow() },
+              { key: "b", label: "p.b[1]", row: baseRow({ color: "rgb(0, 0, 255)" }) },
+              { key: "a", label: "h2.a[0]", row: baseRow() },
             ]
           : [
-              { label: "h2.a[0]", row: baseRow() },
-              { label: "p.b[1]", row: baseRow() },
+              { key: "a", label: "h2.a[0]", row: baseRow() },
+              { key: "b", label: "p.b[1]", row: baseRow() },
             ],
     });
     const result = await captureHoverCensus("https://example.com", { loader });
@@ -996,6 +1219,113 @@ describe("captureHoverCensus", () => {
     ]);
   });
 
+  it("matches a target whose first class changed on hover by stable key", async () => {
+    const { loader } = harness({
+      rules: [".card:hover .title"],
+      candidates: ["div"],
+      triggerChanges: false,
+      targetRows: (_idx, hovered) =>
+        hovered
+          ? [
+              {
+                key: "title",
+                label: "h2.active[0]",
+                row: baseRow({ color: "rgb(255, 0, 0)" }),
+              },
+            ]
+          : [{ key: "title", label: "h2.title[0]", row: baseRow() }],
+    });
+    const result = await captureHoverCensus("https://example.com", { loader });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    expect(result.samples).toHaveLength(1);
+    expect(result.samples[0].changedProps).toEqual(["color"]);
+    expect(result.samples[0].targets).toEqual([
+      {
+        label: "h2.active[0]",
+        changedProps: ["color"],
+        transitionMs: null,
+        easing: null,
+      },
+    ]);
+  });
+
+  it("matches targets by key when hover inserts a sibling before them", async () => {
+    const { loader, cleanupCalls } = harness({
+      rules: [".card:hover .title"],
+      candidates: ["div"],
+      triggerChanges: false,
+      targetRows: (_idx, hovered) =>
+        hovered
+          ? [
+              {
+                key: "inserted",
+                label: "div.note[0]",
+                row: baseRow({ color: "rgb(0, 255, 0)" }),
+              },
+              {
+                key: "title",
+                label: "h2.title[1]",
+                row: baseRow({ color: "rgb(255, 0, 0)" }),
+              },
+              { key: "body", label: "p.body[2]", row: baseRow() },
+            ]
+          : [
+              { key: "title", label: "h2.title[0]", row: baseRow() },
+              { key: "body", label: "p.body[1]", row: baseRow() },
+            ],
+    });
+    const result = await captureHoverCensus("https://example.com", { loader });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    expect(result.samples).toHaveLength(1);
+    expect(result.samples[0].targets).toEqual([
+      {
+        label: "h2.title[1]",
+        changedProps: ["color"],
+        transitionMs: null,
+        easing: null,
+      },
+    ]);
+    expect(cleanupCalls()).toBe(1);
+  });
+
+  it("ignores keyless targets and prevents cross-sibling diffs", async () => {
+    const { loader } = harness({
+      rules: [".card:hover .item"],
+      candidates: ["div"],
+      triggerChanges: false,
+      targetRows: (_idx, hovered) =>
+        hovered
+          ? [
+              { label: "span.ghost[0]", row: baseRow({ color: "rgb(1, 2, 3)" }) },
+              {
+                key: "b",
+                label: "span.b[1]",
+                row: baseRow({ backgroundColor: "rgb(9, 9, 9)" }),
+              },
+              { key: "a", label: "span.a[2]", row: baseRow() },
+            ]
+          : [
+              { key: "a", label: "span.a[0]", row: baseRow() },
+              { key: "b", label: "span.b[1]", row: baseRow() },
+            ],
+    });
+    const result = await captureHoverCensus("https://example.com", { loader });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    expect(result.samples).toHaveLength(1);
+    expect(result.samples[0].changedProps).toEqual(["backgroundColor"]);
+    expect(result.samples[0].targets).toEqual([
+      {
+        label: "span.b[1]",
+        changedProps: ["backgroundColor"],
+        transitionMs: null,
+        easing: null,
+      },
+    ]);
+  });
+
   it("bounds target work across candidates and caps targets per sample at 40", async () => {
     const candidates = Array.from({ length: 25 }, (_, i) => "item" + i);
     const { loader, hoverSelectors, targetCalls } = harness({
@@ -1003,9 +1333,14 @@ describe("captureHoverCensus", () => {
       candidates,
       triggerChanges: false,
       targetRows: (_idx, hovered) => {
-        const rows: Array<{ label: string; row: Record<string, string | null> }> = [];
+        const rows: Array<{
+          key?: string;
+          label: string;
+          row: Record<string, string | null>;
+        }> = [];
         for (let i = 0; i < 60; i++) {
           rows.push({
+            key: "t" + i,
             label: "span.t[" + i + "]",
             row: hovered ? baseRow({ color: "rgb(1, 2, 3)" }) : baseRow(),
           });

@@ -336,6 +336,7 @@ export const DISMISS_OVERLAYS_SNIPPET = function (maxClicks?: number): {
 
     function isUnsafeLink(el: any): boolean {
       try {
+        if (!el) return true;
         const tag = String(el.tagName || "").toUpperCase();
         if (tag === "AREA" || tag === "LABEL") return true;
         // Never activate any element carrying href or xlink:href, including
@@ -349,6 +350,38 @@ export const DISMISS_OVERLAYS_SNIPPET = function (maxClicks?: number): {
             return true;
           }
         } catch {}
+        // A control nested inside a link activates the link on click, so walk
+        // bounded ancestors and reject anchors and any href-carrying ancestor.
+        let ancestor: any = null;
+        try {
+          ancestor =
+            el.parentElement ||
+            (el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null);
+        } catch {}
+        for (let depth = 0; ancestor && depth < MAX_ANCESTOR_DEPTH; depth++) {
+          const ancestorTag = String(ancestor.tagName || "").toUpperCase();
+          if (ancestorTag === "A" || ancestorTag === "AREA" || ancestorTag === "LABEL") {
+            return true;
+          }
+          if (hasAttr(ancestor, "href") || hasAttr(ancestor, "xlink:href")) return true;
+          try {
+            if (
+              typeof ancestor.getAttributeNS === "function" &&
+              ancestor.getAttributeNS("http://www.w3.org/1999/xlink", "href") !== null
+            ) {
+              return true;
+            }
+          } catch {}
+          try {
+            ancestor =
+              ancestor.parentElement ||
+              (ancestor.parentNode && ancestor.parentNode.nodeType === 1
+                ? ancestor.parentNode
+                : null);
+          } catch {
+            ancestor = null;
+          }
+        }
         return false;
       } catch {
         return true;

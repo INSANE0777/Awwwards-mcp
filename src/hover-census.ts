@@ -68,6 +68,8 @@ export interface HoverStyleRow {
 
 /** One descendant's serialized style row from HOVER_TARGETS_SNAPSHOT_SNIPPET. */
 export interface HoverTargetRow {
+  /** Stable per-element key shared across resting/hover snapshots (absent when unassigned). */
+  key?: string;
   label: string;
   row: HoverStyleRow;
   /** True when hidden or zero-rect at snapshot time (kept as a resting baseline). */
@@ -167,20 +169,105 @@ export const HOVER_RULES_SNIPPET = function (): {
     if (rules.length >= 400) break;
   }
 
-  // Trigger selectors: the part of each :hover selector BEFORE ":hover".
-  // ".card:hover .title" labels and hovers ".card" (the element the pointer
-  // must enter to fire the rule), not the descendant target ".title".
-  // Comma lists were already split by collect. Triggers are deduped and
-  // capped so a hostile page cannot fan out unbounded DOM queries.
+  // Trigger selectors: the compound containing the first :hover, with :hover
+  // stripped and any trailing class/attribute/pseudo-class qualifiers kept
+  // ("button:hover.primary" must hover "button.primary"). ".card:hover .title"
+  // labels and hovers ".card", not the descendant target ".title". Comma lists
+  // were already split by collect. Triggers are deduped and capped so a
+  // hostile page cannot fan out unbounded DOM queries.
   const MAX_TRIGGERS = 120;
   const MAX_CANDIDATES = 20;
   const MAX_SCANNED = 120; // total nodes inspected across all triggers
   const MAX_PER_TURN = 4; // round-robin fairness across hover rules
+  function triggerFor(rule: string): string {
+    const cut = rule.indexOf(":hover");
+    if (cut <= 0) return "";
+    let out = rule.slice(0, cut);
+    let i = cut + 6;
+    const len = rule.length;
+    let bracket = 0;
+    let paren = 0;
+    let quote = "";
+    while (i < len) {
+      const ch = rule.charAt(i);
+      if (quote) {
+        out += ch;
+        if (ch === quote && rule.charAt(i - 1) !== "\\") quote = "";
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (bracket > 0) {
+        if (ch === "[") bracket++;
+        else if (ch === "]") bracket--;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (paren > 0) {
+        if (ch === "(") paren++;
+        else if (ch === ")") paren--;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === "[") {
+        bracket = 1;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === "(") {
+        paren = 1;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === "\r" ||
+        ch === "\f" ||
+        ch === ">" ||
+        ch === "+" ||
+        ch === "~"
+      ) {
+        break;
+      }
+      if (ch === ":") {
+        if (rule.slice(i, i + 6).toLowerCase() === ":hover") {
+          i += 6;
+          continue;
+        }
+        if (rule.charAt(i + 1) === ":") break; // pseudo-element: drop it
+        const lower = rule.slice(i + 1).toLowerCase();
+        const legacy = ["before", "after", "first-line", "first-letter"];
+        let isLegacy = false;
+        for (const name of legacy) {
+          if (lower.indexOf(name) === 0) {
+            const next = lower.charAt(name.length);
+            if (!next || !/[a-z0-9_-]/.test(next)) isLegacy = true;
+          }
+        }
+        if (isLegacy) break;
+        out += ch;
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out.trim();
+  }
   const triggers: string[] = [];
   for (const rule of rules) {
-    const cut = rule.indexOf(":hover");
-    if (cut <= 0) continue; // bare ":hover" has no concrete trigger
-    let trig = rule.slice(0, cut).trim();
+    let trig = triggerFor(rule);
     if (!trig) continue;
     const last = trig.charAt(trig.length - 1);
     if (last === ">" || last === "+" || last === "~") trig = trig + " *";
@@ -354,14 +441,16 @@ export const HOVER_SNAPSHOT_SNIPPET = function (idx: number): HoverStyleRow | nu
 // Runs IN THE PAGE via page.evaluate(HOVER_TARGETS_SNAPSHOT_SNIPPET, idx).
 // Bounded descendant scan for a labeled trigger: inspects at most 120 nodes
 // and returns the 13 HOVER_PROPS (+ transition metadata) for up to 40
-// descendants, labeled deterministically so resting and hovered snapshots line
-// up. Hidden/zero-rect descendants are kept as baseline rows (marked hidden)
-// so an element that is display:none/visibility:hidden/zero-rect at rest and
-// becomes visible on hover can still be diffed. Never reads text/HTML. Bracket
-// keys for getComputedStyle and getBoundingClientRect keep this snippet clear
-// of the ACTIVE_ANIMS / HOVER_SNAPSHOT routing markers used by offline fakes.
-// Plain `function` expression, no arrows, browser globals via globalThis,
-// every probe caught.
+// descendants. Each row carries a stable per-element key stored on a
+// transient data-__hkey attribute so resting and hovered snapshots line up
+// even when hover changes a class or inserts a sibling; labels stay for
+// display only. Hidden/zero-rect descendants are kept as baseline rows
+// (marked hidden) so an element that is display:none/visibility:hidden/
+// zero-rect at rest and becomes visible on hover can still be diffed. Never
+// reads text/HTML. Bracket keys for getComputedStyle and getBoundingClientRect
+// keep this snippet clear of the ACTIVE_ANIMS / HOVER_SNAPSHOT routing markers
+// used by offline fakes. Plain `function` expression, no arrows, browser
+// globals via globalThis, every probe caught.
 export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
   idx: number,
 ): HoverTargetRow[] | null {
@@ -369,6 +458,7 @@ export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
   const doc = g.document;
   const MAX_TARGETS = 40;
   const MAX_SCAN = 120;
+  const KEY_ATTR = "data-__hkey";
   try {
     const trigger = doc.querySelector("[data-__hidx='" + idx + "']");
     if (!trigger) return null;
@@ -447,6 +537,38 @@ export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
         return null;
       }
     }
+    function readKey(el: any): string {
+      try {
+        if (typeof el.getAttribute === "function") {
+          const v = el.getAttribute(KEY_ATTR);
+          if (v) return String(v).slice(0, 64);
+        }
+      } catch {}
+      try {
+        const own = el["__awwwardsHoverKey"];
+        if (own) return String(own).slice(0, 64);
+      } catch {}
+      return "";
+    }
+    function keyFor(el: any, n: number): string {
+      let key = readKey(el);
+      if (key) return key;
+      try {
+        let seq = Number(g["__awwwardsHoverKeySeq"]) || 0;
+        seq++;
+        g["__awwwardsHoverKeySeq"] = seq;
+        key = "k" + seq + "_" + idx + "_" + n;
+      } catch {
+        key = "k_" + idx + "_" + n;
+      }
+      try {
+        if (typeof el.setAttribute === "function") el.setAttribute(KEY_ATTR, key);
+      } catch {}
+      try {
+        el["__awwwardsHoverKey"] = key;
+      } catch {}
+      return key;
+    }
     function labelFor(el: any, index: number): string {
       let label = "*";
       try {
@@ -490,6 +612,7 @@ export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
           const read = readRow(el);
           if (!read) continue;
           const entry: HoverTargetRow = {
+            key: keyFor(el, n),
             label: labelFor(el, n),
             row: read.row,
           };
@@ -518,6 +641,7 @@ export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
         const read = readRow(el);
         if (read) {
           const entry: HoverTargetRow = {
+            key: keyFor(el, head - 1),
             label: labelFor(el, head - 1),
             row: read.row,
           };
@@ -534,6 +658,81 @@ export const HOVER_TARGETS_SNAPSHOT_SNIPPET = function (
     return out;
   } catch {
     return [];
+  }
+};
+
+// Runs IN THE PAGE via page.evaluate(HOVER_TARGETS_CLEANUP_SNIPPET, idx).
+// Removes the transient data-__hkey keys assigned by the resting/hover
+// snapshot after the diff is computed. Bounded to 120 descendant nodes;
+// mirrors HOVER_TARGETS_SNAPSHOT_SNIPPET's traversal and fallback.
+// Plain `function` expression, no arrows, browser globals via globalThis,
+// every probe caught.
+export const HOVER_TARGETS_CLEANUP_SNIPPET = function (idx: number): boolean {
+  const g = globalThis as any;
+  const doc = g.document;
+  const KEY_ATTR = "data-__hkey";
+  const MAX_SCAN = 120;
+  function clearKey(el: any): void {
+    try {
+      if (!el) return;
+      if (typeof el.removeAttribute === "function") el.removeAttribute(KEY_ATTR);
+      else if (typeof el.setAttribute === "function") el.setAttribute(KEY_ATTR, "");
+    } catch {}
+    try {
+      delete el["__awwwardsHoverKey"];
+    } catch {}
+  }
+  try {
+    const trigger = doc.querySelector("[data-__hidx='" + idx + "']");
+    if (!trigger) return false;
+    let nodes: any = null;
+    try {
+      if (typeof trigger.getElementsByTagName === "function") {
+        nodes = trigger.getElementsByTagName("*");
+      } else if (typeof trigger.querySelectorAll === "function") {
+        nodes = trigger.querySelectorAll("*");
+      }
+    } catch {
+      nodes = null;
+    }
+    if (nodes) {
+      let len = 0;
+      try {
+        len = Number(nodes.length) || 0;
+      } catch {}
+      const cap = len < MAX_SCAN ? len : MAX_SCAN;
+      for (let n = 0; n < cap; n++) {
+        try {
+          clearKey(nodes[n]);
+        } catch {}
+      }
+      return true;
+    }
+    const queue: any[] = [];
+    try {
+      const kids = trigger.children;
+      if (kids) {
+        const count = Math.min(Number(kids.length) || 0, MAX_SCAN);
+        for (let c = 0; c < count; c++) queue.push(kids[c]);
+      }
+    } catch {}
+    let head = 0;
+    let scanned = 0;
+    while (head < queue.length && scanned < MAX_SCAN) {
+      const el = queue[head++];
+      scanned++;
+      try {
+        clearKey(el);
+        const kids = el.children;
+        if (kids) {
+          const count = Math.min(Number(kids.length) || 0, MAX_SCAN);
+          for (let c = 0; c < count; c++) queue.push(kids[c]);
+        }
+      } catch {}
+    }
+    return true;
+  } catch {
+    return false;
   }
 };
 
@@ -644,17 +843,25 @@ async function readHoverTargets(page: any, idx: number): Promise<HoverTargetRow[
         if (!row || typeof row !== "object") continue;
         const label = String((item as any).label ?? "").slice(0, 80) || "target";
         const hidden = (item as any).hidden === true;
-        out.push(
-          hidden
-            ? { label, row: row as HoverStyleRow, hidden: true }
-            : { label, row: row as HoverStyleRow },
-        );
+        const rawKey = (item as any).key;
+        const key = typeof rawKey === "string" ? rawKey.slice(0, 80) : "";
+        const entry: HoverTargetRow = hidden
+          ? { label, row: row as HoverStyleRow, hidden: true }
+          : { label, row: row as HoverStyleRow };
+        if (key) entry.key = key;
+        out.push(entry);
       } catch {}
     }
     return out;
   } catch {
     return [];
   }
+}
+
+async function clearHoverTargetKeys(page: any, idx: number): Promise<void> {
+  try {
+    await page.evaluate(HOVER_TARGETS_CLEANUP_SNIPPET, idx);
+  } catch {}
 }
 
 function unionChangedProps(lists: string[][]): string[] {
@@ -668,15 +875,13 @@ function unionChangedProps(lists: string[][]): string[] {
 function matchTarget(
   before: HoverTargetRow[],
   at: HoverTargetRow,
-  index: number,
 ): HoverTargetRow | undefined {
-  const same = before[index];
-  if (same && same.label === at.label) return same;
+  if (!at.key) return undefined;
   for (const b of before) {
-    if (b.label === at.label) return b;
+    if (b.key && b.key === at.key) return b;
   }
-  // Never fall back to before[index]: a differently labeled element is not
-  // the same target and diffing against it misattributes the change.
+  // Never fall back to position or label: without a matching stable key the
+  // element is not the same target and diffing against another misattributes.
   return undefined;
 }
 
@@ -812,7 +1017,7 @@ export async function captureHoverCensus(
             try {
               const at = afterTargets[t];
               if (at.hidden) continue;
-              const bt = matchTarget(beforeTargets, at, t);
+              const bt = matchTarget(beforeTargets, at);
               if (!bt) continue;
               const td = diffHoverStyles(bt.row, at.row);
               if (td.changedProps.length > 0) {
@@ -831,6 +1036,9 @@ export async function captureHoverCensus(
             } catch {}
           }
         }
+        // Keys were captured before hover and matched above; now remove the
+        // transient attributes so the page DOM is clean for the next candidate.
+        await clearHoverTargetKeys(page, i);
         const changedProps = unionChangedProps([
           d.changedProps,
           ...targetChanges.map((t) => t.changedProps),

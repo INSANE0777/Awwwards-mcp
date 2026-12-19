@@ -30,6 +30,7 @@ interface HoverTarget {
   rect: { x: number; y: number; width: number; height: number };
   before: Record<string, string>;
   after: Record<string, string>;
+  visible?: boolean;
 }
 
 interface HarnessConfig {
@@ -37,6 +38,8 @@ interface HarnessConfig {
   invalidSelectors?: string[];
   matchCounts?: Record<string, number>;
   hoverTargets?: Record<string, HoverTarget>;
+  occludedHoverTargets?: string[];
+  hoverVerificationFailures?: string[];
   dismissQueue?: Array<{ dismissed: string[]; remaining?: boolean; attempted?: number }>;
   finalUrl?: string;
   responses?: FakeResponseConfig[];
@@ -175,8 +178,12 @@ function makeHarness(config: HarnessConfig = {}) {
       move: async (x: number, y: number) => {
         state.moves.push({ x, y });
         const r = activeHoverRect;
+        const occluded =
+          activeHoverKey !== null &&
+          (config.occludedHoverTargets ?? []).indexOf(activeHoverKey) !== -1;
         if (
           activeHoverKey &&
+          !occluded &&
           r &&
           x >= r.x &&
           x <= r.x + r.width &&
@@ -327,13 +334,25 @@ function makeHarness(config: HarnessConfig = {}) {
           return {
             rect: { ...target.rect },
             styles: pickStyles(target.before, arg.props),
+            visible: target.visible !== false,
           };
         }
         case "hover-snapshot": {
-          if (!activeHoverTarget) return null;
-          const source =
-            hoveredKey === activeHoverKey ? activeHoverTarget.after : activeHoverTarget.before;
-          return pickStyles(source, arg.props);
+          if (!activeHoverTarget || !activeHoverKey) return null;
+          const key = activeHoverKey;
+          const verificationFailed =
+            (config.hoverVerificationFailures ?? []).indexOf(key) !== -1;
+          const occluded =
+            !verificationFailed &&
+            (config.occludedHoverTargets ?? []).indexOf(key) !== -1 &&
+            hoveredKey !== key;
+          const hovered = !verificationFailed && !occluded && hoveredKey === key;
+          const source = hovered ? activeHoverTarget.after : activeHoverTarget.before;
+          return {
+            styles: pickStyles(source, arg.props),
+            hovered,
+            occluded,
+          };
         }
         case "media": {
           state.mediaCalls++;
@@ -607,6 +626,88 @@ describe("page-probe snippets", () => {
       expect(out.nodes[0].html?.length).toBe(500);
       expect(out.nodes[0].html).toContain("<div");
       expect(out.nodes[0].html).toContain('data-x="');
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+    }
+  });
+
+  it("DUMP_COMPUTED_SNIPPET drops truncated opening tags near the HTML cap so URL attributes never leak", async () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const textNode: any = { nodeType: 3, nodeValue: "t".repeat(266) };
+    const secretUrl = "https://user:pass@cdn.example/x?token=SECRET#frag";
+    const button: any = {
+      nodeType: 1,
+      tagName: "A",
+      id: "",
+      classList: [],
+      attributes: [
+        { name: "data-pad", value: "p".repeat(80) },
+        { name: "href", value: secretUrl },
+      ],
+      children: [],
+      childNodes: [],
+      parentElement: null as any,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 10, height: 20 }),
+    };
+    const root: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      id: "app",
+      classList: [],
+      attributes: [{ name: "class", value: "x".repeat(80) }],
+      children: [button],
+      childNodes: [textNode, button],
+      parentElement: null,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 200 }),
+    };
+    button.parentElement = root;
+    (globalThis as any).document = {
+      querySelectorAll: (sel: string) => (sel === "#app" ? [root] : []),
+    };
+    (globalThis as any).getComputedStyle = () => ({ opacity: "1", getPropertyValue: () => "" });
+    try {
+      const out = DUMP_COMPUTED_SNIPPET({
+        selector: "#app",
+        depth: 2,
+        maxNodes: 10,
+        props: ["opacity"],
+        includeHtml: true,
+      });
+      expect(out.error).toBeUndefined();
+      const rootHtml = out.nodes[0].html ?? "";
+      expect(rootHtml.length).toBeLessThanOrEqual(500);
+      expect(rootHtml).toContain('<div class="');
+      expect(rootHtml).not.toContain("<a");
+      for (const secret of ["user:pass", "token=", "SECRET", "?token", "#frag"]) {
+        expect(rootHtml).not.toContain(secret);
+      }
+
+      const h = makeHarness({
+        dump: () => ({
+          count: 1,
+          rootsDumped: 1,
+          truncated: false,
+          nodes: out.nodes,
+        }),
+      });
+      const result = await dumpComputed("https://example.com", {
+        loader: h.loader,
+        selector: "#app",
+        props: ["opacity"],
+        includeHtml: true,
+        settleMs: 0,
+      });
+      expect("error" in result).toBe(false);
+      if ("error" in result) return;
+      expect(result.nodes[0].html?.length).toBeLessThanOrEqual(500);
+      const json = JSON.stringify(result);
+      for (const secret of ["user:pass", "token=", "SECRET", "?token", "#frag"]) {
+        expect(json).not.toContain(secret);
+      }
     } finally {
       if (prevDoc === undefined) delete (globalThis as any).document;
       else (globalThis as any).document = prevDoc;
@@ -995,6 +1096,190 @@ describe("page-probe snippets", () => {
       else (globalThis as any).innerHeight = prevInnerHeight;
     }
   });
+
+  it("SCROLL_ROOT_SNIPPET ignores offscreen scroll candidates and ranks by visible intersection area", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const prevInnerWidth = (globalThis as any).innerWidth;
+    const prevInnerHeight = (globalThis as any).innerHeight;
+    function el(opts: any) {
+      const attrs: Record<string, string> = {};
+      const node: any = {
+        tagName: opts.tag ?? "DIV",
+        id: opts.id ?? "",
+        classList: opts.classes ?? [],
+        scrollHeight: opts.scrollHeight ?? 0,
+        clientHeight: opts.clientHeight ?? 0,
+        scrollTop: opts.scrollTop ?? 0,
+        _style: {
+          overflowY: opts.overflowY ?? "visible",
+          display: opts.display ?? "block",
+          visibility: opts.visibility ?? "visible",
+        },
+        setAttribute(name: string, value: string) {
+          attrs[name] = value;
+        },
+        getAttribute(name: string) {
+          return attrs[name] ?? null;
+        },
+        removeAttribute(name: string) {
+          delete attrs[name];
+        },
+        getBoundingClientRect: () => opts.rect ?? { x: 0, y: 0, width: 0, height: 0 },
+      };
+      return node;
+    }
+    const body = el({ tag: "BODY", scrollHeight: 800 });
+    const de = el({ tag: "HTML", scrollHeight: 800 });
+    const offscreenDrawer = el({
+      id: "drawer",
+      scrollHeight: 3000,
+      clientHeight: 600,
+      overflowY: "auto",
+      rect: { x: 2000, y: 0, width: 1200, height: 900 },
+    });
+    const mostlyOffscreenPanel = el({
+      id: "panel",
+      scrollHeight: 2000,
+      clientHeight: 400,
+      overflowY: "auto",
+      rect: { x: 1100, y: 0, width: 2000, height: 800 },
+    });
+    const visibleScroller = el({
+      id: "scroller",
+      scrollHeight: 2000,
+      clientHeight: 400,
+      overflowY: "auto",
+      rect: { x: 50, y: 40, width: 300, height: 400 },
+    });
+    const all = [body, de, offscreenDrawer, mostlyOffscreenPanel, visibleScroller];
+    const fakeDoc: any = {
+      documentElement: de,
+      body,
+      querySelector: () =>
+        visibleScroller.getAttribute("data-__probe_scrollroot") !== null
+          ? visibleScroller
+          : null,
+      querySelectorAll: (sel: string) => {
+        if (sel === "*") return all;
+        if (sel === "[data-__probe_scrollroot]") {
+          return all.filter(
+            (node) => node.getAttribute("data-__probe_scrollroot") !== null,
+          );
+        }
+        return [];
+      },
+    };
+    (globalThis as any).document = fakeDoc;
+    (globalThis as any).innerWidth = 1200;
+    (globalThis as any).innerHeight = 800;
+    (globalThis as any).getComputedStyle = (node: any) => ({
+      ...node._style,
+      getPropertyValue: () => "",
+    });
+    try {
+      const detected = SCROLL_ROOT_SNIPPET();
+      expect(detected.mode).toBe("element");
+      expect(detected.scrollRoot).toBe("div#scroller");
+      expect(visibleScroller.getAttribute("data-__probe_scrollroot")).toBe("1");
+      expect(offscreenDrawer.getAttribute("data-__probe_scrollroot")).toBeNull();
+      expect(mostlyOffscreenPanel.getAttribute("data-__probe_scrollroot")).toBeNull();
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+      if (prevInnerWidth === undefined) delete (globalThis as any).innerWidth;
+      else (globalThis as any).innerWidth = prevInnerWidth;
+      if (prevInnerHeight === undefined) delete (globalThis as any).innerHeight;
+      else (globalThis as any).innerHeight = prevInnerHeight;
+    }
+  });
+
+  it("HOVER_PREPARE_SNIPPET reports visibility and HOVER_SNAPSHOT_SNIPPET verifies :hover and occlusion", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const attrs: Record<string, string> = {};
+    let computed: any = {
+      color: "rgb(1, 2, 3)",
+      display: "block",
+      visibility: "visible",
+    };
+    const target: any = {
+      tagName: "BUTTON",
+      id: "btn",
+      classList: [],
+      getBoundingClientRect: () => ({ x: 100, y: 200, width: 200, height: 40 }),
+      setAttribute(name: string, value: string) {
+        attrs[name] = value;
+      },
+      getAttribute(name: string) {
+        return attrs[name] ?? null;
+      },
+      removeAttribute(name: string) {
+        delete attrs[name];
+      },
+      matches: (sel: string) => sel === ":hover",
+      contains: () => false,
+    };
+    const overlay: any = { contains: () => false };
+    let hit: any = target;
+    const fakeDoc: any = {
+      querySelectorAll: (sel: string) => {
+        if (sel === "[data-__probe_hover]") {
+          return attrs["data-__probe_hover"] ? [target] : [];
+        }
+        if (sel === ".btn") return [target];
+        return [];
+      },
+      querySelector: (sel: string) =>
+        sel === "[data-__probe_hover]" && attrs["data-__probe_hover"] ? target : null,
+      elementFromPoint: () => hit,
+    };
+    (globalThis as any).document = fakeDoc;
+    (globalThis as any).getComputedStyle = () => ({
+      ...computed,
+      getPropertyValue: () => "",
+    });
+    try {
+      const prep = HOVER_PREPARE_SNIPPET({
+        selector: ".btn",
+        index: 0,
+        props: ["color"],
+      });
+      expect(prep.error).toBeUndefined();
+      expect(prep.visible).toBe(true);
+      expect(prep.styles).toEqual({ color: "rgb(1, 2, 3)" });
+      expect(attrs["data-__probe_hover"]).toBe("1");
+      const snap = HOVER_SNAPSHOT_SNIPPET({ props: ["color"] });
+      expect(snap).toEqual({
+        styles: { color: "rgb(1, 2, 3)" },
+        hovered: true,
+        occluded: false,
+      });
+      expect(attrs["data-__probe_hover"]).toBeUndefined();
+
+      HOVER_PREPARE_SNIPPET({ selector: ".btn", index: 0, props: ["color"] });
+      hit = overlay;
+      target.matches = () => false;
+      const occluded = HOVER_SNAPSHOT_SNIPPET({ props: ["color"] });
+      expect(occluded?.hovered).toBe(false);
+      expect(occluded?.occluded).toBe(true);
+
+      computed = { ...computed, display: "none" };
+      const hidden = HOVER_PREPARE_SNIPPET({
+        selector: ".btn",
+        index: 0,
+        props: ["color"],
+      });
+      expect(hidden.visible).toBe(false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+    }
+  });
 });
 
 describe("probePage", () => {
@@ -1219,6 +1504,186 @@ describe("probePage", () => {
     const resetAt = h.state.waits.indexOf(150);
     expect(settleAt).toBeGreaterThanOrEqual(0);
     expect(resetAt).toBeGreaterThan(settleAt);
+  });
+
+  it("reports zero-sized hover targets as per-sample errors with before styles preserved", async () => {
+    const h = makeHarness({
+      info: {
+        viewport: { width: 1440, height: 900 },
+        devicePixelRatio: 1,
+        scrollWidth: 1440,
+        scrollHeight: 900,
+      },
+      hoverTargets: {
+        ".tiny#0": {
+          rect: { x: 40, y: 50, width: 0, height: 0 },
+          before: { color: "rgb(0, 0, 0)" },
+          after: { color: "rgb(255, 0, 0)" },
+        },
+      },
+    });
+    const result = await probePage("https://example.com", {
+      loader: h.loader,
+      overlays: "keep",
+      props: ["color"],
+      hover: [{ selector: ".tiny" }],
+      settleMs: 0,
+    });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    const sample = result.hoverSamples[0];
+    expect(sample.selector).toBe(".tiny");
+    expect(sample.rect).toEqual({ x: 40, y: 50, width: 0, height: 0 });
+    expect(sample.before).toEqual({ color: "rgb(0, 0, 0)" });
+    expect(sample.after).toBeNull();
+    expect(sample.changedProps).toEqual([]);
+    expect(sample.error).toMatch(/zero-sized/i);
+    expect(h.state.moves.some((m) => m.x === 40 && m.y === 50)).toBe(false);
+    expect((h.page as any).click).toBeUndefined();
+  });
+
+  it("reports invisible hover targets as per-sample errors with before styles preserved", async () => {
+    const h = makeHarness({
+      info: {
+        viewport: { width: 1440, height: 900 },
+        devicePixelRatio: 1,
+        scrollWidth: 1440,
+        scrollHeight: 900,
+      },
+      hoverTargets: {
+        ".hidden#0": {
+          rect: { x: 80, y: 90, width: 120, height: 30 },
+          before: { color: "rgb(0, 0, 0)" },
+          after: { color: "rgb(255, 0, 0)" },
+          visible: false,
+        },
+      },
+    });
+    const result = await probePage("https://example.com", {
+      loader: h.loader,
+      overlays: "keep",
+      props: ["color"],
+      hover: [{ selector: ".hidden" }],
+      settleMs: 0,
+    });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    const sample = result.hoverSamples[0];
+    expect(sample.before).toEqual({ color: "rgb(0, 0, 0)" });
+    expect(sample.after).toBeNull();
+    expect(sample.changedProps).toEqual([]);
+    expect(sample.error).toMatch(/not visible/i);
+    expect(h.state.moves.some((m) => m.x === 140 && m.y === 105)).toBe(false);
+  });
+
+  it("reports hover targets that fail :hover verification as per-sample errors", async () => {
+    const h = makeHarness({
+      info: {
+        viewport: { width: 1440, height: 900 },
+        devicePixelRatio: 1,
+        scrollWidth: 1440,
+        scrollHeight: 900,
+      },
+      hoverTargets: {
+        ".ghost#0": {
+          rect: { x: 100, y: 200, width: 200, height: 40 },
+          before: { color: "rgb(0, 0, 0)" },
+          after: { color: "rgb(255, 0, 0)" },
+        },
+      },
+      hoverVerificationFailures: [".ghost#0"],
+    });
+    const result = await probePage("https://example.com", {
+      loader: h.loader,
+      overlays: "keep",
+      props: ["color"],
+      hover: [{ selector: ".ghost" }],
+      settleMs: 0,
+    });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    const sample = result.hoverSamples[0];
+    expect(sample.before).toEqual({ color: "rgb(0, 0, 0)" });
+    expect(sample.after).toBeNull();
+    expect(sample.changedProps).toEqual([]);
+    expect(sample.error).toMatch(/:hover state/i);
+    expect(h.state.moves[0]).toEqual({ x: 200, y: 220 });
+    expect(h.state.moves[h.state.moves.length - 1]).toEqual({ x: 0, y: 0 });
+  });
+
+  it("reports occluded hover targets as per-sample errors", async () => {
+    const h = makeHarness({
+      info: {
+        viewport: { width: 1440, height: 900 },
+        devicePixelRatio: 1,
+        scrollWidth: 1440,
+        scrollHeight: 900,
+      },
+      hoverTargets: {
+        ".covered#0": {
+          rect: { x: 100, y: 200, width: 200, height: 40 },
+          before: { color: "rgb(0, 0, 0)" },
+          after: { color: "rgb(255, 0, 0)" },
+        },
+      },
+      occludedHoverTargets: [".covered#0"],
+    });
+    const result = await probePage("https://example.com", {
+      loader: h.loader,
+      overlays: "keep",
+      props: ["color"],
+      hover: [{ selector: ".covered" }],
+      settleMs: 0,
+    });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    const sample = result.hoverSamples[0];
+    expect(sample.before).toEqual({ color: "rgb(0, 0, 0)" });
+    expect(sample.after).toBeNull();
+    expect(sample.changedProps).toEqual([]);
+    expect(sample.error).toMatch(/occluded/i);
+    expect(h.state.moves[0]).toEqual({ x: 200, y: 220 });
+    expect(h.state.moves[h.state.moves.length - 1]).toEqual({ x: 0, y: 0 });
+  });
+
+  it("reports pointer action failures as redacted per-sample errors", async () => {
+    const h = makeHarness({
+      info: {
+        viewport: { width: 1440, height: 900 },
+        devicePixelRatio: 1,
+        scrollWidth: 1440,
+        scrollHeight: 900,
+      },
+      hoverTargets: {
+        ".btn#0": {
+          rect: { x: 100, y: 200, width: 200, height: 40 },
+          before: { color: "rgb(0, 0, 0)" },
+          after: { color: "rgb(255, 0, 0)" },
+        },
+      },
+    });
+    const originalMove = h.page.mouse.move;
+    h.page.mouse.move = async (x: number, y: number) => {
+      if (x === 0 && y === 0) return originalMove(x, y);
+      throw new Error("pointer blocked https://user:pass@example.com/x?token=secret#frag");
+    };
+    const result = await probePage("https://example.com", {
+      loader: h.loader,
+      overlays: "keep",
+      props: ["color"],
+      hover: [{ selector: ".btn" }],
+      settleMs: 0,
+    });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    const sample = result.hoverSamples[0];
+    expect(sample.before).toEqual({ color: "rgb(0, 0, 0)" });
+    expect(sample.after).toBeNull();
+    expect(sample.changedProps).toEqual([]);
+    expect(sample.error).toMatch(/pointer action failed/i);
+    expect(sample.error).not.toContain("user:pass");
+    expect(sample.error).not.toContain("token=secret");
+    expect(h.state.moves[h.state.moves.length - 1]).toEqual({ x: 0, y: 0 });
   });
 
   it("marks media inventory truncated with a redacted domError when the DOM scan throws", async () => {

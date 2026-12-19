@@ -974,4 +974,152 @@ describe("DISMISS_OVERLAYS_SNIPPET", () => {
       else (globalThis as any).getComputedStyle = prevGcs;
     }
   });
+
+  it("skips role=button, label and button controls nested inside anchor href ancestors", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const prevW = (globalThis as any).innerWidth;
+    const prevH = (globalThis as any).innerHeight;
+    const clicked: string[] = [];
+    const attrs: Record<string, Record<string, string>> = {};
+
+    function node(tag: string, opts: any = {}) {
+      const a: Record<string, string> = { ...(opts.attrs || {}) };
+      if (opts.id !== undefined) a.id = opts.id;
+      if (opts.type !== undefined) a.type = opts.type;
+      if (opts.href !== undefined) a.href = opts.href;
+      if (opts.role !== undefined) a.role = opts.role;
+      attrs[opts.id || tag] = a;
+      const classes: string[] = opts.classes || [];
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        nodeType: 1,
+        id: opts.id || "",
+        className: classes.join(" "),
+        classList: classes,
+        textContent: opts.text || "",
+        hidden: false,
+        disabled: false,
+        form: null,
+        value: "",
+        children: [] as any[],
+        parentElement: opts.parentElement || null,
+        parentNode: opts.parentElement || null,
+        _rect: opts.rect || { x: 20, y: 20, width: 24, height: 24 },
+        _key: opts.id || tag,
+        _controls: opts.controls || [],
+        getBoundingClientRect() {
+          return this._rect;
+        },
+        getAttribute(name: string) {
+          const map = attrs[this._key] || {};
+          return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : null;
+        },
+        hasAttribute(name: string) {
+          const map = attrs[this._key] || {};
+          return Object.prototype.hasOwnProperty.call(map, name);
+        },
+        contains(other: any) {
+          return other === this || this.children.indexOf(other) !== -1;
+        },
+        querySelectorAll(sel: string) {
+          return sel === "button, a, [role='button']" ? this._controls : [];
+        },
+        click() {
+          clicked.push(this.id || this.textContent);
+        },
+      };
+      el.type = opts.type !== undefined ? opts.type : "";
+      if (opts.parentElement) opts.parentElement.children.push(el);
+      return el;
+    }
+
+    const awayAnchor = node("a", { id: "away-anchor", attrs: { href: "/away" } });
+    const nestedRole = node("div", {
+      id: "nested-role",
+      text: "Close",
+      attrs: { role: "button" },
+      parentElement: awayAnchor,
+    });
+    const middleWrap = node("span", { id: "middle-wrap", parentElement: awayAnchor });
+    const nestedButton = node("button", {
+      id: "nested-button",
+      type: "button",
+      text: "Dismiss",
+      parentElement: middleWrap,
+    });
+    const nestedLabel = node("label", {
+      id: "nested-label",
+      text: "Close",
+      attrs: { role: "button" },
+      parentElement: awayAnchor,
+    });
+    const svgAnchor = node("a", { id: "svg-anchor", attrs: { "xlink:href": "/svg-away" } });
+    const svgNested = node("div", {
+      id: "svg-nested",
+      text: "No thanks",
+      attrs: { role: "button" },
+      parentElement: svgAnchor,
+    });
+    const hrefCarrier = node("g", {
+      id: "href-carrier",
+      attrs: { "xlink:href": "/carrier-away" },
+    });
+    const carrierNested = node("button", {
+      id: "carrier-nested",
+      type: "button",
+      text: "Got it",
+      parentElement: hrefCarrier,
+    });
+    const safeBtn = node("button", {
+      id: "safe-outside",
+      type: "button",
+      text: "Close",
+    });
+    const overlay = node("div", {
+      id: "cookie-banner",
+      classes: ["banner"],
+      rect: { x: 0, y: 0, width: 400, height: 300 },
+      controls: [nestedRole, nestedButton, nestedLabel, svgNested, carrierNested, safeBtn],
+    });
+
+    const visible = { display: "block", visibility: "visible", opacity: "1", position: "fixed" };
+    (globalThis as any).innerWidth = 1024;
+    (globalThis as any).innerHeight = 768;
+    (globalThis as any).getComputedStyle = () => visible;
+    (globalThis as any).document = {
+      documentElement: { clientWidth: 1024, clientHeight: 768 },
+      querySelectorAll(sel: string) {
+        if (sel === "*") return [overlay];
+        return [];
+      },
+      elementFromPoint() {
+        return null;
+      },
+    };
+    try {
+      const out = DISMISS_OVERLAYS_SNIPPET();
+      expect(out.attempted).toBe(1);
+      expect(out.dismissed).toEqual(['button#safe-outside "Close"']);
+      expect(clicked).toEqual(["safe-outside"]);
+      for (const unsafeId of [
+        "nested-role",
+        "nested-button",
+        "nested-label",
+        "svg-nested",
+        "carrier-nested",
+      ]) {
+        expect(clicked).not.toContain(unsafeId);
+      }
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+      if (prevW === undefined) delete (globalThis as any).innerWidth;
+      else (globalThis as any).innerWidth = prevW;
+      if (prevH === undefined) delete (globalThis as any).innerHeight;
+      else (globalThis as any).innerHeight = prevH;
+    }
+  });
 });

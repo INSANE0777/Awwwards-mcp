@@ -293,6 +293,7 @@ export const SCROLL_ROOT_SNIPPET = function (): {
   const doc = g.document;
   const de = doc && doc.documentElement ? doc.documentElement : null;
   const body = doc && doc.body ? doc.body : null;
+  const vw = Number(g.innerWidth || (de && de.clientWidth) || 0);
   const vh = Number(g.innerHeight || (de && de.clientHeight) || 0);
   const docHeight = Math.max(
     Number(de && de.scrollHeight) || 0,
@@ -337,7 +338,12 @@ export const SCROLL_ROOT_SNIPPET = function (): {
         const w = Number(r && r.width) || 0;
         const h = Number(r && r.height) || 0;
         if (w <= 0 || h <= 0) continue;
-        const area = w * h;
+        const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
+        const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
+        const visibleW = Math.max(0, Math.min(left + w, vw) - Math.max(left, 0));
+        const visibleH = Math.max(0, Math.min(top + h, vh) - Math.max(top, 0));
+        if (visibleW <= 0 || visibleH <= 0) continue;
+        const area = visibleW * visibleH;
         if (area > bestArea) {
           bestArea = area;
           scroller = el;
@@ -761,7 +767,7 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
   selector: string;
   index: number;
   props: string[];
-}): { rect?: ProbeRect; styles?: Record<string, string>; error?: string } {
+}): { rect?: ProbeRect; styles?: Record<string, string>; visible?: boolean; error?: string } {
   const g = globalThis as any;
   const doc = g.document;
 
@@ -872,15 +878,31 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
       r = el.getBoundingClientRect();
     } catch {}
   }
+  let visible = true;
+  try {
+    const cs = g.getComputedStyle(el);
+    if (cs) {
+      const display = String(cs.display || "");
+      const visibility = String(cs.visibility || "");
+      if (display === "none" || visibility === "hidden" || visibility === "collapse") {
+        visible = false;
+      }
+    }
+  } catch {}
   return {
     rect: roundRect(r),
     styles: readStyles(el, arg && Array.isArray(arg.props) ? arg.props.slice(0, 32) : []),
+    visible: visible,
   };
 };
 
 export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
   props: string[];
-}): Record<string, string> | null {
+}): {
+  styles: Record<string, string>;
+  hovered: boolean;
+  occluded: boolean;
+} | null {
   const g = globalThis as any;
   const doc = g.document;
 
@@ -937,10 +959,43 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
     el,
     arg && Array.isArray(arg.props) ? arg.props.slice(0, 32) : [],
   );
+  let hovered = true;
+  try {
+    if (el && typeof el.matches === "function") {
+      hovered = !!el.matches(":hover");
+    }
+  } catch {
+    hovered = true;
+  }
+  let occluded = false;
+  try {
+    if (doc && typeof doc.elementFromPoint === "function") {
+      const r = el.getBoundingClientRect();
+      const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
+      const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
+      const cx = left + (Number(r && r.width) || 0) / 2;
+      const cy = top + (Number(r && r.height) || 0) / 2;
+      const hit = doc.elementFromPoint(cx, cy);
+      if (hit) {
+        let related = hit === el;
+        if (!related && typeof el.contains === "function") {
+          try {
+            related = !!el.contains(hit);
+          } catch {}
+        }
+        if (!related && typeof hit.contains === "function") {
+          try {
+            related = !!hit.contains(el);
+          } catch {}
+        }
+        if (!related) occluded = true;
+      }
+    }
+  } catch {}
   try {
     el.removeAttribute("data-__probe_hover");
   } catch {}
-  return styles;
+  return { styles: styles, hovered: hovered, occluded: occluded };
 };
 
 export const MEDIA_DOM_SNIPPET = function (): {
@@ -1246,7 +1301,12 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
       if (!root) return "";
       if (typeof root.nodeType !== "number") {
         // Non-DOM test doubles only; real DOM elements use the bounded walk below.
-        return String(root.outerHTML == null ? "" : root.outerHTML).slice(0, limit);
+        const raw = String(root.outerHTML == null ? "" : root.outerHTML);
+        if (raw.length <= limit) return raw;
+        const sliced = raw.slice(0, limit);
+        const lastLt = sliced.lastIndexOf("<");
+        const lastGt = sliced.lastIndexOf(">");
+        return lastLt > lastGt ? sliced.slice(0, lastLt) : sliced;
       }
       const out: string[] = [];
       let len = 0;
@@ -1313,6 +1373,8 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
           }
         }
         open += ">";
+        // Never emit a truncated opening tag mid-attribute; drop it if it does not fit.
+        if (open.length > limit - len) break;
         if (!append(open)) break;
         if (voidTags[tag]) continue;
         stack.push({ node: node, close: true });
@@ -2275,30 +2337,62 @@ export async function probePage(
         const rect = normalizeRect(prep.rect);
         const cx = rect.x + rect.width / 2;
         const cy = rect.y + rect.height / 2;
-        if (rect.width > 0 && rect.height > 0) {
+        let hoverError: string | undefined;
+        if (!(rect.width > 0 && rect.height > 0)) {
+          hoverError = "Hover target has a zero-sized rect (width or height is 0); cannot hover.";
+        } else if (prep.visible === false) {
+          hoverError =
+            "Hover target is not visible (display:none or visibility:hidden); cannot hover.";
+        } else if (
+          cx < 0 ||
+          cy < 0 ||
+          cx >= info.viewport.width ||
+          cy >= info.viewport.height
+        ) {
+          hoverError = "Hover target center is outside the viewport; cannot hover.";
+        }
+        let after: Record<string, string> | null = null;
+        if (!hoverError) {
           try {
             if (page.mouse && typeof page.mouse.move === "function") {
               await page.mouse.move(cx, cy);
             } else if (index === 0 && typeof page.hover === "function") {
               await page.hover(selector, { timeout: 2000 });
+            } else {
+              hoverError = "No pointer input available to hover the target.";
             }
-          } catch {}
-        }
-        await pause(page, HOVER_SETTLE_MS);
-        let after: Record<string, string> | null = null;
-        let hoverError: string | undefined;
-        try {
-          const rawAfter = await page.evaluate(HOVER_SNAPSHOT_SNIPPET, {
-            probe: "hover-snapshot",
-            props,
-          });
-          if (rawAfter && typeof rawAfter === "object") {
-            after = normalizeStyles(rawAfter, props);
-          } else {
-            hoverError = "Hover snapshot returned no element state";
+          } catch (err) {
+            hoverError = clipStr(
+              "Hover pointer action failed: " + normalizeError(err),
+              MAX_ERROR_CHARS,
+            );
           }
-        } catch (err) {
-          hoverError = normalizeError(err);
+          await pause(page, HOVER_SETTLE_MS);
+          if (!hoverError) {
+            try {
+              const rawAfter = await page.evaluate(HOVER_SNAPSHOT_SNIPPET, {
+                probe: "hover-snapshot",
+                props,
+              });
+              const rawStyles =
+                rawAfter && typeof rawAfter === "object" ? (rawAfter as any).styles : null;
+              if (rawStyles && typeof rawStyles === "object") {
+                if ((rawAfter as any).occluded === true) {
+                  hoverError =
+                    "Hover target is occluded by another element at its center; hover state not verified.";
+                } else if ((rawAfter as any).hovered === false) {
+                  hoverError =
+                    "Hover target did not enter :hover state; hover state not verified.";
+                } else {
+                  after = normalizeStyles(rawStyles, props);
+                }
+              } else {
+                hoverError = "Hover snapshot returned no element state";
+              }
+            } catch (err) {
+              hoverError = normalizeError(err);
+            }
+          }
         }
         if (page.mouse && typeof page.mouse.move === "function") {
           try {
@@ -2307,7 +2401,7 @@ export async function probePage(
           await pause(page, HOVER_RESET_SETTLE_MS);
         }
         const changedProps: string[] = [];
-        if (after) {
+        if (after && !hoverError) {
           for (const p of props) {
             if ((before[p] ?? "") !== (after[p] ?? "")) changedProps.push(p);
           }
@@ -2318,7 +2412,7 @@ export async function probePage(
           rect,
           changedProps,
           before,
-          after,
+          after: hoverError ? null : after,
         };
         if (hoverError) hoverSample.error = hoverError;
         hoverSamples.push(hoverSample);

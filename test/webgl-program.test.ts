@@ -237,14 +237,14 @@ describe("WEBGL_HOOK_SNIPPET / WEBGL_COLLECT_SNIPPET", () => {
 
       const program = {
         __uniforms: [
-          { name: "uTime", type: 0x8b50, size: 1 },
-          { name: "uColor", type: 0x8b52, size: 1 },
-          { name: "uFlag", type: 0x8b58, size: 1 },
-          { name: "uTex", type: 0x8b5f, size: 1 },
-          { name: "uMissing", type: 0x8b54, size: 1 },
+          { name: "uTime", type: 0x1406, size: 1 },
+          { name: "uColor", type: 0x8b50, size: 1 },
+          { name: "uFlag", type: 0x8b56, size: 1 },
+          { name: "uTex", type: 0x8b5e, size: 1 },
+          { name: "uMissing", type: 0x1404, size: 1 },
           { name: "uCustom", type: 0x9999, size: 1 },
         ],
-        __uniformValues: [1.5, new Float32Array([0.25, 0.5, 0.75]), true, 2, 9, 7],
+        __uniformValues: [1.5, new Float32Array([0.25, 0.5]), true, 2, 9, 7],
         __nullLocations: ["uMissing"],
       };
       gl.attachShader(program, vs);
@@ -269,7 +269,7 @@ describe("WEBGL_HOOK_SNIPPET / WEBGL_COLLECT_SNIPPET", () => {
           shaders: [0, 1],
           uniforms: [
             { name: "uTime", type: "FLOAT", value: "1.5" },
-            { name: "uColor", type: "FLOAT_VEC3", value: "0.25, 0.5, 0.75" },
+            { name: "uColor", type: "FLOAT_VEC2", value: "0.25, 0.5" },
             { name: "uFlag", type: "BOOL", value: "true" },
             { name: "uTex", type: "SAMPLER_2D", value: "2" },
             { name: "uMissing", type: "INT" },
@@ -281,6 +281,34 @@ describe("WEBGL_HOOK_SNIPPET / WEBGL_COLLECT_SNIPPET", () => {
       ]);
       expect(snap.shadersTruncated).toBe(false);
       expect(snap.programsTruncated).toBe(false);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("maps standard WebGL uniform type enums to their canonical names", () => {
+    const env = installHook();
+    try {
+      const gl = env.gl;
+      const types: Array<[number, string]> = [
+        [0x1404, "INT"],
+        [0x1406, "FLOAT"],
+        [0x8b50, "FLOAT_VEC2"],
+        [0x8b52, "FLOAT_VEC4"],
+        [0x8b56, "BOOL"],
+        [0x8b5c, "FLOAT_MAT4"],
+        [0x8b5e, "SAMPLER_2D"],
+        [0x8b60, "SAMPLER_CUBE"],
+      ];
+      const program = {
+        __uniforms: types.map(([type], i) => ({ name: "u" + i, type })),
+      };
+      gl.attachShader(program, gl.createShader(VERTEX_SHADER));
+      gl.linkProgram(program);
+      const snap = snapshot();
+      expect(snap.programs[0].uniforms).toEqual(
+        types.map(([, type], i) => ({ name: "u" + i, type })),
+      );
     } finally {
       env.restore();
     }
@@ -527,7 +555,7 @@ describe("WEBGL_HOOK_SNIPPET / WEBGL_COLLECT_SNIPPET", () => {
       const vs = gl.createShader(VERTEX_SHADER);
       gl.shaderSource(vs, "void main(){}");
       const program = {
-        __uniforms: [{ name: "uTime", type: 0x8b50 }],
+        __uniforms: [{ name: "uTime", type: 0x1406 }],
         __uniformValues: [1.5],
       };
       gl.attachShader(program, vs);

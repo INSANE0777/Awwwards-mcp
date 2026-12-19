@@ -16,6 +16,22 @@ import { errorResponse, text } from "../types.js";
 import type { DumpComputedArgs, ProbePageArgs, ToolResponse } from "../types.js";
 
 const MAX_ERROR_CHARS = 500;
+const ALLOWED_PROBE_PROTOCOLS = new Set(["http:", "https:", "file:"]);
+
+function validateProbeUrlScheme(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "Invalid URL: expected an absolute http://, https://, or file:// URL.";
+  }
+  if (!ALLOWED_PROBE_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+    const rawScheme = parsed.protocol.toLowerCase().replace(/:$/, "");
+    const scheme = rawScheme.replace(/[^a-z0-9+.-]/g, "").slice(0, 20) || "unknown";
+    return `Unsupported URL scheme "${scheme}": only http://, https://, and file:// URLs are allowed.`;
+  }
+  return null;
+}
 
 function sanitizeErrorText(value: unknown, fallback: string): string {
   let message = "";
@@ -204,6 +220,8 @@ function provenanceFor(
 }
 
 export async function probe_page(ctx: HandlerContext, args: ProbePageArgs): Promise<ToolResponse> {
+  const schemeError = validateProbeUrlScheme(args.url);
+  if (schemeError) return errorToolResponse(schemeError);
   const guard = args.publicOnly ? await startPublicNetworkGuard(args.url) : null;
   if (guard && "error" in guard) {
     return errorToolResponse(sanitizeErrorText(guard.error, "publicOnly refused this URL."));
@@ -256,6 +274,8 @@ export async function probe_page(ctx: HandlerContext, args: ProbePageArgs): Prom
 }
 
 export async function dump_computed(ctx: HandlerContext, args: DumpComputedArgs): Promise<ToolResponse> {
+  const schemeError = validateProbeUrlScheme(args.url);
+  if (schemeError) return errorToolResponse(schemeError);
   const guard = args.publicOnly ? await startPublicNetworkGuard(args.url) : null;
   if (guard && "error" in guard) {
     return errorToolResponse(sanitizeErrorText(guard.error, "publicOnly refused this URL."));
@@ -312,6 +332,8 @@ export async function capture_webgl_program(ctx: HandlerContext, args: {
   waitStrategy?: WebglProgramOptions["waitStrategy"];
   publicOnly?: boolean;
 }): Promise<ToolResponse> {
+  const schemeError = validateProbeUrlScheme(args.url);
+  if (schemeError) return errorToolResponse(schemeError);
   const guard = args.publicOnly ? await startPublicNetworkGuard(args.url) : null;
   if (guard && "error" in guard) {
     return errorToolResponse(sanitizeErrorText(guard.error, "publicOnly refused this URL."));
