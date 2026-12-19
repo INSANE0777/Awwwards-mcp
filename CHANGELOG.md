@@ -19,6 +19,10 @@
 - `get_motion_dna` now accepts `forceRefresh` as an alias of `recapture` and returns `cached` and `cacheAgeMs` on every response (0 for a fresh capture). Cached rows older than the 90-day TTL or structurally incomplete/malformed (including rows without `censusSummary.gsapRegistryCount`) count as misses and recapture; a malformed cache row no longer fails the lookup.
 - `analyze_hover_census` now derives each `:hover` rule's trigger selector (the part before `:hover`) and queries all matching DOM elements instead of only interactive controls, so descendant rules such as `.card:hover .title` hover `.card`. Triggers are deduped and sampled round-robin up to 20 candidates (caps: 120 triggers, 120 scanned nodes, 4 inspected per trigger per turn); candidates are skipped unless visible, non-zero-rect and non-near-zero-opacity (own or ancestor opacity ≤0.05 skipped; ancestor walk bounded at 16 levels). Descendant changes are captured additively as `targets` (≤40 rows per candidate, including hidden/`display:none`/`visibility:hidden`/zero-rect resting baselines that count toward the 40-row cap and are diffed when they become visible; a pure visibility reveal with identical watched props reports all `HOVER_PROPS`); label mismatches never fall back to array index and are skipped, and descendant changes are unioned into `changedProps`. `candidates` reports the labeled trigger count.
 
+### Maintenance
+
+- MCP URL input schemas now use Zod 4's top-level `z.url()` format schema instead of the legacy-style `z.string().url()` chain (identical validation and JSON Schema output, aligned with current Zod docs).
+
 ## v1.24.0 - 2026-12-17
 
 ### Triage opens with a coding agent

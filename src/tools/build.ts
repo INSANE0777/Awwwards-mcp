@@ -84,7 +84,7 @@ export function registerAnalyzeStack(ctx: ToolContext): void {
     "analyze_stack",
     "Fingerprint a page's framework (Next.js/Astro/Nuxt/Remix/SvelteKit/WordPress/Webflow/Framer), CSS framework (Tailwind/Bootstrap), and marker libs from fetched HTML — runs on any URL, one polite request, no browser",
     {
-      url: z.string().url().describe("Page URL to fetch and fingerprint"),
+      url: z.url().describe("Page URL to fetch and fingerprint"),
       timeoutMs: z.number().int().min(1000).max(30000).optional().describe("Fetch timeout in ms (default 15000)"),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -97,7 +97,7 @@ export function registerGetMotionDna(ctx: ToolContext): void {
     "get_motion_dna",
     "Get the Motion DNA of a website: animation stack, ScrollTrigger/pin/scrub counts, easing vocabulary and duration distribution. Live captures append a `censusSummary` block (per-source scroll-census counts) from the same single launch. Serves the corpus first; live-captures unseen URLs (headless browser required). Responses include `cached` (true when served from cache) and `cacheAgeMs` (ms since capturedAt; 0 for a fresh capture). Cached records older than 90 days or structurally unusable are recaptured. Use `recapture` or its alias `forceRefresh` to bypass the cache.",
     {
-      url: z.string().url().describe("Absolute site URL"),
+      url: z.url().describe("Absolute site URL"),
       recapture: z.boolean().default(false).describe("Force a fresh live capture even if a recent record exists (alias: forceRefresh)"),
       forceRefresh: z.boolean().default(false).describe("Force a fresh live capture even if a recent record exists (alias of recapture)"),
     },

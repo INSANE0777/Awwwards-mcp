@@ -13,7 +13,7 @@ export function registerProbePage(ctx: ToolContext): void {
     "probe_page",
     "Declarative page probe for rebuild measurement: samples selected elements' computed styles and rects at scroll positions (auto-detects an inner overflow-y auto/scroll container and reports scrollMode 'element' + scrollRoot, else 'document'), discovers position:sticky elements once and re-reads their offsets per sample, records hover before/after style diffs with a bounded pointer-reset settle (snapshot failures are reported as per-sample errors), and optionally records metadata for the first 200 network responses of all resource types (bodies are never read or returned) plus a bounded DOM media inventory (DOM scan failures surface media.domError and mediaTruncated). Scroll height is re-measured during sampling; growth extends the scroll plan when to/steps are omitted up to the 150-sample cap, and warning is set when the page cannot scroll, height grows (including explicit-scroll growth), or the 150-sample/4M-character serialized sample budget is hit. No arbitrary JavaScript is accepted; all counts/strings/aggregate output are bounded, and URL-like values in computed styles are redacted. By default overlay dismissal clicks safe close/deny controls inside known overlays/consent widgets (never accepts/submits/follows links; may change page state/URL); pass overlays:\"keep\" to skip all overlay clicks (the probe still scrolls, moves the pointer, and writes internal marker attributes). Runs on any URL you are authorized to inspect. Requires the optional Playwright dependency. Evidence is measured output, not authored CSS provenance.",
     {
-      url: z.string().url().describe("Absolute URL (https:// or file://) of the page to probe"),
+      url: z.url().describe("Absolute URL (https:// or file://) of the page to probe"),
       selectors: z
         .array(z.string().min(1).max(512))
         .max(20)
@@ -79,7 +79,7 @@ export function registerDumpComputed(ctx: ToolContext): void {
     "dump_computed",
     "Dump computed styles, rects, text and optional HTML for every element matching a selector at a chosen depth. Walks all matched roots in document order within maxNodes (default 200, max 500), returning count, rootsDumped and a bounded node list with per-node paths, tags, classes, rects and requested computed CSS properties; URL-like values in styles, text and html are redacted, and includeHtml returns a bounded outerHTML-like serialization (<=500 chars; comments omitted, attributes/children capped), not raw DOM outerHTML. truncated is set when roots, nodes, depth levels or a node's 300-child cap are skipped. No arbitrary JavaScript is accepted. By default overlay dismissal clicks safe close/deny controls inside known overlays/consent widgets (never accepts/submits/follows links; may change page state/URL); pass overlays:\"keep\" to skip all overlay clicks. Runs on any URL you are authorized to inspect. Requires the optional Playwright dependency.",
     {
-      url: z.string().url().describe("Absolute URL (https:// or file://) of the page to inspect"),
+      url: z.url().describe("Absolute URL (https:// or file://) of the page to inspect"),
       selector: z
         .string()
         .min(1)
@@ -116,7 +116,7 @@ export function registerCaptureWebglProgram(ctx: ToolContext): void {
     "capture_webgl_program",
     "Capture WebGL1/WebGL2 shader source and linked program/uniform metadata by hooking shaderSource/attachShader/detachShader/linkProgram before page scripts run. Returns bounded shader sources deduped by full-source hash, program-shader links, snapshot-time uniform names/types/values, and canvas enumeration labels (tag#id.class[index], not unique CSS selectors; canvasesTruncated is true when the page has more than 32 canvases). Read-only: performs no clicks or form submits. Main-thread WebGLRenderingContext/WebGL2RenderingContext only; workers, OffscreenCanvas, iframe realms, WebGPU and hostile-page tampering are not covered. Requires the optional Playwright dependency. Runs on any URL you are authorized to inspect.",
     {
-      url: z.string().url().describe("Absolute URL (https:// or file://) of the page to inspect"),
+      url: z.url().describe("Absolute URL (https:// or file://) of the page to inspect"),
       viewport: viewportSchema,
       waitStrategy: waitStrategySchema,
       publicOnly: z

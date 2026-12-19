@@ -9,7 +9,7 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("dna"),
-      url: z.string().url().describe("Absolute site URL"),
+      url: z.url().describe("Absolute site URL"),
       recapture: z
         .boolean()
         .default(false)
@@ -19,7 +19,7 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("scroll"),
-      url: z.string().url().describe("Absolute page URL to census"),
+      url: z.url().describe("Absolute page URL to census"),
       // Inline optional enum, not waitStrategySchema: that schema's .default("load")
       // would shadow the handler's own networkidle default.
       waitStrategy: z
@@ -46,7 +46,7 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("hover"),
-      url: z.string().url().describe("Absolute page URL to census"),
+      url: z.url().describe("Absolute page URL to census"),
       // Inline optional enum, not waitStrategySchema: see scroll branch.
       waitStrategy: z
         .enum(["load", "networkidle"])

@@ -33,8 +33,8 @@ const flowActionSchema = z.discriminatedUnion("action", [
 ]);
 
 export const verifyFlowArgsSchema = z.object({
-  buildUrl: z.string().url().describe("URL of the build to exercise (http(s), local dev server or deployed)"),
-  referenceUrl: z.string().url().describe("URL of the reference page to compare against"),
+  buildUrl: z.url().describe("URL of the build to exercise (http(s), local dev server or deployed)"),
+  referenceUrl: z.url().describe("URL of the reference page to compare against"),
   steps: z.array(flowActionSchema).min(1).max(MAX_STEPS).describe("1-6 actions run on both pages in order; each scroll/click is followed by a 150 ms settle"),
   viewport: z.enum(["desktop", "mobile"]).optional().describe("desktop = 1440x900; mobile = 390x844 iPhone-class; both run in fresh headless launches"),
   waitStrategy: z.enum(["load", "networkidle"]).optional().describe("'load' (default) waits for load plus a 3 s settle; 'networkidle' waits for network quiet"),

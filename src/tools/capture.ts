@@ -6,7 +6,7 @@ export function registerCaptureLiveSite(ctx: ToolContext): void {
     "capture_live_site",
     "Take a fresh full-page screenshot of a live website URL using a headless browser. Requires the optional playwright dependency. Caveat: inner-scroll pages (body pinned, one container scrolls) return mode:\"anchors\" — six ordered viewport screenshots as JSON paths, not one full-page image.",
     {
-      url: z.string().url().describe("Absolute URL of the site to capture"),
+      url: z.url().describe("Absolute URL of the site to capture"),
       waitStrategy: waitStrategySchema,
       viewport: viewportSchema,
       inline: z
@@ -47,7 +47,7 @@ export function registerAnalyzePageStructure(ctx: ToolContext): void {
     "analyze_page_structure",
     "Extract a page's section band map (tag, label, background color, offset, height per band) via a headless browser, plus a conservative scrollMode (always present: document, element, virtual or canvas); virtualRoot appears only with virtual, and note only with canvas; virtualRoot is a label, not a guaranteed selector or replay root. Works on live URLs and file:// paths — use it to compare a reference site's structure against your local build. compare:\"mobile\" also captures at 390×844 and returns mobileBands + diff {heightDelta, bandsAdded, bandsRemoved, reordered} plus responsive evidence: horizontal overflow, small text and small tap targets. cdpEndpoint instead attaches to a browser you started (AWWWARDS_MCP_ATTACH=1) and scans the already-open matching page: it never navigates, scrolls, clicks or creates tabs.",
     {
-      url: z.string().url().describe("Absolute URL (https:// or file://) of the page to analyze"),
+      url: z.url().describe("Absolute URL (https:// or file://) of the page to analyze"),
       maxBands: z.number().int().min(5).max(60).default(40).describe("Cap on returned bands"),
       waitStrategy: waitStrategySchema,
       viewport: viewportSchema,
@@ -71,7 +71,7 @@ export function registerAnalyzeScrollMap(ctx: ToolContext): void {
     "analyze_scroll_map",
     "Per-element motion census of a live page: what animates, its CSS properties, duration, delay, easing, and what triggered it (GSAP ScrollTrigger, native CSS scroll()/view() timelines, data attributes, SMIL/SVG). Includes svgStrokes list for stroke draw-in effects. Runs on any URL you give it (builds, references) — does not fetch awwwards.com. Run twice (with reducedMotion) to audit prefers-reduced-motion degradation. Optional scrubProbe drives the page and returns real progress curves per scrubbed trigger. compact=true returns a token-diet summary. Every payload also carries a `choreography` block: stagger hints (hint selector/value/source, groups) distilled from GSAP tween vars and stepped delays across sibling animations.",
     {
-      url: z.string().url().describe("Absolute page URL to census"),
+      url: z.url().describe("Absolute page URL to census"),
       waitStrategy: z.enum(["load", "networkidle"]).optional()
         .describe("'load' plus a settle works on heavy sites; 'networkidle' (default) waits for total quiet"),
       viewport: viewportSchema,
@@ -92,7 +92,7 @@ export function registerAnalyzeHoverCensus(ctx: ToolContext): void {
     "analyze_hover_census",
     ":hover interaction census of a live page: extracts :hover rules from readable stylesheets, derives each rule's trigger selector (the part before :hover, so .card:hover .title hovers .card) and queries matching DOM elements across the page; labels up to 20 visible non-zero-rect triggers, samples hover before/after diffs for trigger styles and bounded descendant targets (including hidden-to-visible reveals), reports changed properties with transition duration/easing, unions descendant changes into changedProps and adds changed targets[] details. Use it to reproduce micro-interactions and verify interaction-state coverage. On mobile the hover loop is skipped and a note is returned. compact=true returns a token-diet summary. Runs on any URL — does not fetch awwwards.com.",
     {
-      url: z.string().url().describe("Absolute page URL to census"),
+      url: z.url().describe("Absolute page URL to census"),
       // Inline optional enum, not waitStrategySchema: that schema's .default("load")
       // would shadow captureHoverCensus's own networkidle default.
       waitStrategy: z.enum(["load", "networkidle"]).optional()
@@ -113,7 +113,7 @@ export function registerCaptureComponent(ctx: ToolContext): void {
     "capture_component",
     "Serialize a page component (structure, computed-style tokens, animations) into a portable pack for rebuild tooling. Adds typography usage summaries (families/sizes/weights/line-heights/letter-spacings, top 12 each + sampled node count) and paletteSummary (colour counts from node styles + pack colors, transparent/rgba(0,0,0,0)/none filtered, top 24). compact=true returns a token-diet summary and omits both. Runs on any URL — does not fetch awwwards.com.",
     {
-      url: z.string().url().describe("Absolute page URL whose component to serialize"),
+      url: z.url().describe("Absolute page URL whose component to serialize"),
       selector: z
         .string()
         .min(1)
@@ -138,7 +138,7 @@ export function registerExportDesignTokens(ctx: ToolContext): void {
     "export_design_tokens",
     "Extract a page's design tokens (colors, typography, spacing, radii, shadows, borders) from computed styles and return ordinal CSS custom properties plus a Tailwind theme map. Token names are ordinals (--color-1, --space-1, ...), never semantic guesses. Runs on any URL — does not fetch awwwards.com.",
     {
-      url: z.string().url().describe("Absolute page URL to extract tokens from"),
+      url: z.url().describe("Absolute page URL to extract tokens from"),
       selector: z
         .string()
         .min(1)
@@ -163,7 +163,7 @@ export function registerAnalyzeImages(ctx: ToolContext): void {
     "analyze_images",
     "Image-delivery audit of a live page: totals by format, loading strategy, responsiveness and dimensions; flags broken, oversized, tiny and missing-alt images with issue samples. The page loads its own assets (no tool-initiated fetches) after load, a 3s settle, fonts and a pre-scroll that triggers lazy loading. Runs on any URL — does not fetch awwwards.com.",
     {
-      url: z.string().url().describe("Absolute page URL to audit"),
+      url: z.url().describe("Absolute page URL to audit"),
       viewport: viewportSchema,
       maxImages: z
         .number()
@@ -183,7 +183,7 @@ export function registerCapturePose3d(ctx: ToolContext): void {
     "capture_pose_3d",
     "Capture a page's WebGL/canvas pose grid: samples the largest canvas (toDataURL, viewport-screenshot fallback) at up to 10 scroll steps with per-step scroll ratios, for studying scroll-driven canvas motion as frames. Frame evidence only — camera transforms are not recovered. Runs on any URL — does not fetch awwwards.com. Requires the optional playwright dependency.",
     {
-      url: z.string().url().describe("Absolute page URL to capture (https:// or file://)"),
+      url: z.url().describe("Absolute page URL to capture (https:// or file://)"),
       steps: z.number().int().min(3).max(10).optional()
         .describe("Scroll samples across the page (default 6)"),
       viewport: viewportSchema,
@@ -198,7 +198,7 @@ export function registerRecordSiteMotion(ctx: ToolContext): void {
     "record_site_motion",
     "Record a short motion-through video of a live website - preloader, scroll-triggered and hover/cursor animations - and return an inline filmstrip JPEG plus the .webm path. Requires the optional playwright and ffmpeg-static dependencies. Also writes a Motion Evidence Sheet (keyframes with census-stamped captions, diff masks, cursor-trail overlay, timeline strip) beside the filmstrip. This is not read-only: to expose hover/click motion it can click interactive elements and submit their forms.",
     {
-      url: z.string().url().describe("Absolute URL of the site to record"),
+      url: z.url().describe("Absolute URL of the site to record"),
       frames: z
         .number()
         .int()

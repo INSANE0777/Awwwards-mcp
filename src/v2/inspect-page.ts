@@ -9,7 +9,7 @@ export const inspectPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("structure"),
-      url: z.string().url().describe("Absolute URL (https:// or file://) of the page to analyze"),
+      url: z.url().describe("Absolute URL (https:// or file://) of the page to analyze"),
       maxBands: z.number().int().min(5).max(60).default(40).describe("Cap on returned bands"),
       waitStrategy: waitStrategySchema,
       viewport: viewportSchema,
@@ -31,7 +31,7 @@ export const inspectPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("tokens"),
-      url: z.string().url().describe("Absolute page URL to extract tokens from"),
+      url: z.url().describe("Absolute page URL to extract tokens from"),
       selector: z
         .string()
         .min(1)
@@ -50,7 +50,7 @@ export const inspectPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("stack"),
-      url: z.string().url().describe("Page URL to fetch and fingerprint"),
+      url: z.url().describe("Page URL to fetch and fingerprint"),
       timeoutMs: z.number().int().min(1000).max(30000).optional()
         .describe("Fetch timeout in ms (default 15000)"),
     })
