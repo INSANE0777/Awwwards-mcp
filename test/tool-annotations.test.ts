@@ -34,10 +34,10 @@ describe("tool annotations", () => {
     // cannot be expressed as a raw parameter shape. All registrations go
     // through the guarded tool()/registerTool() wrappers in server-instance.ts.
     const calls = src.match(/^\s*(?:ctx\.)?(?:tool|registerTool)\(/gm) ?? [];
-    // 41 historical tools + shortlist_references + 4 Phase 6A Atlas tools
-    // (registered only when the runtime flag is on; the source contract is
-    // still four hints each).
-    expect(calls.length).toBe(46);
+    // 41 historical tools + shortlist_references + 3 rebuild probe tools +
+    // 4 Phase 6A Atlas tools (registered only when the runtime flag is on;
+    // the source contract is still four hints each).
+    expect(calls.length).toBe(49);
 
     // Slice out each balanced-parens registration block and require the
     // four hint keys with explicit boolean values inside it.
@@ -97,6 +97,27 @@ describe("tool annotations", () => {
     expect(block).toContain("idempotentHint: false");
     expect(block).toContain("openWorldHint: true");
     expect(block).toContain("No screenshots");
+  });
+
+  it("registers the rebuild probe tools with explicit click semantics", () => {
+    for (const name of ["probe_page", "dump_computed"]) {
+      const block = registrationBlock("tool", name);
+      expect(block, name).toContain("readOnlyHint: false");
+      expect(block, name).toContain("destructiveHint: false");
+      expect(block, name).toContain("idempotentHint: false");
+      expect(block, name).toContain("openWorldHint: true");
+    }
+    const webgl = registrationBlock("tool", "capture_webgl_program");
+    expect(webgl).toContain("readOnlyHint: true");
+    expect(webgl).toContain("destructiveHint: false");
+    expect(webgl).toContain("idempotentHint: false");
+    expect(webgl).toContain("openWorldHint: true");
+    expect(registrationBlock("tool", "probe_page")).toContain("No arbitrary JavaScript is accepted");
+    expect(registrationBlock("tool", "probe_page")).toContain("overlays:");
+    expect(registrationBlock("tool", "dump_computed")).toContain("maxNodes:");
+    expect(registrationBlock("tool", "capture_webgl_program")).toContain(
+      "Main-thread WebGLRenderingContext/WebGL2RenderingContext only",
+    );
   });
 
   it("registers the Atlas tools with the spec annotations", () => {

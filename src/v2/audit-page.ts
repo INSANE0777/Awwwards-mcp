@@ -9,7 +9,7 @@ export const auditPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("performance"),
-      url: z.string().url().describe("Absolute http(s) URL of the page to audit"),
+      url: z.url().describe("Absolute http(s) URL of the page to audit"),
       viewport: z
         .enum(["desktop", "mobile"])
         .default("desktop")
@@ -30,7 +30,7 @@ export const auditPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("accessibility"),
-      url: z.string().url().describe("Absolute http(s) URL of the page to inspect"),
+      url: z.url().describe("Absolute http(s) URL of the page to inspect"),
       viewport: viewportSchema,
       limit: z
         .number()
@@ -44,7 +44,7 @@ export const auditPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("images"),
-      url: z.string().url().describe("Absolute page URL to audit"),
+      url: z.url().describe("Absolute page URL to audit"),
       viewport: viewportSchema,
       maxImages: z
         .number()
@@ -58,7 +58,7 @@ export const auditPageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("bundle"),
-      url: z.string().url().describe("Absolute page URL whose script chunks to inspect"),
+      url: z.url().describe("Absolute page URL whose script chunks to inspect"),
       keywords: z
         .array(z.string().min(1))
         .max(20)

@@ -92,23 +92,72 @@ export async function record_site_motion(ctx: HandlerContext, args: {
   }
 }
 
-// Pre-change cache rows (old captureMotionDna, or the first unified summaries)
-// carry no censusSummary.gsapRegistryCount; serving one warm would omit the
-// new diagnostic, so it counts as a miss and is recaptured once.
-function hasCensusRegistryCount(dna: MotionDna): boolean {
-  const summary = (dna as { censusSummary?: { gsapRegistryCount?: unknown } }).censusSummary;
-  return (
-    !!summary &&
-    typeof summary.gsapRegistryCount === "number" &&
-    Number.isFinite(summary.gsapRegistryCount)
-  );
+const SCROLL_MODELS = new Set(["lenis", "locomotive", "native", "unknown"]);
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+// Reject cached rows that are structurally incomplete/corrupt or predate the
+// current shape (no censusSummary.gsapRegistryCount). Empty-but-valid captures
+// (no libs, zero triggers) still pass, so only unusable rows recapture.
+function isUsableCachedMotionDna(dna: MotionDna): boolean {
+  if (!dna || typeof dna !== "object") return false;
+  const d = dna as unknown as Record<string, any>;
+  if (typeof d.url !== "string" || d.url.length === 0) return false;
+  if (!isFiniteNumber(d.capturedAt)) return false;
+  const stack = d.stack;
+  if (!stack || typeof stack !== "object") return false;
+  if (!Array.isArray(stack.libs) || !Array.isArray(stack.render)) return false;
+  if (!SCROLL_MODELS.has(stack.scrollModel)) return false;
+  const scroll = d.scroll;
+  if (!scroll || typeof scroll !== "object") return false;
+  if (
+    !isFiniteNumber(scroll.triggerCount) ||
+    !isFiniteNumber(scroll.scrubCount) ||
+    !isFiniteNumber(scroll.pinCount) ||
+    !isFiniteNumber(scroll.scrubRatio) ||
+    !Array.isArray(scroll.sample)
+  ) return false;
+  if (!Array.isArray(d.easingVocab)) return false;
+  const duration = d.durationVocab;
+  if (
+    duration !== null &&
+    (!duration ||
+      typeof duration !== "object" ||
+      !isFiniteNumber(duration.p25) ||
+      !isFiniteNumber(duration.median) ||
+      !isFiniteNumber(duration.p75))
+  ) return false;
+  const summary = d.censusSummary;
+  if (!summary || typeof summary !== "object") return false;
+  if (!summary.counts || typeof summary.counts !== "object" || Array.isArray(summary.counts)) return false;
+  return isFiniteNumber(summary.gsapRegistryCount);
 }
 
-export async function get_motion_dna(ctx: HandlerContext, args: { url: string; recapture?: boolean }): Promise<ToolResponse> {
+export async function get_motion_dna(ctx: HandlerContext, args: {
+  url: string;
+  recapture?: boolean;
+  forceRefresh?: boolean;
+}): Promise<ToolResponse> {
   try {
-    const cached = args.recapture ? null : ctx.cache.getMotionDna(args.url);
-    if (cached && Date.now() - cached.capturedAt < MOTION_DNA_TTL_MS && hasCensusRegistryCount(cached)) {
-      return { content: [text(JSON.stringify(cached, null, 1))] };
+    const force = args.recapture === true || args.forceRefresh === true;
+    let cached: MotionDna | null = null;
+    if (!force) {
+      try {
+        cached = ctx.cache.getMotionDna(args.url);
+      } catch {
+        cached = null; // malformed cache row is a miss, not a failed lookup
+      }
+    }
+    const now = ctx.nowMs();
+    if (cached && isUsableCachedMotionDna(cached)) {
+      const age = now - cached.capturedAt;
+      if (age < MOTION_DNA_TTL_MS) {
+        return {
+          content: [
+            text(JSON.stringify({ ...cached, cached: true, cacheAgeMs: Math.max(0, age) }, null, 1)),
+          ],
+        };
+      }
     }
     // C2: lazy default switched to the single-launch orchestrator (the old
     // captureMotionDna stays exported for compat / kit callers).
@@ -118,7 +167,7 @@ export async function get_motion_dna(ctx: HandlerContext, args: { url: string; r
         import("../../motion-dna.js").then((m) => m.captureMotionDnaUnified(url, opts)));
     const dna = await capture(args.url, { viewport: "desktop" });
     ctx.cache.upsertMotionDna(dna);
-    return { content: [text(JSON.stringify(dna, null, 1))] };
+    return { content: [text(JSON.stringify({ ...dna, cached: false, cacheAgeMs: 0 }, null, 1))] };
   } catch (err) {
     return errorResponse(err);
   }

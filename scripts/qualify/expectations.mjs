@@ -1,6 +1,6 @@
 // Surface expectations and probe classifiers for Atlas release qualification.
 // The counts are the current Phase 6 surfaces: the flag-off surface is
-// 42 full / 14 core / 15 v2 and the flag-on surface is 46 full / 14 core /
+// 45 full / 14 core / 15 v2 and the flag-on surface is 49 full / 14 core /
 // 16 v2.
 
 export const ATLAS_FULL_TOOLS = Object.freeze([
@@ -68,8 +68,8 @@ export const ATLAS_V2_BRANCH_KINDS = Object.freeze(
 );
 
 export const EXPECTED_COUNTS = Object.freeze({
-  off: Object.freeze({ full: 42, core: 14, v2: 15 }),
-  on: Object.freeze({ full: 46, core: 14, v2: 16 }),
+  off: Object.freeze({ full: 45, core: 14, v2: 15 }),
+  on: Object.freeze({ full: 49, core: 14, v2: 16 }),
 });
 
 export function expectedCount(flagOn, profile) {

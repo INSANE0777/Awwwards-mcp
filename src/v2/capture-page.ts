@@ -29,7 +29,7 @@ export const capturePageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("screenshot"),
-      url: z.string().url().describe("Absolute URL of the site to capture"),
+      url: z.url().describe("Absolute URL of the site to capture"),
       waitStrategy: waitStrategySchema,
       viewport: viewportSchema,
       inline: z
@@ -58,7 +58,7 @@ export const capturePageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("component"),
-      url: z.string().url().describe("Absolute page URL whose component to serialize"),
+      url: z.url().describe("Absolute page URL whose component to serialize"),
       selector: z
         .string()
         .min(1)
@@ -77,7 +77,7 @@ export const capturePageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("pose"),
-      url: z.string().url().describe("Absolute page URL to capture (https:// or file://)"),
+      url: z.url().describe("Absolute page URL to capture (https:// or file://)"),
       steps: z.number().int().min(3).max(10).optional()
         .describe("Scroll samples across the page (default 6)"),
       viewport: viewportSchema,
@@ -184,7 +184,7 @@ export const capturePageRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("recording"),
-      url: z.string().url().describe("Absolute URL of the site to record"),
+      url: z.url().describe("Absolute URL of the site to record"),
       frames: z
         .number()
         .int()

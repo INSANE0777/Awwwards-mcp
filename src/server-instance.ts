@@ -27,6 +27,7 @@ Choose tools by domain:
 - Build vs verify: build_project converts a local HTML rebuild into Vite/Astro/Next; verify_build scores a build against a reference; verify_flow compares interaction steps; build_pose_stub, build_gsap_stub and build_motion_manifest are pure/offline builders.
 - Evidence tools (audit_url, analyze_accessibility, analyze_images, analyze_stack, analyze_bundle, analyze_network_capture) report evidence, not grades; read coverage/error fields before trusting numbers.
 - References: shortlist_references (brief -> up to 5 evidence-backed references + local dossier).
+- Rebuild probes (full profile, v1-only): probe_page (bounded computed styles/rects at scroll/hover states, sticky offsets, media inventory; no arbitrary JS) vs dump_computed (one selector's bounded computed subtree) vs capture_webgl_program (main-thread WebGL1/2 shader/program hooks; best-effort and tamperable; no workers, OffscreenCanvas, iframes or WebGPU).
 
 AWWWARDS_MCP_PROFILE=core exposes 14 core tools for the build loop and its discovery helpers; the default full profile exposes the complete set. Optional browser tools need Playwright; audit_url uses an installed Chrome/Edge over CDP instead, and record_site_motion also needs ffmpeg-static. Awwwards requests are rate-limited and cached.
 

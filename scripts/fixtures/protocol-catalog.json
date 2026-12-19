@@ -421,6 +421,36 @@
             "openWorldHint": true
           },
           "outputSchema": false
+        },
+        {
+          "name": "probe_page",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "outputSchema": false
+        },
+        {
+          "name": "dump_computed",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "outputSchema": false
+        },
+        {
+          "name": "capture_webgl_program",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "outputSchema": false
         }
       ],
       "core": [
@@ -1134,6 +1164,36 @@
           "name": "shortlist_references",
           "annotations": {
             "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "outputSchema": false
+        },
+        {
+          "name": "probe_page",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "outputSchema": false
+        },
+        {
+          "name": "dump_computed",
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "outputSchema": false
+        },
+        {
+          "name": "capture_webgl_program",
+          "annotations": {
+            "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true

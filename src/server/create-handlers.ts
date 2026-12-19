@@ -54,6 +54,7 @@ import {
   search_motion,
 } from "./handlers/motion.js";
 import { shortlist_references } from "./handlers/shortlist.js";
+import { capture_webgl_program, dump_computed, probe_page } from "./handlers/probe.js";
 import {
   capture_atlas,
   export_evidence_pack,
@@ -109,6 +110,9 @@ export function createHandlers(deps: CreateHandlersDeps): Handlers {
     new_winners: (args) => new_winners(ctx, args),
     watch_site: (args) => watch_site(ctx, args),
     shortlist_references: (args) => shortlist_references(ctx, args),
+    probe_page: (args) => probe_page(ctx, args),
+    dump_computed: (args) => dump_computed(ctx, args),
+    capture_webgl_program: (args) => capture_webgl_program(ctx, args),
     search_atlas: (args) => search_atlas(ctx, args),
     get_atlas: (args) => get_atlas(ctx, args),
     capture_atlas: (args, signal) => capture_atlas(ctx, args, signal),

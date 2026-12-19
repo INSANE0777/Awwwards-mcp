@@ -7,11 +7,11 @@ call in a skill is a dead tool. Set the variable in the server `env` and
 
 | `AWWWARDS_MCP_PROFILE` | Tools | Surface |
 |---|---|---|
-| `full` (default) | 42 | Every 1.x tool, unchanged |
+| `full` (default) | 45 | Every 1.x tool, unchanged |
 | `core` | 14 | Brief -> capture -> analyze -> build -> verify subset (discovery included); includes `get_annual_categories` |
 | `v2` | 15 | 10 consolidated tools + 5 retained flat tools |
 
-<!-- Skills release: mirror this 42/14 table and the "Not available in v2"
+<!-- Skills release: mirror this 45/14 table and the "Not available in v2"
 section to awwwards-skills. -->
 
 The ten consolidated tools are `search_references`, `get_reference`,
@@ -327,3 +327,8 @@ Atlas envelope instead of the old branch shapes; all old branches are unchanged.
   `AWWWARDS_MCP_PROFILE=v2` keeps its 15-tool surface (16 with Atlas) without
   registering it. Use the v1 `full` or `core` profile for the brief-to-shortlist
   workflow.
+- **`probe_page`, `dump_computed` and `capture_webgl_program` are full-profile
+  v1-only.** They have no v2 branches, are not part of `core`, and
+  `AWWWARDS_MCP_PROFILE=v2` keeps its 15-tool surface (16 with Atlas) without
+  registering them. Use the v1 `full` profile for declarative rebuild probes
+  and main-thread WebGL1/2 program capture.

@@ -59,10 +59,10 @@ describe("tool profile", () => {
     ).toBe(true);
   });
 
-  it("full profile (default) registers all 42 tools, unchanged", () => {
+  it("full profile (default) registers all 45 tools, unchanged", () => {
     const names = cliToolNames();
-    expect(names).toHaveLength(42);
-    expect(new Set(names).size).toBe(42);
+    expect(names).toHaveLength(45);
+    expect(new Set(names).size).toBe(45);
 
     const { server, regs } = fakeServer();
     for (const name of names) {

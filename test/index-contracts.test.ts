@@ -329,7 +329,7 @@ describe("index output contracts", () => {
 
   it("advertises outputSchema only on the contracted tools", async () => {
     const full = await listedTools(undefined);
-    expect(full).toHaveLength(42);
+    expect(full).toHaveLength(45);
     expect(pilotNames(full)).toEqual([
       "create_design_brief",
       "get_index_stats",

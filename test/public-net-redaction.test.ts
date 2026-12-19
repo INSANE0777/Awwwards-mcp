@@ -1,0 +1,296 @@
+import { describe, expect, it } from "vitest";
+import {
+  redactCssUrls,
+  redactHtmlUrls,
+  redactSrcset,
+  redactUrl,
+  redactUrlsInText,
+} from "../src/public-net.js";
+
+describe("redactUrl", () => {
+  it("collapses data URLs to mime only and trims wrappers before detection", () => {
+    expect(redactUrl("data:image/png;base64,SECRET")).toBe("data:image/png");
+    expect(redactUrl("  \u0000\"data:image/png;base64,SECRET\"\t")).toBe("data:image/png");
+    expect(redactUrl(" 'data:text/plain,hello' ")).toBe("data:text/plain");
+    expect(redactUrl("data:image/svg+xml;charset=utf-8,<svg/>")).toBe("data:image/svg+xml");
+    expect(redactUrl("DATA:IMAGE/PNG,BASE64")).toBe("data:image/png");
+    expect(redactUrl("data:?token=secret")).toBe("data:");
+  });
+
+  it("strips malformed no-comma data URL queries and hashes", () => {
+    expect(redactUrl("data:image/png?token=secret")).toBe("data:image/png");
+    expect(redactUrl("data:text/html#frag")).toBe("data:text/html");
+    expect(redactUrl("data:image/svg+xml;base64?token=secret#frag")).toBe("data:image/svg+xml");
+  });
+
+  it("strips credentials, query and hash from http(s) URLs", () => {
+    expect(redactUrl("  \"https://user:pass@example.com/a?token=secret#frag\"  ")).toBe(
+      "https://example.com/a",
+    );
+    expect(redactUrl("https://user:p@ss@example.com/path?token=secret#frag")).toBe(
+      "https://example.com/path",
+    );
+    expect(redactUrl("//user:pass@example.com/x?token=secret#frag")).toBe(
+      "//example.com/x",
+    );
+  });
+
+  it("recursively redacts embedded http(s) URLs in opaque schemes", () => {
+    expect(redactUrl("blob:https://user:pass@example.com/uuid?token=secret#frag")).toBe(
+      "blob:https://example.com/uuid",
+    );
+    expect(redactUrl("view-source:https://user:pass@example.com/page?token=secret#frag")).toBe(
+      "view-source:https://example.com/page",
+    );
+    expect(
+      redactUrl("filesystem:https://user:pass@example.com/temporary/file?token=secret#frag"),
+    ).toBe("filesystem:https://example.com/temporary/file");
+    expect(redactUrl("blob:null/uuid?token=secret#frag")).toBe("blob:null/uuid");
+    expect(redactUrl("blob:user:pass@origin/uuid?token=secret")).toBe("blob:origin/uuid");
+  });
+});
+
+describe("redactSrcset", () => {
+  it("handles quoted data URLs with commas, spaces and descriptors", () => {
+    expect(
+      redactSrcset(
+        "  \"data:image/svg+xml,<svg a='b'>x</svg>\" 2x, https://user:pass@cdn.example/a.png?token=secret 1x ",
+      ),
+    ).toBe("data:image/svg+xml 2x, https://cdn.example/a.png 1x");
+    expect(
+      redactSrcset("'data:image/png;base64,AAA,BBB' 1.5x, https://cdn.example/b.png 2x"),
+    ).toBe("data:image/png 1.5x, https://cdn.example/b.png 2x");
+  });
+
+  it("handles unquoted data URLs with internal commas", () => {
+    expect(
+      redactSrcset(
+        "data:image/png;base64,AAA,BBB 3x, https://user:pass@cdn.example/a.png?token=one 1x",
+      ),
+    ).toBe("data:image/png 3x, https://cdn.example/a.png 1x");
+  });
+
+  it("rejects URL-bearing and nonstandard descriptors", () => {
+    expect(
+      redactSrcset("https://cdn.example/a.png?token=one 1x https://evil.example/secret?token=two"),
+    ).toBe("https://cdn.example/a.png");
+    expect(
+      redactSrcset("https://cdn.example/a.png url(https://evil.example/x?token=secret)"),
+    ).toBe("https://cdn.example/a.png");
+    expect(
+      redactSrcset(
+        "https://cdn.example/a.png 2q, https://cdn.example/b.png 100w, https://cdn.example/c.png 2x 3x, https://cdn.example/d.png 0x",
+      ),
+    ).toBe(
+      "https://cdn.example/a.png, https://cdn.example/b.png 100w, https://cdn.example/c.png, https://cdn.example/d.png",
+    );
+    const out = redactSrcset("https://cdn.example/a.png 1x evil?token=secret");
+    expect(out).not.toContain("token=");
+    expect(out).not.toContain("evil");
+  });
+
+  it("handles leading whitespace/quotes and malformed data URLs", () => {
+    expect(redactSrcset("  \"https://cdn.example/a.png?token=x\" 2x ")).toBe(
+      "https://cdn.example/a.png 2x",
+    );
+    expect(
+      redactSrcset(
+        "data:image/png?token=SECRET 2x, data:text/html?token=SECRET2, \"data:image/webp;base64,ZZZ\"",
+      ),
+    ).toBe("data:image/png 2x, data:text/html, data:image/webp");
+  });
+
+  it("redacts blob and view-source credentials", () => {
+    expect(
+      redactSrcset(
+        "blob:https://user:pass@example.com/id?token=blob 1x, view-source:https://user:pass@example.com/page?token=view#frag 2x",
+      ),
+    ).toBe("blob:https://example.com/id 1x, view-source:https://example.com/page 2x");
+  });
+});
+
+describe("redactUrlsInText", () => {
+  it("redacts data URLs with markup, quotes, spaces and query/hash suffixes", () => {
+    expect(
+      redactUrlsInText('failed data:text/html,<b>"hi" there</b>?token=secret#frag\nnext'),
+    ).toBe("failed data:text/html\nnext");
+    expect(
+      redactUrlsInText(
+        'src="data:image/svg+xml,<svg>\n<b>hi</b> ?token=secret#frag" after',
+      ),
+    ).toBe('src="data:image/svg+xml" after');
+    expect(redactUrlsInText("url(data:image/png;base64,AAAA?token=secret) rest")).toBe(
+      "url(data:image/png) rest",
+    );
+    expect(
+      redactUrlsInText("src='data:text/html,<b>it\\'s</b>?token=x' done"),
+    ).toBe("src='data:text/html' done");
+    expect(
+      redactUrlsInText('src="data:text/html,<b>"hi" there</b>?token=secret#frag" after'),
+    ).toBe('src="data:text/html" after');
+  });
+
+  it("still redacts ordinary URLs and preserves trailing punctuation", () => {
+    expect(
+      redactUrlsInText("see https://user:pass@example.com/a?token=x#y. done"),
+    ).toBe("see https://example.com/a. done");
+  });
+});
+
+describe("redactCssUrls", () => {
+  it("redacts absolute, data, opaque, protocol-relative and relative CSS URLs", () => {
+    expect(
+      redactCssUrls('url("https://user:pass@cdn.example/bg.png?token=secret#frag")'),
+    ).toBe('url("https://cdn.example/bg.png")');
+    expect(
+      redactCssUrls("url(https://user:pass@cdn.example/c.cur?token=cur) 4 4, auto"),
+    ).toBe("url(https://cdn.example/c.cur) 4 4, auto");
+    expect(redactCssUrls('url("data:image/png;base64,SECRET?token=x")')).toBe(
+      'url("data:image/png")',
+    );
+    expect(
+      redactCssUrls("url(blob:https://user:pass@cdn.example/id?token=blob)"),
+    ).toBe("url(blob:https://cdn.example/id)");
+    expect(redactCssUrls("url(//user:pass@cdn.example/x.png?token=secret)")).toBe(
+      "url(//cdn.example/x.png)",
+    );
+    expect(redactCssUrls("url(/img/bg.png?token=secret#frag)")).toBe("url(/img/bg.png)");
+    expect(redactCssUrls("url(#filter)")).toBe("url(#filter)");
+  });
+});
+
+describe("redactHtmlUrls", () => {
+  it("redacts embedded, attribute, srcset and CSS URLs without leaking", () => {
+    const html =
+      '<div style="background:url(/img/bg.png?token=bg#f)">' +
+      '<img src="//user:pass@cdn.example/i.png?token=img" ' +
+      'srcset="https://user:pass@cdn.example/a.png?token=one 1x, data:image/png;base64,SECRET 2x">' +
+      '<a href="/go?token=link#x">https://user:pass@example.com/t?token=text</a></div>';
+    const out = redactHtmlUrls(html);
+    expect(out).toContain("url(/img/bg.png)");
+    expect(out).toContain('src="//cdn.example/i.png"');
+    expect(out).toContain('srcset="https://cdn.example/a.png 1x, data:image/png 2x"');
+    expect(out).toContain('href="/go"');
+    expect(out).toContain(">https://example.com/t</a>");
+    for (const secret of ["user:pass", "token=", "#f", "SECRET"]) {
+      expect(out).not.toContain(secret);
+    }
+  });
+
+  it("redacts unclosed quoted and unquoted truncated URL attributes", () => {
+    expect(
+      redactHtmlUrls('<img src="https://user:pass@example.com/a.png?token=SECRET#frag'),
+    ).toBe('<img src="https://example.com/a.png');
+    expect(
+      redactHtmlUrls("<img src='https://user:pass@example.com/a.png?token=SECRET#frag"),
+    ).toBe("<img src='https://example.com/a.png");
+    expect(redactHtmlUrls("<img src=https://user:pass@example.com/a.png?token=SECRET")).toBe(
+      "<img src=https://example.com/a.png",
+    );
+    expect(
+      redactHtmlUrls("<img src=https://user:pass@example.com/a.png?token=SECRET>"),
+    ).toBe("<img src=https://example.com/a.png>");
+    expect(
+      redactHtmlUrls('<img src="https://user:pass@example.com/a.png?token=SECRET" alt="ok">'),
+    ).toBe('<img src="https://example.com/a.png" alt="ok">');
+    expect(
+      redactHtmlUrls('<img src = "https://user:pass@example.com/a.png?token=SECRET" alt="ok">'),
+    ).toBe('<img src = "https://example.com/a.png" alt="ok">');
+    expect(
+      redactHtmlUrls("<img src=https://user:pass@example.com/a.png?token=SECRET alt='ok'>"),
+    ).toBe("<img src=https://example.com/a.png alt='ok'>");
+    expect(redactHtmlUrls('<img src="//user:pass@cdn.example/a.png?token=SECRET')).toBe(
+      '<img src="//cdn.example/a.png',
+    );
+    expect(redactHtmlUrls("<a href=/go?token=SECRET#frag>Close")).toBe("<a href=/go>Close");
+    expect(redactHtmlUrls('<div style="background:url(/img/bg.png?token=SECRET')).toBe(
+      '<div style="background:url(/img/bg.png',
+    );
+    const truncatedStyle = redactHtmlUrls(
+      "<div style='background:url(\"https://user:pass@cdn.example/bg.png?token=SECRET",
+    );
+    expect(truncatedStyle).not.toContain("user:pass");
+    expect(truncatedStyle).not.toContain("token=");
+    expect(truncatedStyle).not.toContain("SECRET");
+  });
+
+  it("redacts data URLs truncated mid-attribute with whitespace and quotes", () => {
+    const cases = [
+      '<img src="data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'><text>hi there</text> ?token=SECRET',
+      "<img src='data:text/html,<b class=\"x\">hi there</b>?token=SECRET",
+      '<img src="data:image/png;base64,AAA BBB?token=SECRET#frag',
+      '<img src="data:image/png;base64,AAA BBB?token=SECRET#frag">',
+      '<img src="data:text/html,&quot;hi there&quot;?token=SECRET',
+      "<img src=data:image/png;base64,SECRET?token=SECRET",
+    ];
+    for (const html of cases) {
+      const out = redactHtmlUrls(html);
+      expect(out, html).not.toContain("SECRET");
+      expect(out, html).not.toContain("token=");
+      expect(out, html).not.toContain("base64");
+      expect(out, html).not.toContain("hi there");
+      expect(out, html).toMatch(/^<img src=['"]?data:(?:image\/svg\+xml|text\/html|image\/png)/);
+    }
+  });
+
+  it("redacts unrecognized data-url and data-endpoint attributes in all quoting forms", () => {
+    const cases: Array<[string, string]> = [
+      [
+        '<div data-url="https://user:pass@host/p?token=SECRET#f">',
+        '<div data-url="https://host/p">',
+      ],
+      [
+        "<div data-url='https://user:pass@host/p?token=SECRET#f'>",
+        "<div data-url='https://host/p'>",
+      ],
+      [
+        "<div data-url=https://user:pass@host/p?token=SECRET#f>",
+        "<div data-url=https://host/p>",
+      ],
+      ['<div data-url="https://user:pass@host/p?token=SECRET#f', '<div data-url="https://host/p'],
+      ["<div data-url='https://user:pass@host/p?token=SECRET#f", "<div data-url='https://host/p"],
+      ["<div data-url=https://user:pass@host/p?token=SECRET#f", "<div data-url=https://host/p"],
+      [
+        '<button data-endpoint="https://user:pass@api.example/v1?token=SECRET#f">Go</button>',
+        '<button data-endpoint="https://api.example/v1">Go</button>',
+      ],
+      [
+        "<button data-endpoint='https://user:pass@api.example/v1?token=SECRET#f'>Go</button>",
+        "<button data-endpoint='https://api.example/v1'>Go</button>",
+      ],
+      [
+        "<button data-endpoint=https://user:pass@api.example/v1?token=SECRET#f>Go</button>",
+        "<button data-endpoint=https://api.example/v1>Go</button>",
+      ],
+    ];
+    for (const [html, expected] of cases) {
+      const out = redactHtmlUrls(html);
+      expect(out, html).toBe(expected);
+      for (const secret of ["user:pass", "token=", "SECRET", "#f"]) {
+        expect(out, html).not.toContain(secret);
+      }
+    }
+  });
+
+  it("redacts relative query tokens in unrecognized attributes without touching plain text", () => {
+    expect(redactHtmlUrls('<div data-callback="/go?token=SECRET#f">')).toBe(
+      '<div data-callback="/go">',
+    );
+    expect(redactHtmlUrls("<div data-callback='/go?token=SECRET#f'>")).toBe(
+      "<div data-callback='/go'>",
+    );
+    expect(redactHtmlUrls("<div data-callback=/go?token=SECRET#f>")).toBe(
+      "<div data-callback=/go>",
+    );
+    expect(
+      redactHtmlUrls(
+        '<img src="https://cdn.example/a.png" alt="A harmless caption" class="hero fade" data-label="plain text">',
+      ),
+    ).toBe(
+      '<img src="https://cdn.example/a.png" alt="A harmless caption" class="hero fade" data-label="plain text">',
+    );
+    expect(redactHtmlUrls('<div data-note="Is this a question? Yes">')).toBe(
+      '<div data-note="Is this a question? Yes">',
+    );
+  });
+});

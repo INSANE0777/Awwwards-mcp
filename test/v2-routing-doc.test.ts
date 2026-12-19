@@ -95,7 +95,15 @@ const RETAINED: readonly string[] = [
 
 // 1.x tools with no v2 branch: v2 keeps its 15/16 surface and never registers
 // these, so they get neither a routing row nor a retained row.
-const V1_ONLY: readonly string[] = ["shortlist_references"];
+// shortlist_references is also in core; the three rebuild probes are
+// full-profile only.
+const V1_ONLY: readonly string[] = [
+  "shortlist_references",
+  "probe_page",
+  "dump_computed",
+  "capture_webgl_program",
+];
+const V1_ONLY_CORE: readonly string[] = ["shortlist_references"];
 
 // The intended branch for every legacy operation. Multi-branch legacy tools
 // list each documented target in doc order; a valid-but-wrong branch (e.g.
@@ -246,12 +254,12 @@ describe("v2-routing.md", () => {
     for (const name of REPLACED_1X) expect(ROUTING_DOC, name).toContain(name);
   });
 
-  it("keeps v1-only tools registered in full/core and out of v2", () => {
+  it("keeps v1-only tools registered in full and out of v2, core only where expected", () => {
     for (const name of V1_ONLY) {
       expect(FULL_TOOL_NAMES, name).toContain(name);
-      expect(CORE_TOOL_NAMES, name).toContain(name);
       expect(V2_TOOL_NAMES, name).not.toContain(name);
       expect(section("## Not available in v2"), name).toContain(name);
+      expect(CORE_TOOL_NAMES.includes(name), name).toBe(V1_ONLY_CORE.includes(name));
     }
   });
 
