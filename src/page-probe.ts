@@ -590,6 +590,91 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
     const y = r ? (typeof r.y === "number" ? r.y : r.top) : 0;
     return { x: r2(x), y: r2(y), width: r2(r && r.width), height: r2(r && r.height) };
   }
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
+  function scrubCssValue(value: any): string {
+    let out = String(value == null ? "" : value).replace(
+      /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+      function (
+        match: string,
+        doubleQuoted: string | undefined,
+        singleQuoted: string | undefined,
+        bare: string | undefined,
+        closer: string | undefined,
+      ): string {
+        const inner =
+          doubleQuoted !== undefined
+            ? doubleQuoted
+            : singleQuoted !== undefined
+              ? singleQuoted
+              : bare;
+        const trimmed = String(inner == null ? "" : inner).trim();
+        if (!trimmed || trimmed.charAt(0) === "#") return match;
+        const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+        return "url(" + quote + scrubUrlValue(trimmed) + quote + (closer === ")" ? ")" : "");
+      },
+    );
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      function (match: string): string {
+        return scrubUrlValue(match);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(
+        out,
+      )
+    ) {
+      out = out
+        .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
+        .replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1")
+        .replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  }
   function readStyle(cs: any, p: string): string {
     let value = "";
     try {
@@ -616,7 +701,7 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
         }
       }
     } catch {}
-    return String(value).slice(0, 240);
+    return scrubCssValue(String(value)).slice(0, 240);
   }
   function readStyles(el: any, props: string[]): Record<string, string> {
     const out: Record<string, string> = {};
@@ -780,6 +865,91 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
     const y = r ? (typeof r.y === "number" ? r.y : r.top) : 0;
     return { x: r2(x), y: r2(y), width: r2(r && r.width), height: r2(r && r.height) };
   }
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
+  function scrubCssValue(value: any): string {
+    let out = String(value == null ? "" : value).replace(
+      /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+      function (
+        match: string,
+        doubleQuoted: string | undefined,
+        singleQuoted: string | undefined,
+        bare: string | undefined,
+        closer: string | undefined,
+      ): string {
+        const inner =
+          doubleQuoted !== undefined
+            ? doubleQuoted
+            : singleQuoted !== undefined
+              ? singleQuoted
+              : bare;
+        const trimmed = String(inner == null ? "" : inner).trim();
+        if (!trimmed || trimmed.charAt(0) === "#") return match;
+        const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+        return "url(" + quote + scrubUrlValue(trimmed) + quote + (closer === ")" ? ")" : "");
+      },
+    );
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      function (match: string): string {
+        return scrubUrlValue(match);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(
+        out,
+      )
+    ) {
+      out = out
+        .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
+        .replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1")
+        .replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  }
   function readStyle(cs: any, p: string): string {
     let value = "";
     try {
@@ -806,7 +976,7 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
         }
       }
     } catch {}
-    return String(value).slice(0, 240);
+    return scrubCssValue(String(value)).slice(0, 240);
   }
   function readStyles(el: any, props: string[]): Record<string, string> {
     const out: Record<string, string> = {};
@@ -906,6 +1076,91 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
   const g = globalThis as any;
   const doc = g.document;
 
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
+  function scrubCssValue(value: any): string {
+    let out = String(value == null ? "" : value).replace(
+      /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+      function (
+        match: string,
+        doubleQuoted: string | undefined,
+        singleQuoted: string | undefined,
+        bare: string | undefined,
+        closer: string | undefined,
+      ): string {
+        const inner =
+          doubleQuoted !== undefined
+            ? doubleQuoted
+            : singleQuoted !== undefined
+              ? singleQuoted
+              : bare;
+        const trimmed = String(inner == null ? "" : inner).trim();
+        if (!trimmed || trimmed.charAt(0) === "#") return match;
+        const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+        return "url(" + quote + scrubUrlValue(trimmed) + quote + (closer === ")" ? ")" : "");
+      },
+    );
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      function (match: string): string {
+        return scrubUrlValue(match);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(
+        out,
+      )
+    ) {
+      out = out
+        .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
+        .replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1")
+        .replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  }
   function readStyle(cs: any, p: string): string {
     let value = "";
     try {
@@ -932,7 +1187,7 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
         }
       }
     } catch {}
-    return String(value).slice(0, 240);
+    return scrubCssValue(String(value)).slice(0, 240);
   }
   function readStyles(el: any, props: string[]): Record<string, string> {
     const out: Record<string, string> = {};
@@ -1053,17 +1308,79 @@ export const MEDIA_DOM_SNIPPET = function (): {
     }
     return parts.join(" > ").slice(0, 240);
   }
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
   function mediaUrl(value: any): string {
-    let s = String(value || "")
+    const s = String(value || "")
       .replace(/^[\s\u0000-\u001f\u007f"'`]+/, "")
       .replace(/[\s\u0000-\u001f\u007f"'`]+$/, "");
     if (!s) return "";
-    if (/^data:/i.test(s)) {
-      const m = /^data:([^;,#?]*)/i.exec(s);
-      const mime = m && m[1] ? String(m[1]).trim().toLowerCase() : "";
+    return scrubUrlValue(s).slice(0, 500);
+  }
+  function scrubSrcsetValue(value: any): string {
+    let s = String(value == null ? "" : value);
+    s = s.replace(/data:[^\s]+/gi, function (m: string): string {
+      const match = /^data:([^;,#?]*)/i.exec(m);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
       return mime ? "data:" + mime : "data:";
-    }
-    return s.slice(0, 500);
+    });
+    s = s.replace(
+      /([a-z][a-z0-9+.-]*:\/\/|\/\/)([^\s,/?#]+)/gi,
+      function (_m: string, pre: string, authority: string): string {
+        const at = authority.lastIndexOf("@");
+        return pre + (at >= 0 ? authority.slice(at + 1) : authority);
+      },
+    );
+    s = s.replace(/((?:[a-z][a-z0-9+.-]*:)?\/\/[^\s,]*)[?#][^\s,]*/gi, "$1");
+    s = s.replace(/(^|,)\s*([^\s,]+)[?#][^\s,]*/g, "$1 $2");
+    return s.slice(0, 2000);
   }
   function attr(el: any, name: string): string {
     try {
@@ -1089,7 +1406,7 @@ export const MEDIA_DOM_SNIPPET = function (): {
       row.currentSrc = mediaUrl(el.currentSrc || attr(el, "src"));
       row.src = mediaUrl(el.src || attr(el, "src"));
       const imgSrcset = attr(el, "srcset");
-      if (imgSrcset) row.srcset = imgSrcset.slice(0, 2000);
+      if (imgSrcset) row.srcset = scrubSrcsetValue(imgSrcset);
       row.naturalWidth = Number(el.naturalWidth) || 0;
       row.naturalHeight = Number(el.naturalHeight) || 0;
     } else {
@@ -1123,7 +1440,7 @@ export const MEDIA_DOM_SNIPPET = function (): {
         const sv = attr(sEl, "src");
         if (sv) item.src = mediaUrl(sv);
         const ss = attr(sEl, "srcset");
-        if (ss) item.srcset = ss.slice(0, 2000);
+        if (ss) item.srcset = scrubSrcsetValue(ss);
         const st = attr(sEl, "type");
         if (st) item.type = st.slice(0, 60);
         const sm = attr(sEl, "media");
@@ -1235,7 +1552,7 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
         }
       }
     } catch {}
-    return String(value).slice(0, 240);
+    return scrubStyleAttr(String(value)).slice(0, 240);
   }
   function readStyles(el: any, props: string[]): Record<string, string> {
     const out: Record<string, string> = {};

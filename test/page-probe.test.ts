@@ -1379,6 +1379,344 @@ describe("page-probe snippets", () => {
       else (globalThis as any).getComputedStyle = prevGcs;
     }
   });
+
+  it("SCROLL_SAMPLE_SNIPPET readStyle scrubs long URL userinfo/query before clipping", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const longUser = "credentialprefix" + "u".repeat(300);
+    const longPass = "p".repeat(300);
+    const secretBg =
+      'url("https://' +
+      longUser +
+      ":" +
+      longPass +
+      '@cdn.example/x.png?token=TOPSECRET#FRAG")';
+    const props = [
+      "backgroundImage",
+      "maskImage",
+      "borderImage",
+      "listStyleImage",
+      "cursor",
+      "content",
+      "backgroundColor",
+      "transform",
+    ];
+    const style = {
+      backgroundImage: secretBg,
+      maskImage: "url(//user:pass@cdn.example/mask.png?token=MASK)",
+      borderImage: 'url("blob:https://user:pass@cdn.example/id?token=BLOB#h")',
+      listStyleImage: "url('/img/list.png?token=LIST#x')",
+      cursor: "url(https://user:pass@cdn.example/c.cur?token=CUR) 4 4, auto",
+      content: 'url("data:image/png;base64,DATASECRET")',
+      backgroundColor: "rgb(1, 2, 3)",
+      transform: "translateY(10px)",
+    };
+    const el: any = {
+      tagName: "DIV",
+      classList: ["card"],
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 10, height: 10 }),
+    };
+    (globalThis as any).document = {
+      documentElement: { scrollHeight: 500 },
+      body: { scrollHeight: 500 },
+      querySelectorAll: (sel: string) => (sel === ".card" ? [el] : []),
+    };
+    (globalThis as any).getComputedStyle = () => ({
+      ...style,
+      getPropertyValue: () => "",
+    });
+    try {
+      const out = SCROLL_SAMPLE_SNIPPET({ selectors: [".card"], props });
+      const styles = out.selectors[".card"][0].styles;
+      expect(styles.backgroundImage).toBe('url("https://cdn.example/x.png")');
+      expect(styles.maskImage).toBe("url(//cdn.example/mask.png)");
+      expect(styles.borderImage).toBe('url("blob:https://cdn.example/id")');
+      expect(styles.listStyleImage).toBe("url('/img/list.png')");
+      expect(styles.cursor).toBe("url(https://cdn.example/c.cur) 4 4, auto");
+      expect(styles.content).toBe('url("data:image/png")');
+      expect(styles.backgroundColor).toBe("rgb(1, 2, 3)");
+      expect(styles.transform).toBe("translateY(10px)");
+      expect(styles.backgroundImage.length).toBeLessThanOrEqual(240);
+      const json = JSON.stringify(styles);
+      for (const secret of [
+        "credentialprefix",
+        longUser,
+        longPass,
+        "user:pass",
+        "token=",
+        "TOPSECRET",
+        "#FRAG",
+        "MASK",
+        "BLOB",
+        "LIST",
+        "CUR",
+        "DATASECRET",
+      ]) {
+        expect(json).not.toContain(secret);
+      }
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+    }
+  });
+
+  it("HOVER_PREPARE_SNIPPET and HOVER_SNAPSHOT_SNIPPET scrub long URL userinfo before clipping", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const longUser = "credentialprefix" + "u".repeat(300);
+    const longPass = "p".repeat(300);
+    const secretBg =
+      'url("https://' +
+      longUser +
+      ":" +
+      longPass +
+      '@cdn.example/hover.png?token=HOVERSECRET#FRAG")';
+    const attrs: Record<string, string> = {};
+    const target: any = {
+      tagName: "BUTTON",
+      id: "btn",
+      classList: [],
+      getBoundingClientRect: () => ({ x: 100, y: 200, width: 200, height: 40 }),
+      setAttribute(name: string, value: string) {
+        attrs[name] = value;
+      },
+      getAttribute(name: string) {
+        return attrs[name] ?? null;
+      },
+      removeAttribute(name: string) {
+        delete attrs[name];
+      },
+      matches: (sel: string) => sel === ":hover",
+      contains: () => false,
+    };
+    const fakeDoc: any = {
+      querySelectorAll: (sel: string) => {
+        if (sel === "[data-__probe_hover]") {
+          return attrs["data-__probe_hover"] ? [target] : [];
+        }
+        if (sel === ".btn") return [target];
+        return [];
+      },
+      querySelector: (sel: string) =>
+        sel === "[data-__probe_hover]" && attrs["data-__probe_hover"] ? target : null,
+      elementFromPoint: () => target,
+    };
+    (globalThis as any).document = fakeDoc;
+    (globalThis as any).getComputedStyle = () => ({
+      backgroundImage: secretBg,
+      color: "rgb(1, 2, 3)",
+      getPropertyValue: () => "",
+    });
+    try {
+      const prep = HOVER_PREPARE_SNIPPET({
+        selector: ".btn",
+        index: 0,
+        props: ["backgroundImage", "color"],
+      });
+      expect(prep.error).toBeUndefined();
+      expect(prep.styles).toEqual({
+        backgroundImage: 'url("https://cdn.example/hover.png")',
+        color: "rgb(1, 2, 3)",
+      });
+      const snap = HOVER_SNAPSHOT_SNIPPET({ props: ["backgroundImage", "color"] });
+      expect(snap).toEqual({
+        styles: {
+          backgroundImage: 'url("https://cdn.example/hover.png")',
+          color: "rgb(1, 2, 3)",
+        },
+        hovered: true,
+        occluded: false,
+      });
+      const json = JSON.stringify({ prep, snap });
+      for (const secret of [
+        "credentialprefix",
+        longUser,
+        longPass,
+        "HOVERSECRET",
+        "token=",
+        "#FRAG",
+      ]) {
+        expect(json).not.toContain(secret);
+      }
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+    }
+  });
+
+  it("DUMP_COMPUTED_SNIPPET readStyle scrubs short and long URL userinfo before clipping", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const longUser = "credentialprefix" + "u".repeat(300);
+    const longPass = "p".repeat(300);
+    const root: any = {
+      tagName: "DIV",
+      id: "app",
+      classList: [],
+      textContent: "",
+      children: [],
+      parentElement: null,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 10, height: 20 }),
+    };
+    (globalThis as any).document = {
+      querySelectorAll: (sel: string) => (sel === "#app" ? [root] : []),
+    };
+    (globalThis as any).getComputedStyle = () => ({
+      backgroundImage:
+        'url("https://user:pass@cdn.example/short.png?token=SHORTSECRET#SHORTFRAG")',
+      maskImage:
+        'url("https://' +
+        longUser +
+        ":" +
+        longPass +
+        '@cdn.example/long.png?token=LONGSECRET#LONGFRAG")',
+      color: "rgb(1, 2, 3)",
+      getPropertyValue: () => "",
+    });
+    try {
+      const out = DUMP_COMPUTED_SNIPPET({
+        selector: "#app",
+        depth: 1,
+        maxNodes: 5,
+        props: ["backgroundImage", "maskImage", "color"],
+      });
+      expect(out.error).toBeUndefined();
+      const styles = out.nodes[0].styles;
+      expect(styles.backgroundImage).toBe('url("https://cdn.example/short.png")');
+      expect(styles.maskImage).toBe('url("https://cdn.example/long.png")');
+      expect(styles.color).toBe("rgb(1, 2, 3)");
+      expect(styles.maskImage.length).toBeLessThanOrEqual(240);
+      const json = JSON.stringify(styles);
+      for (const secret of [
+        "credentialprefix",
+        longUser,
+        longPass,
+        "user:pass",
+        "token=",
+        "SHORTSECRET",
+        "SHORTFRAG",
+        "LONGSECRET",
+        "LONGFRAG",
+      ]) {
+        expect(json).not.toContain(secret);
+      }
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+    }
+  });
+
+  it("MEDIA_DOM_SNIPPET scrubs long URL userinfo/query/hash before clipping", () => {
+    const prevDoc = (globalThis as any).document;
+    const longUser = "credentialprefix" + "u".repeat(500);
+    const longPass = "p".repeat(500);
+    function mediaEl(tag: string, props: any = {}, attrs: Record<string, string> = {}) {
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        id: props.id ?? "",
+        parentElement: null,
+        children: [] as any[],
+        getAttribute: (name: string) => attrs[name] ?? null,
+        querySelectorAll: () => [],
+        ...props,
+      };
+      return el;
+    }
+    const img = mediaEl(
+      "img",
+      {
+        currentSrc:
+          "https://" +
+          longUser +
+          ":" +
+          longPass +
+          "@cdn.example/hero.webp?token=CURSECRET#CURFRAG",
+        src:
+          "https://" +
+          longUser +
+          ":" +
+          longPass +
+          "@cdn.example/hero.jpg?token=SRCSECRET#SRCFRAG",
+        naturalWidth: 1,
+        naturalHeight: 1,
+      },
+      {
+        srcset:
+          "https://" +
+          longUser +
+          ":" +
+          longPass +
+          "@cdn.example/a.webp?token=SRCSETSECRET#SRCSETFRAG 1x, //user:pass@cdn.example/b.webp?token=SRCSET2SECRET 2x",
+      },
+    );
+    const dataImg = mediaEl(
+      "img",
+      {
+        id: "dataimg",
+        currentSrc: ' "data:image/png;base64,DATASECRET" ',
+        src: " 'data:image/png;base64,DATASECRET' ",
+        naturalWidth: 1,
+        naturalHeight: 1,
+      },
+      {},
+    );
+    const video = mediaEl(
+      "video",
+      {
+        currentSrc: "blob:https://user:pass@cdn.example/id?token=BLOBSECRET#BLOBFRAG",
+        duration: 1,
+        videoWidth: 1,
+        videoHeight: 1,
+      },
+      { poster: "//user:pass@cdn.example/poster.jpg?token=PROTOSECRET#PROTOFRAG" },
+    );
+    (globalThis as any).document = {
+      querySelectorAll: (sel: string) =>
+        sel === "img, video, audio" ? [img, dataImg, video] : [],
+    };
+    try {
+      const out = MEDIA_DOM_SNIPPET();
+      expect(out.elements[0].currentSrc).toBe("https://cdn.example/hero.webp");
+      expect(out.elements[0].src).toBe("https://cdn.example/hero.jpg");
+      expect(out.elements[0].srcset).toContain("https://cdn.example/a.webp 1x");
+      expect(out.elements[0].srcset).toContain("//cdn.example/b.webp 2x");
+      expect(out.elements[1].currentSrc).toBe("data:image/png");
+      expect(out.elements[1].src).toBe("data:image/png");
+      expect(out.elements[2].currentSrc).toBe("blob:https://cdn.example/id");
+      expect(out.elements[2].poster).toBe("//cdn.example/poster.jpg");
+      const json = JSON.stringify(out);
+      for (const secret of [
+        "credentialprefix",
+        longUser,
+        longPass,
+        "user:pass",
+        "token=",
+        "CURSECRET",
+        "CURFRAG",
+        "SRCSECRET",
+        "SRCFRAG",
+        "SRCSETSECRET",
+        "SRCSETFRAG",
+        "SRCSET2SECRET",
+        "BLOBSECRET",
+        "BLOBFRAG",
+        "PROTOSECRET",
+        "PROTOFRAG",
+        "DATASECRET",
+      ]) {
+        expect(json).not.toContain(secret);
+      }
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+    }
+  });
 });
 
 describe("probePage", () => {
@@ -2874,6 +3212,63 @@ describe("dumpComputed", () => {
       "<b>",
     ]) {
       expect(json).not.toContain(secret);
+    }
+  });
+
+  it("normalizeStyles still redacts long URL userinfo/query from host-side values", async () => {
+    const longUser = "credentialprefix" + "u".repeat(300);
+    const longPass = "p".repeat(300);
+    const secret = (name: string, token: string) =>
+      'url("https://' +
+      longUser +
+      ":" +
+      longPass +
+      "@cdn.example/" +
+      name +
+      ".png?token=" +
+      token +
+      '#FRAG")';
+    const h = makeHarness({
+      scrollStyles: { backgroundImage: secret("scroll", "HOSTSECRET") },
+      hoverTargets: {
+        "#bg#0": {
+          rect: { x: 10, y: 20, width: 100, height: 50 },
+          before: { backgroundImage: secret("scroll", "HOSTSECRET") },
+          after: { backgroundImage: secret("after", "AFTERSECRET") },
+        },
+      },
+    });
+    const result = await probePage("https://example.com", {
+      loader: h.loader,
+      selectors: [".x"],
+      props: ["backgroundImage"],
+      scroll: { steps: 1 },
+      hover: [{ selector: "#bg" }],
+      settleMs: 0,
+    });
+    expect("error" in result).toBe(false);
+    if ("error" in result) return;
+    expect(result.scrollSamples[0].selectors[".x"][0].styles.backgroundImage).toBe(
+      'url("https://cdn.example/scroll.png")',
+    );
+    expect(result.hoverSamples[0].before?.backgroundImage).toBe(
+      'url("https://cdn.example/scroll.png")',
+    );
+    expect(result.hoverSamples[0].after?.backgroundImage).toBe(
+      'url("https://cdn.example/after.png")',
+    );
+    const json = JSON.stringify(result);
+    for (const secretText of [
+      "credentialprefix",
+      longUser,
+      longPass,
+      "user:pass",
+      "token=",
+      "HOSTSECRET",
+      "AFTERSECRET",
+      "#FRAG",
+    ]) {
+      expect(json).not.toContain(secretText);
     }
   });
 });
