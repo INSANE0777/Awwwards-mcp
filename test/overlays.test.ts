@@ -1122,4 +1122,124 @@ describe("DISMISS_OVERLAYS_SNIPPET", () => {
       else (globalThis as any).innerHeight = prevH;
     }
   });
+
+  it("fails closed when an anchor ancestor sits beyond the depth bound, but keeps shallow controls clickable", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const prevW = (globalThis as any).innerWidth;
+    const prevH = (globalThis as any).innerHeight;
+    const clicked: string[] = [];
+    const attrs: Record<string, Record<string, string>> = {};
+
+    function node(tag: string, opts: any = {}) {
+      const a: Record<string, string> = { ...(opts.attrs || {}) };
+      if (opts.id !== undefined) a.id = opts.id;
+      if (opts.type !== undefined) a.type = opts.type;
+      if (opts.href !== undefined) a.href = opts.href;
+      if (opts.role !== undefined) a.role = opts.role;
+      attrs[opts.id || tag] = a;
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        nodeType: 1,
+        id: opts.id || "",
+        className: "",
+        classList: [],
+        textContent: opts.text || "",
+        hidden: false,
+        disabled: false,
+        form: null,
+        value: "",
+        children: [] as any[],
+        parentElement: opts.parentElement || null,
+        parentNode: opts.parentElement || null,
+        _rect: opts.rect || { x: 20, y: 20, width: 24, height: 24 },
+        _key: opts.id || tag,
+        _controls: opts.controls || [],
+        getBoundingClientRect() {
+          return this._rect;
+        },
+        getAttribute(name: string) {
+          const map = attrs[this._key] || {};
+          return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : null;
+        },
+        hasAttribute(name: string) {
+          const map = attrs[this._key] || {};
+          return Object.prototype.hasOwnProperty.call(map, name);
+        },
+        contains(other: any) {
+          return other === this || this.children.indexOf(other) !== -1;
+        },
+        querySelectorAll(sel: string) {
+          return sel === "button, a, [role='button']" ? this._controls : [];
+        },
+        click() {
+          clicked.push(this.id || this.textContent);
+        },
+      };
+      el.type = opts.type !== undefined ? opts.type : "";
+      if (opts.parentElement) opts.parentElement.children.push(el);
+      return el;
+    }
+
+    const deepAnchor = node("a", { id: "deep-anchor", attrs: { href: "/deep-away" } });
+    let deepCursor: any = deepAnchor;
+    for (let i = 0; i < 30; i++) {
+      deepCursor = node("div", { id: "deep-wrap-" + i, parentElement: deepCursor });
+    }
+    const deepButton = node("button", {
+      id: "deep-nested-button",
+      type: "button",
+      text: "Close",
+      parentElement: deepCursor,
+    });
+
+    let shallowCursor: any = null;
+    for (let i = 0; i < 10; i++) {
+      shallowCursor = node("div", { id: "shallow-wrap-" + i, parentElement: shallowCursor });
+    }
+    const shallowButton = node("button", {
+      id: "shallow-safe-button",
+      type: "button",
+      text: "Close",
+      parentElement: shallowCursor,
+    });
+
+    const overlay = node("div", {
+      id: "cookie-banner",
+      classes: ["banner"],
+      rect: { x: 0, y: 0, width: 400, height: 300 },
+      controls: [deepButton, shallowButton],
+    });
+
+    const visible = { display: "block", visibility: "visible", opacity: "1", position: "fixed" };
+    (globalThis as any).innerWidth = 1024;
+    (globalThis as any).innerHeight = 768;
+    (globalThis as any).getComputedStyle = () => visible;
+    (globalThis as any).document = {
+      documentElement: { clientWidth: 1024, clientHeight: 768 },
+      querySelectorAll(sel: string) {
+        if (sel === "*") return [overlay];
+        return [];
+      },
+      elementFromPoint() {
+        return null;
+      },
+    };
+    try {
+      const out = DISMISS_OVERLAYS_SNIPPET();
+      expect(out.attempted).toBe(1);
+      expect(out.dismissed).toEqual(['button#shallow-safe-button "Close"']);
+      expect(clicked).toEqual(["shallow-safe-button"]);
+      expect(clicked).not.toContain("deep-nested-button");
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+      if (prevW === undefined) delete (globalThis as any).innerWidth;
+      else (globalThis as any).innerWidth = prevW;
+      if (prevH === undefined) delete (globalThis as any).innerHeight;
+      else (globalThis as any).innerHeight = prevH;
+    }
+  });
 });

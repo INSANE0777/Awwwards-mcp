@@ -232,4 +232,65 @@ describe("redactHtmlUrls", () => {
       expect(out, html).toMatch(/^<img src=['"]?data:(?:image\/svg\+xml|text\/html|image\/png)/);
     }
   });
+
+  it("redacts unrecognized data-url and data-endpoint attributes in all quoting forms", () => {
+    const cases: Array<[string, string]> = [
+      [
+        '<div data-url="https://user:pass@host/p?token=SECRET#f">',
+        '<div data-url="https://host/p">',
+      ],
+      [
+        "<div data-url='https://user:pass@host/p?token=SECRET#f'>",
+        "<div data-url='https://host/p'>",
+      ],
+      [
+        "<div data-url=https://user:pass@host/p?token=SECRET#f>",
+        "<div data-url=https://host/p>",
+      ],
+      ['<div data-url="https://user:pass@host/p?token=SECRET#f', '<div data-url="https://host/p'],
+      ["<div data-url='https://user:pass@host/p?token=SECRET#f", "<div data-url='https://host/p"],
+      ["<div data-url=https://user:pass@host/p?token=SECRET#f", "<div data-url=https://host/p"],
+      [
+        '<button data-endpoint="https://user:pass@api.example/v1?token=SECRET#f">Go</button>',
+        '<button data-endpoint="https://api.example/v1">Go</button>',
+      ],
+      [
+        "<button data-endpoint='https://user:pass@api.example/v1?token=SECRET#f'>Go</button>",
+        "<button data-endpoint='https://api.example/v1'>Go</button>",
+      ],
+      [
+        "<button data-endpoint=https://user:pass@api.example/v1?token=SECRET#f>Go</button>",
+        "<button data-endpoint=https://api.example/v1>Go</button>",
+      ],
+    ];
+    for (const [html, expected] of cases) {
+      const out = redactHtmlUrls(html);
+      expect(out, html).toBe(expected);
+      for (const secret of ["user:pass", "token=", "SECRET", "#f"]) {
+        expect(out, html).not.toContain(secret);
+      }
+    }
+  });
+
+  it("redacts relative query tokens in unrecognized attributes without touching plain text", () => {
+    expect(redactHtmlUrls('<div data-callback="/go?token=SECRET#f">')).toBe(
+      '<div data-callback="/go">',
+    );
+    expect(redactHtmlUrls("<div data-callback='/go?token=SECRET#f'>")).toBe(
+      "<div data-callback='/go'>",
+    );
+    expect(redactHtmlUrls("<div data-callback=/go?token=SECRET#f>")).toBe(
+      "<div data-callback=/go>",
+    );
+    expect(
+      redactHtmlUrls(
+        '<img src="https://cdn.example/a.png" alt="A harmless caption" class="hero fade" data-label="plain text">',
+      ),
+    ).toBe(
+      '<img src="https://cdn.example/a.png" alt="A harmless caption" class="hero fade" data-label="plain text">',
+    );
+    expect(redactHtmlUrls('<div data-note="Is this a question? Yes">')).toBe(
+      '<div data-note="Is this a question? Yes">',
+    );
+  });
 });

@@ -1293,15 +1293,177 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
   }
-  function escapeAttr(value: any): string {
-    return escapeHtmlText(value).replace(/"/g, "&quot;").slice(0, 80);
+  function trimUrlText(value: any): string {
+    return String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+  }
+  function dataUrlMimeOnly(value: string): string {
+    const match = /^data:([^;,#?]*)/i.exec(String(value == null ? "" : value).trim());
+    let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+    mime = mime.replace(/[\s\u0000-\u001f\u007f]/g, "").replace(/[@:].*$/, "").slice(0, 120);
+    return mime ? "data:" + mime : "data:";
+  }
+  function findDataUrlIndex(text: string): number {
+    const match = /(?:^|[^a-z0-9+.-/:@_~%])data:/i.exec(text);
+    return match ? match.index + match[0].length - 5 : -1;
+  }
+  function redactBareUrlValue(value: string): string {
+    let out = String(value == null ? "" : value).replace(/\/\/[^\s/]*@/g, "//");
+    out = out.replace(/[?#][\s\S]*$/, "");
+    return out;
+  }
+  function redactUrlValue(value: any): string {
+    const raw = trimUrlText(value);
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) return dataUrlMimeOnly(raw);
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + redactUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + redactUrlValue(body.slice(httpIndex));
+      return scheme + ":" + redactBareUrlValue(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+        rest = rest.replace(/[?#][\s\S]*$/, "");
+        return prefix + rest;
+      }
+      rest = rest.replace(/^[^/@\s]+@/, "");
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return redactBareUrlValue(raw);
+  }
+  function looksSensitiveValue(value: string): boolean {
+    const s = String(value == null ? "" : value);
+    if (!s) return false;
+    if (/(?:^|[^a-z0-9+.-/:@_~%])(?:blob|view-source|filesystem|data):/i.test(s)) return true;
+    if (/\/\/[^\s/]*@/.test(s)) return true;
+    if (/(?:^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/.test(s)) return true;
+    if (/[?&][^=\s&#]+=/.test(s)) return true;
+    if (/(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#]/.test(s)) return true;
+    if (/(?:^|[\s"'(=,])[^\s]*\.(?:html?|php|aspx?|jsp)[?#]/i.test(s)) return true;
+    return false;
+  }
+  function scrubSensitiveValue(value: string): string {
+    let out = String(value == null ? "" : value);
+    const dataAt = findDataUrlIndex(out);
+    if (dataAt !== -1) {
+      out = out.slice(0, dataAt) + dataUrlMimeOnly(out.slice(dataAt));
+    }
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|\/\/)[^\s"'`<>)]*/gi,
+      function (match: string): string {
+        return redactUrlValue(match);
+      },
+    );
+    if (looksSensitiveValue(out)) {
+      out = out.replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//");
+      out = out.replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1");
+      out = out.replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  }
+  function scrubStyleAttr(value: string): string {
+    let out = String(value == null ? "" : value).replace(
+      /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+      function (
+        match: string,
+        doubleQuoted: string | undefined,
+        singleQuoted: string | undefined,
+        bare: string | undefined,
+        closer: string | undefined,
+      ): string {
+        const inner =
+          doubleQuoted !== undefined
+            ? doubleQuoted
+            : singleQuoted !== undefined
+              ? singleQuoted
+              : bare;
+        const trimmed = String(inner == null ? "" : inner).trim();
+        if (!trimmed || trimmed.charAt(0) === "#") return match;
+        const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+        return "url(" + quote + redactUrlValue(trimmed) + quote + (closer === ")" ? ")" : "");
+      },
+    );
+    if (looksSensitiveValue(out)) out = scrubSensitiveValue(out);
+    return out;
+  }
+  function resolveUrlAttrKind(name: any): string {
+    const n = String(name == null ? "" : name).toLowerCase();
+    if (!n) return "";
+    if (n === "style") return "style";
+    if (n === "srcset") return "srcset";
+    const urlAttrs: any = {
+      href: 1,
+      src: 1,
+      poster: 1,
+      action: 1,
+      formaction: 1,
+      data: 1,
+      cite: 1,
+      background: 1,
+      "xlink:href": 1,
+      longdesc: 1,
+      usemap: 1,
+      manifest: 1,
+      icon: 1,
+      codebase: 1,
+      profile: 1,
+      classid: 1,
+    };
+    if (urlAttrs[n]) return "url";
+    const sep = Math.max(n.lastIndexOf("-"), n.lastIndexOf(":"));
+    if (sep !== -1) {
+      const suffix = n.slice(sep + 1);
+      if (suffix === "style") return "style";
+      if (suffix === "srcset") return "srcset";
+      if (urlAttrs[suffix]) return "url";
+    }
+    return "";
+  }
+  function sanitizeAttrValue(value: any, name?: any): string {
+    const raw = String(value == null ? "" : value);
+    if (!raw) return raw;
+    const kind = resolveUrlAttrKind(name);
+    if (kind === "style") return scrubStyleAttr(raw);
+    if (kind === "srcset") return scrubSensitiveValue(raw);
+    const trimmed = trimUrlText(raw);
+    const urlLike =
+      !!trimmed &&
+      (/^data:/i.test(trimmed) ||
+        /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ||
+        trimmed.slice(0, 2) === "//");
+    if (kind === "url" || urlLike) return redactUrlValue(raw);
+    if (looksSensitiveValue(raw)) return scrubSensitiveValue(raw);
+    return raw;
+  }
+  function escapeAttr(value: any, name?: any): string {
+    const raw = String(value == null ? "" : value);
+    const escaped = escapeHtmlText(raw).replace(/"/g, "&quot;");
+    const needsRedaction =
+      escaped.length > 80 ||
+      (resolveUrlAttrKind(name) === "" && looksSensitiveValue(raw));
+    if (!needsRedaction) return escaped;
+    // Redact before clipping so long URL credentials keep their @ delimiter.
+    return escapeHtmlText(sanitizeAttrValue(raw, name)).replace(/"/g, "&quot;").slice(0, 80);
   }
   function boundedHtml(root: any, limit: number): string {
     try {
       if (!root) return "";
       if (typeof root.nodeType !== "number") {
         // Non-DOM test doubles only; real DOM elements use the bounded walk below.
-        const raw = String(root.outerHTML == null ? "" : root.outerHTML);
+        const raw = scrubSensitiveValue(String(root.outerHTML == null ? "" : root.outerHTML));
         if (raw.length <= limit) return raw;
         const sliced = raw.slice(0, limit);
         const lastLt = sliced.lastIndexOf("<");
@@ -1352,7 +1514,7 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
         if (nt === 3 || nt === 4) {
           let text = node.nodeValue;
           if (text === undefined || text === null) text = node.textContent;
-          if (!append(escapeHtmlText(text))) break;
+          if (!append(escapeHtmlText(scrubSensitiveValue(text)))) break;
           continue;
         }
         if (nt !== 1) continue;
@@ -1368,7 +1530,7 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
               .replace(/[^a-zA-Z0-9_:-]/g, "")
               .slice(0, 32);
             if (!name) continue;
-            open += ' ' + name + '="' + escapeAttr(a.value) + '"';
+            open += ' ' + name + '="' + escapeAttr(a.value, name) + '"';
             if (open.length > 300) break;
           }
         }

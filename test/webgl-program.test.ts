@@ -504,6 +504,103 @@ describe("WEBGL_HOOK_SNIPPET / WEBGL_COLLECT_SNIPPET", () => {
     }
   });
 
+  it("keeps a linked program bound to its linked source when a shader is re-sourced", () => {
+    const env = installHook();
+    try {
+      const gl = env.gl;
+      const vs = gl.createShader(VERTEX_SHADER);
+      const sourceA = "attribute vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }";
+      const sourceB = "attribute vec2 p; void main(){ gl_Position = vec4(p,1.,0.); }";
+      gl.shaderSource(vs, sourceA);
+      const program = {
+        __uniforms: [{ name: "uFromA", type: 0x1406 }],
+        __uniformValues: [1.5],
+      };
+      gl.attachShader(program, vs);
+      gl.linkProgram(program);
+      gl.shaderSource(vs, sourceB);
+
+      let snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual([sourceA, sourceB]);
+      expect(snap.programs[0].shaders).toEqual([0]);
+      expect(snap.shaders[snap.programs[0].shaders[0]].source).toBe(sourceA);
+      expect(snap.programs[0].uniforms).toEqual([
+        { name: "uFromA", type: "FLOAT", value: "1.5" },
+      ]);
+
+      gl.linkProgram(program);
+      snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual([sourceB]);
+      expect(snap.programs[0].shaders).toEqual([0]);
+      expect(snap.shaders[snap.programs[0].shaders[0]].source).toBe(sourceB);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("retains linked shader records across detach/reattach until relink", () => {
+    const env = installHook();
+    try {
+      const gl = env.gl;
+      const vs = gl.createShader(VERTEX_SHADER);
+      gl.shaderSource(vs, "first");
+      const program = { __uniforms: [] };
+      gl.attachShader(program, vs);
+      gl.linkProgram(program);
+      gl.detachShader(program, vs);
+
+      let snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual(["first"]);
+      expect(snap.programs[0].shaders).toEqual([0]);
+
+      gl.shaderSource(vs, "replacement");
+      snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual(["first", "replacement"]);
+      expect(snap.programs[0].shaders).toEqual([0]);
+      expect(snap.shaders[snap.programs[0].shaders[0]].source).toBe("first");
+
+      gl.attachShader(program, vs);
+      gl.linkProgram(program);
+      snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual(["replacement"]);
+      expect(snap.programs[0].shaders).toEqual([0]);
+      expect(snap.shaders[snap.programs[0].shaders[0]].source).toBe("replacement");
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("keeps linked records through duplicate shaders and cap pressure, freeing them on relink", () => {
+    const env = installHook({ maxShaders: 2 });
+    try {
+      const gl = env.gl;
+      const vs = gl.createShader(VERTEX_SHADER);
+      const dup = gl.createShader(VERTEX_SHADER);
+      gl.shaderSource(vs, "A");
+      gl.shaderSource(dup, "A");
+      const program = { __uniforms: [] };
+      gl.attachShader(program, vs);
+      gl.attachShader(program, dup);
+      gl.linkProgram(program);
+
+      gl.shaderSource(vs, "B");
+      gl.shaderSource(dup, "C");
+      let snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual(["A", "B"]);
+      expect(snap.shadersTruncated).toBe(true);
+      expect(snap.programs[0].shaders).toEqual([0]);
+      expect(snap.shaders[snap.programs[0].shaders[0]].source).toBe("A");
+
+      gl.linkProgram(program);
+      snap = snapshot();
+      expect(snap.shaders.map((s: any) => s.source)).toEqual(["B"]);
+      expect(snap.programs[0].shaders).toEqual([0]);
+      expect(snap.shaders[snap.programs[0].shaders[0]].source).toBe("B");
+    } finally {
+      env.restore();
+    }
+  });
+
   it("does not query GL in linkProgram/getProgramParameter wrappers and resolves link status lazily", () => {
     const env = installHook();
     try {

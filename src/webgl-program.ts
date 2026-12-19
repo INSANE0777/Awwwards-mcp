@@ -372,6 +372,7 @@ export const WEBGL_HOOK_SNIPPET = function (config: {
         raw: raw,
         program: program,
         shaderInfos: [] as any[],
+        linkedRecords: null as any,
         uniforms: [] as any[],
         linked: false,
         linkedKnown: false,
@@ -380,6 +381,22 @@ export const WEBGL_HOOK_SNIPPET = function (config: {
       programList.push(info);
       programMap.set(program, info);
       return info;
+    }
+
+    function retainLinkedRecords(info: any): void {
+      const previous: any[] = info.linkedRecords || [];
+      const next: any[] = [];
+      for (let i = 0; i < info.shaderInfos.length; i++) {
+        const sInfo = info.shaderInfos[i];
+        const rec = sInfo && !sInfo.dropped ? sInfo.record : null;
+        if (!rec || rec.removed || next.indexOf(rec) !== -1) continue;
+        rec.refs++;
+        next.push(rec);
+      }
+      info.linkedRecords = next;
+      for (let i = 0; i < previous.length; i++) {
+        if (previous[i]) releaseShaderRecord(previous[i]);
+      }
     }
 
     function captureUniforms(info: any): void {
@@ -561,6 +578,7 @@ export const WEBGL_HOOK_SNIPPET = function (config: {
               // hot path never issues an extra GL query.
               info.linked = false;
               info.linkedKnown = false;
+              retainLinkedRecords(info);
             }
           } catch {}
           return result;
@@ -650,9 +668,14 @@ export const WEBGL_HOOK_SNIPPET = function (config: {
           const info = programList[i];
           if (!info) continue;
           const shaderIndices: number[] = [];
-          for (let j = 0; j < info.shaderInfos.length; j++) {
-            const sInfo = info.shaderInfos[j];
-            const rec = sInfo && sInfo.record;
+          // Linked programs resolve against the records retained at link time,
+          // not later shaderSource/attach/detach mutations.
+          const records = info.linkedRecords;
+          const recordCount = records ? records.length : info.shaderInfos.length;
+          for (let j = 0; j < recordCount; j++) {
+            const rec = records
+              ? records[j]
+              : info.shaderInfos[j] && info.shaderInfos[j].record;
             if (!rec) continue;
             const idx = rec.snapIndex;
             if (

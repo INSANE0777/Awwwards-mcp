@@ -382,6 +382,9 @@ export const DISMISS_OVERLAYS_SNIPPET = function (maxClicks?: number): {
             ancestor = null;
           }
         }
+        // Ancestors remain beyond the depth bound: fail closed rather than
+        // assuming the unseen chain has no link.
+        if (ancestor) return true;
         return false;
       } catch {
         return true;

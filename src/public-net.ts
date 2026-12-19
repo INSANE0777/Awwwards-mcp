@@ -245,6 +245,17 @@ function redactHtmlAttributeValue(kind: string, raw: string): string {
   return redacted;
 }
 
+function redactUnknownHtmlAttributeValue(raw: string): string {
+  const text = redactUrlsInText(raw);
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.charAt(0) === "#") return text;
+  const urlLike =
+    /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ||
+    trimmed.slice(0, 2) === "//" ||
+    (!/\s/.test(trimmed) && /[?#]\S/.test(trimmed));
+  return urlLike ? redactHtmlAttributeValue("", text) : text;
+}
+
 /**
  * Redact URL-like values in bounded HTML serialization: embedded text URLs,
  * CSS url(...) references, common URL-bearing attributes (including relative
@@ -292,24 +303,25 @@ function redactHtmlTag(tag: string): string {
     i = k;
     if (i >= len) break;
     const kind = htmlUrlAttrKind(name);
+    const redactValue = (raw: string): string =>
+      kind ? redactHtmlAttributeValue(kind, raw) : redactUnknownHtmlAttributeValue(raw);
     const quote = tag.charAt(i);
     if (quote === '"' || quote === "'") {
       const valueStart = i + 1;
       const close = tag.indexOf(quote, valueStart);
       if (close === -1) {
         const raw = tag.slice(valueStart);
-        out += quote + (kind ? redactHtmlAttributeValue(kind, raw) : raw);
+        out += quote + redactValue(raw);
         i = len;
       } else {
         const raw = tag.slice(valueStart, close);
-        out += quote + (kind ? redactHtmlAttributeValue(kind, raw) : raw) + quote;
+        out += quote + redactValue(raw) + quote;
         i = close + 1;
       }
     } else {
       const valueStart = i;
       while (i < len && !/[\s>"']/.test(tag.charAt(i))) i++;
-      const raw = tag.slice(valueStart, i);
-      out += kind ? redactHtmlAttributeValue(kind, raw) : raw;
+      out += redactValue(tag.slice(valueStart, i));
     }
   }
   return out;

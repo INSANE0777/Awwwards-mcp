@@ -716,6 +716,105 @@ describe("page-probe snippets", () => {
     }
   });
 
+  it("DUMP_COMPUTED_SNIPPET redacts long URL userinfo before clipping attributes", async () => {
+    const prevDoc = (globalThis as any).document;
+    const prevGcs = (globalThis as any).getComputedStyle;
+    const longUser = "credentialprefix" + "u".repeat(90);
+    const longPass = "p".repeat(90);
+    const secretHref =
+      "https://" +
+      longUser +
+      ":" +
+      longPass +
+      "@cdn.example/asset.png?token=QUERYSECRET#FRAGSECRET";
+    const anchor: any = {
+      nodeType: 1,
+      tagName: "A",
+      id: "",
+      classList: [],
+      attributes: [
+        { name: "href", value: secretHref },
+        { name: "data-url", value: secretHref.replace("asset.png", "data.png") },
+      ],
+      children: [],
+      childNodes: [],
+      parentElement: null as any,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 10, height: 20 }),
+    };
+    const root: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      id: "app",
+      classList: [],
+      attributes: [{ name: "data-note", value: "Is this a question? Yes" }],
+      children: [anchor],
+      childNodes: [anchor],
+      parentElement: null,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 200 }),
+    };
+    anchor.parentElement = root;
+    (globalThis as any).document = {
+      querySelectorAll: (sel: string) => (sel === "#app" ? [root] : []),
+    };
+    (globalThis as any).getComputedStyle = () => ({ opacity: "1", getPropertyValue: () => "" });
+    try {
+      const out = DUMP_COMPUTED_SNIPPET({
+        selector: "#app",
+        depth: 2,
+        maxNodes: 10,
+        props: ["opacity"],
+        includeHtml: true,
+      });
+      expect(out.error).toBeUndefined();
+      const rootHtml = out.nodes[0].html ?? "";
+      const anchorHtml = out.nodes[1]?.html ?? "";
+      expect(rootHtml.length).toBeLessThanOrEqual(500);
+      expect(anchorHtml.length).toBeLessThanOrEqual(500);
+      expect(rootHtml).toContain("https://cdn.example/asset.png");
+      expect(anchorHtml).toContain('href="https://cdn.example/asset.png"');
+      expect(anchorHtml).toContain('data-url="https://cdn.example/data.png"');
+      expect(rootHtml).toContain('data-note="Is this a question? Yes"');
+
+      const h = makeHarness({
+        dump: () => ({
+          count: 1,
+          rootsDumped: 1,
+          truncated: false,
+          nodes: out.nodes,
+        }),
+      });
+      const result = await dumpComputed("https://example.com", {
+        loader: h.loader,
+        selector: "#app",
+        props: ["opacity"],
+        includeHtml: true,
+        settleMs: 0,
+      });
+      expect("error" in result).toBe(false);
+      if ("error" in result) return;
+      const json = JSON.stringify(result);
+      for (const secret of [
+        "credentialprefix",
+        longUser.slice(0, 40),
+        longUser,
+        longPass,
+        "token=",
+        "QUERYSECRET",
+        "?token",
+        "FRAGSECRET",
+        "#FRAG",
+      ]) {
+        expect(json).not.toContain(secret);
+      }
+      expect(result.nodes[0].html?.length ?? 0).toBeLessThanOrEqual(500);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDoc;
+      if (prevGcs === undefined) delete (globalThis as any).getComputedStyle;
+      else (globalThis as any).getComputedStyle = prevGcs;
+    }
+  });
+
   it("MEDIA_DOM_SNIPPET extracts img/video fields and source selectors", () => {
     const prevDoc = (globalThis as any).document;
     function mediaEl(tag: string, props: any = {}, attrs: Record<string, string> = {}) {
