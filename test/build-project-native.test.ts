@@ -47,6 +47,32 @@ describe("JSON-LD data scripts across targets (Q6)", () => {
     const vite = byPath(emitVite(split, "unused", "x").files);
     expect(count(vite, ["index.html"])).toBe(3);
   });
+
+  it("keeps head + section + identical loose body JSON-LD in rebuild outputs", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><script type="application/ld+json">${data}</script><p>x</p></section><script type="application/ld+json">${data}</script></body></html>`;
+    const split = splitBuild(html);
+    expect(split.sections.detected).toBe("rebuild");
+    expect(split.headTags.map((t) => t.kind)).toEqual(["raw"]);
+    expect(split.scripts.bodyScripts.map((b) => b.kind)).toEqual(["raw"]);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    expect(count(next, ["app/layout.tsx", "components/Section01.tsx"])).toBe(3);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro", "src/components/Section01.astro"])).toBe(3);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(3);
+  });
+
+  it("does not re-emit a section-contained JSON-LD script as loose body markup", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><script type="application/ld+json">${data}</script><p>x</p></section></body></html>`;
+    const split = splitBuild(html);
+    expect(split.scripts.bodyScripts).toEqual([]);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    expect(count(next, ["app/layout.tsx", "components/Section01.tsx"])).toBe(2);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro", "src/components/Section01.astro"])).toBe(2);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(2);
+  });
 });
 
 describe("splitRehost: content container -> ordered sections + chrome shell", () => {

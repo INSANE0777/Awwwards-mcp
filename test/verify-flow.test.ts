@@ -1365,6 +1365,62 @@ describe("verifyFlow", () => {
     expect(JSON.stringify(hashReport)).not.toContain("a###b");
   });
 
+  it("scrubs long boundary-synthesized secrets completely with an empty marker", async () => {
+    const long = "a".repeat(250) + "b".repeat(250);
+    const deps = scriptedStates({
+      [buildUrl]: Array.from({ length: 4 }, () => state()),
+      [referenceUrl]: Array.from({ length: 4 }, () => state()),
+    });
+    deps.typeFn.mockImplementation(async () => {
+      throw new Error(`leak: ${long}`);
+    });
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: ["[", "#", "ab"].map((text) => ({
+          action: "type" as const,
+          selector: "#q",
+          text,
+        })),
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+    for (const step of report.steps) {
+      expect(step.build.error).toBe("leak: ");
+      expect(step.reference.error).toBe("leak: ");
+    }
+  });
+
+  it("keeps enum scrollMode values intact when they match a typed secret", async () => {
+    const states = [
+      state({ scrollMode: "document" }),
+      state({ scrollMode: "document" }),
+      state({ scrollMode: "element", scrollRoot: "div#pane" }),
+    ];
+    const deps = scriptedStates({
+      [buildUrl]: states.map((s) => ({ ...s })),
+      [referenceUrl]: states.map((s) => ({ ...s })),
+    });
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [
+          { action: "type", selector: "#q", text: "document" },
+          { action: "type", selector: "#q", text: "element" },
+        ],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+    expect(report.steps[0].build.scrollMode).toBe("document");
+    expect(report.steps[0].reference.scrollMode).toBe("document");
+    expect(report.steps[1].build.scrollMode).toBe("element");
+    expect(report.steps[1].reference.scrollMode).toBe("element");
+  });
+
   it("marks no-op scroll steps unknown instead of same", async () => {
     const deps = scriptedStates({
       [buildUrl]: [state({ scrollY: 0 }), state({ scrollY: 0 })],
@@ -1846,6 +1902,24 @@ describe("readPageState", () => {
     expect(info.scrollRoot).toContain("host.test/path");
     expect(info.scrollRoot).not.toContain("s3cr3t");
     expect(info.scrollRoot).not.toContain("token");
+  });
+
+  it("converges secret scrubbing in the in-page scroll-root snippet on long boundary strings", async () => {
+    const long = "a".repeat(250) + "b".repeat(250);
+    const dom = makeFakeDom({
+      docHeight: 500,
+      scroller: { id: long, className: "pane", scrollHeight: 2000, clientHeight: 500 },
+    });
+    const page = makeScrollPage("/flow", dom);
+    const raw = await page.evaluate(SCROLL_ROOT_SNIPPET, {
+      scanLimit: MAX_SCROLL_ROOT_SCAN,
+      scrubPattern: "\\[|#|ab",
+      scrubMarker: "",
+    });
+    expect(raw.mode).toBe("element");
+    expect(raw.scrollRoot).toBeDefined();
+    expect(raw.scrollRoot).not.toContain("ab");
+    expect(raw.scrollRoot).not.toContain(long.slice(0, 60));
   });
 
   it("flags scroll-root detection as truncated when the bounded DOM scan hits its cap", () => {

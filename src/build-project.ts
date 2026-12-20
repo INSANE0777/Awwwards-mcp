@@ -42,7 +42,7 @@ export const MAX_WARNING_LENGTH = 500;
 export const sanitizeWarning = (message: string): string => {
   const redacted = redactUrlsInText(message)
     .replace(/\/\/[^\s"'<>`,;)]+/g, (url: string) => redactUrl(url))
-    .replace(/[^\s"'<>(),;?#]+[?#][^\s"'<>(),;]*/g, (token: string) => redactUrl(token));
+    .replace(/[^\s"'<>`]+[?#][^\s"'<>`]*/g, (token: string) => redactUrl(token));
   return redacted.length > MAX_WARNING_LENGTH ? `${redacted.slice(0, MAX_WARNING_LENGTH - 3)}...` : redacted;
 };
 
@@ -1945,7 +1945,8 @@ export function splitBuild(
 ): Split {
   const keptLinksAreBarriers = options.keptLinksAreBarriers === true;
   const parsed = parseRebuildSections(html);
-  const body = bodyInner(html);
+  const bodyRange = bodyBounds(html);
+  const body = html.slice(bodyRange.start, bodyRange.end);
   const parsedRoots = parsed.sections ?? [];
   // Generic pages with a proven content container split natively before the
   // residual-content check: chrome outside main (skip links, dialogs) is shell,
@@ -1961,14 +1962,26 @@ export function splitBuild(
   // Scripts inside a section root stay in that markup; only loose body
   // scripts are re-emitted at page level (dedupe law: never execute twice).
   // Rehost moves every script to the one loader, so no body tags remain here.
+  // Containment is by source range, not substring: identical loose scripts
+  // must not be mistaken for a section copy.
   const roots = sections.sections ?? [];
+  const sectionRanges = rehost
+    ? []
+    : fallback
+      ? [{ start: bodyRange.start, end: bodyRange.end }]
+      : roots.map((s) => {
+          const span = s as WalkedSection;
+          return { start: bodyRange.start + span.start, end: bodyRange.start + span.end };
+        });
+  const bodyScriptElements = scanHtmlElements(html, { mode: "document" }).filter(
+    (el) => el.namespace === HTML_NAMESPACE && el.lowerName === "script" && !el.inHead,
+  );
   scripts.bodyScripts = rehost
     ? []
-    : scripts.bodyScripts.filter((b) =>
-        b.kind === "external" || b.kind === "raw"
-          ? !roots.some((s) => s.text.includes(b.tag))
-          : !roots.some((s) => s.text.includes(b.js)),
-      );
+    : scripts.bodyScripts.filter((_, index) => {
+        const el = bodyScriptElements[index];
+        return !el || !sectionRanges.some((range) => el.start >= range.start && el.end <= range.end);
+      });
   const styles = splitStyles(
     html,
     fallback ? [] : parsedRoots.map((s) => s.className),

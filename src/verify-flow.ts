@@ -246,10 +246,22 @@ const scrubSecrets = (
   if (!source) return value;
   const regex = new RegExp(source, "g");
   let out = value;
-  for (let pass = 0; pass < 100; pass++) {
+  // Empty marker strictly shrinks the string; non-empty markers rewrite until
+  // convergence. Bound by input length so adversarial boundary overlaps (e.g.
+  // "aaaa...bbbb" with secret "ab") finish instead of stopping mid-scrub.
+  const maxPasses = value.length * 2 + 100;
+  for (let pass = 0; pass < maxPasses; pass++) {
     regex.lastIndex = 0;
     const next = out.replace(regex, () => marker);
     if (next === out) return out;
+    out = next;
+  }
+  // Bound hit (a marker that can re-synthesize a secret): strip remaining
+  // matches to convergence so no secret can survive.
+  while (out.length > 0) {
+    regex.lastIndex = 0;
+    const next = out.replace(regex, "");
+    if (next === out) break;
     out = next;
   }
   return out;
@@ -350,13 +362,26 @@ export const SCROLL_ROOT_SNIPPET = function (arg: {
   const scrubSecretsText = function (value: any): string {
     let out = String(value == null ? "" : value);
     if (!scrubRegex) return out;
-    for (let pass = 0; pass < 100; pass++) {
+    const maxPasses = out.length * 2 + 100;
+    let settled = false;
+    for (let pass = 0; pass < maxPasses; pass++) {
       scrubRegex.lastIndex = 0;
       const next = out.replace(scrubRegex, function (): string {
         return scrubMarker;
       });
-      if (next === out) break;
+      if (next === out) {
+        settled = true;
+        break;
+      }
       out = next;
+    }
+    if (!settled) {
+      while (out.length > 0) {
+        scrubRegex.lastIndex = 0;
+        const next = out.replace(scrubRegex, "");
+        if (next === out) break;
+        out = next;
+      }
     }
     return out;
   };
@@ -818,6 +843,7 @@ const sanitizeState = (
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(state)) {
     if (typeof value !== "string") out[key] = value;
+    else if (key === "scrollMode" && (value === "document" || value === "element")) out[key] = value;
     else if (key === "path") out[key] = scrubSecrets(redactUrl(value), secrets, marker);
     else if (key === "error" || key === "scrollRoot") {
       out[key] = sanitizeText(value, secrets, marker);

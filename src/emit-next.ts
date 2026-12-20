@@ -434,9 +434,27 @@ const hasPreservedWhitespace = (attrs: ParsedAttr[]): boolean =>
  * Pure + deterministic: generator HTML → JSX text (kit jsx.mjs port). Optional
  * `warn` receives one message per dropped inline on* handler.
  */
+// End offset of an HTML comment token starting at `start` ("<!--"). Handles
+// the browser's abrupt closings (<!-->, <!--->) and --!> without touching text
+// inside tags/attributes (comments are only tokens in data state, never inside
+// a tag name or quoted attribute value).
+const htmlCommentEnd = (source: string, start: number): number => {
+  let k = start + 4;
+  if (source[k] === ">") return k + 1;
+  if (source[k] === "-" && source[k + 1] === ">") return k + 2;
+  while (k < source.length) {
+    if (source.startsWith("-->", k)) return k + 3;
+    if (source.startsWith("--!>", k)) return k + 4;
+    k += 1;
+  }
+  return source.length;
+};
+
 export function htmlToJsx(html: string, warn?: (message: string) => void, options?: HtmlToJsxOptions): string {
-  // comments first so their contents can never look like markup
-  const noComments = String(html ?? "").replace(/<!--[\s\S]*?-->/g, "");
+  // Keep raw source; HTML comments are skipped only as data-state tokens (a
+  // comment-like run inside an attribute value is literal text, and
+  // comment-split tag names must not re-join into executable JSX tags).
+  const noComments = String(html ?? "");
   let out = "";
   let i = 0;
   // One frame per open non-void element carries whether its text preserves
@@ -477,6 +495,10 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
       break;
     }
     emitText(noComments.slice(i, lt));
+    if (noComments.startsWith("<!--", lt)) {
+      i = htmlCommentEnd(noComments, lt);
+      continue;
+    }
     let j = lt + 1;
     const slash = noComments[j] === "/";
     if (slash) j += 1;
@@ -740,7 +762,7 @@ const sanitizeOpaqueHtml = (
   const contextNamespace =
     host === "svg" ? SVG_NAMESPACE : host === "math" ? MATHML_NAMESPACE : HTML_NAMESPACE;
   const fragment = parseHtmlFragment(html, {
-    contextTag: host === "svg" || host === "math" ? host : "div",
+    contextTag: contextNamespace === HTML_NAMESPACE ? host || "div" : host,
     contextNamespace,
   });
   const visit = (parent: Parse5Parent): void => {
@@ -779,9 +801,12 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
   const rawScripts: Array<{ open: string; body: string }> = [];
   const externalScripts: string[] = [];
   const styles: Array<{ css: string; media: string }> = [];
-  // Avoid colliding with a literal "@@AW_...@@" string in the source.
+  // Avoid colliding with a literal "@@AW_...@@" string in the source or in
+  // the comment-stripped source htmlToJsx actually converts (a split comment
+  // can synthesize the marker after stripping).
+  const commentStrippedHtml = String(html ?? "").replace(/<!--[\s\S]*?-->/g, "");
   let markerPrefix = "@@AW_";
-  while (html.includes(markerPrefix)) markerPrefix += "_";
+  while (html.includes(markerPrefix) || commentStrippedHtml.includes(markerPrefix)) markerPrefix += "_";
   const edits: Array<{ start: number; end: number; text: string }> = [];
   for (const el of scanHtmlElements(html)) {
     if (el.namespace !== HTML_NAMESPACE) continue;

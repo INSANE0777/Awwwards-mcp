@@ -8,6 +8,7 @@ import {
   copyAssets,
   emitAstro,
   emitVite,
+  sanitizeWarning,
   splitBuild,
 } from "../src/build-project.js";
 import { emitNext } from "../src/emit-next.js";
@@ -18,6 +19,25 @@ const byPath = (files: Array<{ path: string; content: string }>) =>
 const order = (text: string, needles: string[]): number[] => needles.map((n) => text.indexOf(n));
 const ordered = (positions: number[]): boolean =>
   positions.every((p, i) => p >= 0 && (i === 0 || p > (positions[i - 1] ?? -1)));
+
+describe("sanitizeWarning bare-ref redaction", () => {
+  it("consumes query/hash tails through parens, brackets and commas", () => {
+    for (const [message, expected] of [
+      ["asset not found: sub/a.css?token=(secret)", "sub/a.css"],
+      ["asset not found: sub/a.css?token=[secret]", "sub/a.css"],
+      ["asset not found: sub/a.css?token=a,b(secret)", "sub/a.css"],
+      ["asset not found: sub/a.css#frag(secret),more", "sub/a.css"],
+      ["asset not found: ./assets/key(1).png?token=secret", "./assets/key(1).png"],
+    ] as const) {
+      const warning = sanitizeWarning(message);
+      expect(warning).not.toContain("secret");
+      expect(warning).not.toContain("?token");
+      expect(warning).not.toContain("#frag");
+      expect(warning).toContain(expected);
+      expect(warning.length).toBeLessThanOrEqual(500);
+    }
+  });
+});
 
 describe("rebuild-shape local stylesheet folding", () => {
   it("folds local links and inline @imports in rebuild shape with media and source order", async () => {

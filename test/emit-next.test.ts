@@ -1188,4 +1188,61 @@ describe("emitNext: marker injection and foreign host context hardening", () => 
       expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
     }
   });
+
+  it("comment-split marker injection cannot collide with sectionJsx markers", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><style>.x{color:red}</style><div title="@@A<!--x-->W_STYLE_0@@">ok</div></section></body></html>`;
+    const s1 = byPath(nextByName(html))["components/Section01.tsx"] ?? "";
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+    expect(s1).not.toContain("title={<style");
+    expect(s1).not.toContain('title="<style');
+    expect(s1.match(/<style\b/g) ?? []).toHaveLength(1);
+    expect(s1).toContain("@@A<!--x-->W_STYLE_0@@");
+  });
+
+  it("opaque table, tbody and template hosts preserve markup and strip handlers", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><main id="main">
+<table id="a"><tbody><tr><td onclick="window.__hits=1">{{name}}</td></tr></tbody></table>
+<tbody id="b"><tr><td onclick="window.__hits=2">{{cell}}</td></tr></tbody>
+<template id="c"><div onclick="window.__hits=3">{{tpl}}</div></template>
+<section id="d"><template><div onclick="window.__hits=4">{{nested}}</div></template></section>
+</main></body></html>`;
+    const files = byPath(nextByName(html));
+    const payloadOf = (file: string): string => {
+      const tsx = files[file] ?? "";
+      expect(transpileErrors(tsx, file.split("/").pop() ?? "Section.tsx")).toEqual([]);
+      const m = /__html: ("(?:[^"\\]|\\.)*")/.exec(tsx);
+      expect(m, tsx).not.toBeNull();
+      const payload = JSON.parse(m![1]!) as string;
+      expect(payload).not.toContain("onclick");
+      expect(payload).not.toContain("__hits");
+      return payload;
+    };
+    expect(payloadOf("components/Section01.tsx")).toBe(
+      "<tbody><tr><td>{{name}}</td></tr></tbody>",
+    );
+    expect(payloadOf("components/Section02.tsx")).toBe("<tr><td>{{cell}}</td></tr>");
+    expect(payloadOf("components/Section03.tsx")).toBe("<div>{{tpl}}</div>");
+    expect(payloadOf("components/Section04.tsx")).toBe(
+      "<template><div>{{nested}}</div></template>",
+    );
+  });
+});
+
+
+describe("htmlToJsx comments stay tokenized in data state only", () => {
+  it("comment-split markers inside attributes cannot synthesize a section marker", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><style> tabIndex={globalThis.__pwn=3} data-y=</style><div title="@@<!--x-->AW_STYLE_0@@"></div></section></body></html>`;
+    const s1 = byPath(nextByName(html))["components/Section01.tsx"] ?? "";
+    expect(s1).not.toContain("title=\"<style");
+    expect(s1).not.toContain("title=<style");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
+  it("comment-split tag names are escaped, never re-joined into a script tag", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><scr<!--x-->ipt>globalThis.__pwn=5</scr<!--x-->ipt></section></body></html>`;
+    const s1 = byPath(nextByName(html))["components/Section01.tsx"] ?? "";
+    expect(s1).not.toContain("<script");
+    expect(s1).not.toContain("</script>");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
 });
