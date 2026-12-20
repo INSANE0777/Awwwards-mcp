@@ -37,6 +37,7 @@ import type { MotionDna, SiteDetails, SiteSummary } from "../types.js";
 import type { AuditCompact, AuditUrlResult } from "../audit-url.js";
 import type { FlowReport, VerifyFlowArgs } from "../verify-flow.js";
 import type { VerifyFidelityFn } from "../fidelity.js";
+import type { VerifyMotionFidelityFn } from "../motion-fidelity.js";
 import type { VerifyBuildFn, VerifyReport } from "../verify-build.js";
 import type { ViewportName } from "../viewport.js";
 import type {
@@ -211,6 +212,7 @@ export type MicroInteractionsFn = (
   opts?: MicroCaptureOptions,
 ) => Promise<MicroCaptureResult>;
 export type { VerifyBuildFn };
+export type { VerifyMotionFidelityFn };
 export type { ComponentPack };
 
 export type CaptureComponentFn = (
@@ -370,6 +372,13 @@ export function compactVerifyReport(r: VerifyReport): {
   scene3d?: VerifyReport["scene3d"];
   /** Opt-in fidelity gate survives compaction whole: evidence, not a verdict. */
   fidelity?: VerifyReport["fidelity"];
+  /** Opt-in motion fidelity gate is summarized to status + headline metrics. */
+  motionFidelity?: {
+    status: "comparable" | "inconclusive";
+    trajectoryRms: number | null;
+    missing: number;
+    extra: number;
+  };
 } {
   const acq = r.motion.acquisition;
   return {
@@ -414,6 +423,16 @@ export function compactVerifyReport(r: VerifyReport): {
     },
     ...(r.scene3d ? { scene3d: r.scene3d } : {}),
     ...(r.fidelity ? { fidelity: r.fidelity } : {}),
+    ...(r.motionFidelity
+      ? {
+          motionFidelity: {
+            status: r.motionFidelity.status,
+            trajectoryRms: r.motionFidelity.metrics?.trajectory?.rms ?? null,
+            missing: r.motionFidelity.metrics?.placement?.missing ?? 0,
+            extra: r.motionFidelity.metrics?.placement?.extra ?? 0,
+          },
+        }
+      : {}),
   };
 }
 
@@ -764,6 +783,8 @@ export interface CreateHandlersDeps {
   verifySceneFn?: VerifySceneFn;
   // Optional fidelity gate peer: verify_build forwards it only when fidelity is set.
   verifyFidelityFn?: VerifyFidelityFn;
+  // Optional motion fidelity gate peer: verify_build forwards it only when motionFidelity is set.
+  verifyMotionFidelityFn?: VerifyMotionFidelityFn;
   captureComponentFn?: CaptureComponentFn;
   analyzeImagesFn?: AnalyzeImagesFn;
   pose3dFn?: Pose3dFn;

@@ -24,6 +24,7 @@ import type {
 } from "./scene-verify.js";
 import type { SceneNetworkGuard } from "./scene-capture.js";
 import type { FidelityResult, VerifyFidelityFn } from "./fidelity.js";
+import type { MotionFidelityResult, VerifyMotionFidelityFn } from "./motion-fidelity.js";
 
 export interface MotionCensusInput {
   counts: Record<string, number>;
@@ -88,6 +89,8 @@ export interface VerifyReport {
   scene3d?: Scene3dVerifyResult;
   /** Opt-in DOM+visual fidelity evidence; key absent unless fidelity was requested. */
   fidelity?: FidelityResult;
+  /** Opt-in aligned motion evidence comparison; key absent unless motionFidelity was requested. */
+  motionFidelity?: MotionFidelityResult;
 }
 
 // Fixed order = positional tr tokens ("g3" = 3 gsap-scrolltrigger anims);
@@ -458,6 +461,10 @@ export type VerifyBuildFn = (
     domDiff?: boolean;
     /** Opt-in DOM+visual fidelity gate (evidence only). */
     fidelity?: boolean;
+    fidelityFn?: VerifyFidelityFn;
+    /** Opt-in aligned motion fidelity gate (evidence only). */
+    motionFidelity?: boolean;
+    motionFidelityFn?: VerifyMotionFidelityFn;
     /** Client cancellation, forwarded to the scene gate. */
     signal?: AbortSignal;
   },
@@ -849,12 +856,21 @@ function normalizeFidelityResult(raw: unknown): FidelityResult {
 }
 
 function sceneGuardUnavailableReport(
-  args: { buildUrl: string; referenceUrl: string; fidelity?: boolean },
+  args: {
+    buildUrl: string;
+    referenceUrl: string;
+    fidelity?: boolean;
+    motionFidelity?: boolean;
+  },
   reason: string,
 ): VerifyReport {
   const unavailable = (what: string): string => `${what}: not acquired (${reason})`;
   const fidelity = args.fidelity ? fidelityErrorResult(reason) : undefined;
   const fidelityLine = fidelity ? fidelityEvidenceLine(fidelity) : null;
+  const motionFidelity = args.motionFidelity ? motionFidelityErrorResult(reason) : undefined;
+  const motionFidelityLine = motionFidelity
+    ? motionFidelityEvidenceLine(motionFidelity)
+    : null;
   return {
     buildUrl: args.buildUrl,
     referenceUrl: args.referenceUrl,
@@ -870,9 +886,11 @@ function sceneGuardUnavailableReport(
       unavailable("perf"),
       unavailable("anti-patterns"),
       ...(fidelityLine ? [fidelityLine] : []),
+      ...(motionFidelityLine ? [motionFidelityLine] : []),
     ],
     scene3d: sceneErrorResult(reason),
     ...(fidelity ? { fidelity } : {}),
+    ...(motionFidelity ? { motionFidelity } : {}),
   };
 }
 
@@ -992,6 +1010,258 @@ export function fidelityEvidenceLine(f: FidelityResult): string {
   }
 }
 
+// Motion fidelity failure degrades to a well-formed inconclusive result without
+// touching legacy score/verdict. Kept local so this module keeps zero runtime
+// imports (motion-fidelity.ts is lazy-imported).
+function motionFidelityErrorResult(reason: string): MotionFidelityResult {
+  const safe = sanitizeEvidenceReason(reason, 500) || "motion fidelity comparison failed";
+  return {
+    status: "inconclusive",
+    metrics: {
+      triggerRange: { meanPx: null, maxPx: null, score: null },
+      trajectory: { rms: null, max: null, velocityCorrelation: null, score: null },
+      timing: { durationMs: null, easingRms: null, score: null },
+      placement: {
+        precision: null,
+        recall: null,
+        missing: 0,
+        extra: 0,
+        pinMatches: null,
+        snapMatches: null,
+      },
+      interactions: { stateScore: null, reverseRecall: null },
+      visual: null,
+    },
+    deltas: [],
+    aligned: { scrollSamples: 0, timeSamples: 0, interactionSteps: 0, viewport: "unknown" },
+    limitations: [safe],
+    error: safe,
+  };
+}
+
+const MOTION_FIDELITY_DELTA_KINDS = new Set([
+  "missing-track",
+  "extra-track",
+  "trigger-range",
+  "trajectory",
+  "duration",
+  "easing",
+  "keyframe",
+  "stagger",
+  "pin",
+  "snap",
+  "interaction-state",
+  "visual-frame",
+]);
+
+/** Validate/coerce an injected motion-fidelity result; malformed shapes degrade to inconclusive. */
+function normalizeMotionFidelityResult(raw: unknown): MotionFidelityResult {
+  const bad = (): MotionFidelityResult =>
+    motionFidelityErrorResult("motion fidelity comparison returned a malformed result");
+  try {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bad();
+    const rec = raw as Record<string, unknown>;
+    const status = rec.status;
+    if (status !== "comparable" && status !== "inconclusive") return bad();
+    const nullableNumber = (value: unknown): number | null => {
+      if (value === null) return null;
+      if (typeof value !== "number" || !Number.isFinite(value)) throw new Error("bad number");
+      return value;
+    };
+    const objectOf = (value: unknown): Record<string, unknown> => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("bad object");
+      return value as Record<string, unknown>;
+    };
+    const metricsRaw = objectOf(rec.metrics);
+
+    const triggerRaw = objectOf(metricsRaw.triggerRange);
+    const trajectoryRaw = objectOf(metricsRaw.trajectory);
+    const timingRaw = objectOf(metricsRaw.timing);
+    const placementRaw = objectOf(metricsRaw.placement);
+    const interactionsRaw = objectOf(metricsRaw.interactions);
+    const nonNegativeInt = (value: unknown): number => {
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new Error("bad count");
+      }
+      return Math.trunc(value);
+    };
+    const nullableBool = (value: unknown): boolean | null => {
+      if (value === null || typeof value === "boolean") return value;
+      throw new Error("bad boolean");
+    };
+    let visual: MotionFidelityResult["metrics"]["visual"] = null;
+    if (metricsRaw.visual !== null) {
+      const visualRaw = objectOf(metricsRaw.visual);
+      visual = {
+        frameSimilarity: nullableNumber(visualRaw.frameSimilarity),
+        changedPixelFraction: nullableNumber(visualRaw.changedPixelFraction),
+        componentDeltaPx: nullableNumber(visualRaw.componentDeltaPx),
+      };
+    }
+    const metrics: MotionFidelityResult["metrics"] = {
+      triggerRange: {
+        meanPx: nullableNumber(triggerRaw.meanPx),
+        maxPx: nullableNumber(triggerRaw.maxPx),
+        score: nullableNumber(triggerRaw.score),
+      },
+      trajectory: {
+        rms: nullableNumber(trajectoryRaw.rms),
+        max: nullableNumber(trajectoryRaw.max),
+        velocityCorrelation: nullableNumber(trajectoryRaw.velocityCorrelation),
+        score: nullableNumber(trajectoryRaw.score),
+      },
+      timing: {
+        durationMs: nullableNumber(timingRaw.durationMs),
+        easingRms: nullableNumber(timingRaw.easingRms),
+        score: nullableNumber(timingRaw.score),
+      },
+      placement: {
+        precision: nullableNumber(placementRaw.precision),
+        recall: nullableNumber(placementRaw.recall),
+        missing: nonNegativeInt(placementRaw.missing),
+        extra: nonNegativeInt(placementRaw.extra),
+        pinMatches: nullableBool(placementRaw.pinMatches),
+        snapMatches: nullableBool(placementRaw.snapMatches),
+      },
+      interactions: {
+        stateScore: nullableNumber(interactionsRaw.stateScore),
+        reverseRecall: nullableNumber(interactionsRaw.reverseRecall),
+      },
+      visual,
+    };
+
+    if (!Array.isArray(rec.deltas)) return bad();
+    const deltas: MotionFidelityResult["deltas"] = [];
+    for (const rawDelta of rec.deltas.slice(0, 25)) {
+      const delta = objectOf(rawDelta);
+      if (typeof delta.kind !== "string" || !MOTION_FIDELITY_DELTA_KINDS.has(delta.kind)) {
+        throw new Error("bad delta kind");
+      }
+      if (delta.selector !== null && typeof delta.selector !== "string") {
+        throw new Error("bad delta selector");
+      }
+      if (typeof delta.severity !== "number" || !Number.isFinite(delta.severity)) {
+        throw new Error("bad delta severity");
+      }
+      const valueOf = (value: unknown): string | number | null => {
+        if (value === null) return null;
+        if (typeof value === "number" && Number.isFinite(value)) return value;
+        if (typeof value === "string") return redactEvidenceText(value).slice(0, 160);
+        throw new Error("bad delta value");
+      };
+      if (typeof delta.detail !== "string") throw new Error("bad delta detail");
+      deltas.push({
+        kind: delta.kind as MotionFidelityResult["deltas"][number]["kind"],
+        selector:
+          typeof delta.selector === "string"
+            ? redactEvidenceText(delta.selector) || null
+            : null,
+        severity: delta.severity,
+        reference: valueOf(delta.reference),
+        build: valueOf(delta.build),
+        detail: redactEvidenceText(delta.detail).slice(0, 300),
+      });
+    }
+
+    const alignedRaw = objectOf(rec.aligned);
+    if (
+      typeof alignedRaw.scrollSamples !== "number" ||
+      !Number.isFinite(alignedRaw.scrollSamples) ||
+      alignedRaw.scrollSamples < 0 ||
+      typeof alignedRaw.timeSamples !== "number" ||
+      !Number.isFinite(alignedRaw.timeSamples) ||
+      alignedRaw.timeSamples < 0 ||
+      typeof alignedRaw.interactionSteps !== "number" ||
+      !Number.isFinite(alignedRaw.interactionSteps) ||
+      alignedRaw.interactionSteps < 0 ||
+      typeof alignedRaw.viewport !== "string"
+    ) {
+      return bad();
+    }
+    if (
+      !Array.isArray(rec.limitations) ||
+      rec.limitations.some((item: unknown) => typeof item !== "string")
+    ) {
+      return bad();
+    }
+    const limitations = (rec.limitations as string[]).map((item) =>
+      sanitizeEvidenceReason(item, 300),
+    );
+    let error: string | undefined;
+    if (rec.error !== undefined) {
+      if (typeof rec.error !== "string") return bad();
+      const clean = sanitizeEvidenceReason(rec.error, 500);
+      if (clean) error = clean;
+    }
+    return {
+      status,
+      metrics,
+      deltas,
+      aligned: {
+        scrollSamples: alignedRaw.scrollSamples,
+        timeSamples: alignedRaw.timeSamples,
+        interactionSteps: alignedRaw.interactionSteps,
+        viewport: alignedRaw.viewport,
+      },
+      limitations,
+      ...(error ? { error } : {}),
+    };
+  } catch {
+    return bad();
+  }
+}
+
+// One evidence line for the opt-in motionFidelity block; null metrics print as
+// n/a (never a fabricated 1). Reason text is redacted before capping and
+// malformed result shapes fail closed instead of throwing.
+export function motionFidelityEvidenceLine(m: MotionFidelityResult): string {
+  try {
+    if (!m || typeof m !== "object") {
+      return "motion fidelity: inconclusive (malformed motion fidelity result)";
+    }
+    const clean = (value: unknown): string => sanitizeEvidenceReason(value, 240);
+    if (m.status !== "comparable") {
+      const firstLimitation =
+        Array.isArray(m.limitations) && typeof m.limitations[0] === "string"
+          ? m.limitations[0]
+          : "";
+      const reason =
+        (typeof m.error === "string" && m.error) ||
+        firstLimitation ||
+        "no comparable motion evidence";
+      return `motion fidelity: inconclusive (${clean(reason)})`;
+    }
+    const metric = (value: unknown): string =>
+      typeof value === "number" && Number.isFinite(value) ? value.toFixed(2) : "n/a";
+    const numeric = (value: unknown): number =>
+      typeof value === "number" && Number.isFinite(value) ? value : 0;
+    const bool = (value: unknown): string =>
+      typeof value === "boolean" ? String(value) : "n/a";
+    const metrics = m.metrics && typeof m.metrics === "object" ? (m.metrics as any) : {};
+    const triggerRange = metrics.triggerRange ?? {};
+    const trajectory = metrics.trajectory ?? {};
+    const timing = metrics.timing ?? {};
+    const placement = metrics.placement ?? {};
+    const interactions = metrics.interactions ?? {};
+    const visual =
+      metrics.visual && typeof metrics.visual === "object" ? metrics.visual : null;
+    const visualText = visual
+      ? `; visual frame=${metric(visual.frameSimilarity)} changed=${metric(visual.changedPixelFraction)} rect=${metric(visual.componentDeltaPx)}px`
+      : "";
+    return (
+      `motion fidelity: comparable (missing=${numeric(placement.missing)} extra=${numeric(placement.extra)}; ` +
+      `triggerRange mean=${metric(triggerRange.meanPx)}px max=${metric(triggerRange.maxPx)}px score=${metric(triggerRange.score)}; ` +
+      `trajectory rms=${metric(trajectory.rms)} max=${metric(trajectory.max)} velocity=${metric(trajectory.velocityCorrelation)} score=${metric(trajectory.score)}; ` +
+      `timing durationMs=${metric(timing.durationMs)} easingRms=${metric(timing.easingRms)} score=${metric(timing.score)}; ` +
+      `placement precision=${metric(placement.precision)} recall=${metric(placement.recall)} pin=${bool(placement.pinMatches)} snap=${bool(placement.snapMatches)}; ` +
+      `interactions state=${metric(interactions.stateScore)} reverse=${metric(interactions.reverseRecall)}; ` +
+      `deltas=${Array.isArray(m.deltas) ? m.deltas.length : 0}${visualText})`
+    );
+  } catch {
+    return "motion fidelity: inconclusive (motion fidelity evidence could not be formatted)";
+  }
+}
+
 export async function verifyBuild(
   args: {
     buildUrl: string;
@@ -1002,6 +1272,8 @@ export async function verifyBuild(
     domDiff?: boolean;
     // Opt-in DOM+visual fidelity gate (evidence-only, like perf/rules).
     fidelity?: boolean;
+    // Opt-in aligned motion fidelity gate (evidence-only, like perf/rules).
+    motionFidelity?: boolean;
     // Opt-in 3D pixel gate: replays the reference pack's checkpoints on the build.
     scene3d?: Scene3dVerifyOptions;
     // <cache>/scene-captures, injected by the handler when scene3d is requested.
@@ -1010,6 +1282,7 @@ export async function verifyBuild(
     structureFn?: VerifyStructureFn;
     sceneFn?: VerifySceneFn;
     fidelityFn?: VerifyFidelityFn;
+    motionFidelityFn?: VerifyMotionFidelityFn;
     scrollFn?: VerifyScrollFn;
     hoverFn?: VerifyHoverFn;
     componentFn?: VerifyComponentFn;
@@ -1298,6 +1571,53 @@ export async function verifyBuild(
       }
     }
 
+    // Opt-in aligned motion fidelity gate: runs after the legacy score/verdict
+    // are final, touches neither, and degrades to an inconclusive block.
+    let motionFidelity: MotionFidelityResult | undefined;
+    let motionFidelityLine: string | null = null;
+    if (args.motionFidelity) {
+      const motionFidelityFn: VerifyMotionFidelityFn =
+        args.motionFidelityFn ??
+        ((mfArgs) =>
+          import("./motion-fidelity.js").then((m) =>
+            m.verifyMotionFidelity({
+              ...mfArgs,
+              ...(args.loader ? { loader: args.loader } : {}),
+            }),
+          ));
+      try {
+        if (args.signal?.aborted) {
+          motionFidelity = motionFidelityErrorResult("Verification cancelled by the client.");
+        } else {
+          const result = await motionFidelityFn({
+            referenceUrl: args.referenceUrl,
+            buildUrl: args.buildUrl,
+            ...(args.viewport ? { viewport: args.viewport } : {}),
+            ...(args.waitStrategy ? { waitStrategy: args.waitStrategy } : {}),
+            ...(proxyServer ? { proxyServer } : {}),
+            ...(args.signal ? { signal: args.signal } : {}),
+          });
+          motionFidelity = normalizeMotionFidelityResult(result);
+        }
+      } catch (err) {
+        const reason = sanitizeEvidenceReason(
+          err instanceof Error ? err.message : String(err),
+          500,
+        );
+        motionFidelity = motionFidelityErrorResult(
+          reason || "motion fidelity comparison failed",
+        );
+      }
+      try {
+        motionFidelityLine = motionFidelityEvidenceLine(motionFidelity);
+      } catch {
+        motionFidelity = motionFidelityErrorResult(
+          "motion fidelity evidence could not be formatted",
+        );
+        motionFidelityLine = motionFidelityEvidenceLine(motionFidelity);
+      }
+    }
+
     return {
       buildUrl: args.buildUrl,
       referenceUrl: args.referenceUrl,
@@ -1323,11 +1643,13 @@ export async function verifyBuild(
         ...(domLine ? [domLine] : []),
         ...(captureLine ? [captureLine] : []),
         ...(fidelityLine ? [fidelityLine] : []),
+        ...(motionFidelityLine ? [motionFidelityLine] : []),
       ],
-      // Key absent when domDiff/fidelity are off — pinned by keys-absence tests.
+      // Key absent when domDiff/fidelity/motionFidelity are off — pinned by keys-absence tests.
       ...(domDiff ? { domDiff } : {}),
       ...(scene3d ? { scene3d } : {}),
       ...(fidelity ? { fidelity } : {}),
+      ...(motionFidelity ? { motionFidelity } : {}),
     };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };

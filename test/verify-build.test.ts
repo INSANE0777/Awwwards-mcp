@@ -15,6 +15,7 @@ import {
 } from "../src/verify-build.js";
 import type { BandRow, MotionCensusInput, DomDiffResult } from "../src/verify-build.js";
 import type { FidelityResult } from "../src/fidelity.js";
+import type { MotionFidelityResult } from "../src/motion-fidelity.js";
 import type { PageStructure } from "../src/structure.js";
 import type { CensusAcquisition, ScrollCensus } from "../src/census.js";
 import type { HoverCensus } from "../src/hover-census.js";
@@ -1399,6 +1400,229 @@ describe("verifyBuild orchestrator", () => {
       });
       expect(report.scene3d?.status).toBe("comparable");
       expect(report.fidelity?.status).toBe("comparable");
+    });
+  });
+
+  describe("motionFidelity (opt-in)", () => {
+    const fakeMotionFidelity = (): MotionFidelityResult => ({
+      status: "comparable",
+      metrics: {
+        triggerRange: { meanPx: 0, maxPx: 0, score: 1 },
+        trajectory: { rms: 0, max: 0, velocityCorrelation: 1, score: 1 },
+        timing: { durationMs: null, easingRms: null, score: null },
+        placement: {
+          precision: 1,
+          recall: 1,
+          missing: 0,
+          extra: 0,
+          pinMatches: true,
+          snapMatches: true,
+        },
+        interactions: { stateScore: null, reverseRecall: null },
+        visual: { frameSimilarity: 0.99, changedPixelFraction: 0.01, componentDeltaPx: 0 },
+      },
+      deltas: [],
+      aligned: { scrollSamples: 12, timeSamples: 4, interactionSteps: 0, viewport: "desktop 1440x900" },
+      limitations: ["Motion fidelity evidence only"],
+    });
+    const common = {
+      buildUrl: "https://build.test",
+      referenceUrl: "https://ref.test",
+      structureFn: async () => refStruct(),
+      scrollFn: async () => scrollCensus(),
+      hoverFn: async () => hoverCensus(),
+    };
+
+    it("motionFidelity is additive and never changes legacy score/verdict", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+
+      let motionFidelityCalls = 0;
+      const seen: Array<Record<string, unknown>> = [];
+      const fake = fakeMotionFidelity();
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async (args) => {
+          motionFidelityCalls++;
+          seen.push({ ...args });
+          return fake;
+        },
+        viewport: "mobile",
+        waitStrategy: "networkidle",
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(motionFidelityCalls).toBe(1);
+      expect(seen).toEqual([
+        {
+          referenceUrl: "https://ref.test",
+          buildUrl: "https://build.test",
+          viewport: "mobile",
+          waitStrategy: "networkidle",
+        },
+      ]);
+      expect(report.motionFidelity).toEqual(fake);
+      expect(report.evidence).toHaveLength(control.evidence.length + 1);
+      expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+      expect(report.evidence.at(-1)).toMatch(/^motion fidelity: comparable/);
+      expect(report.overall).toBe(control.overall);
+      expect(report.verdict).toBe(control.verdict);
+      expect(report.motion).toEqual(control.motion);
+      expect(report.bands).toEqual(control.bands);
+    });
+
+    it("a failing motionFidelity check degrades to inconclusive and keeps legacy verdict", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => {
+          throw new Error("boom at https://secret.test/path?token=abc123#frag");
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(report.overall).toBe(control.overall);
+      expect(report.verdict).toBe(control.verdict);
+      expect(report.bands).toEqual(control.bands);
+      expect(report.motion).toEqual(control.motion);
+      expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+      expect(report.evidence.at(-1)).toMatch(/^motion fidelity: inconclusive \(/);
+      expect(report.motionFidelity).toBeDefined();
+      const mf = report.motionFidelity!;
+      expect(mf.status).toBe("inconclusive");
+      expect(mf.deltas).toEqual([]);
+      expect(mf.metrics.triggerRange).toEqual({ meanPx: null, maxPx: null, score: null });
+      expect(mf.metrics.trajectory).toEqual({
+        rms: null,
+        max: null,
+        velocityCorrelation: null,
+        score: null,
+      });
+      expect(mf.metrics.placement).toMatchObject({ missing: 0, extra: 0 });
+      expect(mf.metrics.visual).toBeNull();
+      expect(mf.error).toContain("boom at https://secret.test/path");
+      expect(mf.error).not.toContain("abc123");
+      expect(mf.error).not.toContain("frag");
+      expect(report.evidence.at(-1)).not.toContain("abc123");
+    });
+
+    it("malformed injected motionFidelity results degrade to a well-formed inconclusive block", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+      const malformed: unknown[] = [
+        null,
+        { status: "great" },
+        { ...fakeMotionFidelity(), metrics: null },
+        { ...fakeMotionFidelity(), deltas: "nope" },
+        { ...fakeMotionFidelity(), aligned: { scrollSamples: 1 } },
+        { ...fakeMotionFidelity(), limitations: "nope" },
+      ];
+      for (const bad of malformed) {
+        const report = await verifyBuild({
+          ...common,
+          motionFidelity: true,
+          motionFidelityFn: async () => bad as MotionFidelityResult,
+          ...offlineEvidence,
+        });
+        expect("error" in report).toBe(false);
+        if ("error" in report) return;
+        expect(report.overall).toBe(control.overall);
+        expect(report.verdict).toBe(control.verdict);
+        expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+        expect(report.evidence.at(-1)).toMatch(/^motion fidelity: inconclusive \(/);
+        const mf = report.motionFidelity!;
+        expect(mf.status).toBe("inconclusive");
+        expect(mf.deltas).toEqual([]);
+        expect(mf.limitations.length).toBeGreaterThan(0);
+        expect(mf.aligned).toEqual({
+          scrollSamples: 0,
+          timeSamples: 0,
+          interactionSteps: 0,
+          viewport: "unknown",
+        });
+      }
+    });
+
+    it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {
+      const base = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in base).toBe(false);
+      if ("error" in base) return;
+      let motionFidelityCalls = 0;
+      const report = await verifyBuild({
+        ...common,
+        motionFidelityFn: async () => {
+          motionFidelityCalls++;
+          return fakeMotionFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(motionFidelityCalls).toBe(0);
+      expect("motionFidelity" in report).toBe(false);
+      expect(JSON.stringify(report)).toBe(JSON.stringify(base));
+      expect(Object.keys(report)).toEqual([
+        "buildUrl",
+        "referenceUrl",
+        "bands",
+        "motion",
+        "overall",
+        "verdict",
+        "evidence",
+      ]);
+      expect(report.evidence.some((line) => line.startsWith("motion fidelity:"))).toBe(false);
+    });
+
+    it("forwards the client signal and marks a post-scan abort inconclusive", async () => {
+      const controller = new AbortController();
+      let seen: AbortSignal | undefined;
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        signal: controller.signal,
+        motionFidelityFn: async (args) => {
+          seen = args.signal;
+          return fakeMotionFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(seen).toBe(controller.signal);
+      expect(report.motionFidelity!.status).toBe("comparable");
+
+      const aborted = new AbortController();
+      let calls = 0;
+      const cancelled = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        signal: aborted.signal,
+        scrollFn: async () => {
+          aborted.abort();
+          return scrollCensus();
+        },
+        motionFidelityFn: async () => {
+          calls++;
+          return fakeMotionFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in cancelled).toBe(false);
+      if ("error" in cancelled) return;
+      expect(calls).toBe(0);
+      expect(cancelled.motionFidelity!.status).toBe("inconclusive");
+      expect(cancelled.motionFidelity!.error).toContain("cancelled by the client");
+      expect(cancelled.verdict).toMatch(/pass|warn|fail/);
+      expect(cancelled.evidence.at(-1)).toMatch(/^motion fidelity: inconclusive \(/);
     });
   });
 });
