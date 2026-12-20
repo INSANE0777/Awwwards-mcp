@@ -1457,7 +1457,7 @@ interface AlignedSweepRaw {
   limitations: string[];
 }
 
-const ALIGNED_SWEEP_SNIPPET = async function (arg: {
+export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
   fractions?: number[];
   settleMs?: number;
   maxElements?: number;
@@ -1682,12 +1682,83 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
         return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
       });
     const settleMs = Math.max(0, Math.min(300, Number(arg && arg.settleMs) || 60));
+    const scrubUrlToken = function (raw: string): string {
+      let text = String(raw || "").trim();
+      if (/^data:/i.test(text)) {
+        const m = /^data:([^;,#?\s]*)/i.exec(text);
+        const mime = m && m[1] ? m[1].trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "").slice(0, 120) : "";
+        return mime ? "data:" + mime : "data:";
+      }
+      if (/^(blob|filesystem|view-source):/i.test(text)) {
+        const colon = text.indexOf(":");
+        const scheme = colon > 0 ? text.slice(0, colon).toLowerCase() : text.toLowerCase();
+        const rest = colon > 0 ? text.slice(colon + 1) : "";
+        if (/^(?:blob|filesystem|view-source|data):/i.test(rest.trim())) {
+          return scheme + ":" + scrubUrlToken(rest.trim());
+        }
+        const httpIdx = rest.search(/https?:\/\//i);
+        const inner = httpIdx >= 0 ? rest.slice(httpIdx) : rest;
+        return scheme + ":" + inner.replace(/\/\/[^/\s?#]*@/g, "//").replace(/[?#][\s\S]*$/, "");
+      }
+      let out = text.replace(/\/\/[^/\s?#]*@/g, "//");
+      out = out.replace(/[?#][\s\S]*$/, "");
+      return out;
+    };
+    const scrubValue = function (value: any): string {
+      let text = String(value == null ? "" : value);
+      text = text.replace(/data:[^\s"'<>)]*/gi, function (m: string): string {
+        return scrubUrlToken(m);
+      });
+      text = text.replace(/url\(\s*(['"]?)([^)]*?)\1\s*\)/gi, function (
+        _m: string,
+        _q: string,
+        inner: string,
+      ): string {
+        return "url(" + scrubUrlToken(inner) + ")";
+      });
+      text = text.replace(/(?:https?|blob|filesystem|view-source):[^\s"'<>)]*/gi, function (
+        m: string,
+      ): string {
+        return scrubUrlToken(m);
+      });
+      text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
+        return scrubUrlToken(m);
+      });
+      text = text.replace(/(^|[\s"'(=,])(\/\/[^\s"'<>)]*)/g, function (
+        _m: string,
+        lead: string,
+        url: string,
+      ): string {
+        return lead + scrubUrlToken(url);
+      });
+      text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, function (
+        _m: string,
+        prefix: string,
+      ): string {
+        return prefix + " [redacted]";
+      });
+      text = text.replace(
+        /\b(api[_-]?key|token|secret|password|passwd|authorization|private[_-]?key|secret[_-]?key|access[_-]?token)\b(\s*[:=]\s*)("?)[^\s"'&;]{3,}/gi,
+        function (_m: string, key: string, sep: string, quote: string): string {
+          return key + sep + quote + "[redacted]";
+        },
+      );
+      text = text.replace(
+        /(^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s"'<>)]*[?#][^\s"'<>)]*/g,
+        function (_m: string, lead: string): string {
+          return lead + "[redacted]";
+        },
+      );
+      text = text.replace(/\s+/g, " ").trim();
+      return text.length > 160 ? text.slice(0, 160) : text;
+    };
     const readRow = function (cs: any): string[] {
       const row: string[] = [];
       for (let p = 0; p < props.length; p++) {
         let value = "";
         try {
-          value = String(cs.getPropertyValue(props[p]) || "").trim();
+          const rawValue = String(cs.getPropertyValue(props[p]) || "").trim();
+          value = rawValue ? scrubValue(rawValue) : "";
         } catch {
           value = "";
         }
@@ -2162,6 +2233,13 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     });
     text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
       return scrubUrlToken(m);
+    });
+    text = text.replace(/(^|[\s"'(=,])(\/\/[^\s"'<>)]*)/g, function (
+      _m: string,
+      lead: string,
+      url: string,
+    ): string {
+      return lead + scrubUrlToken(url);
     });
     text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, function (
       _m: string,

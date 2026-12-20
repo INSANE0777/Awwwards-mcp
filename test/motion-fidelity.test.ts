@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALIGNED_SWEEP_SNIPPET,
   alignedSweepToScrollRaw,
   compareFilmstripFrames,
   compareMotionEvidence,
@@ -501,6 +502,76 @@ describe("withStepTimeout", () => {
 });
 
 describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
+  it("scrubs short and >160-char protocol-relative userinfo before capping", () => {
+    const g = globalThis as any;
+    const saved = {
+      document: g.document,
+      getComputedStyle: g.getComputedStyle,
+      __name: g.__name,
+    };
+    const shortProtocolRelative =
+      "//user:secret@host.test/short.png?token=abc123#frag";
+    const longProtocolRelative =
+      "//" +
+      "u".repeat(300) +
+      ":secret@host.test/long.png?token=abc123#frag " +
+      "z".repeat(300);
+    const styles: Record<string, string> = {
+      "background-image": `url("${shortProtocolRelative}")`,
+      "box-shadow": `0 0 1px ${longProtocolRelative}`,
+      color: "red",
+    };
+    const attrs: Record<string, string> = {
+      class: longProtocolRelative,
+      "data-state": shortProtocolRelative,
+    };
+    try {
+      g.__name =
+        typeof g.__name === "function"
+          ? g.__name
+          : (target: any) => target;
+      g.document = {
+        querySelector: (selector: string) =>
+          selector === "html>body>button"
+            ? {
+                getAttribute: (name: string) => (name in attrs ? attrs[name] : null),
+              }
+            : null,
+      };
+      g.getComputedStyle = () => ({
+        getPropertyValue: (prop: string) => styles[prop] ?? "",
+      });
+      const snap = (INTERACTION_SNAPSHOT_SNIPPET as any)({
+        selector: "html>body>button",
+      }) as {
+        styles: Record<string, string>;
+        attrs: Record<string, string>;
+      };
+      const blob = JSON.stringify(snap);
+      for (const secret of ["secret", "abc123", "frag", "@", "uuuuuuuuuuuuuu"]) {
+        expect(blob).not.toContain(secret);
+      }
+      expect(snap.styles["background-image"]).toContain("//host.test/short.png");
+      expect(snap.attrs["data-state"]).toContain("//host.test/short.png");
+      expect(snap.styles["box-shadow"]).toContain("//host.test/long.png");
+      expect(snap.attrs.class).toContain("//host.test/long.png");
+      for (const value of Object.values(snap.styles)) {
+        expect(value.length).toBeLessThanOrEqual(160);
+      }
+      for (const value of Object.values(snap.attrs)) {
+        expect(value.length).toBeLessThanOrEqual(160);
+      }
+      expect(snap.attrs.class!.length).toBe(160);
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
+
   it("scrubs URLs/CSS/secrets before capping styles and attrs", () => {
     const g = globalThis as any;
     const saved = {
@@ -571,6 +642,127 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
       else g.document = saved.document;
       if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
       else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
+});
+
+describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
+  it("scrubs and caps computed style values before storing samples", async () => {
+    const g = globalThis as any;
+    const saved = {
+      document: g.document,
+      getComputedStyle: g.getComputedStyle,
+      setTimeout: g.setTimeout,
+      clearTimeout: g.clearTimeout,
+      requestAnimationFrame: g.requestAnimationFrame,
+      innerHeight: g.innerHeight,
+      scrollY: g.scrollY,
+      scrollTo: g.scrollTo,
+      __name: g.__name,
+    };
+    const shortProtocolRelative =
+      "//user:secret@host.test/short.png?token=abc123#frag";
+    const longProtocolRelative =
+      "//" +
+      "u".repeat(300) +
+      ":secret@host.test/long.png?token=abc123#frag " +
+      "z".repeat(300);
+    try {
+      g.__name =
+        typeof g.__name === "function"
+          ? g.__name
+          : (target: any) => target;
+      const scrollEl = { scrollHeight: 1000, scrollTop: 0 };
+      g.innerHeight = 500;
+      g.scrollY = 0;
+      g.scrollTo = (_x: number, y: number) => {
+        g.scrollY = y;
+        scrollEl.scrollTop = y;
+      };
+      g.setTimeout = (fn: () => void) => {
+        fn();
+        return 1;
+      };
+      g.clearTimeout = () => {};
+      g.requestAnimationFrame = (cb: () => void) => {
+        cb();
+        return 1;
+      };
+      const el = { tagName: "DIV", parentElement: null };
+      g.document = {
+        scrollingElement: scrollEl,
+        documentElement: scrollEl,
+        body: scrollEl,
+        querySelectorAll: () => [el],
+      };
+      const stylesAt = (y: number): Record<string, string> =>
+        y > 0
+          ? {
+              opacity: "0.5",
+              "box-shadow": `0 0 2px ${longProtocolRelative}`,
+              "clip-path": `url("${shortProtocolRelative}")`,
+              filter: `blur(2px) ${shortProtocolRelative} Bearer TOKEN_SECRET apiKey=API_SECRET`,
+            }
+          : {
+              opacity: "1",
+              "box-shadow": `0 0 1px ${shortProtocolRelative}`,
+              "clip-path": `url("${longProtocolRelative}")`,
+              filter: `blur(1px) ${longProtocolRelative}`,
+            };
+      g.getComputedStyle = () => ({
+        getPropertyValue: (prop: string) => stylesAt(g.scrollY)[prop] ?? "",
+      });
+      const raw = await (ALIGNED_SWEEP_SNIPPET as any)({
+        fractions: [0, 1],
+        settleMs: 0,
+        maxElements: 10,
+        maxTracks: 10,
+      });
+      expect(raw.tracks.length).toBeGreaterThan(0);
+      const values: string[] = [];
+      for (const track of raw.tracks) {
+        for (const channel of track.channels) {
+          for (const sample of channel.samples) values.push(sample.value);
+        }
+      }
+      expect(values.length).toBeGreaterThan(0);
+      for (const value of values) {
+        expect(value.length).toBeLessThanOrEqual(160);
+      }
+      const blob = JSON.stringify(raw);
+      for (const secret of [
+        "secret",
+        "abc123",
+        "frag",
+        "@",
+        "TOKEN_SECRET",
+        "API_SECRET",
+        "uuuuuuuuuuuuuu",
+      ]) {
+        expect(blob).not.toContain(secret);
+      }
+      expect(values.some((v) => v.includes("//host.test/short.png"))).toBe(true);
+      expect(values.some((v) => v.includes("//host.test/long.png"))).toBe(true);
+      expect(values.some((v) => v.includes("url(//host.test/"))).toBe(true);
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.setTimeout === undefined) delete g.setTimeout;
+      else g.setTimeout = saved.setTimeout;
+      if (saved.clearTimeout === undefined) delete g.clearTimeout;
+      else g.clearTimeout = saved.clearTimeout;
+      if (saved.requestAnimationFrame === undefined) delete g.requestAnimationFrame;
+      else g.requestAnimationFrame = saved.requestAnimationFrame;
+      if (saved.innerHeight === undefined) delete g.innerHeight;
+      else g.innerHeight = saved.innerHeight;
+      if (saved.scrollY === undefined) delete g.scrollY;
+      else g.scrollY = saved.scrollY;
+      if (saved.scrollTo === undefined) delete g.scrollTo;
+      else g.scrollTo = saved.scrollTo;
       if (saved.__name === undefined) delete g.__name;
       else g.__name = saved.__name;
     }
