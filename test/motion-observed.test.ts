@@ -221,6 +221,83 @@ describe("observed motion normalization", () => {
     expect(parsedGroups.groups).toHaveLength(60);
     expect(parsedGroups.warnings.join("\n")).toContain("observed groups capped at 60");
   });
+
+  it("redacts URL/query/data secrets in observed styles/selectors and bounds huge field arrays", () => {
+    const manyStyles: Record<string, string> = {
+      filter: 'url("https://user:pw@example.com/f.svg?token=SECRET#frag") blur(2px)',
+      "clip-path": 'url("data:image/svg+xml;base64,TOPSECRET")',
+    };
+    for (let i = 0; i < 80; i++) manyStyles[`--k${i}`] = `v${i}`;
+    const parsed = normalizeObservedMotion({
+      tracks: [
+        {
+          selector: "html>body>div#https://user:pw@example.com/card?token=SECRET",
+          tag: "div",
+          props: [...Array.from({ length: 120 }, (_, i) => `--p${i}`), "filter"],
+          startPx: 0,
+          endPx: 100,
+          scrub: true,
+          pin: false,
+          keyframes: [{ progress: 0, styles: manyStyles }],
+        },
+      ],
+      groups: [
+        {
+          id: "g-https://user:pw@example.com/g?token=SECRET",
+          startPx: 0,
+          endPx: 100,
+          selectors: Array.from({ length: 200 }, (_, i) => `.s${i}`),
+          kind: "stagger",
+        },
+      ],
+    });
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("TOPSECRET");
+    expect(serialized).not.toContain("pw@");
+    const styles = parsed.tracks[0]?.keyframes[0]?.styles ?? {};
+    expect(styles.filter).toContain("https://example.com/f.svg");
+    expect(styles.filter).not.toContain("token=");
+    expect(styles["clip-path"]).toBe("url(\"data:image/svg+xml\")");
+    expect(Object.keys(styles).length).toBeLessThanOrEqual(32);
+    expect((parsed.tracks[0]?.props ?? []).length).toBeLessThanOrEqual(64);
+    expect((parsed.groups[0]?.selectors ?? []).length).toBeLessThanOrEqual(64);
+  });
+
+  it("normalizes scrollMode/scrollRoot onto tracks with per-track overrides and redaction", () => {
+    const element = normalizeObservedMotion({
+      scrollMode: "element",
+      scrollRoot: "div.https://user:pw@example.com/root?token=SECRET",
+      tracks: [
+        observedTrack(),
+        observedTrack({ selector: "#b .grid", scrollMode: "document", scrollRoot: "div#ignored" }),
+        observedTrack({ selector: ".override", scrollRoot: "div#own" }),
+      ],
+    });
+    expect(element.tracks[0]).toMatchObject({ scrollMode: "element" });
+    expect(element.tracks[0]?.scrollRoot).toContain("https://example.com/root");
+    expect(element.tracks[0]?.scrollRoot).not.toContain("SECRET");
+    expect(element.tracks[0]?.scrollRoot).not.toContain("pw@");
+    expect(element.tracks[1]?.scrollMode).toBe("document");
+    expect(element.tracks[1]?.scrollRoot).toBeUndefined();
+    expect(element.tracks[2]).toMatchObject({ scrollMode: "element", scrollRoot: "div#own" });
+
+    const documentMode = normalizeObservedMotion({
+      scrollMode: "document",
+      scrollRoot: "div#ignored",
+      tracks: [observedTrack()],
+    });
+    expect(documentMode.tracks[0]?.scrollMode).toBe("document");
+    expect(documentMode.tracks[0]?.scrollRoot).toBeUndefined();
+
+    const invalidMode = normalizeObservedMotion({
+      scrollMode: "frame",
+      scrollRoot: "div#ignored",
+      tracks: [observedTrack()],
+    });
+    expect(invalidMode.tracks[0]?.scrollMode).toBeUndefined();
+    expect(invalidMode.tracks[0]?.scrollRoot).toBeUndefined();
+  });
 });
 
 describe("observed tracks in motion.manifest.json", () => {
@@ -305,6 +382,159 @@ describe("observed tracks in motion.manifest.json", () => {
       motionKind: "scrub",
     });
     expect(manifest.sections[0]?.triggers[0]?.keyframes).toHaveLength(2);
+  });
+
+  it("merge keeps measured pin/scrub when a one-sample observed track reports pin:false scrub:false", () => {
+    const split = splitBuild(sample4());
+    const parsed = normalizeScrollCensus({
+      anims: [
+        {
+          selector: "#a .title",
+          durationMs: 1200,
+          easing: "power2.out",
+          scrub: true,
+          pin: true,
+        },
+      ],
+      gsapTriggers: [
+        { selector: "#a .title", scrub: true, pin: true, startPx: 0, endPx: 900, vars: { ease: "power2.out" } },
+      ],
+      scrubCurves: [],
+      observed: {
+        scrollMode: "document",
+        tracks: [
+          observedTrack({
+            pin: false,
+            scrub: false,
+            keyframes: [
+              kf(0, { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 40)" }),
+              kf(1, { opacity: "1", transform: "matrix(1, 0, 0, 1, 0, 0)" }),
+            ],
+          }),
+        ],
+      },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    const trigger = manifest.sections[0]?.triggers[0];
+    expect(trigger).toMatchObject({
+      selector: "#a .title",
+      pin: true,
+      scrub: true,
+      motionKind: "scrub",
+      durationMs: 1200,
+      ease: "power2.out",
+    });
+    expect(trigger?.keyframes).toHaveLength(2);
+    const hook = byPath(emitNext(split, "", "x", { manifest, authored: true }).files)["hooks/useSection01Motion.ts"];
+    expect(hook).toContain("scrub: true");
+    expect(hook).toContain("pin: true");
+    expect(hook).toContain('.fromTo("#a .title"');
+  });
+
+  it("carries element scrollMode/scrollRoot into triggers, skeletons and preserves root through merge", () => {
+    const split = splitBuild(sample4());
+    const root = "div#scroller";
+    const parsed = normalizeScrollCensus({
+      anims: [
+        { selector: "#b .grid", durationMs: 500, easing: "power2.out", scrub: false, pin: false },
+      ],
+      gsapTriggers: [],
+      scrubCurves: [],
+      observed: {
+        scrollMode: "element",
+        scrollRoot: root,
+        tracks: [
+          observedTrack({ pin: true }),
+          observedTrack({
+            selector: "#b .grid",
+            tag: "div",
+            props: ["opacity"],
+            startPx: 400,
+            endPx: 1200,
+            scrub: false,
+            pin: false,
+            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+          }),
+          observedTrack({
+            selector: ".floating-badge",
+            tag: "div",
+            props: ["opacity"],
+            startPx: 0,
+            endPx: 500,
+            scrub: false,
+            pin: false,
+            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+          }),
+        ],
+      },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    // A duplicate legacy observed track without scroll fields must not erase the root.
+    const legacy = {
+      ...parsed.census.observedTracks[0]!,
+      scrub: false,
+      pin: false,
+      keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+    };
+    delete legacy.scrollMode;
+    delete legacy.scrollRoot;
+    parsed.census.observedTracks.push(legacy);
+    const manifest = buildMotionManifest(split, parsed.census);
+    for (const trigger of [
+      manifest.sections[0]?.triggers[0]!,
+      manifest.sections[1]?.triggers[0]!,
+      manifest.pageTriggers[0]!,
+    ]) {
+      expect(trigger.scrollMode).toBe("element");
+      expect(trigger.scrollRoot).toBe(root);
+    }
+    // Merge preserved census pin/scrub and the observed root on the duplicate.
+    expect(manifest.sections[0]?.triggers[0]).toMatchObject({
+      selector: "#a .title",
+      scrollMode: "element",
+      scrollRoot: root,
+      pin: true,
+      scrub: true,
+    });
+
+    const files = byPath(emitNext(split, "", "x", { manifest, authored: true }).files);
+    expect(files["hooks/useSection01Motion.ts"]).toContain(`scroller: "${root}"`);
+    expect(files["hooks/useSection02Motion.ts"]).toContain(`scroller: "${root}"`);
+    expect(files["hooks/usePageMotion.ts"]).toContain(`scroller: "${root}"`);
+    const manifestJson = JSON.parse(files["motion.manifest.json"] ?? "{}") as MotionManifest;
+    expect(manifestJson.sections[0]?.triggers[0]).toMatchObject({ scrollMode: "element", scrollRoot: root });
+
+    // Placeholder TRIGGERS keep scroll fields when a trigger has no synthesized timeline.
+    const placeholderManifest: MotionManifest = {
+      ...manifest,
+      sections: manifest.sections.map((section, i) =>
+        i === 0 ? { ...section, triggers: [{ ...section.triggers[0]!, keyframes: [] }] } : section,
+      ),
+    };
+    const placeholders = byPath(emitNext(split, "", "x", { manifest: placeholderManifest, authored: false }).files);
+    const hook = placeholders["hooks/useSection01Motion.ts"] ?? "";
+    expect(hook).toContain('"scrollMode":"element"');
+    expect(hook).toContain(`"scrollRoot":"${root}"`);
+
+    // Document mode ignores any stray scrollRoot and emits no scroller.
+    const docParsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [],
+      observed: {
+        scrollMode: "document",
+        scrollRoot: root,
+        tracks: [observedTrack({ scrollMode: "document" })],
+      },
+    });
+    if ("error" in docParsed) throw new Error(docParsed.error);
+    const docManifest = buildMotionManifest(split, docParsed.census);
+    expect(docManifest.sections[0]?.triggers[0]?.scrollMode).toBe("document");
+    expect(docManifest.sections[0]?.triggers[0]?.scrollRoot).toBeUndefined();
+    const docHook = byPath(emitNext(split, "", "x", { manifest: docManifest, authored: true }).files)[
+      "hooks/useSection01Motion.ts"
+    ];
+    expect(docHook).not.toContain("scroller:");
   });
 });
 

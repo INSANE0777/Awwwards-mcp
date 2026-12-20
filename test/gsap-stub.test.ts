@@ -363,5 +363,66 @@ describe("buildGsapStub", () => {
       const pack = census([], { observed: observed() });
       expect(buildGsapStub(null, pack)).toBe(buildGsapStub(null, pack));
     });
+
+    it("emits scroller only for element scrollMode with a scrollRoot", () => {
+      const element = buildGsapStub(
+        null,
+        census([], { observed: { ...observed(), scrollMode: "element", scrollRoot: "div#scroller" } }),
+      );
+      expect(element).toContain('scroller: "div#scroller"');
+      const documentMode = buildGsapStub(
+        null,
+        census([], { observed: { ...observed(), scrollMode: "document", scrollRoot: "div#scroller" } }),
+      );
+      expect(documentMode).not.toContain("scroller:");
+      const hostile = buildGsapStub(
+        null,
+        census([], {
+          observed: { ...observed(), scrollMode: "element", scrollRoot: "</script><script>" },
+        }),
+      );
+      expect(hostile).not.toContain("</script><script>");
+      expect(hostile).toContain('scroller: "\\u003c/script>\\u003cscript>"');
+    });
+
+    it("emits exactly one observed timeline when census and observed share a structural selector", () => {
+      const selector = "main>section:nth-of-type(2)>div.card:nth-of-type(1)>h1.title";
+      const html = buildGsapStub(
+        null,
+        census([anim({ selector, scrub: false })], { observed: observed([track({ selector })]) }),
+      );
+      expect((html.match(/gsap\.timeline/g) ?? []).length).toBe(1);
+      expect(html).toContain(`// observed motion: ${selector.replace(/>/g, "\\u003e")} 0->900`);
+      expect(html).toContain(`trigger: ${JSON.stringify(selector)}`);
+      expect(html).not.toContain("// census anim");
+    });
+
+    it("observed timelines supersede matching measured curves while unrelated curves stay", () => {
+      const observedSel = "main>section:nth-of-type(1)>h1";
+      const mkCurve = (selector: string) => ({
+        selector,
+        startPx: 120,
+        endPx: 1500,
+        steps: [
+          { scrollY: 120, progress: 0, transform: "translateY(0px)" },
+          { scrollY: 1500, progress: 1, transform: "translateY(60px)" },
+        ],
+      });
+      const html = buildGsapStub(
+        null,
+        census(
+          [anim({ selector: ".other", scrub: true }), anim({ selector: observedSel, scrub: true })],
+          {
+            observed: observed([track({ selector: observedSel })]),
+            scrubCurves: [mkCurve(observedSel), mkCurve(".other")],
+          },
+        ),
+      );
+      expect((html.match(/gsap\.timeline/g) ?? []).length).toBe(2);
+      expect(html).toContain(`// observed motion: ${observedSel.replace(/>/g, "\\u003e")}`);
+      expect(html).toContain("// measured scrub curve: .other");
+      expect(html).not.toContain(`// measured scrub curve: ${observedSel}`);
+      expect(html).not.toContain("// census anim");
+    });
   });
 });

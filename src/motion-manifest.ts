@@ -3,6 +3,7 @@
 // emitters and the CLI never interpret vendor bundle internals here.
 
 import type { RebuildSection, Split } from "./build-project.js";
+import { redactCssUrls, redactUrlsInText } from "./public-net.js";
 
 export interface MotionKeyframe {
   progress: number;
@@ -21,6 +22,8 @@ export interface MotionTrigger {
   props?: string[];
   motionKind?: "scrub" | "enter" | "census";
   staggerGroup?: string;
+  scrollMode?: "document" | "element";
+  scrollRoot?: string;
 }
 
 export interface HiddenHint {
@@ -85,6 +88,8 @@ export interface ObservedTrackNormalized {
   keyframes: MotionKeyframe[];
   source: "observed";
   staggerGroup?: string;
+  scrollMode?: "document" | "element";
+  scrollRoot?: string;
 }
 
 export interface ObservedGroupNormalized {
@@ -234,6 +239,22 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
   if (!observed) return { tracks: [], groups: [], warnings };
   const tracksRaw = Array.isArray(observed.tracks) ? observed.tracks : [];
   const groupsRaw = Array.isArray(observed.groups) ? observed.groups : [];
+  // Bound every raw input scan and redact URL/query secrets before slicing so
+  // hostile or oversized observed JSON cannot cost unbounded CPU or leak URLs.
+  const INPUT_FIELD_CAP = 64;
+  const STYLE_FIELD_CAP = 32;
+  const boundedString = (v: unknown): string => {
+    if (typeof v === "number" && Number.isFinite(v)) v = String(v);
+    return typeof v === "string" ? v.slice(0, 1000) : "";
+  };
+  const observedText = (v: unknown, max = MAX_SELECTOR_CHARS): string =>
+    redactUrlsInText(boundedString(v)).trim().slice(0, max);
+  const observedStyle = (v: unknown): string =>
+    redactCssUrls(boundedString(v)).trim().slice(0, MAX_OBSERVED_VALUE_CHARS);
+  const scrollModeOf = (v: unknown): "document" | "element" | null =>
+    v === "document" || v === "element" ? v : null;
+  const rootScrollMode = scrollModeOf(observed.scrollMode);
+  const rootScrollRoot = observedText(observed.scrollRoot);
   let skippedRows = 0;
   let skippedKeyframes = 0;
   let cappedTracks = false;
@@ -243,7 +264,7 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
   const tracks: ObservedTrackNormalized[] = [];
   for (const raw of tracksRaw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
     const row = asRecord(raw);
-    const selector = text(row?.selector);
+    const selector = observedText(row?.selector);
     if (!row || selector === "") {
       skippedRows += 1;
       continue;
@@ -268,15 +289,19 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
         const stylesRow = asRecord(kf.styles);
         const styles: Record<string, string> = {};
         if (stylesRow) {
-          for (const [rawKey, rawVal] of Object.entries(stylesRow)) {
+          let styleCount = 0;
+          for (const rawKey in stylesRow) {
+            if (!Object.prototype.hasOwnProperty.call(stylesRow, rawKey)) continue;
+            if (styleCount >= STYLE_FIELD_CAP) {
+              cappedKeyframes = true;
+              break;
+            }
             const key = text(rawKey, MAX_OBSERVED_VALUE_CHARS);
             if (key === "") continue;
-            const value =
-              typeof rawVal === "number" && Number.isFinite(rawVal)
-                ? text(String(rawVal), MAX_OBSERVED_VALUE_CHARS)
-                : text(rawVal, MAX_OBSERVED_VALUE_CHARS);
+            const value = observedStyle(stylesRow[rawKey]);
             if (value === "") continue;
             styles[key] = value;
+            styleCount += 1;
           }
         }
         keyframes.push({ progress: Math.min(1, Math.max(0, progress)), styles });
@@ -297,17 +322,20 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
     if (Array.isArray(row.keyframes) && row.keyframes.length > MAX_OBSERVED_RAW_ROWS) cappedKeyframes = true;
     const props: string[] = [];
     if (Array.isArray(row.props)) {
-      for (const rawProp of row.props) {
+      for (const rawProp of row.props.slice(0, INPUT_FIELD_CAP)) {
         const prop = text(rawProp, MAX_OBSERVED_VALUE_CHARS);
         if (prop === "" || props.includes(prop)) continue;
         if (props.length >= MAX_OBSERVED_PROPS) break;
         props.push(prop);
       }
     }
-    const staggerGroup = text(row.staggerGroup, MAX_OBSERVED_VALUE_CHARS);
+    const staggerGroup = observedText(row.staggerGroup, MAX_OBSERVED_VALUE_CHARS);
+    const scrollMode = scrollModeOf(row.scrollMode) ?? rootScrollMode;
+    const scrollRoot =
+      scrollMode === "element" ? observedText(row.scrollRoot) || rootScrollRoot : "";
     tracks.push({
       selector,
-      tag: text(row.tag, 40),
+      tag: observedText(row.tag, 40),
       props,
       startPx: finite(row.startPx) ?? 0,
       endPx: finite(row.endPx) ?? 0,
@@ -316,6 +344,8 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
       keyframes,
       source: "observed",
       ...(staggerGroup ? { staggerGroup } : {}),
+      ...(scrollMode ? { scrollMode } : {}),
+      ...(scrollRoot ? { scrollRoot } : {}),
     });
   }
   if (tracksRaw.length > MAX_OBSERVED_RAW_ROWS) cappedTracks = true;
@@ -323,7 +353,7 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
   const groups: ObservedGroupNormalized[] = [];
   for (const raw of groupsRaw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
     const row = asRecord(raw);
-    const id = text(row?.id, MAX_OBSERVED_VALUE_CHARS);
+    const id = observedText(row?.id, MAX_OBSERVED_VALUE_CHARS);
     if (!row || id === "") {
       skippedRows += 1;
       continue;
@@ -334,8 +364,8 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
     }
     const selectors: string[] = [];
     if (Array.isArray(row.selectors)) {
-      for (const rawSel of row.selectors) {
-        const selector = text(rawSel);
+      for (const rawSel of row.selectors.slice(0, INPUT_FIELD_CAP)) {
+        const selector = observedText(rawSel);
         if (selector === "" || selectors.includes(selector)) continue;
         if (selectors.length >= MAX_OBSERVED_GROUP_SELECTORS) break;
         selectors.push(selector);
@@ -686,7 +716,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       ? track.keyframes.map((k) => ({ progress: k.progress, styles: { ...k.styles } }))
       : [];
     const props = Array.isArray(track.props) ? [...track.props] : [];
-    const motionKind: MotionTrigger["motionKind"] = track.scrub ? "scrub" : "enter";
+    const scrollMode: MotionTrigger["scrollMode"] =
+      track.scrollMode === "element" ? "element" : track.scrollMode === "document" ? "document" : undefined;
+    const rawScrollRoot = scrollMode === "element" ? text(track.scrollRoot) : "";
     const matches = list.filter((t) => t.selector === track.selector);
     const existing = matches[0];
     if (existing) {
@@ -694,11 +726,20 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       existing.ease ??= matches.find((t) => t.ease !== null)?.ease ?? null;
       existing.start = track.startPx;
       existing.end = track.endPx;
-      existing.scrub = track.scrub;
-      existing.pin = track.pin;
+      // Observed one-sample captures report scrub:false/pin:false; never erase
+      // pin/scrub the census actually measured on the same trigger.
+      existing.scrub = existing.scrub || track.scrub;
+      existing.pin = existing.pin || track.pin;
       existing.keyframes = keyframes;
       existing.props = props;
-      existing.motionKind = motionKind;
+      existing.motionKind = existing.scrub ? "scrub" : "enter";
+      if (scrollMode === "element") {
+        existing.scrollMode = "element";
+        if (rawScrollRoot) existing.scrollRoot = rawScrollRoot;
+      } else if (scrollMode === "document") {
+        existing.scrollMode = "document";
+        delete existing.scrollRoot;
+      }
       if (track.staggerGroup) existing.staggerGroup = track.staggerGroup;
       else delete existing.staggerGroup;
       for (const duplicate of matches.slice(1)) {
@@ -718,8 +759,10 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       ease: null,
       keyframes,
       props,
-      motionKind,
+      motionKind: track.scrub ? "scrub" : "enter",
       ...(track.staggerGroup ? { staggerGroup: track.staggerGroup } : {}),
+      ...(scrollMode ? { scrollMode } : {}),
+      ...(rawScrollRoot ? { scrollRoot: rawScrollRoot } : {}),
     });
   }
 

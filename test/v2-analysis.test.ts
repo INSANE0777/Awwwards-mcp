@@ -397,6 +397,7 @@ describe("runAnalyzeMotion", () => {
         viewport: "mobile",
         reducedMotion: true,
         scrubProbe: true,
+        observedMotion: true,
         compact: true,
       }),
     );
@@ -417,6 +418,7 @@ describe("runAnalyzeMotion", () => {
       viewport: "mobile",
       reducedMotion: true,
       scrubProbe: true,
+      observedMotion: true,
       compact: true,
     });
     expect(handlers.analyze_hover_census).toHaveBeenCalledWith({

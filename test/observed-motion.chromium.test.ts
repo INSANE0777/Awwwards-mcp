@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { captureObservedMotion } from "../src/observed-motion.js";
+import { SCROLL_CENSUS_SNIPPET } from "../src/census.js";
+import {
+  captureObservedMotion,
+  OBSERVED_MOTION_CLEANUP_SNIPPET,
+  OBSERVED_MOTION_INIT_SNIPPET,
+} from "../src/observed-motion.js";
 
 // Real-Chromium check that the generic observed sweep learns scroll-triggered
 // motion implemented in plain JS (no GSAP/WAAPI/CSS timeline metadata).
@@ -35,14 +40,20 @@ describe.skipIf(!available)("observed scroll motion (Chromium)", () => {
             box.style.transform = "translateY(" + (40 - p * 40) + "px)";
           }
           addEventListener("scroll", apply, { passive: true });
+          // Backup timer keeps the computed styles in sync with scroll even
+          // when a loaded CI machine defers rendering frames/scroll events.
+          setInterval(apply, 25);
           apply();
         </script>
       </body></html>`);
-      const observed = await captureObservedMotion(page, { steps: 8, settleMs: 30 });
+      const observed = await captureObservedMotion(page, { steps: 8, settleMs: 150 });
       expect(observed.scrollMode).toBe("document");
       expect(observed.maxScrollPx).toBeGreaterThan(2000);
-      const track = observed.tracks.find((t) => t.selector.includes("#box"));
+      const track = observed.tracks.find(
+        (t) => t.selector === "html>body>div:nth-of-type(1)",
+      );
       expect(track, JSON.stringify(observed)).toBeTruthy();
+      expect(observed.tracks.every((t) => !t.selector.includes("#"))).toBe(true);
       expect(track!.props).toEqual(expect.arrayContaining(["transform", "opacity"]));
       expect(track!.keyframes.length).toBeGreaterThanOrEqual(2);
       const first = track!.keyframes[0]!.styles;
@@ -50,6 +61,137 @@ describe.skipIf(!available)("observed scroll motion (Chromium)", () => {
       expect(first.opacity).not.toBe(last.opacity);
       expect(track!.scrub).toBe(true);
       expect(observed.changedCount).toBeGreaterThanOrEqual(1);
+      // startPx is the anchor sample (y=0), so measuring the live style at
+      // startPx must reproduce keyframe 0 rather than the first changed sample.
+      expect(track!.startPx).toBe(0);
+      await page.evaluate((y) => window.scrollTo(0, y), track!.startPx);
+      await page.waitForTimeout(60);
+      const opacityAtStartPx = await page.evaluate(() =>
+        Number(getComputedStyle(document.getElementById("box")!).opacity),
+      );
+      expect(opacityAtStartPx).toBeCloseTo(Number(first.opacity), 2);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  it("generates census-compatible structural selectors with no id/class labels", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(`<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        .row { height: 40px; }
+      </style></head><body>
+        <div class="row" id="first"></div>
+        <div class="row" id="target"></div>
+        <div class="row" id="third"></div>
+      </body></html>`);
+      await page.evaluate(() => {
+        const target = document.getElementById("target")!;
+        target.animate([{ opacity: 1 }, { opacity: 0.5 }], {
+          duration: 1000,
+          fill: "forwards",
+        });
+      });
+      const scan = (await page.evaluate(SCROLL_CENSUS_SNIPPET)) as {
+        anims: { selector: string }[];
+      };
+      const censusSelector = scan.anims[0]?.selector;
+      expect(censusSelector).toBe("html>body>div:nth-of-type(2)");
+      const key = "__aww_observed_selector_test";
+      const init = (await page.evaluate(OBSERVED_MOTION_INIT_SNIPPET, {
+        key,
+        maxCandidates: 20,
+        props: [],
+        mode: "document",
+      })) as { candidates: { selector: string }[] };
+      const observedSelectors = init.candidates.map((c) => c.selector);
+      expect(observedSelectors).toEqual([
+        "html>body>div:nth-of-type(1)",
+        "html>body>div:nth-of-type(2)",
+        "html>body>div:nth-of-type(3)",
+      ]);
+      expect(observedSelectors).toContain(censusSelector);
+      expect(observedSelectors.every((sel) => !sel.includes("#") && !sel.includes("."))).toBe(
+        true,
+      );
+      expect(
+        await page.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          return el ? el.id : null;
+        }, censusSelector),
+      ).toBe("target");
+      await page.evaluate(OBSERVED_MOTION_CLEANUP_SNIPPET, { key });
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  it("captures inner-scroller motion with a structural scrollRoot and cleans up", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+      await page.setContent(`<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+        #scroller { width: 800px; height: 400px; overflow-y: auto; }
+        #child { width: 100px; height: 100px; background: rgb(0, 128, 255); opacity: 0; transform: translateY(40px); }
+        #tall { height: 2600px; }
+      </style></head><body>
+        <div id="scroller">
+          <div id="child"></div>
+          <div id="tall"></div>
+        </div>
+        <script>
+          const scroller = document.getElementById("scroller");
+          const child = document.getElementById("child");
+          function apply() {
+            const p = Math.max(0, Math.min(1, scroller.scrollTop / 1000));
+            child.style.opacity = String(p);
+            child.style.transform = "translateY(" + (40 - p * 40) + "px)";
+          }
+          scroller.addEventListener("scroll", apply, { passive: true });
+          setInterval(apply, 25);
+          apply();
+        </script>
+      </body></html>`);
+      const observed = await captureObservedMotion(page, { steps: 8, settleMs: 150 });
+      expect(observed.scrollMode).toBe("element");
+      expect(observed.scrollRoot).toBe("html>body>div");
+      expect(observed.maxScrollPx).toBeGreaterThan(1500);
+      expect(
+        await page.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          return el ? el.id : null;
+        }, observed.scrollRoot),
+      ).toBe("scroller");
+      const resolvedIds = await page.evaluate((selectors) => {
+        return selectors.map((sel) => {
+          const el = document.querySelector(sel);
+          return el ? el.id : null;
+        });
+      }, observed.tracks.map((t) => t.selector));
+      const childIndex = resolvedIds.indexOf("child");
+      expect(childIndex, JSON.stringify(observed)).toBeGreaterThanOrEqual(0);
+      const track = observed.tracks[childIndex]!;
+      expect(track.selector).toBe("html>body>div>div:nth-of-type(1)");
+      expect(track.props).toEqual(expect.arrayContaining(["transform", "opacity"]));
+      expect(track.keyframes.length).toBeGreaterThanOrEqual(2);
+      expect(track.scrub).toBe(true);
+      const firstOpacity = Number(track.keyframes[0]!.styles.opacity);
+      const lastOpacity = Number(track.keyframes[track.keyframes.length - 1]!.styles.opacity);
+      expect(firstOpacity).toBeLessThan(lastOpacity);
+      const after = await page.evaluate(() => ({
+        markers: document.querySelectorAll("[data-__probe_scrollroot]").length,
+        scrollTop: document.getElementById("scroller")!.scrollTop,
+        scrollY: window.scrollY,
+        samplerKeys: Object.getOwnPropertyNames(window).filter((k) =>
+          k.startsWith("__aww_observed_"),
+        ),
+      }));
+      expect(after).toEqual({ markers: 0, scrollTop: 0, scrollY: 0, samplerKeys: [] });
     } finally {
       await browser.close();
     }

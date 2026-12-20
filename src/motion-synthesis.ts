@@ -86,12 +86,15 @@ export interface SynthesizeTriggerInput {
   ease?: string | null;
   keyframes?: SynthesizeKeyframe[];
   motionKind?: "scrub" | "enter" | "census";
+  scrollMode?: "document" | "element";
+  scrollRoot?: string;
 }
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 
 const NUM_LIMIT = 1e9;
+const MAX_SCROLL_ROOT_CHARS = 200;
 
 const roundNumber = (v: number, digits = 4): number => {
   if (!Number.isFinite(v)) return 0;
@@ -112,32 +115,45 @@ export const jsString = (value: unknown): string =>
 
 const camelCase = (prop: string): string => prop.replace(/-+([A-Za-z0-9])/g, (_, ch: string) => ch.toUpperCase());
 
+const IDENTITY_TRANSFORM: GsapVars = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0 };
+
+// 2D matrix -> rotate * scale * skewX decomposition. Determinant sign picks
+// negative scaleY, so horizontal/vertical flips stay exact.
+const decompose2d = (a: number, b: number, c: number, d: number, e: number, f: number): GsapVars => {
+  const scaleX = Math.hypot(a, b);
+  let scaleY: number;
+  let skewDeg = 0;
+  if (scaleX > 0) {
+    scaleY = (a * d - b * c) / scaleX;
+    skewDeg = (Math.atan2(a * c + b * d, a * a + b * b) * 180) / Math.PI;
+  } else {
+    scaleY = Math.hypot(c, d);
+  }
+  const vars: GsapVars = {
+    x: safeNumber(e),
+    y: safeNumber(f),
+    scaleX: safeNumber(scaleX),
+    scaleY: safeNumber(scaleY),
+    rotation: safeNumber((Math.atan2(b, a) * 180) / Math.PI),
+  };
+  const skewX = safeNumber(skewDeg);
+  if (skewX !== 0) vars.skewX = skewX;
+  return vars;
+};
+
 const parseTransform = (raw: string): GsapVars | null => {
   const matrix = /^matrix\(([^)]*)\)$/i.exec(raw);
   if (matrix) {
     const n = matrix[1].split(",").map((s) => Number(s.trim()));
     if (n.length !== 6 || !n.every(Number.isFinite)) return null;
     const [a, b, c, d, e, f] = n as [number, number, number, number, number, number];
-    return {
-      x: safeNumber(e),
-      y: safeNumber(f),
-      scaleX: safeNumber(Math.hypot(a, b)),
-      scaleY: safeNumber(Math.hypot(c, d)),
-      rotation: safeNumber((Math.atan2(b, a) * 180) / Math.PI),
-    };
+    return decompose2d(a, b, c, d, e, f);
   }
   const matrix3d = /^matrix3d\(([^)]*)\)$/i.exec(raw);
   if (matrix3d) {
     const n = matrix3d[1].split(",").map((s) => Number(s.trim()));
     if (n.length !== 16 || !n.every(Number.isFinite)) return null;
-    const a = n[0], b = n[1], c = n[4], d = n[5], e = n[12], f = n[13];
-    return {
-      x: safeNumber(e),
-      y: safeNumber(f),
-      scaleX: safeNumber(Math.hypot(a, b)),
-      scaleY: safeNumber(Math.hypot(c, d)),
-      rotation: safeNumber((Math.atan2(b, a) * 180) / Math.PI),
-    };
+    return decompose2d(n[0]!, n[1]!, n[4]!, n[5]!, n[12]!, n[13]!);
   }
   return null;
 };
@@ -163,7 +179,11 @@ export function stylesToGsapVars(styles: unknown): GsapVars {
     else continue;
     if (!value) continue;
     if (prop.toLowerCase() === "transform") {
-      if (value.toLowerCase() === "none") continue;
+      if (value.toLowerCase() === "none") {
+        // Identity vars keep reveal reset frames and none->translate tracks usable.
+        for (const [k, v] of Object.entries(IDENTITY_TRANSFORM)) out[k] = v;
+        continue;
+      }
       const parsed = parseTransform(value);
       if (parsed) {
         for (const [k, v] of Object.entries(parsed)) out[k] = v;
@@ -240,6 +260,9 @@ export function synthesizeTimelineCode(trigger: SynthesizeTriggerInput, indent =
   const scrub = trigger.motionKind === "scrub" ? true : trigger.motionKind === "enter" ? false : trigger.scrub === true;
   const pin = trigger.pin === true;
   const sel = jsString(selector);
+  const elementMode = trigger.scrollMode === "element" || (trigger.motionKind as unknown) === "element";
+  const scrollRoot =
+    elementMode && typeof trigger.scrollRoot === "string" ? trigger.scrollRoot.trim().slice(0, MAX_SCROLL_ROOT_CHARS) : "";
   const start = scrollPosition(trigger.start, jsString("top 85%"));
   const numericStart = typeof trigger.start === "number" && Number.isFinite(trigger.start) ? trigger.start : null;
   const numericEnd = typeof trigger.end === "number" && Number.isFinite(trigger.end) ? trigger.end : null;
@@ -254,6 +277,7 @@ export function synthesizeTimelineCode(trigger: SynthesizeTriggerInput, indent =
     `end: ${endValue}`,
     ...(scrub ? ["scrub: true"] : [`toggleActions: ${jsString("play none none reverse")}`]),
     ...(pin ? ["pin: true"] : []),
+    ...(scrollRoot ? [`scroller: ${jsString(scrollRoot)}`] : []),
   ];
   const lines: string[] = [`${indent}gsap.timeline({`];
   if (scrub) lines.push(`${indent}  defaults: { ease: "none" },`);

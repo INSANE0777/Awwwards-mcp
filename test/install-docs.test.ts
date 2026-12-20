@@ -540,6 +540,10 @@ describe("rebuild precision documentation", () => {
       "motionKind",
       "Slow enter transitions spanning multiple samples may read as `scrub`",
       "real `.fromTo` GSAP scrollTrigger timelines",
+      "same structural tag/`:nth-of-type` paths as the regular census",
+      "element-mode captures emit `scroller:`",
+      "existing.pin || observed.pin",
+      "host-capped with `truncated`/limitations",
     ]) {
       expect(docs, claim).toContain(claim);
     }
@@ -550,6 +554,9 @@ describe("rebuild precision documentation", () => {
       "observedNote",
       "motion-synthesis",
       "build_project --motion --authored",
+      "host-capped",
+      "mock-GSAP runtime assertions",
+      "inner-scroller",
     ]) {
       expect(section, token).toContain(token);
     }

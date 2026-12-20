@@ -95,6 +95,39 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
       )
       .map((a) => a.selector as string),
   );
+
+  // Observed scroll motion (optional): usable tracks are computed first so
+  // they can supersede matching census/measured timelines on the same element.
+  const scRecord = typeof scrollCensus === "object" && scrollCensus !== null ? (scrollCensus as Record<string, unknown>) : null;
+  const nestedRecord =
+    scRecord && typeof scRecord.scrollCensus === "object" && scRecord.scrollCensus !== null
+      ? (scRecord.scrollCensus as Record<string, unknown>)
+      : null;
+  const observedRoot = nestedRecord ?? scRecord;
+  const rawRecord =
+    observedRoot && typeof observedRoot.raw === "object" && observedRoot.raw !== null && !Array.isArray(observedRoot.raw)
+      ? (observedRoot.raw as Record<string, unknown>)
+      : null;
+  const observed = normalizeObservedMotion(observedRoot?.observed ?? rawRecord?.observed ?? rawRecord);
+  const observedEntries = observed.tracks.flatMap((track) => {
+    const code = synthesizeTimelineCode(
+      {
+        selector: track.selector,
+        start: track.startPx,
+        end: track.endPx,
+        scrub: track.scrub,
+        pin: track.pin,
+        keyframes: track.keyframes,
+        motionKind: track.scrub ? "scrub" : "enter",
+        ...(track.scrollMode ? { scrollMode: track.scrollMode } : {}),
+        ...(track.scrollRoot ? { scrollRoot: track.scrollRoot } : {}),
+      },
+      "  ",
+    );
+    if (!code) return [];
+    return [{ track, code }];
+  });
+  const observedSels = new Set(observedEntries.map((entry) => entry.track.selector));
   // Camera keys: synthesized from pose-grid scroll ratios (not raw captured
   // camera coords — PoseSnapshot has no x/y/z): a gentle dolly-in mapped over
   // scroll progress. Optional s.x/s.y/s.z snapshot overrides win when present.
@@ -119,6 +152,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
     // a scrub anim with measured keyframes is superseded by its curve below —
     // the guessed tween would fight the measured one on the same trigger
     .filter((a) => !(a.scrub === true && measuredSels.has(a.selector as string)))
+    .filter((a) => !observedSels.has(a.selector as string))
     .map((a) => {
       const ms = num(a.durationMs, 0);
       return {
@@ -153,6 +187,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
   // is skipped so nothing is emitted twice.
   const emitSels = new Set(timelines.map((t) => t.selector));
   const measuredLines = measured
+    .filter((m) => !observedSels.has(m.selector))
     .filter((m) => m.tos.length > 0 || !emitSels.has(m.selector))
     .map((m) => {
       const note = `// measured scrub curve: ${noteText(m.selector)} ${m.startPx}->${m.endPx}`;
@@ -166,35 +201,13 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
     });
   const measuredBlock = measuredLines.length ? "\n\n" + measuredLines.join("\n\n") : "";
 
-  // Observed scroll motion (optional): synthesized timelines from measured
-  // keyframes, appended after census/scrub timelines so legacy output is intact.
-  const scRecord = typeof scrollCensus === "object" && scrollCensus !== null ? (scrollCensus as Record<string, unknown>) : null;
-  const nestedRecord =
-    scRecord && typeof scRecord.scrollCensus === "object" && scRecord.scrollCensus !== null
-      ? (scRecord.scrollCensus as Record<string, unknown>)
-      : null;
-  const observedRoot = nestedRecord ?? scRecord;
-  const rawRecord =
-    observedRoot && typeof observedRoot.raw === "object" && observedRoot.raw !== null && !Array.isArray(observedRoot.raw)
-      ? (observedRoot.raw as Record<string, unknown>)
-      : null;
-  const observed = normalizeObservedMotion(observedRoot?.observed ?? rawRecord?.observed ?? rawRecord);
-  const observedLines = observed.tracks.flatMap((track) => {
-    const code = synthesizeTimelineCode(
-      {
-        selector: track.selector,
-        start: track.startPx,
-        end: track.endPx,
-        scrub: track.scrub,
-        pin: track.pin,
-        keyframes: track.keyframes,
-        motionKind: track.scrub ? "scrub" : "enter",
-      },
-      "  ",
-    );
-    if (!code) return [];
-    return [`  // observed motion: ${noteText(track.selector)} ${track.startPx}->${track.endPx}\n${code}`];
-  });
+  // Observed scroll timelines are appended after census/scrub timelines so
+  // legacy output stays intact; matching census/measured timelines were
+  // suppressed above (observed supersedes).
+  const observedLines = observedEntries.map(
+    ({ track, code }) =>
+      `  // observed motion: ${noteText(track.selector)} ${track.startPx}->${track.endPx}\n${code}`,
+  );
   const observedBlock = observedLines.length ? "\n\n" + observedLines.join("\n\n") : "";
 
   const nativeNote = num(sc?.nativeScrollTimelines, 0) > 0

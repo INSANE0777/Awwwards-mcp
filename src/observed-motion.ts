@@ -5,6 +5,7 @@
 // page-side samples can be tested offline.
 
 import { SCROLL_TO_SNIPPET } from "./page-probe.js";
+import { redactCssUrls, redactUrlsInText } from "./public-net.js";
 
 export interface ObservedMotionKeyframe {
   progress: number;
@@ -79,6 +80,8 @@ export interface ObservedMotionRawCapture {
 export interface ObservedMotionRawInit {
   candidates: ObservedMotionRawCandidate[];
   truncated: boolean;
+  /** True when the in-page DOM scan stopped at the examined-node cap. */
+  scanCapped?: boolean;
   error?: string;
 }
 
@@ -115,6 +118,7 @@ export const OBSERVED_MOTION_MIN_STEPS = 5;
 export const OBSERVED_MOTION_MAX_STEPS = 25;
 export const OBSERVED_MOTION_SETTLE_MS = 200;
 export const OBSERVED_MOTION_MAX_CANDIDATES = 800;
+export const OBSERVED_MOTION_MAX_EXAMINED_NODES = 4000;
 export const OBSERVED_MOTION_MAX_ROWS_PER_STEP = 120;
 export const OBSERVED_MOTION_MAX_TOTAL_ROWS = 1800;
 export const OBSERVED_MOTION_MAX_TRACKS = 60;
@@ -155,14 +159,146 @@ export const OBSERVED_MOTION_ROOT_SNIPPET = function (): {
     } catch {}
   }
   removeMarkers();
-  function labelOf(el: any): string {
-    let label = String((el && el.tagName) || "").toLowerCase() || "element";
-    if (el && el.id) label += "#" + String(el.id).slice(0, 60);
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
+  function scrubLabelToken(value: any): string {
+    let token = String(value == null ? "" : value).slice(0, 1024).trim();
+    if (!token) return "";
+    token = token.replace(/data:[^\s"'`<>)]*/gi, function (m: string): string {
+      return scrubUrlValue(m);
+    });
+    token = token.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|\/\/)[^\s"'`<>)]*/gi,
+      function (m: string): string {
+        return scrubUrlValue(m);
+      },
+    );
+    token = token.replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//");
+    token = token.replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1");
+    token = token.replace(/[?#][\s\S]*$/, "");
+    return token;
+  }
+  function nthOfTypeSuffix(node: any): string {
+    const tagName = String(node.tagName || "");
+    let index = 1;
+    let hasSibling = false;
+    let hasSiblingApi = false;
     try {
-      const cl = el && el.classList;
-      if (cl && cl.length) label += "." + String(cl[0]).slice(0, 60);
-    } catch {}
-    return label.slice(0, 120);
+      hasSiblingApi =
+        node.previousElementSibling !== undefined || node.nextElementSibling !== undefined;
+    } catch {
+      hasSiblingApi = false;
+    }
+    if (hasSiblingApi) {
+      let prev: any = null;
+      let next: any = null;
+      try {
+        prev = node.previousElementSibling;
+      } catch {
+        prev = null;
+      }
+      let steps = 0;
+      while (prev && steps < 256) {
+        if (String(prev.tagName || "") === tagName) {
+          index++;
+          hasSibling = true;
+        }
+        try {
+          prev = prev.previousElementSibling;
+        } catch {
+          prev = null;
+        }
+        steps++;
+      }
+      try {
+        next = node.nextElementSibling;
+      } catch {
+        next = null;
+      }
+      steps = 0;
+      while (next && steps < 256) {
+        if (String(next.tagName || "") === tagName) hasSibling = true;
+        try {
+          next = next.nextElementSibling;
+        } catch {
+          next = null;
+        }
+        steps++;
+      }
+    } else {
+      try {
+        const parent = node.parentElement;
+        if (parent) {
+          const kids = parent.children;
+          const total = kids ? Math.min(Number(kids.length) || 0, 400) : 0;
+          let same = 0;
+          for (let i = 0; i < total; i++) {
+            const kid = kids[i];
+            if (kid && String(kid.tagName) === tagName) {
+              same++;
+              if (kid === node) index = same;
+            }
+          }
+          hasSibling = same > 1;
+        }
+      } catch {}
+    }
+    return hasSibling ? ":nth-of-type(" + index + ")" : "";
+  }
+  // Structural selector path matching census selPath (tag lowercase +
+  // :nth-of-type only when same-tag siblings exist, depth 6).
+  function selPath(el: any): string {
+    const parts: string[] = [];
+    let node = el;
+    for (let depth = 0; node && depth < 6; depth++) {
+      const tag = String(node.tagName || "*").toLowerCase();
+      parts.unshift(tag + nthOfTypeSuffix(node));
+      node = node.parentElement;
+    }
+    return parts.join(">");
   }
   let htmlOy = "";
   try {
@@ -246,7 +382,7 @@ export const OBSERVED_MOTION_ROOT_SNIPPET = function (): {
     const ch = Number(scroller.clientHeight) || 0;
     return {
       mode: "element",
-      scrollRoot: labelOf(scroller),
+      scrollRoot: selPath(scroller),
       scrollHeight: Math.round(sh),
       clientHeight: Math.round(ch),
       maxScroll: Math.max(0, Math.round(sh - ch)),
@@ -301,45 +437,186 @@ export const OBSERVED_MOTION_INIT_SNIPPET = function (arg: {
       return "\\" + c;
     });
   }
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
+  function scrubCssValue(value: any): string {
+    let out = String(value == null ? "" : value).replace(
+      /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+      function (
+        match: string,
+        doubleQuoted: string | undefined,
+        singleQuoted: string | undefined,
+        bare: string | undefined,
+        closer: string | undefined,
+      ): string {
+        const inner =
+          doubleQuoted !== undefined
+            ? doubleQuoted
+            : singleQuoted !== undefined
+              ? singleQuoted
+              : bare;
+        const trimmed = String(inner == null ? "" : inner).trim();
+        if (!trimmed || trimmed.charAt(0) === "#") return match;
+        const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+        return "url(" + quote + scrubUrlValue(trimmed) + quote + (closer === ")" ? ")" : "");
+      },
+    );
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      function (match: string): string {
+        return scrubUrlValue(match);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(
+        out,
+      )
+    ) {
+      out = out
+        .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
+        .replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1")
+        .replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  }
+  function scrubLabelToken(value: any): string {
+    let token = String(value == null ? "" : value).slice(0, 1024).trim();
+    if (!token) return "";
+    token = token.replace(/data:[^\s"'`<>)]*/gi, function (m: string): string {
+      return scrubUrlValue(m);
+    });
+    token = token.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|\/\/)[^\s"'`<>)]*/gi,
+      function (m: string): string {
+        return scrubUrlValue(m);
+      },
+    );
+    token = token.replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//");
+    token = token.replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1");
+    token = token.replace(/[?#][\s\S]*$/, "");
+    return token;
+  }
+  function nthOfTypeSuffix(node: any): string {
+    const tagName = String(node.tagName || "");
+    let index = 1;
+    let hasSibling = false;
+    let hasSiblingApi = false;
+    try {
+      hasSiblingApi =
+        node.previousElementSibling !== undefined || node.nextElementSibling !== undefined;
+    } catch {
+      hasSiblingApi = false;
+    }
+    if (hasSiblingApi) {
+      let prev: any = null;
+      let next: any = null;
+      try {
+        prev = node.previousElementSibling;
+      } catch {
+        prev = null;
+      }
+      let steps = 0;
+      while (prev && steps < 256) {
+        if (String(prev.tagName || "") === tagName) {
+          index++;
+          hasSibling = true;
+        }
+        try {
+          prev = prev.previousElementSibling;
+        } catch {
+          prev = null;
+        }
+        steps++;
+      }
+      try {
+        next = node.nextElementSibling;
+      } catch {
+        next = null;
+      }
+      steps = 0;
+      while (next && steps < 256) {
+        if (String(next.tagName || "") === tagName) hasSibling = true;
+        try {
+          next = next.nextElementSibling;
+        } catch {
+          next = null;
+        }
+        steps++;
+      }
+    } else {
+      try {
+        const parent = node.parentElement;
+        if (parent) {
+          const kids = parent.children;
+          const total = kids ? Math.min(Number(kids.length) || 0, 400) : 0;
+          let same = 0;
+          for (let i = 0; i < total; i++) {
+            const kid = kids[i];
+            if (kid && String(kid.tagName) === tagName) {
+              same++;
+              if (kid === node) index = same;
+            }
+          }
+          hasSibling = same > 1;
+        }
+      } catch {}
+    }
+    return hasSibling ? ":nth-of-type(" + index + ")" : "";
+  }
+  // Structural selector path matching census selPath (tag lowercase +
+  // :nth-of-type only when same-tag siblings exist, depth 6; no id/class labels).
   function selPath(el: any): string {
     const parts: string[] = [];
     let node = el;
     for (let depth = 0; node && depth < 6; depth++) {
       const tag = String(node.tagName || "*").toLowerCase();
-      let part = tag;
-      let id = "";
-      try {
-        id = node.id ? String(node.id).trim() : "";
-      } catch {}
-      if (id) {
-        part += "#" + escapeIdent(id.slice(0, 60));
-      } else {
-        try {
-          const cl = node.classList;
-          if (cl && cl.length > 0) {
-            const cls = String(cl[0] || "").trim();
-            if (cls) part += "." + escapeIdent(cls.slice(0, 60));
-          }
-        } catch {}
-        try {
-          const parent = node.parentElement;
-          if (parent) {
-            const kids = parent.children;
-            const same: any[] = [];
-            for (let i = 0; kids && i < kids.length; i++) {
-              if (String(kids[i].tagName) === String(node.tagName)) same.push(kids[i]);
-            }
-            if (same.length > 1) {
-              const idx = same.indexOf(node);
-              part += ":nth-of-type(" + (idx >= 0 ? idx + 1 : 1) + ")";
-            }
-          }
-        } catch {}
-      }
-      parts.unshift(part);
+      parts.unshift(tag + nthOfTypeSuffix(node));
       node = node.parentElement;
     }
-    return parts.join(">").slice(0, 200);
+    return parts.join(">");
   }
   function snapshot(el: any): Record<string, string> {
     const styles: Record<string, string> = {};
@@ -354,42 +631,70 @@ export const OBSERVED_MOTION_INIT_SNIPPET = function (arg: {
       const prop = props[i];
       try {
         const v = cs.getPropertyValue(prop);
-        styles[prop] = String(v === undefined || v === null ? "" : v).slice(0, 120);
+        // Scrub before slicing so a long credential/data URL is never clipped mid-secret.
+        styles[prop] = scrubCssValue(String(v === undefined || v === null ? "" : v)).slice(0, 120);
       } catch {}
     }
     return styles;
   }
-  let all: any[] = [];
+  let all: any = null;
   try {
     const rootEl = doc.body || doc.documentElement;
-    all = rootEl && rootEl.querySelectorAll ? Array.from(rootEl.querySelectorAll("*")) : [];
+    all = rootEl && rootEl.querySelectorAll ? rootEl.querySelectorAll("*") : null;
   } catch {
-    all = [];
+    all = null;
   }
+  const MAX_EXAMINED_NODES = 4000;
+  let total = 0;
+  try {
+    total = Math.max(0, Math.floor(Number(all && all.length) || 0));
+  } catch {
+    total = 0;
+  }
+  const scanCount = Math.min(total, MAX_EXAMINED_NODES);
   const stateCands: { el: any; selector: string; tag: string; last: Record<string, string> }[] = [];
-  const seen: Record<string, boolean> = {};
-  for (let i = 0; i < all.length; i++) {
-    const el = all[i];
+  const seenEls: any[] = [];
+  let hitCandidateCap = false;
+  for (let i = 0; i < scanCount; i++) {
+    if (stateCands.length >= limit) {
+      hitCandidateCap = true;
+      break;
+    }
+    let el: any = null;
+    try {
+      el = all[i];
+    } catch {
+      continue;
+    }
     if (!el || el.nodeType !== 1) continue;
     if (el === doc.body || el === doc.documentElement) continue;
     const up = String(el.tagName || "").toUpperCase();
     if (skipTags[up]) continue;
+    let dup = false;
+    for (let s = 0; s < seenEls.length; s++) {
+      if (seenEls[s] === el) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) continue;
     let rects = 1;
     try {
       if (typeof el.getClientRects === "function") rects = el.getClientRects().length;
     } catch {}
     if (!rects) continue;
     const selector = selPath(el);
-    if (!selector || seen[selector]) continue;
-    if (stateCands.length >= limit) {
-      out.truncated = true;
-      continue;
-    }
-    seen[selector] = true;
+    if (!selector) continue;
+    seenEls.push(el);
     const tag = String(el.tagName || "*").toLowerCase().slice(0, 40);
     const styles = snapshot(el);
     stateCands.push({ el: el, selector: selector, tag: tag, last: Object.assign({}, styles) });
     out.candidates.push({ selector: selector, tag: tag, styles: styles });
+  }
+  if (hitCandidateCap) out.truncated = true;
+  if (total > scanCount) {
+    out.truncated = true;
+    if (!hitCandidateCap) out.scanCapped = true;
   }
   const state = {
     props: props,
@@ -437,6 +742,91 @@ export const OBSERVED_MOTION_STEP_SNIPPET = function (arg: {
     return { scrollY: 0, rows: [], truncated: false, error: "sampler-state-missing" };
   }
   const maxRows = Math.max(1, Math.min(500, Math.floor(Number(arg && arg.maxRows) || 120)));
+  function scrubBareUrl(value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  }
+  function scrubUrlValue(value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const body = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = body.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
+      return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBareUrl(raw);
+  }
+  function scrubCssValue(value: any): string {
+    let out = String(value == null ? "" : value).replace(
+      /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+      function (
+        match: string,
+        doubleQuoted: string | undefined,
+        singleQuoted: string | undefined,
+        bare: string | undefined,
+        closer: string | undefined,
+      ): string {
+        const inner =
+          doubleQuoted !== undefined
+            ? doubleQuoted
+            : singleQuoted !== undefined
+              ? singleQuoted
+              : bare;
+        const trimmed = String(inner == null ? "" : inner).trim();
+        if (!trimmed || trimmed.charAt(0) === "#") return match;
+        const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+        return "url(" + quote + scrubUrlValue(trimmed) + quote + (closer === ")" ? ")" : "");
+      },
+    );
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      function (match: string): string {
+        return scrubUrlValue(match);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(
+        out,
+      )
+    ) {
+      out = out
+        .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
+        .replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1")
+        .replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  }
   let scrollY = 0;
   try {
     if (state.mode === "element") {
@@ -449,9 +839,12 @@ export const OBSERVED_MOTION_STEP_SNIPPET = function (arg: {
     scrollY = 0;
   }
   const props: string[] = Array.isArray(state.props) ? state.props : [];
+  const propCount = Math.min(props.length, 32);
+  const candTotalRaw = Math.max(0, Math.floor(Number(state.candidates.length) || 0));
+  const candTotal = Math.min(candTotalRaw, 1000);
   const rows: { index: number; props: Record<string, string> }[] = [];
-  let truncated = false;
-  for (let i = 0; i < state.candidates.length; i++) {
+  let truncated = candTotalRaw > 1000 || props.length > 32;
+  for (let i = 0; i < candTotal; i++) {
     const cand = state.candidates[i];
     if (!cand || !cand.el || cand.el.isConnected === false) continue;
     let cs: any = null;
@@ -464,12 +857,13 @@ export const OBSERVED_MOTION_STEP_SNIPPET = function (arg: {
     const last = cand.last || (cand.last = {});
     const diff: Record<string, string> = {};
     let any = false;
-    for (let p = 0; p < props.length; p++) {
+    for (let p = 0; p < propCount; p++) {
       const prop = props[p];
       let value = "";
       try {
         const raw = cs.getPropertyValue(prop);
-        value = String(raw === undefined || raw === null ? "" : raw).slice(0, 120);
+        // Scrub before slicing so a long credential/data URL is never clipped mid-secret.
+        value = scrubCssValue(String(raw === undefined || raw === null ? "" : raw)).slice(0, 120);
       } catch {
         continue;
       }
@@ -516,8 +910,25 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const finiteNumber = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v) ? v : null;
-const clipText = (v: unknown, max: number): string =>
-  typeof v === "string" ? v.slice(0, max) : "";
+const REDACT_SCAN_CHARS = 8000;
+const redactLabel = (v: unknown, max: number): string => {
+  if (typeof v !== "string") return "";
+  return redactUrlsInText(v.slice(0, REDACT_SCAN_CHARS)).trim().slice(0, max);
+};
+// Observed selector/tag/root labels never carry queries; drop tampered relative queries too.
+const redactSelectorLabel = (v: unknown, max: number): string =>
+  redactLabel(v, max).replace(/\?[\s\S]*$/, "");
+const redactStyle = (v: unknown): string => {
+  if (typeof v !== "string" && typeof v !== "number") return "";
+  return redactCssUrls(String(v).slice(0, REDACT_SCAN_CHARS)).slice(
+    0,
+    OBSERVED_MOTION_MAX_VALUE_CHARS,
+  );
+};
+const redactErrorText = (v: unknown, max: number): string => {
+  const message = v instanceof Error ? v.message : String(v);
+  return redactUrlsInText(message.slice(0, REDACT_SCAN_CHARS)).slice(0, max);
+};
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 const round4 = (n: number): number => Math.round(n * 10000) / 10000;
 
@@ -530,10 +941,13 @@ function clampSteps(value: unknown): number {
   );
 }
 
-function sanitizeRawRows(rows: unknown): ObservedMotionRawStepRow[] {
+function sanitizeRawRows(rows: unknown, maxRows: number): ObservedMotionRawStepRow[] {
   if (!Array.isArray(rows)) return [];
   const out: ObservedMotionRawStepRow[] = [];
-  for (const rawRow of rows) {
+  const cap = Number.isFinite(maxRows) ? Math.max(0, Math.floor(maxRows)) : 0;
+  const limit = Math.min(rows.length, cap);
+  for (let i = 0; i < limit; i++) {
+    const rawRow = rows[i];
     if (!isObject(rawRow)) continue;
     const index = rawRow.index;
     if (typeof index !== "number" || !Number.isInteger(index) || index < 0) continue;
@@ -545,7 +959,7 @@ function sanitizeRawRows(rows: unknown): ObservedMotionRawStepRow[] {
       if (!Object.prototype.hasOwnProperty.call(rawProps, prop)) continue;
       const value = rawProps[prop];
       if (typeof value !== "string" && typeof value !== "number") continue;
-      props[prop] = String(value).slice(0, OBSERVED_MOTION_MAX_VALUE_CHARS);
+      props[prop] = redactStyle(value);
       any = true;
     }
     if (any) out.push({ index, props });
@@ -567,7 +981,7 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
 
   const limitations: string[] = [];
   const addLimitation = (message: string): void => {
-    const clean = message.trim().slice(0, 300);
+    const clean = redactUrlsInText(message.slice(0, REDACT_SCAN_CHARS).trim()).slice(0, 300);
     if (clean && !limitations.includes(clean)) limitations.push(clean);
   };
   addLimitation(OBSERVED_MOTION_BASE_LIMITATION);
@@ -583,42 +997,31 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
   }
   const candidates: (Candidate | null)[] = [];
   let candidateCount = 0;
-  for (let i = 0; i < rawCandidates.length; i++) {
-    if (i >= OBSERVED_MOTION_MAX_CANDIDATES) {
-      truncated = true;
-      continue;
-    }
+  const rawCandidatesLen = rawCandidates.length;
+  const candidateLimit = Math.min(rawCandidatesLen, OBSERVED_MOTION_MAX_CANDIDATES);
+  for (let i = 0; i < candidateLimit; i++) {
     const row = rawCandidates[i];
     if (!isObject(row)) {
       candidates.push(null);
       continue;
     }
-    const selector = clipText(
-      typeof row.selector === "string" ? row.selector.trim() : "",
-      OBSERVED_MOTION_MAX_SELECTOR_CHARS,
-    );
+    const selector = redactSelectorLabel(row.selector, OBSERVED_MOTION_MAX_SELECTOR_CHARS);
     if (!selector) {
       candidates.push(null);
       continue;
     }
     const tag =
-      clipText(
-        typeof row.tag === "string" ? row.tag.trim().toLowerCase() : "",
-        OBSERVED_MOTION_MAX_TAG_CHARS,
-      ) || "element";
+      redactSelectorLabel(row.tag, OBSERVED_MOTION_MAX_TAG_CHARS).toLowerCase() || "element";
     const stylesIn = isObject(row.styles) ? row.styles : {};
     const initial: Record<string, string> = {};
     for (const prop of WATCHED) {
-      const value = stylesIn[prop];
-      initial[prop] =
-        typeof value === "string" || typeof value === "number"
-          ? String(value).slice(0, OBSERVED_MOTION_MAX_VALUE_CHARS)
-          : "";
+      initial[prop] = redactStyle(stylesIn[prop]);
     }
     candidates.push({ selector, tag, initial });
     candidateCount++;
   }
-  if (rawCandidates.length > OBSERVED_MOTION_MAX_CANDIDATES) {
+  if (rawCandidatesLen > OBSERVED_MOTION_MAX_CANDIDATES) {
+    truncated = true;
     addLimitation(
       `observed candidate cap reached (${OBSERVED_MOTION_MAX_CANDIDATES}); later DOM elements were not sampled`,
     );
@@ -637,15 +1040,32 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
     return c ? Object.assign({}, c.initial) : {};
   });
   let lastY = 0;
-  for (let s = 0; s < rawSteps.length; s++) {
-    const sample = isObject(rawSteps[s]) ? (rawSteps[s] as Record<string, unknown>) : {};
+  const rawStepsLen = rawSteps.length;
+  const stepLimit = Math.min(rawStepsLen, OBSERVED_MOTION_MAX_STEPS);
+  if (rawStepsLen > OBSERVED_MOTION_MAX_STEPS) {
+    truncated = true;
+    addLimitation(`observed scroll samples capped at ${OBSERVED_MOTION_MAX_STEPS}`);
+  }
+  let processedRows = 0;
+  let hitPerStepRowCap = false;
+  let hitTotalRowCap = false;
+  for (let s = 0; s < stepLimit; s++) {
+    const rawSample = rawSteps[s];
+    const sample = isObject(rawSample) ? (rawSample as Record<string, unknown>) : {};
     const rawY = finiteNumber(sample.y);
     const y = round2(Math.max(0, rawY === null ? lastY : rawY));
     lastY = y;
     positions.push(y);
     const rows = Array.isArray(sample.rows) ? sample.rows : [];
+    const rowsLen = rows.length;
+    const remainingTotal = Math.max(0, OBSERVED_MOTION_MAX_TOTAL_ROWS - processedRows);
+    const rowBudget = Math.min(rowsLen, OBSERVED_MOTION_MAX_ROWS_PER_STEP, remainingTotal);
+    if (rowsLen > OBSERVED_MOTION_MAX_ROWS_PER_STEP) hitPerStepRowCap = true;
+    if (rowsLen > remainingTotal) hitTotalRowCap = true;
+    if (rowsLen > rowBudget) truncated = true;
     const diffs = new Map<number, Record<string, string>>();
-    for (const rawRow of rows) {
+    for (let r = 0; r < rowBudget; r++) {
+      const rawRow = rows[r];
       if (!isObject(rawRow)) continue;
       const idx = rawRow.index;
       if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0) continue;
@@ -659,7 +1079,7 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
         if (!Object.prototype.hasOwnProperty.call(rawProps, prop)) continue;
         const rawValue = rawProps[prop];
         if (typeof rawValue !== "string" && typeof rawValue !== "number") continue;
-        const value = String(rawValue).slice(0, OBSERVED_MOTION_MAX_VALUE_CHARS);
+        const value = redactStyle(rawValue);
         if (current[idx][prop] === value) continue;
         current[idx][prop] = value;
         if (!diff) {
@@ -669,6 +1089,7 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
         diff[prop] = value;
       }
     }
+    processedRows += rowBudget;
     const ordered = Array.from(diffs.entries()).sort(function (a, b) {
       return a[0] - b[0];
     });
@@ -676,6 +1097,14 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
       const idx = entry[0];
       events[idx].push({ sampleIndex: s, y, diff: entry[1] });
     }
+  }
+  if (hitPerStepRowCap) {
+    addLimitation(
+      `changed rows per step capped at ${OBSERVED_MOTION_MAX_ROWS_PER_STEP}; some elements may be missing`,
+    );
+  }
+  if (hitTotalRowCap) {
+    addLimitation(`observed changed rows capped at ${OBSERVED_MOTION_MAX_TOTAL_ROWS}`);
   }
   const maxScrollPx =
     rawMaxScroll > 0
@@ -713,13 +1142,21 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
 
     const firstChangeSample = evs[0].sampleIndex;
     const lastChangeSample = evs[evs.length - 1].sampleIndex;
-    const startPx = round2(evs[0].y);
+    const scrub = evs.length >= 2;
+    // Keyframe progress is measured from the sample before the first change
+    // (or the first sample when it changes at y=0), so scrub tracks start there
+    // to keep progress 0 aligned with startPx. Enter tracks keep the event y
+    // (startPx === endPx) so synthesis can apply its zero-range fallback.
+    const anchorY =
+      firstChangeSample > 0
+        ? positions[firstChangeSample - 1] ?? 0
+        : positions[firstChangeSample] ?? evs[0].y;
+    const startPx = round2(scrub ? anchorY : evs[0].y);
     const lastChangeY = evs[evs.length - 1].y;
     const endPx =
       positions.length > 0 && lastChangeSample === positions.length - 1
         ? Math.max(maxScrollPx, round2(lastChangeY))
         : round2(lastChangeY);
-    const scrub = evs.length >= 2;
 
     // Keyframe states: baseline initial state at progress 0, then the state
     // after each sampled change. Only changed props appear in each frame.
@@ -738,10 +1175,6 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
       frameStyles.push(Object.assign({}, state));
       frameYs.push(ev.y);
     }
-    const anchorY =
-      firstChangeSample > 0
-        ? positions[firstChangeSample - 1] ?? 0
-        : positions[firstChangeSample] ?? evs[0].y;
     const progressEndY = evs[evs.length - 1].y;
     let progresses: number[] = [0];
     if (progressEndY > anchorY) {
@@ -773,7 +1206,7 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
     let frames: ObservedMotionKeyframe[] = frameStyles.map(function (styles, i) {
       const cleaned: Record<string, string> = {};
       for (const prop of trackProps) {
-        cleaned[prop] = (styles[prop] ?? "").slice(0, OBSERVED_MOTION_MAX_VALUE_CHARS);
+        cleaned[prop] = redactStyle(styles[prop] ?? "");
       }
       return { progress: progresses[i] ?? 0, styles: cleaned };
     });
@@ -896,18 +1329,21 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
   }
 
   const rawStepsCount = finiteNumber(source.steps);
+  if (rawStepsCount !== null && rawStepsCount > OBSERVED_MOTION_MAX_STEPS) {
+    truncated = true;
+    addLimitation(`observed scroll samples capped at ${OBSERVED_MOTION_MAX_STEPS}`);
+  }
   const steps =
     rawStepsCount === null
-      ? rawSteps.length
-      : Math.max(0, Math.min(10000, Math.round(rawStepsCount)));
+      ? positions.length
+      : Math.max(0, Math.min(OBSERVED_MOTION_MAX_STEPS, Math.round(rawStepsCount)));
   const rawScrollRoot =
     mode === "element" && typeof source.scrollRoot === "string"
-      ? source.scrollRoot.trim().slice(0, 120)
+      ? redactSelectorLabel(source.scrollRoot, 120)
       : "";
-  const note =
-    typeof source.note === "string" && source.note.trim()
-      ? source.note.trim().slice(0, 300)
-      : undefined;
+  const rawNote =
+    typeof source.note === "string" ? redactLabel(source.note, 300) : "";
+  const note = rawNote ? rawNote : undefined;
 
   return {
     scrollMode: mode,
@@ -936,8 +1372,7 @@ function makeSessionKey(): string {
 }
 
 function errorText(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err);
-  return message.slice(0, 200);
+  return redactErrorText(err, 200);
 }
 
 function sleep(page: any, ms: number): Promise<void> {
@@ -1007,18 +1442,27 @@ export async function captureObservedMotion(
       };
       return reduceObservedMotion(raw);
     } catch {
+      const fallbackScrollRoot =
+        mode === "element" && scrollRoot ? redactSelectorLabel(scrollRoot, 120) : "";
+      const fallbackNote = note ? redactLabel(note, 300) : "";
+      const fallbackLimitations = [
+        OBSERVED_MOTION_BASE_LIMITATION,
+        ...limitations,
+      ].map(function (message) {
+        return redactUrlsInText(message.slice(0, REDACT_SCAN_CHARS)).slice(0, 300);
+      });
       return {
         scrollMode: mode,
-        ...(mode === "element" && scrollRoot ? { scrollRoot } : {}),
+        ...(fallbackScrollRoot ? { scrollRoot: fallbackScrollRoot } : {}),
         maxScrollPx,
-        steps: stepSamples.length,
-        candidateCount: candidates.length,
+        steps: Math.min(stepSamples.length, OBSERVED_MOTION_MAX_STEPS),
+        candidateCount: Math.min(candidates.length, OBSERVED_MOTION_MAX_CANDIDATES),
         changedCount: 0,
         tracks: [],
         groups: [],
         truncated: true,
-        limitations: [OBSERVED_MOTION_BASE_LIMITATION, ...limitations],
-        ...(note ? { note } : {}),
+        limitations: fallbackLimitations,
+        ...(fallbackNote ? { note: fallbackNote } : {}),
       };
     }
   };
@@ -1038,10 +1482,12 @@ export async function captureObservedMotion(
       return partial();
     }
     mode = root.mode === "element" ? "element" : "document";
-    scrollRoot =
-      mode === "element" && typeof root.scrollRoot === "string" && root.scrollRoot.trim()
-        ? root.scrollRoot.trim().slice(0, 120)
-        : undefined;
+    if (mode === "element" && typeof root.scrollRoot === "string") {
+      const cleanedRoot = redactSelectorLabel(root.scrollRoot, 120);
+      scrollRoot = cleanedRoot ? cleanedRoot : undefined;
+    } else {
+      scrollRoot = undefined;
+    }
     const rootMax = finiteNumber(root.maxScroll);
     maxScrollPx = rootMax === null ? 0 : Math.max(0, Math.round(rootMax));
     if (!(maxScrollPx > 0)) {
@@ -1072,28 +1518,36 @@ export async function captureObservedMotion(
       return partial();
     }
     if (initRaw.error) {
-      limitations.push("observed candidate init error: " + String(initRaw.error).slice(0, 120));
+      limitations.push("observed candidate init error: " + redactErrorText(initRaw.error, 120));
       truncated = true;
     }
     if (Array.isArray(initRaw.candidates)) {
-      for (const rawCand of initRaw.candidates) {
+      const initCandidatesRaw = initRaw.candidates;
+      const initCandidates = initCandidatesRaw.slice(0, maxCandidates);
+      if (initCandidatesRaw.length > maxCandidates) {
+        truncated = true;
+        limitations.push(
+          `candidate cap reached (${maxCandidates}): some DOM elements were not sampled`,
+        );
+      }
+      for (const rawCand of initCandidates) {
         if (!isObject(rawCand)) continue;
-        const selector = clipText(
+        const selector = redactSelectorLabel(
           typeof rawCand.selector === "string" ? rawCand.selector : "",
           OBSERVED_MOTION_MAX_SELECTOR_CHARS,
         );
         if (!selector) continue;
         const tag =
-          clipText(
-            typeof rawCand.tag === "string" ? rawCand.tag.toLowerCase() : "",
+          redactSelectorLabel(
+            typeof rawCand.tag === "string" ? rawCand.tag : "",
             OBSERVED_MOTION_MAX_TAG_CHARS,
-          ) || "element";
+          ).toLowerCase() || "element";
         const stylesIn = isObject(rawCand.styles) ? rawCand.styles : {};
         const styles: Record<string, string> = {};
         for (const prop of WATCHED) {
           const value = stylesIn[prop];
           if (typeof value === "string" || typeof value === "number") {
-            styles[prop] = String(value).slice(0, OBSERVED_MOTION_MAX_VALUE_CHARS);
+            styles[prop] = redactStyle(value);
           }
         }
         candidates.push({ selector, tag, styles });
@@ -1101,9 +1555,16 @@ export async function captureObservedMotion(
     }
     if (initRaw.truncated === true) {
       truncated = true;
-      limitations.push(
-        `candidate cap reached (${maxCandidates}): some DOM elements were not sampled`,
-      );
+      if (initRaw.scanCapped === true) {
+        limitations.push(
+          `DOM scan capped at ${OBSERVED_MOTION_MAX_EXAMINED_NODES} examined elements; some DOM elements were not sampled`,
+        );
+      }
+      if (initRaw.scanCapped !== true || candidates.length >= maxCandidates) {
+        limitations.push(
+          `candidate cap reached (${maxCandidates}): some DOM elements were not sampled`,
+        );
+      }
     }
     if (candidates.length === 0) {
       note = "no sampleable DOM elements found in body";
@@ -1142,16 +1603,30 @@ export async function captureObservedMotion(
       }
       if (rawStep.error) {
         limitations.push(
-          "observed sampler state unavailable: " + String(rawStep.error).slice(0, 120),
+          "observed sampler state unavailable: " + redactErrorText(rawStep.error, 120),
         );
         truncated = true;
         break;
       }
       const stepY = finiteNumber(rawStep.scrollY);
       const sampleY = stepY === null ? y : Math.max(0, round2(stepY));
-      const rows = sanitizeRawRows(rawStep.rows);
+      const rawRows = rawStep.rows;
+      const rawRowsLen = Array.isArray(rawRows) ? rawRows.length : 0;
+      const remainingTotal = Math.max(0, maxTotalRows - totalRows);
+      const rowBudget = Math.min(maxRowsPerStep, remainingTotal);
+      const rows = sanitizeRawRows(rawRows, rowBudget);
       stepSamples.push({ y: sampleY, rows });
       totalRows += rows.length;
+      if (rawRowsLen > rowBudget) {
+        truncated = true;
+        if (remainingTotal <= maxRowsPerStep) {
+          limitations.push(`observed changed rows capped at ${maxTotalRows}`);
+        } else {
+          limitations.push(
+            `changed rows per step capped at ${maxRowsPerStep}; some elements may be missing`,
+          );
+        }
+      }
       if (rawStep.truncated === true) {
         truncated = true;
         limitations.push(

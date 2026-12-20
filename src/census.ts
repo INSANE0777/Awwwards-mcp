@@ -3,6 +3,7 @@ import {
   OBSERVED_MOTION_BASE_LIMITATION,
   type ObservedMotion,
 } from "./observed-motion.js";
+import { redactUrlsInText } from "./public-net.js";
 import { installSnippetShims, preScroll, type WaitStrategy } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
 
@@ -728,6 +729,7 @@ export async function captureScrollCensus(
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          const safeMessage = redactUrlsInText(message.slice(0, 8000)).slice(0, 200);
           census.observed = {
             scrollMode: "document",
             maxScrollPx: 0,
@@ -739,7 +741,7 @@ export async function captureScrollCensus(
             truncated: true,
             limitations: [
               OBSERVED_MOTION_BASE_LIMITATION,
-              "observed motion capture failed: " + message.slice(0, 200),
+              redactUrlsInText("observed motion capture failed: " + safeMessage).slice(0, 300),
             ],
           };
         }

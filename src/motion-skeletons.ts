@@ -26,6 +26,8 @@ const triggerLiteral = (t: MotionTrigger): string =>
     pin: t.pin,
     durationMs: t.durationMs,
     ease: t.ease,
+    ...(t.scrollMode ? { scrollMode: t.scrollMode } : {}),
+    ...(t.scrollRoot ? { scrollRoot: t.scrollRoot } : {}),
   });
 
 const triggerListOf = (triggers: MotionTrigger[]): string =>

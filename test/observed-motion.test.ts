@@ -72,7 +72,9 @@ describe("reduceObservedMotion", () => {
     expect(track.selector).toBe("main>section>div.card>h2");
     expect(track.tag).toBe("h2");
     expect(track.props).toEqual(["transform", "opacity"]);
-    expect(track.startPx).toBe(200);
+    // First change is at sample 2 (y=200); keyframe progress is measured from
+    // the previous sample (y=100), so startPx is that anchor position.
+    expect(track.startPx).toBe(100);
     // Last change at sample 5 (y=500); sample 6 is unchanged, so the range
     // ends at the last observed change rather than the end of the sweep.
     expect(track.endPx).toBe(500);
@@ -109,7 +111,7 @@ describe("reduceObservedMotion", () => {
       ),
     );
     const track = result.tracks[0]!;
-    expect(track.startPx).toBe(100);
+    expect(track.startPx).toBe(0);
     expect(track.endPx).toBe(300);
     expect(track.scrub).toBe(true);
     expect(track.keyframes.length).toBe(4);
@@ -158,7 +160,7 @@ describe("reduceObservedMotion", () => {
     );
     const track = result.tracks[0]!;
     expect(track.props).toEqual(["transform", "opacity"]);
-    expect(track.startPx).toBe(100);
+    expect(track.startPx).toBe(0);
     expect(track.endPx).toBe(200);
     expect(track.scrub).toBe(true);
     expect(track.keyframes).toEqual([
@@ -168,12 +170,42 @@ describe("reduceObservedMotion", () => {
     ]);
   });
 
+  it("aligns scrub startPx with the anchor sample used for frame progress 0", () => {
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 200, 400, 600, 800],
+        {
+          1: [{ index: 0, props: { opacity: "0.25" } }],
+          2: [{ index: 0, props: { opacity: "0.5" } }],
+          3: [{ index: 0, props: { opacity: "0.75" } }],
+          4: [{ index: 0, props: { opacity: "1" } }],
+        },
+        [candidate("html>body>div:nth-of-type(1)", "div", { opacity: "0" })],
+      ),
+    );
+    const track = result.tracks[0]!;
+    expect(track.scrub).toBe(true);
+    // Opacity first changes at y=200; the anchor sample is y=0, which is where
+    // keyframe progress 0 sits, so startPx must be 0 rather than 200.
+    expect(track.startPx).toBe(0);
+    expect(track.endPx).toBe(800);
+    expect(track.keyframes[0]).toEqual({ progress: 0, styles: { opacity: "0" } });
+    expect(track.keyframes.map((frame) => frame.progress)).toEqual([0, 0.25, 0.5, 0.75, 1]);
+    expect(track.keyframes.map((frame) => frame.styles.opacity)).toEqual([
+      "0",
+      "0.25",
+      "0.5",
+      "0.75",
+      "1",
+    ]);
+  });
+
   it("detects stagger groups (>=3 same-props tracks in a similar range) and shared-range groups", () => {
-    const ys = [0, 1900, 1950, 2000, 2050, 2100, 3900, 3950, 4000, 4050, 4100, 5000];
+    const ys = [0, 1850, 1900, 1950, 2000, 2050, 2100, 3900, 3950, 4000, 4050, 4100, 5000];
     const rows: Record<number, { index: number; props: Record<string, string> }[]> = {};
     const staggerIdx = [0, 1, 2, 3];
-    const startSamples = [1, 2, 3, 4];
-    const endSamples = [6, 7, 8, 9];
+    const startSamples = [2, 3, 4, 5];
+    const endSamples = [7, 8, 9, 10];
     const staggerStyle = { transform: "translateY(0px)" };
     for (let i = 0; i < staggerIdx.length; i++) {
       const idx = staggerIdx[i]!;
@@ -183,12 +215,12 @@ describe("reduceObservedMotion", () => {
       (rows[es] ??= []).push({ index: idx, props: staggerStyle });
     }
     // Three unassigned tracks with different props signatures sharing a range.
-    (rows[1] ??= []).push({ index: 4, props: { opacity: "0.5" } });
-    (rows[6] ??= []).push({ index: 4, props: { opacity: "1" } });
-    (rows[2] ??= []).push({ index: 5, props: { color: "rgb(1, 2, 3)" } });
-    (rows[7] ??= []).push({ index: 5, props: { color: "rgb(4, 5, 6)" } });
-    (rows[3] ??= []).push({ index: 6, props: { filter: "blur(2px)" } });
-    (rows[8] ??= []).push({ index: 6, props: { filter: "blur(0px)" } });
+    (rows[2] ??= []).push({ index: 4, props: { opacity: "0.5" } });
+    (rows[7] ??= []).push({ index: 4, props: { opacity: "1" } });
+    (rows[3] ??= []).push({ index: 5, props: { color: "rgb(1, 2, 3)" } });
+    (rows[8] ??= []).push({ index: 5, props: { color: "rgb(4, 5, 6)" } });
+    (rows[4] ??= []).push({ index: 6, props: { filter: "blur(2px)" } });
+    (rows[9] ??= []).push({ index: 6, props: { filter: "blur(0px)" } });
     const styles = {
       transform: "translateY(40px)",
       opacity: "0",
@@ -216,7 +248,7 @@ describe("reduceObservedMotion", () => {
     const stagger = result.groups.find((g) => g.kind === "stagger")!;
     expect(stagger.id).toBe("stagger-1");
     expect(stagger.selectors).toEqual(["#a", "#b", "#c", "#d"]);
-    expect(stagger.startPx).toBe(1900);
+    expect(stagger.startPx).toBe(1850);
     expect(stagger.endPx).toBe(4050);
     for (const track of result.tracks.slice(0, 4)) {
       expect(track.staggerGroup).toBe("stagger-1");
@@ -224,6 +256,8 @@ describe("reduceObservedMotion", () => {
     const shared = result.groups.find((g) => g.kind === "shared-range")!;
     expect(shared.id).toBe("shared-1");
     expect(shared.selectors).toEqual(["#e", "#f", "#g"]);
+    expect(shared.startPx).toBe(1850);
+    expect(shared.endPx).toBe(4000);
     for (const track of result.tracks.slice(4)) {
       expect(track.staggerGroup).toBeUndefined();
     }
@@ -342,11 +376,11 @@ describe("reduceObservedMotion", () => {
           candidate("#first", "div", { transform: "translateX(20px)" }),
           candidate("#second", "div", { color: "rgb(0,0,0)" }),
         ],
-        { scrollMode: "element", scrollRoot: "div#scroller.page" },
+        { scrollMode: "element", scrollRoot: "html>body>div:nth-of-type(1)" },
       ),
     );
     expect(element.scrollMode).toBe("element");
-    expect(element.scrollRoot).toBe("div#scroller.page");
+    expect(element.scrollRoot).toBe("html>body>div:nth-of-type(1)");
     expect(element.tracks.map((t) => t.selector)).toEqual(["#first", "#second"]);
     const doc = reduceObservedMotion(
       rawCapture([0, 100], {}, [candidate("#only", "div", {})], {
@@ -374,6 +408,126 @@ describe("reduceObservedMotion", () => {
     );
     expect(result.changedCount).toBe(1);
     expect(result.tracks[0]!.startPx).toBe(200);
+  });
+
+  it("redacts URL/query/data secrets in selectors, styles, scrollRoot, notes and limitations", () => {
+    const longQuery = "Q".repeat(300);
+    const longData = "A".repeat(300);
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 500],
+        {
+          1: [
+            {
+              index: 0,
+              props: {
+                filter: `url("https://other:pass@host/g.svg?token=${"R".repeat(300)}")`,
+                "clip-path": `url("data:image/png;base64,${"B".repeat(300)}")`,
+              },
+            },
+            { index: 1, props: { opacity: "1" } },
+          ],
+        },
+        [
+          {
+            selector: "div.https://user:pass@host/x?token=SECRET#frag",
+            tag: "DIV",
+            styles: {
+              filter: `url("https://user:pass@host/f.svg?token=${longQuery}#frag")`,
+              "clip-path": `url("data:image/svg+xml;base64,${longData}")`,
+            },
+          },
+          {
+            selector: "div#plain?token=SECRET",
+            tag: "div",
+            styles: { opacity: "0" },
+          },
+        ],
+        {
+          scrollMode: "element",
+          scrollRoot: "div.https://user:pass@host/app?token=SECRET#frag",
+          limitations: [
+            "fetch failed at https://user:pass@host/l?token=SECRET",
+            "plain limitation",
+          ],
+          note: "see https://user:pass@host/n?token=SECRET#frag for details",
+        },
+      ),
+    );
+    const serialized = JSON.stringify(result);
+    expect(result.scrollRoot).toBe("div.https://host/app");
+    expect(result.tracks[0]!.selector).toBe("div.https://host/x");
+    expect(result.tracks[1]!.selector).toBe("div#plain");
+    expect(result.tracks[0]!.tag).toBe("div");
+    expect(result.tracks[0]!.keyframes[0]!.styles.filter).toBe('url("https://host/f.svg")');
+    expect(result.tracks[0]!.keyframes[0]!.styles["clip-path"]).toBe(
+      'url("data:image/svg+xml")',
+    );
+    expect(result.tracks[0]!.keyframes[1]!.styles.filter).toBe('url("https://host/g.svg")');
+    expect(result.tracks[0]!.keyframes[1]!.styles["clip-path"]).toBe('url("data:image/png")');
+    expect(result.note).toBe("see https://host/n for details");
+    expect(result.limitations.some((l) => l.includes("https://host/l"))).toBe(true);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("pass");
+    expect(serialized).not.toContain("token=");
+    expect(serialized).not.toContain("base64");
+    expect(serialized).not.toContain("Q".repeat(20));
+    expect(serialized).not.toContain("A".repeat(20));
+  });
+
+  it("bounds oversized tampered candidates, steps and rows before iterating them", () => {
+    let candidateIndexReads = 0;
+    let stepIndexReads = 0;
+    let rowIndexReads = 0;
+    const hugeCandidates = new Proxy([] as unknown[], {
+      get(target, prop) {
+        if (prop === "length") return 1_000_000;
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          candidateIndexReads++;
+          return candidate("#n" + prop, "div", { transform: "translateY(10px)" });
+        }
+        return Reflect.get(target, prop);
+      },
+    });
+    const hugeRows = new Proxy([] as unknown[], {
+      get(target, prop) {
+        if (prop === "length") return 1_000_000;
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          rowIndexReads++;
+          const i = Number(prop);
+          return { index: 0, props: { transform: "translateY(" + i + "px)" } };
+        }
+        return Reflect.get(target, prop);
+      },
+    });
+    const hugeSteps = new Proxy([] as unknown[], {
+      get(target, prop) {
+        if (prop === "length") return 1_000_000;
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          stepIndexReads++;
+          return { y: Number(prop) * 10, rows: hugeRows };
+        }
+        return Reflect.get(target, prop);
+      },
+    });
+    const result = reduceObservedMotion({
+      scrollMode: "document",
+      maxScrollPx: 500,
+      candidates: hugeCandidates,
+      stepSamples: hugeSteps,
+      steps: 1_000_000,
+    } as unknown as ObservedMotionRawCapture);
+    expect(result.candidateCount).toBeLessThanOrEqual(800);
+    expect(result.candidateCount).toBe(800);
+    expect(result.changedCount).toBeLessThanOrEqual(60);
+    expect(result.tracks.length).toBeLessThanOrEqual(60);
+    expect(result.steps).toBeLessThanOrEqual(25);
+    expect(result.truncated).toBe(true);
+    expect(result.limitations.some((l) => l.includes("candidate cap"))).toBe(true);
+    expect(result.limitations.some((l) => l.includes("scroll samples capped at 25"))).toBe(true);
+    expect(candidateIndexReads).toBeLessThanOrEqual(800);
+    expect(stepIndexReads).toBeLessThanOrEqual(25);
+    expect(rowIndexReads).toBeLessThanOrEqual(1800);
   });
 });
 
@@ -508,8 +662,8 @@ describe("observed-motion page snippets", () => {
           });
           expect(init.truncated).toBe(false);
           expect(init.candidates.map((c) => c.selector)).toEqual([
-            "body>div#hero",
-            "body>div.card:nth-of-type(2)",
+            "body>div:nth-of-type(1)",
+            "body>div:nth-of-type(2)",
           ]);
           const descriptor = Object.getOwnPropertyDescriptor(g, key);
           expect(descriptor?.writable).toBe(false);
@@ -576,6 +730,10 @@ describe("observed-motion page snippets", () => {
       };
       body.getBoundingClientRect = () => ({ width: 1000, height: opts.vh ?? 1000, left: 0, top: 0 });
       const inner = opts.inner ?? [];
+      de.children = [body];
+      body.parentElement = de;
+      body.children = inner;
+      for (const el of inner) el.parentElement = body;
       const all = [body, ...inner];
       body.querySelectorAll = () => inner;
       return {
@@ -636,7 +794,7 @@ describe("observed-motion page snippets", () => {
       () => {
         const root = OBSERVED_MOTION_ROOT_SNIPPET();
         expect(root.mode).toBe("element");
-        expect(root.scrollRoot).toBe("body");
+        expect(root.scrollRoot).toBe("html>body");
         expect(root.maxScroll).toBe(2200);
         expect(bodyDoc.body.getAttribute("data-__probe_scrollroot")).toBe("1");
         OBSERVED_MOTION_CLEANUP_SNIPPET({ key: "" });
@@ -668,7 +826,7 @@ describe("observed-motion page snippets", () => {
       () => {
         const root = OBSERVED_MOTION_ROOT_SNIPPET();
         expect(root.mode).toBe("element");
-        expect(root.scrollRoot).toBe("div#scroller.page");
+        expect(root.scrollRoot).toBe("html>body>div");
         expect(root.maxScroll).toBe(2500);
         expect(inner.getAttribute("data-__probe_scrollroot")).toBe("1");
         OBSERVED_MOTION_CLEANUP_SNIPPET({ key: "" });
@@ -676,10 +834,284 @@ describe("observed-motion page snippets", () => {
       },
     );
   });
+
+  it("redacts filter/clip-path url() values in-page before slicing, including long query/data payloads", () => {
+    const root = fakeElement("body");
+    const longQuery = "Q".repeat(400);
+    const longData = "A".repeat(500);
+    const el = fakeElement("div", {
+      id: "hero",
+      styles: {
+        filter: `url("https://alice:secret@cdn.example.com/f.svg?token=${longQuery}#frag")`,
+        "clip-path": `url("data:image/svg+xml;base64,${longData}")`,
+      },
+    });
+    root.children = [el];
+    el.parentElement = root;
+    root.querySelectorAll = (sel: string) => (sel === "*" ? [el] : []);
+    const doc = {
+      documentElement: root,
+      body: root,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    const getComputedStyle = (target: any) => ({
+      getPropertyValue(prop: string) {
+        return target.styles[prop] ?? "";
+      },
+    });
+    const key = "__test_observed_redact_styles";
+    withEnv(
+      { document: doc, getComputedStyle, scrollY: 0, pageYOffset: 0, CSS: undefined },
+      () => {
+        try {
+          const init = OBSERVED_MOTION_INIT_SNIPPET({
+            key,
+            maxCandidates: 10,
+            props: OBSERVED_PROPS.slice(),
+            mode: "document",
+          });
+          expect(init.truncated).toBe(false);
+          const styles = init.candidates[0]!.styles;
+          expect(styles.filter).toBe('url("https://cdn.example.com/f.svg")');
+          expect(styles["clip-path"]).toBe('url("data:image/svg+xml")');
+          const initJson = JSON.stringify(init);
+          expect(initJson).not.toContain("secret");
+          expect(initJson).not.toContain("token=");
+          expect(initJson).not.toContain("Q".repeat(20));
+          expect(initJson).not.toContain("base64");
+          expect(initJson).not.toContain("A".repeat(20));
+
+          // Query/userinfo-only changes redact to the same baseline: no row.
+          el.styles.filter = `url("https://bob:other@cdn.example.com/f.svg?token=${"R".repeat(400)}#x")`;
+          expect(OBSERVED_MOTION_STEP_SNIPPET({ key, maxRows: 10 }).rows).toEqual([]);
+
+          // Origin/path change is still detected with the redacted value.
+          el.styles["clip-path"] =
+            `url("https://alice:secret@cdn.example.com/other.svg?token=${longQuery}")`;
+          const step = OBSERVED_MOTION_STEP_SNIPPET({ key, maxRows: 10 });
+          expect(step.rows).toEqual([
+            {
+              index: 0,
+              props: { "clip-path": 'url("https://cdn.example.com/other.svg")' },
+            },
+          ]);
+        } finally {
+          try {
+            delete g[key];
+          } catch {}
+        }
+      },
+    );
+  });
+
+  it("omits id/class labels carrying query/data secrets and keeps element-keyed step state", () => {
+    const root = fakeElement("body");
+    const el1 = fakeElement("div", {
+      id: "card?token=SECRET",
+      styles: { opacity: "0" },
+    });
+    const el2 = fakeElement("div", {
+      classes: ["https://alice:secret@cdn.example.com/pic.png?token=SECRET#frag"],
+      styles: { opacity: "0" },
+    });
+    const el3 = fakeElement("div", {
+      classes: ["data:image/png;base64,QUJDREVGRw=="],
+      styles: { opacity: "0" },
+    });
+    const els = [el1, el2, el3];
+    root.children = els;
+    for (const el of els) el.parentElement = root;
+    root.querySelectorAll = (sel: string) => (sel === "*" ? els : []);
+    const doc = {
+      documentElement: root,
+      body: root,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    const getComputedStyle = (target: any) => ({
+      getPropertyValue(prop: string) {
+        return target.styles[prop] ?? "";
+      },
+    });
+    const key = "__test_observed_redact_selectors";
+    withEnv(
+      { document: doc, getComputedStyle, scrollY: 0, pageYOffset: 0, CSS: undefined },
+      () => {
+        try {
+          const init = OBSERVED_MOTION_INIT_SNIPPET({
+            key,
+            maxCandidates: 10,
+            props: OBSERVED_PROPS.slice(),
+            mode: "document",
+          });
+          expect(init.candidates).toHaveLength(3);
+          const sels = init.candidates.map((c) => c.selector);
+          expect(sels).toEqual([
+            "body>div:nth-of-type(1)",
+            "body>div:nth-of-type(2)",
+            "body>div:nth-of-type(3)",
+          ]);
+          const json = JSON.stringify(init);
+          expect(json).not.toContain("SECRET");
+          expect(json).not.toContain("secret");
+          expect(json).not.toContain("card");
+          expect(json).not.toContain("https");
+          expect(json).not.toContain("base64");
+          expect(json).not.toContain("QUJD");
+          expect(json).not.toContain("frag");
+
+          // State stays keyed by candidate index; no selector re-query.
+          el2.styles.opacity = "1";
+          const step = OBSERVED_MOTION_STEP_SNIPPET({ key, maxRows: 10 });
+          expect(step.rows).toEqual([{ index: 1, props: { opacity: "1" } }]);
+        } finally {
+          try {
+            delete g[key];
+          } catch {}
+        }
+      },
+    );
+  });
+
+  it("bounds init scanning for huge/hostile DOMs and checks the candidate cap before getClientRects", () => {
+    const makeHostileDoc = (opts: { sampleable: boolean }) => {
+      let indexReads = 0;
+      let rectCalls = 0;
+      let getStyleCalls = 0;
+      const cache: Record<number, any> = {};
+      const all = new Proxy({} as any, {
+        get(_t, prop) {
+          if (prop === "length") return 1_000_000_000;
+          if (typeof prop === "string") {
+            const idx = Number(prop);
+            if (Number.isInteger(idx) && idx >= 0) {
+              indexReads++;
+              let el = cache[idx];
+              if (!el) {
+                el = fakeElement("div", { id: "n" + idx });
+                el.getClientRects = function () {
+                  rectCalls++;
+                  return opts.sampleable ? [{}] : [];
+                };
+                cache[idx] = el;
+              }
+              return el;
+            }
+          }
+          return undefined;
+        },
+      });
+      const root = fakeElement("body");
+      root.querySelectorAll = (sel: string) => (sel === "*" ? (all as any) : []);
+      const doc = {
+        documentElement: root,
+        body: root,
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      };
+      const getComputedStyle = () => ({
+        getPropertyValue() {
+          getStyleCalls++;
+          return "";
+        },
+      });
+      return {
+        doc,
+        getComputedStyle,
+        stats: () => ({ indexReads, rectCalls, getStyleCalls }),
+      };
+    };
+
+    const capped = makeHostileDoc({ sampleable: true });
+    withEnv(
+      { document: capped.doc, getComputedStyle: capped.getComputedStyle, CSS: undefined },
+      () => {
+        const init = OBSERVED_MOTION_INIT_SNIPPET({
+          key: "",
+          maxCandidates: 10,
+          props: OBSERVED_PROPS.slice(),
+          mode: "document",
+        });
+        expect(init.candidates).toHaveLength(10);
+        expect(init.truncated).toBe(true);
+        expect(init.scanCapped).not.toBe(true);
+        const stats = capped.stats();
+        expect(stats.indexReads).toBeLessThanOrEqual(10);
+        expect(stats.rectCalls).toBeLessThanOrEqual(10);
+        expect(stats.getStyleCalls).toBeLessThanOrEqual(10 * OBSERVED_PROPS.length);
+      },
+    );
+
+    const wide = makeHostileDoc({ sampleable: false });
+    withEnv(
+      { document: wide.doc, getComputedStyle: wide.getComputedStyle, CSS: undefined },
+      () => {
+        const init = OBSERVED_MOTION_INIT_SNIPPET({
+          key: "",
+          maxCandidates: 800,
+          props: OBSERVED_PROPS.slice(),
+          mode: "document",
+        });
+        expect(init.candidates).toEqual([]);
+        expect(init.truncated).toBe(true);
+        expect(init.scanCapped).toBe(true);
+        const stats = wide.stats();
+        expect(stats.indexReads).toBe(4000);
+        expect(stats.rectCalls).toBe(4000);
+        expect(stats.getStyleCalls).toBe(0);
+      },
+    );
+  });
+
+  it("selPath counts nth-of-type with bounded sibling links instead of scanning parent.children", () => {
+    const root = fakeElement("body");
+    const parent = fakeElement("section");
+    parent.parentElement = root;
+    let childrenAccessed = false;
+    Object.defineProperty(parent, "children", {
+      get() {
+        childrenAccessed = true;
+        return [];
+      },
+    });
+    const prev = fakeElement("div");
+    const target = fakeElement("div", { classes: ["card"] });
+    const next = fakeElement("div");
+    prev.parentElement = parent;
+    target.parentElement = parent;
+    next.parentElement = parent;
+    prev.previousElementSibling = null;
+    prev.nextElementSibling = target;
+    target.previousElementSibling = prev;
+    target.nextElementSibling = next;
+    next.previousElementSibling = target;
+    next.nextElementSibling = null;
+    root.children = [parent];
+    root.querySelectorAll = (sel: string) => (sel === "*" ? [target] : []);
+    const doc = {
+      documentElement: root,
+      body: root,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    const getComputedStyle = () => ({ getPropertyValue: () => "" });
+    withEnv({ document: doc, getComputedStyle, CSS: undefined }, () => {
+      const init = OBSERVED_MOTION_INIT_SNIPPET({
+        key: "",
+        maxCandidates: 10,
+        props: OBSERVED_PROPS.slice(),
+        mode: "document",
+      });
+      expect(init.candidates).toHaveLength(1);
+      expect(init.candidates[0]!.selector).toBe("body>section>div:nth-of-type(2)");
+      expect(childrenAccessed).toBe(false);
+    });
+  });
 });
 
 describe("captureObservedMotion", () => {
-  const initCandidate = candidate("main>section>div.card>h2", "h2", {
+  const initCandidate = candidate("html>body>main>section>div>h2", "h2", {
     transform: "translateY(40px)",
     opacity: "0",
   });
@@ -687,9 +1119,11 @@ describe("captureObservedMotion", () => {
   function fakeSamplerPage(opts: {
     root: any;
     rowsByY?: Record<number, { index: number; props: Record<string, string> }[]>;
+    initResponse?: any;
+    stepResponse?: (currentY: number) => any;
     throwOnStep?: number;
-    throwOnRoot?: boolean;
-    throwOnInit?: boolean;
+    throwOnRoot?: boolean | string;
+    throwOnInit?: boolean | string;
   }) {
     const calls: { kind: string; arg?: any; ms?: number }[] = [];
     const scrolled: number[] = [];
@@ -702,13 +1136,17 @@ describe("captureObservedMotion", () => {
       evaluate: async (fn: unknown, arg: any) => {
         if (fn === OBSERVED_MOTION_ROOT_SNIPPET) {
           calls.push({ kind: "root" });
-          if (opts.throwOnRoot) throw new Error("root exploded");
+          if (opts.throwOnRoot) {
+            throw new Error(typeof opts.throwOnRoot === "string" ? opts.throwOnRoot : "root exploded");
+          }
           return opts.root;
         }
         if (fn === OBSERVED_MOTION_INIT_SNIPPET) {
           calls.push({ kind: "init", arg });
-          if (opts.throwOnInit) throw new Error("init exploded");
-          return { candidates: [initCandidate], truncated: false };
+          if (opts.throwOnInit) {
+            throw new Error(typeof opts.throwOnInit === "string" ? opts.throwOnInit : "init exploded");
+          }
+          return opts.initResponse ?? { candidates: [initCandidate], truncated: false };
         }
         if (fn === SCROLL_TO_SNIPPET) {
           calls.push({ kind: "scroll", arg });
@@ -720,6 +1158,7 @@ describe("captureObservedMotion", () => {
           calls.push({ kind: "step", arg });
           stepCount++;
           if (opts.throwOnStep === stepCount) throw new Error("step exploded");
+          if (opts.stepResponse) return opts.stepResponse(currentY);
           return {
             scrollY: currentY,
             rows: (opts.rowsByY && opts.rowsByY[currentY]) || [],
@@ -767,8 +1206,9 @@ describe("captureObservedMotion", () => {
     expect(observed.changedCount).toBe(1);
     expect(observed.truncated).toBe(false);
     const track = observed.tracks[0]!;
-    expect(track.selector).toBe("main>section>div.card>h2");
-    expect(track.startPx).toBe(1000);
+    expect(track.selector).toBe("html>body>main>section>div>h2");
+    // First change at y=1000; the anchor sample y=0 drives keyframe progress 0.
+    expect(track.startPx).toBe(0);
     expect(track.endPx).toBe(3000);
     expect(track.scrub).toBe(true);
     expect(track.props).toEqual(["transform", "opacity"]);
@@ -776,7 +1216,7 @@ describe("captureObservedMotion", () => {
 
   it("supports element scroll roots and discrete enter tracks", async () => {
     const { page, calls, scrolled } = fakeSamplerPage({
-      root: { mode: "element", scrollRoot: "div#scroller.page", maxScroll: 2500 },
+      root: { mode: "element", scrollRoot: "html>body>div", maxScroll: 2500 },
       rowsByY: {
         1250: [{ index: 0, props: { transform: "translateY(0px)", opacity: "1" } }],
       },
@@ -788,9 +1228,11 @@ describe("captureObservedMotion", () => {
     const scrollCalls = calls.filter((c) => c.kind === "scroll");
     expect(scrollCalls.every((c) => c.arg.mode === "element")).toBe(true);
     expect(observed.scrollMode).toBe("element");
-    expect(observed.scrollRoot).toBe("div#scroller.page");
+    expect(observed.scrollRoot).toBe("html>body>div");
     expect(observed.tracks[0]!.scrub).toBe(false);
+    // Enter tracks keep the event y (startPx === endPx), not the anchor sample.
     expect(observed.tracks[0]!.startPx).toBe(1250);
+    expect(observed.tracks[0]!.endPx).toBe(1250);
     expect(calls.some((c) => c.kind === "cleanup")).toBe(true);
   });
 
@@ -849,6 +1291,85 @@ describe("captureObservedMotion", () => {
     expect(failedInit.limitations.some((l) => l.includes("init failed"))).toBe(true);
     expect(initFail.calls.some((c) => c.kind === "cleanup")).toBe(true);
   });
+
+  it("caps and redacts hostile tampered init/step arrays and error text", async () => {
+    const longQuery = "Q".repeat(300);
+    const longData = "A".repeat(400);
+    const hugeCandidates = Array.from({ length: 5000 }, (_, i) => ({
+      selector: i === 0 ? "div.https://user:pass@host/x?token=SECRET#frag" : "#n" + i,
+      tag: i === 0 ? "DIV" : "div",
+      styles: {
+        filter: `url("https://user:pass@host/f.svg?token=${longQuery}#frag")`,
+        "clip-path": `url("data:image/svg+xml;base64,${longData}")`,
+      },
+    }));
+    const hugeRows = Array.from({ length: 10_000 }, (_, i) => ({
+      index: 0,
+      props: {
+        transform:
+          i === 0 ? 'url("https://u:p@h/x?token=SECRET")' : "translateY(" + i + "px)",
+        filter: `url("https://user:pass@host/g.svg?token=${longQuery}#frag")`,
+        "clip-path": `url("data:image/png;base64,${longData}")`,
+      },
+    }));
+    const tampered = fakeSamplerPage({
+      root: { mode: "element", scrollRoot: "div#scroll?token=SECRET", maxScroll: 4000 },
+      initResponse: { candidates: hugeCandidates, truncated: false },
+      stepResponse: (currentY) => ({ scrollY: currentY, rows: hugeRows, truncated: false }),
+    });
+    const observed = await captureObservedMotion(tampered.page, {
+      steps: 5,
+      maxCandidates: 3,
+      maxRowsPerStep: 10,
+      maxTotalRows: 20,
+    });
+    expect(observed.truncated).toBe(true);
+    expect(observed.candidateCount).toBeLessThanOrEqual(3);
+    expect(observed.candidateCount).toBe(3);
+    expect(observed.changedCount).toBeLessThanOrEqual(60);
+    expect(observed.tracks.length).toBeLessThanOrEqual(60);
+    expect(observed.steps).toBeLessThanOrEqual(5);
+    expect(observed.scrollRoot).toBe("div#scroll");
+    expect(observed.tracks[0]!.selector).toBe("div.https://host/x");
+    expect(observed.tracks[0]!.keyframes[0]!.styles.filter).toBe('url("https://host/f.svg")');
+    expect(observed.tracks[0]!.keyframes[0]!.styles["clip-path"]).toBe(
+      'url("data:image/svg+xml")',
+    );
+    const lastFrame = observed.tracks[0]!.keyframes[observed.tracks[0]!.keyframes.length - 1]!;
+    expect(lastFrame.styles.filter).toBe('url("https://host/g.svg")');
+    expect(lastFrame.styles["clip-path"]).toBe('url("data:image/png")');
+    expect(observed.limitations.some((l) => l.includes("candidate cap reached (3)"))).toBe(true);
+    expect(
+      observed.limitations.some(
+        (l) => l.includes("changed rows per step capped") || l.includes("changed rows capped"),
+      ),
+    ).toBe(true);
+    const serialized = JSON.stringify(observed);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("token=");
+    expect(serialized).not.toContain("base64");
+    expect(serialized).not.toContain("Q".repeat(20));
+    expect(serialized).not.toContain("A".repeat(20));
+    expect(serialized).not.toContain("pass");
+
+    const scanCapped = fakeSamplerPage({
+      root: { mode: "document", maxScroll: 4000 },
+      initResponse: { candidates: [initCandidate], truncated: true, scanCapped: true },
+    });
+    const capped = await captureObservedMotion(scanCapped.page, { steps: 5 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.limitations.some((l) => l.includes("DOM scan capped at 4000"))).toBe(true);
+
+    const errorPage = fakeSamplerPage({
+      root: { mode: "document", maxScroll: 4000 },
+      throwOnInit: "init failed at https://user:pass@host/x?token=SECRET#frag",
+    });
+    const errored = await captureObservedMotion(errorPage.page, { steps: 5 });
+    expect(errored.truncated).toBe(true);
+    expect(errored.limitations.join(" ")).toContain("https://host/x");
+    expect(JSON.stringify(errored)).not.toContain("SECRET");
+    expect(JSON.stringify(errored)).not.toContain("pass");
+  });
 });
 
 describe("captureScrollCensus observedMotion integration", () => {
@@ -861,7 +1382,7 @@ describe("captureScrollCensus observedMotion integration", () => {
     startHeight: 5000,
     documentHeight: 5000,
   };
-  const initCandidate = candidate("main>section>div.card>h2", "h2", {
+  const initCandidate = candidate("html>body>main>section>div>h2", "h2", {
     transform: "translateY(40px)",
     opacity: "0",
   });
@@ -971,7 +1492,7 @@ describe("captureScrollCensus observedMotion integration", () => {
     expect(result.observed!.steps).toBe(5);
     expect(result.observed!.maxScrollPx).toBe(4000);
     expect(result.observed!.tracks).toHaveLength(1);
-    expect(result.observed!.tracks[0]!.startPx).toBe(1000);
+    expect(result.observed!.tracks[0]!.startPx).toBe(0);
     expect(result.observed!.tracks[0]!.endPx).toBe(3000);
     expect(result.observed!.tracks[0]!.scrub).toBe(true);
     expect(harness.gotoCalls).toEqual(["https://example.com/page"]);

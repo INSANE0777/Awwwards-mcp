@@ -84,10 +84,58 @@ describe("stylesToGsapVars", () => {
         "1bad": "z",
         "--gap": "4px",
       }),
-    ).toEqual({ css: { "--gap": "4px" } });
+    ).toEqual({ x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, css: { "--gap": "4px" } });
     expect(stylesToGsapVars({ transform: "matrix(nope)" })).toEqual({});
     expect(stylesToGsapVars({ transform: "translateY(20px)" })).toEqual({ transform: "translateY(20px)" });
     expect(stylesToGsapVars(null)).toEqual({});
+  });
+
+  it("decomposes negative scale, flips and skew from matrix() and matrix3d()", () => {
+    expect(stylesToGsapVars({ transform: "matrix(-1, 0, 0, 1, 0, 0)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 1,
+      scaleY: -1,
+      rotation: 180,
+    });
+    expect(stylesToGsapVars({ transform: "matrix(1, 0, 0, -1, 0, 0)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 1,
+      scaleY: -1,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "matrix(0, 1, 1, 0, 0, 0)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 1,
+      scaleY: -1,
+      rotation: 90,
+    });
+    expect(stylesToGsapVars({ transform: "matrix(1, 0, 0.5773502691896257, 1, 0, 0)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+      skewX: 30,
+    });
+    expect(stylesToGsapVars({ transform: "matrix(1, 0, -0.5773502691896257, 1, 0, 0)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+      skewX: -30,
+    });
+    expect(
+      stylesToGsapVars({ transform: "matrix3d(-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1)" }),
+    ).toEqual({ x: 0, y: 0, scaleX: 1, scaleY: -1, rotation: 180 });
+    expect(
+      stylesToGsapVars({
+        transform: "matrix3d(1,0,0,0, 0.5773502691896257,1,0,0, 0,0,1,0, 5,6,0,1)",
+      }),
+    ).toEqual({ x: 5, y: 6, scaleX: 1, scaleY: 1, rotation: 0, skewX: 30 });
   });
 });
 
@@ -251,5 +299,157 @@ describe("synthesizeTimelineCode", () => {
     expect(code).toContain('toggleActions: "play none none reverse"');
     expect(code).toContain('css: { "--gap": "4px" }');
     expect(code).not.toContain("scrub: true");
+  });
+
+  it("keeps transform:none frames as identity vars and synthesizes none->translate", () => {
+    const reveal = synthesizeTimelineCode({
+      selector: "#a .title",
+      start: 0,
+      end: 900,
+      scrub: true,
+      pin: false,
+      motionKind: "scrub",
+      keyframes: [
+        { progress: 0, styles: { opacity: "0", transform: "none" } },
+        { progress: 0.5, styles: { opacity: "0.5", transform: "matrix(1, 0, 0, 1, 0, 20)" } },
+        { progress: 1, styles: { opacity: "1", transform: "none" } },
+      ],
+    });
+    expect(reveal).toBeTruthy();
+    expect(reveal).toContain(
+      '.fromTo("#a .title", { opacity: "0", x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0 }, ',
+    );
+    expect(reveal).toContain(
+      '.to("#a .title", { opacity: "1", x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, duration: 0.5, ease: "none" }, 0.5);',
+    );
+    const noneToTranslate = synthesizeTimelineCode({
+      selector: ".slide",
+      start: 0,
+      end: 400,
+      scrub: true,
+      pin: false,
+      keyframes: [
+        { progress: 0, styles: { transform: "none" } },
+        { progress: 1, styles: { transform: "translateY(20px)" } },
+      ],
+    });
+    expect(noneToTranslate).toBeTruthy();
+    expect(noneToTranslate).toContain('x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0');
+    expect(noneToTranslate).toContain('transform: "translateY(20px)"');
+  });
+
+  it("emits ScrollTrigger scroller only for element mode with a bounded safe scrollRoot", () => {
+    const element = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: "#scroller" }), "  ");
+    expect(element).toContain('scroller: "#scroller"');
+    const document = synthesizeTimelineCode(
+      scrubTrigger({ scrollMode: "document", scrollRoot: "#scroller" }),
+      "  ",
+    );
+    expect(document).not.toContain("scroller:");
+    const noMode = synthesizeTimelineCode(scrubTrigger({ scrollRoot: "#scroller" }), "  ");
+    expect(noMode).not.toContain("scroller:");
+    const blankRoot = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: "   " }), "  ");
+    expect(blankRoot).not.toContain("scroller:");
+    const hostileRoot = "</script><script>" + "x".repeat(500);
+    const hostile = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: hostileRoot }), "  ");
+    expect(hostile).toContain('scroller: "\\u003c/script>\\u003cscript>x');
+    expect(hostile).not.toContain("</script");
+    expect(hostile).toContain(`scroller: ${jsString(hostileRoot.slice(0, 200))}`);
+    expect(hostile).not.toContain("x".repeat(184));
+  });
+
+  it("runs synthesized scrub and enter timelines against a mock gsap with exact tween positions", () => {
+    const execute = (code: string) => {
+      const calls: { method: string; args: unknown[] }[] = [];
+      const gsap = {
+        timeline(config: unknown) {
+          calls.push({ method: "timeline", args: [config] });
+          const tl = {
+            fromTo(...args: unknown[]) {
+              calls.push({ method: "fromTo", args });
+              return tl;
+            },
+            to(...args: unknown[]) {
+              calls.push({ method: "to", args });
+              return tl;
+            },
+          };
+          return tl;
+        },
+      };
+      new Function("gsap", code)(gsap);
+      return calls;
+    };
+
+    const scrubCode = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: "#scroller" }));
+    expect(scrubCode).toBeTruthy();
+    const scrubCalls = execute(scrubCode!);
+    expect(scrubCalls).toHaveLength(3);
+    expect(scrubCalls[0]?.method).toBe("timeline");
+    expect((scrubCalls[0]?.args[0] as { scrollTrigger: unknown }).scrollTrigger).toEqual({
+      trigger: "#a .title",
+      start: 0,
+      end: 900,
+      scrub: true,
+      pin: true,
+      scroller: "#scroller",
+    });
+    expect(scrubCalls[1]).toEqual({
+      method: "fromTo",
+      args: [
+        "#a .title",
+        { opacity: "0", x: 0, y: 40, scaleX: 1, scaleY: 1, rotation: 0 },
+        { opacity: "0.5", x: 0, y: 20, scaleX: 1, scaleY: 1, rotation: 0, duration: 0.4, ease: "none" },
+        0,
+      ],
+    });
+    expect(scrubCalls[2]).toEqual({
+      method: "to",
+      args: [
+        "#a .title",
+        { opacity: "1", x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, duration: 0.6, ease: "none" },
+        0.4,
+      ],
+    });
+
+    const docCode = synthesizeTimelineCode(scrubTrigger({ scrollMode: "document", scrollRoot: "#scroller" }));
+    const docCalls = execute(docCode!);
+    expect((docCalls[0]?.args[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger).not.toHaveProperty(
+      "scroller",
+    );
+
+    const enterCode = synthesizeTimelineCode({
+      selector: "#b .grid",
+      start: 400,
+      end: 1200,
+      scrub: false,
+      pin: true,
+      durationMs: 760,
+      ease: "cubic-bezier(0.25, 0.1, 0.25, 1)",
+      motionKind: "enter",
+      keyframes: [
+        { progress: 0, styles: { opacity: "0", "background-color": "rgb(0,0,0)" } },
+        { progress: 0.5, styles: { opacity: "0.5", "background-color": "rgb(10,10,10)" } },
+        { progress: 1, styles: { opacity: "1", "background-color": "rgb(20,20,20)" } },
+      ],
+    });
+    expect(enterCode).toBeTruthy();
+    const enterCalls = execute(enterCode!);
+    expect(enterCalls).toHaveLength(2);
+    expect((enterCalls[0]?.args[0] as { scrollTrigger: unknown }).scrollTrigger).toEqual({
+      trigger: "#b .grid",
+      start: 400,
+      end: 1200,
+      toggleActions: "play none none reverse",
+      pin: true,
+    });
+    expect(enterCalls[1]).toEqual({
+      method: "fromTo",
+      args: [
+        "#b .grid",
+        { opacity: "0", backgroundColor: "rgb(0,0,0)" },
+        { opacity: "1", backgroundColor: "rgb(20,20,20)", duration: 0.76, ease: "power2.out" },
+      ],
+    });
   });
 });
