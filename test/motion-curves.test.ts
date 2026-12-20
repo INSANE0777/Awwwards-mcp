@@ -224,6 +224,7 @@ describe("sampleEasing", () => {
     expect(() => sampleEasing("__proto__")).not.toThrow();
     expect(() => sampleEasing(null as any)).not.toThrow();
     expect(sampleEasing(null as any)).toBeNull();
+    expect(sampleEasing("elastic.out(1, 1e-310)", 1)).toBeNull();
     const bounded = sampleEasing("back.out(100)", 33)!;
     expect(bounded.every((v) => Number.isFinite(v) && Math.abs(v) <= 100)).toBe(true);
   });

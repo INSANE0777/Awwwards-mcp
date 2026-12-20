@@ -623,13 +623,21 @@ export function sampleEasing(spec: string, count: number = MOTION_CURVE_LIMITS.e
     typeof count === "number" && Number.isFinite(count)
       ? Math.max(1, Math.min(1024, Math.floor(count)))
       : MOTION_CURVE_LIMITS.easingSamples;
-  if (n === 1) return [parsed.fn(0)];
-  const out: number[] = new Array<number>(n);
-  for (let i = 0; i < n; i++) {
-    const value = parsed.fn(i / (n - 1));
+  const sampleAt = (t: number): number | null => {
+    const value = parsed.fn(t);
     if (!Number.isFinite(value)) return null;
     const bounded = clamp(value, -EASING_OUTPUT_LIMIT, EASING_OUTPUT_LIMIT);
-    out[i] = Object.is(bounded, -0) ? 0 : bounded;
+    return Object.is(bounded, -0) ? 0 : bounded;
+  };
+  if (n === 1) {
+    const single = sampleAt(0);
+    return single === null ? null : [single];
+  }
+  const out: number[] = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const value = sampleAt(i / (n - 1));
+    if (value === null) return null;
+    out[i] = value;
   }
   return out;
 }
