@@ -8,68 +8,10 @@
 // Ported from the agensi-kit gsap-stub tool (MIT); CLI/fs parts dropped.
 import type { ScrollCensus } from "./census.js";
 import type { PoseGrid } from "./pose3d.js";
+import { normalizeObservedMotion } from "./motion-manifest.js";
+import { normalizeEase, synthesizeTimelineCode } from "./motion-synthesis.js";
 
-// ---------------------------------------------------------------------------
-// easing normalization (pure)
-// ---------------------------------------------------------------------------
-
-// cubic-bezier(x1,y1,x2,y2) -> nearest gsap token. Values mirror public easings
-// docs (css keywords, material curves, common pen presets). Keys are looked up
-// after 1-decimal rounding, so float noise like 0.3000000001 still hits.
-const BEZIER_TABLE: [number[], string][] = [
-  [[0.25, 0.1, 0.25, 1], "power2.out"], // css "ease"
-  [[0.42, 0, 1, 1], "power2.in"], // css "ease-in"
-  [[0, 0, 0.58, 1], "power2.out"], // css "ease-out"
-  [[0.42, 0, 0.58, 1], "power2.inOut"], // css "ease-in-out"
-  [[0, 0, 0.2, 1], "power3.out"], // material standard
-  [[0.4, 0, 0.2, 1], "power3.out"], // material standard curve
-  [[0.2, 0, 0, 1], "power3.out"], // decelerate
-  [[0.55, 0.06, 0.68, 0.19], "power2.in"], // cubic ease-in
-  [[0.55, 0, 1, 0.45], "power3.inOut"], // cubic ease-in-out
-  [[0.32, 0, 0.67, 0], "power2.in"],
-  [[0.17, 0.67, 0.12, 0.99], "expo.out"],
-  [[0.83, 0, 0.17, 1], "power4.inOut"],
-  [[0.16, 1, 0.3, 1], "power4.out"], // modern "easeOutExpo"
-  [[0.33, 0, 0.2, 1], "power3.out"],
-  [[0.33, 1, 0.68, 1], "power2.out"],
-  [[0.65, 0, 0.35, 1], "power3.inOut"],
-  [[0.11, 0, 0.5, 0], "power3.in"],
-  [[0.39, 0.58, 0.57, 1], "sine.out"],
-  [[0.95, 0.05, 0.795, 0.035], "expo.in"],
-  [[0.45, 0, 0.55, 1], "power2.inOut"], // symmetric smooth
-]; // 20 rows cap
-
-const GSAP_TOKEN_RE = /^(power|back|elastic|bounce|circ|expo|sine)([1-4])?\.(in|out|inout)(\([-\d.]+\))?$/;
-const FALLBACK_EASE = "power2.out";
-
-const keyOf = (b: number[]) => b.map((n) => Math.round(n * 10) / 10).join(",");
-const BEZIER_MAP = new Map(BEZIER_TABLE.map(([b, token]) => [keyOf(b), token]));
-
-/** Normalize any census easing string to a gsap token (never throws). */
-export function normalizeEase(raw: unknown): string {
-  const s = String(raw ?? "").replace(/\s+/g, "").toLowerCase();
-  if (!s) return FALLBACK_EASE;
-  const nums = s.match(/^cubic-bezier\(([^)]+)\)$/);
-  if (nums) {
-    const b = nums[1].split(",").map(Number);
-    if (b.length !== 4 || !b.every(Number.isFinite)) return FALLBACK_EASE;
-    const exact = BEZIER_MAP.get(keyOf(b));
-    if (exact) return exact;
-    // nearest row by squared distance across all four control values
-    let best = FALLBACK_EASE;
-    let bestD = Infinity;
-    for (const [b2, token] of BEZIER_TABLE) {
-      const d = (b[0] - b2[0]) ** 2 + (b[1] - b2[1]) ** 2 + (b[2] - b2[2]) ** 2 + (b[3] - b2[3]) ** 2;
-      if (d < bestD) {
-        bestD = d;
-        best = token;
-      }
-    }
-    return best;
-  }
-  if (GSAP_TOKEN_RE.test(s)) return s.replace(/\.inout$/, ".inOut"); // restore camelCase
-  return FALLBACK_EASE;
-}
+export { normalizeEase };
 
 // ---------------------------------------------------------------------------
 // stub construction (pure)
@@ -224,6 +166,37 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
     });
   const measuredBlock = measuredLines.length ? "\n\n" + measuredLines.join("\n\n") : "";
 
+  // Observed scroll motion (optional): synthesized timelines from measured
+  // keyframes, appended after census/scrub timelines so legacy output is intact.
+  const scRecord = typeof scrollCensus === "object" && scrollCensus !== null ? (scrollCensus as Record<string, unknown>) : null;
+  const nestedRecord =
+    scRecord && typeof scRecord.scrollCensus === "object" && scRecord.scrollCensus !== null
+      ? (scRecord.scrollCensus as Record<string, unknown>)
+      : null;
+  const observedRoot = nestedRecord ?? scRecord;
+  const rawRecord =
+    observedRoot && typeof observedRoot.raw === "object" && observedRoot.raw !== null && !Array.isArray(observedRoot.raw)
+      ? (observedRoot.raw as Record<string, unknown>)
+      : null;
+  const observed = normalizeObservedMotion(observedRoot?.observed ?? rawRecord?.observed ?? rawRecord);
+  const observedLines = observed.tracks.flatMap((track) => {
+    const code = synthesizeTimelineCode(
+      {
+        selector: track.selector,
+        start: track.startPx,
+        end: track.endPx,
+        scrub: track.scrub,
+        pin: track.pin,
+        keyframes: track.keyframes,
+        motionKind: track.scrub ? "scrub" : "enter",
+      },
+      "  ",
+    );
+    if (!code) return [];
+    return [`  // observed motion: ${noteText(track.selector)} ${track.startPx}->${track.endPx}\n${code}`];
+  });
+  const observedBlock = observedLines.length ? "\n\n" + observedLines.join("\n\n") : "";
+
   const nativeNote = num(sc?.nativeScrollTimelines, 0) > 0
     ? `\n// census also found ${num(sc?.nativeScrollTimelines)} native scroll timelines (not recreated by this stub)\n`
     : "";
@@ -232,7 +205,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
 
 const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 if (!REDUCED) {
-  ${animBlock}${measuredBlock}${nativeNote}
+  ${animBlock}${measuredBlock}${observedBlock}${nativeNote}
   ScrollTrigger.refresh();
 } else {
   // static first frame: no tweens created, content renders in its final state

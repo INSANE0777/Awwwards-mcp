@@ -3,6 +3,7 @@
 // wires them; no legacy page script is imported here.
 
 import type { MotionManifest, MotionTrigger, SectionMotion } from "./motion-manifest.js";
+import { synthesizeTimelineCode } from "./motion-synthesis.js";
 
 export interface SkeletonFile {
   path: string;
@@ -30,10 +31,21 @@ const triggerLiteral = (t: MotionTrigger): string =>
 const triggerListOf = (triggers: MotionTrigger[]): string =>
   triggers.length ? `[\n${triggers.map((t) => `  ${triggerLiteral(t)},`).join("\n")}\n]` : "[]";
 
-const triggerList = (section: SectionMotion): string => triggerListOf(section.triggers);
-
 const wired = (manifest: MotionManifest): SectionMotion[] =>
   manifest.sections.filter((s) => s.triggers.length > 0);
+
+// Triggers with >=2 usable keyframes become runnable timelines; everything
+// else stays inert in TRIGGERS with the TODO placeholder.
+const partitionTriggers = (triggers: MotionTrigger[], indent: string): { code: string; placeholders: MotionTrigger[] } => {
+  const code: string[] = [];
+  const placeholders: MotionTrigger[] = [];
+  for (const trigger of triggers) {
+    const generated = synthesizeTimelineCode(trigger, indent);
+    if (generated) code.push(generated);
+    else placeholders.push(trigger);
+  }
+  return { code: code.join("\n"), placeholders };
+};
 
 const nextGuardHook = (): string => `"use client";
 
@@ -46,6 +58,12 @@ export function prefersReducedMotion(): boolean {
 
 const nextSectionHook = (section: SectionMotion): string => {
   const nn = sectionNN(section);
+  const { code: synth, placeholders } = partitionTriggers(section.triggers, "      ");
+  const todo = placeholders.length
+    ? `      // TODO: author steps — one timeline per ${synth ? "remaining " : ""}TRIGGERS entry (selector + range).
+      void TRIGGERS;
+`
+    : "";
   return `"use client";
 
 import { useEffect } from "react";
@@ -54,16 +72,14 @@ import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { prefersReducedMotion } from "./useSectionMotion";
 
 // Measured by analyze_scroll_map (motion.manifest.json); ranges are viewport pixels.
-const TRIGGERS = ${triggerList(section)} as const;
+const TRIGGERS = ${triggerListOf(placeholders)} as const;
 
 export function useSection${nn}Motion(): void {
   useEffect(() => {
     if (prefersReducedMotion()) return; // prefers-reduced-motion: static first frame
     gsap.registerPlugin(ScrollTrigger);
     const ctx = gsap.context(() => {
-      // TODO: author steps — one timeline per TRIGGERS entry (selector + range).
-      void TRIGGERS;
-      ScrollTrigger.refresh();
+${synth ? `${synth}\n` : ""}${todo}      ScrollTrigger.refresh();
     });
     return () => ctx.revert();
   }, []);
@@ -87,6 +103,12 @@ export function usePageMotion(): void {
 }
 `;
   }
+  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "      ");
+  const todo = placeholders.length
+    ? `      // TODO: author steps — one page-level timeline per ${synth ? "remaining " : ""}PAGE_TRIGGERS entry.
+      void PAGE_TRIGGERS;
+`
+    : "";
   return `"use client";
 
 import { useEffect } from "react";
@@ -95,7 +117,7 @@ import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { prefersReducedMotion } from "./useSectionMotion";
 
 // Page-level census triggers no section owned (page scrubs); ranges are viewport pixels.
-const PAGE_TRIGGERS = ${triggerListOf(manifest.pageTriggers)} as const;
+const PAGE_TRIGGERS = ${triggerListOf(placeholders)} as const;
 const PAGE_SELECTORS = ${jsonLiteral(manifest.pageAnimatedSelectors)} as const;
 
 export function usePageMotion(): void {
@@ -103,9 +125,7 @@ export function usePageMotion(): void {
     if (prefersReducedMotion()) return; // prefers-reduced-motion: static first frame
     gsap.registerPlugin(ScrollTrigger);
     const ctx = gsap.context(() => {
-      // TODO: author steps — one page-level timeline per PAGE_TRIGGERS entry.
-      void PAGE_TRIGGERS;
-      void PAGE_SELECTORS;
+${synth ? `${synth}\n` : ""}${todo}      void PAGE_SELECTORS;
       ScrollTrigger.refresh();
     });
     return () => ctx.revert();
@@ -163,19 +183,23 @@ export function init${section.component}() {
 }
 `;
   }
-  return `// ${section.component} motion skeleton — measured by analyze_scroll_map; inert until authored.
+  const { code: synth, placeholders } = partitionTriggers(section.triggers, "    ");
+  const todo = placeholders.length
+    ? `    // TODO: author steps — one timeline per ${synth ? "remaining " : ""}TRIGGERS entry (selector + range).
+    for (const trigger of TRIGGERS) void trigger;
+`
+    : "";
+  return `// ${section.component} motion skeleton — measured by analyze_scroll_map${synth ? "; observed keyframes synthesized" : "; inert until authored"}.
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 
-const TRIGGERS = ${triggerList(section)};
+const TRIGGERS = ${triggerListOf(placeholders)};
 
 export function init${section.component}() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return () => {};
   gsap.registerPlugin(ScrollTrigger);
   const ctx = gsap.context(() => {
-    // TODO: author steps — one timeline per TRIGGERS entry (selector + range).
-    for (const trigger of TRIGGERS) void trigger;
-    ScrollTrigger.refresh();
+${synth ? `${synth}\n` : ""}${todo}    ScrollTrigger.refresh();
   });
   return () => ctx.revert();
 }
@@ -195,20 +219,24 @@ export function initPageMotion() {
 }
 `;
   }
-  return `// Page motion skeleton — census triggers with no section owner (page scrubs); inert until authored.
+  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "    ");
+  const todo = placeholders.length
+    ? `    // TODO: author steps — one page-level timeline per ${synth ? "remaining " : ""}PAGE_TRIGGERS entry.
+    for (const trigger of PAGE_TRIGGERS) void trigger;
+`
+    : "";
+  return `// Page motion skeleton — census triggers with no section owner (page scrubs)${synth ? "; observed keyframes synthesized" : "; inert until authored"}.
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 
-const PAGE_TRIGGERS = ${triggerListOf(manifest.pageTriggers)};
+const PAGE_TRIGGERS = ${triggerListOf(placeholders)};
 const PAGE_SELECTORS = ${jsonLiteral(manifest.pageAnimatedSelectors)};
 
 export function initPageMotion() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return () => {};
   gsap.registerPlugin(ScrollTrigger);
   const ctx = gsap.context(() => {
-    // TODO: author steps — one page-level timeline per PAGE_TRIGGERS entry.
-    for (const trigger of PAGE_TRIGGERS) void trigger;
-    void PAGE_SELECTORS;
+${synth ? `${synth}\n` : ""}${todo}    void PAGE_SELECTORS;
     ScrollTrigger.refresh();
   });
   return () => ctx.revert();

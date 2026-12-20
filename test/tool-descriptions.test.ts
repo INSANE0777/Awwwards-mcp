@@ -208,6 +208,22 @@ describe("capture metadata", () => {
       expect(schemaFor(name).properties.waitStrategy?.default, name).toBeUndefined();
     }
   });
+
+  it("advertises the analyze_scroll_map observedMotion sampler", () => {
+    const schema = schemaFor("analyze_scroll_map");
+    const prop = schema.properties.observedMotion;
+    expect(prop?.default).toBe(false);
+    expect(schema.required ?? []).not.toContain("observedMotion");
+    const propDesc: string = prop?.description ?? "";
+    for (const word of ["GSAP", "WAAPI", "IntersectionObserver", "Lenis", "limitations", "compact"]) {
+      expect(propDesc).toContain(word);
+    }
+    const toolDesc = descriptionFor("analyze_scroll_map");
+    expect(toolDesc).toContain("observedMotion");
+    expect(toolDesc).toContain("limitations");
+    expect(toolDesc).toContain("compact=false");
+    expect(schema.properties.compact?.description ?? "").toContain("observed");
+  });
 });
 
 describe("build metadata", () => {

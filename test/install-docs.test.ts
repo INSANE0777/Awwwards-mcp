@@ -531,4 +531,30 @@ describe("rebuild precision documentation", () => {
       expect(section, token).toContain(token);
     }
   });
+
+  it("documents observed scroll-motion learning and GSAP synthesis", () => {
+    const docs = flatten(README);
+    for (const claim of [
+      "observedMotion: true",
+      "tracks[{selector, tag, props, startPx, endPx, scrub, pin, keyframes[{progress, styles}]",
+      "motionKind",
+      "Slow enter transitions spanning multiple samples may read as `scrub`",
+      "real `.fromTo` GSAP scrollTrigger timelines",
+    ]) {
+      expect(docs, claim).toContain(claim);
+    }
+    const section = CHANGELOG.slice(0, CHANGELOG.indexOf("## v1.24.0"));
+    expect(section).toContain("### Animation learning and rebuilding");
+    for (const token of [
+      "observedMotion: true",
+      "observedNote",
+      "motion-synthesis",
+      "build_project --motion --authored",
+    ]) {
+      expect(section, token).toContain(token);
+    }
+    for (const row of ["observed-motion.ts", "motion-synthesis.ts"]) {
+      expect(DEV).toContain(row);
+    }
+  });
 });

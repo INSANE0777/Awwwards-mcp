@@ -35,6 +35,10 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
         .boolean()
         .optional()
         .describe("drive the page through up to 8 scroll steps and sample each scrubbed trigger's progress curve"),
+      observedMotion: z
+        .boolean()
+        .optional()
+        .describe("opt-in generic scroll-motion sweep: samples computed styles across bounded scroll steps for any mechanism (GSAP/WAAPI/CSS timelines/IntersectionObserver/custom JS/Lenis/inner scrollers) and returns observed tracks/keyframes/groups; adds seconds"),
       compact: z
         .boolean()
         .optional()
@@ -92,6 +96,7 @@ export async function runAnalyzeMotion(
         viewport: request.viewport,
         reducedMotion: request.reducedMotion,
         ...(request.scrubProbe !== undefined ? { scrubProbe: request.scrubProbe } : {}),
+        ...(request.observedMotion !== undefined ? { observedMotion: request.observedMotion } : {}),
         ...(request.compact !== undefined ? { compact: request.compact } : {}),
       });
     case "hover":
@@ -112,7 +117,7 @@ export async function runAnalyzeMotion(
 export function registerAnalyzeMotion(ctx: ToolContext): void {
   ctx.tool(
     "analyze_motion",
-    "Runtime motion analysis of a live page in one place. Choose exactly one request.kind: dna (motion fingerprint: animation stack, scroll/pin/scrub counts, easing vocabulary and duration distribution; serves the cached corpus first and live-captures unseen URLs or when recapture=true), scroll (per-element scroll-animation census with triggers and optional scrub probes), or hover (:hover interaction census). dna reads the cached corpus before any live capture; scroll and hover always capture live.",
+    "Runtime motion analysis of a live page in one place. Choose exactly one request.kind: dna (motion fingerprint: animation stack, scroll/pin/scrub counts, easing vocabulary and duration distribution; serves the cached corpus first and live-captures unseen URLs or when recapture=true), scroll (per-element scroll-animation census with triggers and optional scrub probes or generic observedMotion sweep), or hover (:hover interaction census). dna reads the cached corpus before any live capture; scroll and hover always capture live.",
     analyzeMotionInputSchema,
     { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     (args: { request: AnalyzeMotionRequest }) =>

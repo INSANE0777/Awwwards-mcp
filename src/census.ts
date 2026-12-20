@@ -1,5 +1,12 @@
+import {
+  captureObservedMotion,
+  OBSERVED_MOTION_BASE_LIMITATION,
+  type ObservedMotion,
+} from "./observed-motion.js";
 import { installSnippetShims, preScroll, type WaitStrategy } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
+
+export * from "./observed-motion.js";
 
 /** Where an animation's scroll linkage was detected. */
 export type ScrollTriggerSource =
@@ -87,6 +94,8 @@ export interface ScrollCensus {
   gsapRegistryCount: number;
   /** L3 scrub probe curves — present ONLY when opts.scrubProbe was true; [] when the probe found nothing or failed. Absent (never []) when the flag is off, so disabled keeps the payload lean. */
   scrubCurves?: ScrubCurve[];
+  /** Opt-in generic observed-motion sampler — present ONLY when opts.observedMotion was true; absent when off so disabled payloads are unchanged. */
+  observed?: ObservedMotion;
   reducedMotion: boolean;
   /** What the fixed waits actually sampled. Absent when the census does not carry it (legacy/saved evidence). */
   acquisition?: CensusAcquisition;
@@ -633,6 +642,10 @@ export async function captureScrollCensus(
     viewport?: ViewportName;
     reducedMotion?: boolean;
     scrubProbe?: boolean;
+    /** Opt-in generic observed-motion sampler (scroll sweep + computed-style sampling). */
+    observedMotion?: boolean;
+    /** Internal/advanced: observed sweep step count (default 15, clamped 5-25). */
+    observedMotionSteps?: number;
     loader?: () => Promise<any>;
     /** Route every browser connection through this loopback guard proxy. */
     proxyServer?: string;
@@ -702,6 +715,35 @@ export async function captureScrollCensus(
             : null;
         })(),
       };
+      // Generic observed-motion sampler: opt-in phase before the scrub probe
+      // (the page is still at the top after preScroll). Never throws; any
+      // failure yields a partial/empty observed block with truncated:true and
+      // limitations, cleaned up in the helper's finally.
+      if (opts?.observedMotion) {
+        try {
+          census.observed = await captureObservedMotion(page, {
+            ...(opts.observedMotionSteps !== undefined
+              ? { steps: opts.observedMotionSteps }
+              : {}),
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          census.observed = {
+            scrollMode: "document",
+            maxScrollPx: 0,
+            steps: 0,
+            candidateCount: 0,
+            changedCount: 0,
+            tracks: [],
+            groups: [],
+            truncated: true,
+            limitations: [
+              OBSERVED_MOTION_BASE_LIMITATION,
+              "observed motion capture failed: " + message.slice(0, 200),
+            ],
+          };
+        }
+      }
       // L3 scrub probe: opt-in second phase, page still open after the census
       // evaluate. Drives ≤8 evenly spaced scrollTo steps across 0..maxScroll
       // and samples the same triggers' live progress each step. ZERO extra

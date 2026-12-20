@@ -2947,6 +2947,66 @@ describe("analyze_scroll_map handler", () => {
     expect(res.isError).toBe(true);
     expect((res.content[0] as any).text).toBe("boom");
   });
+
+  it("forwards observedMotion; full payload keeps observed, compact drops it with a note", async () => {
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const seen: any[] = [];
+    const observed = {
+      scrollMode: "document" as const,
+      maxScrollPx: 4000,
+      steps: 15,
+      candidateCount: 1,
+      changedCount: 1,
+      tracks: [
+        {
+          selector: "main>h1",
+          tag: "h1",
+          props: ["transform"],
+          startPx: 1000,
+          endPx: 3000,
+          scrub: true,
+          pin: false,
+          keyframes: [
+            { progress: 0, styles: { transform: "translateY(40px)" } },
+            { progress: 1, styles: { transform: "translateY(0px)" } },
+          ],
+          source: "observed" as const,
+        },
+      ],
+      groups: [],
+      truncated: false,
+      limitations: ["base"],
+    };
+    const h = createHandlers({
+      client,
+      cache,
+      scrollMapFn: async (_url, opts) => {
+        seen.push(opts);
+        return { ...census(), observed };
+      },
+    });
+    const full = await h.analyze_scroll_map({
+      url: "https://example.com/page",
+      observedMotion: true,
+    });
+    const body = JSON.parse((full.content[0] as any).text);
+    expect(seen[0].observedMotion).toBe(true);
+    expect(body.observed.tracks[0].selector).toBe("main>h1");
+    expect(body.observed.tracks[0].source).toBe("observed");
+    expect(body.choreography).toBeDefined();
+
+    const compact = await h.analyze_scroll_map({
+      url: "https://example.com/page",
+      observedMotion: true,
+      compact: true,
+    });
+    const compactBody = JSON.parse((compact.content[0] as any).text);
+    expect(compactBody.observed).toBeUndefined();
+    expect(compactBody.observedNote).toContain("compact=false");
+    expect(compactBody.anims).toBeUndefined();
+    expect(compactBody.choreography).toBeDefined();
+  });
 });
 
 describe("C3 compact response modes", () => {

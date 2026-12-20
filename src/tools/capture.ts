@@ -69,7 +69,7 @@ export function registerAnalyzePageStructure(ctx: ToolContext): void {
 export function registerAnalyzeScrollMap(ctx: ToolContext): void {
   ctx.tool(
     "analyze_scroll_map",
-    "Per-element motion census of a live page: what animates, its CSS properties, duration, delay, easing, and what triggered it (GSAP ScrollTrigger, native CSS scroll()/view() timelines, data attributes, SMIL/SVG). Includes svgStrokes list for stroke draw-in effects. Runs on any URL you give it (builds, references) — does not fetch awwwards.com. Run twice (with reducedMotion) to audit prefers-reduced-motion degradation. Optional scrubProbe drives the page and returns real progress curves per scrubbed trigger. compact=true returns a token-diet summary. Every payload also carries a `choreography` block: stagger hints (hint selector/value/source, groups) distilled from GSAP tween vars and stepped delays across sibling animations.",
+    "Per-element motion census of a live page: what animates, its CSS properties, duration, delay, easing, and what triggered it (GSAP ScrollTrigger, native CSS scroll()/view() timelines, data attributes, SMIL/SVG). Includes svgStrokes list for stroke draw-in effects. Runs on any URL you give it (builds, references) — does not fetch awwwards.com. Run twice (with reducedMotion) to audit prefers-reduced-motion degradation. Optional scrubProbe drives the page and returns real progress curves per scrubbed trigger. observedMotion=true enables a generic observed-motion sampler: it sweeps the page through a bounded set of scroll positions (default 15) and samples computed styles, capturing scroll-triggered changes from any mechanism (GSAP, WAAPI, CSS scroll/view timelines, IntersectionObserver/custom JS, Motion One, Lenis, inner scrollers) as observed {scrollMode, scrollRoot?, maxScrollPx, steps, candidateCount, changedCount, tracks (selector, props, startPx, endPx, scrub, pin, keyframes), groups, truncated, limitations, note?}; adds seconds. compact=true returns a token-diet summary and drops observed motion (use compact=false to feed rebuild motion synthesis). Every payload also carries a `choreography` block: stagger hints (hint selector/value/source, groups) distilled from GSAP tween vars and stepped delays across sibling animations.",
     {
       url: z.url().describe("Absolute page URL to census"),
       waitStrategy: z.enum(["load", "networkidle"]).optional()
@@ -79,8 +79,10 @@ export function registerAnalyzeScrollMap(ctx: ToolContext): void {
         .describe("Emulate prefers-reduced-motion: reduce for this capture"),
       scrubProbe: z.boolean().optional()
         .describe("drive the page through up to 8 scroll steps and sample each scrubbed trigger's progress curve (adds seconds)"),
+      observedMotion: z.boolean().default(false)
+        .describe("opt-in generic observed-motion sampler: sweeps a bounded scroll range (default 15 steps) and samples computed styles to capture scroll-triggered animation from any mechanism (GSAP, WAAPI, CSS scroll/view timelines, IntersectionObserver/custom JS, Motion One, Lenis, inner scrollers) as observed tracks/keyframes/startPx/endPx/scrub/groups/limitations; adds seconds. compact=true drops observed motion — use compact=false for rebuild motion synthesis"),
       compact: z.boolean().optional()
-        .describe("token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; all numerics and triggers stay. It cannot feed build_gsap_stub/build_motion_manifest (anims[] is omitted) — use compact=false for that handoff"),
+        .describe("token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; all numerics and triggers stay. It cannot feed build_gsap_stub/build_motion_manifest (anims[] is omitted) — use compact=false for that handoff. observed motion (when requested) is also dropped"),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     (args: any) => asMcpResult(ctx.handlers.analyze_scroll_map(args)),

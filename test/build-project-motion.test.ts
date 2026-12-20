@@ -692,3 +692,118 @@ declare namespace JSX {
     expect(messages).toEqual([]);
   });
 });
+
+describe("buildProject --motion with observed keyframes", () => {
+  it("threads raw observed tracks into the manifest and real authored timelines", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-n2-observed-"));
+    try {
+      const censusPath = join(dir, "observed.json");
+      writeFileSync(
+        censusPath,
+        JSON.stringify({
+          anims: [],
+          gsapTriggers: [],
+          scrubCurves: [],
+          observed: {
+            scrollMode: "document",
+            maxScrollPx: 3000,
+            steps: 21,
+            candidateCount: 3,
+            changedCount: 3,
+            truncated: false,
+            limitations: [],
+            tracks: [
+              {
+                selector: "#a .title",
+                tag: "h1",
+                props: ["opacity", "transform"],
+                startPx: 0,
+                endPx: 900,
+                scrub: true,
+                pin: true,
+                source: "observed",
+                keyframes: [
+                  { progress: 0, styles: { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 40)" } },
+                  { progress: 0.5, styles: { opacity: "0.5", transform: "matrix(1, 0, 0, 1, 0, 20)" } },
+                  { progress: 1, styles: { opacity: "1", transform: "matrix(1, 0, 0, 1, 0, 0)" } },
+                ],
+              },
+              {
+                selector: "#b .grid",
+                tag: "div",
+                props: ["opacity"],
+                startPx: 400,
+                endPx: 1200,
+                scrub: false,
+                pin: false,
+                source: "observed",
+                keyframes: [
+                  { progress: 0, styles: { opacity: "0" } },
+                  { progress: 1, styles: { opacity: "1" } },
+                ],
+              },
+              {
+                selector: ".floating-badge",
+                tag: "div",
+                props: ["opacity"],
+                startPx: 0,
+                endPx: 500,
+                scrub: false,
+                pin: false,
+                source: "observed",
+                keyframes: [
+                  { progress: 0, styles: { opacity: "0" } },
+                  { progress: 1, styles: { opacity: "1" } },
+                ],
+              },
+            ],
+            groups: [],
+          },
+        }),
+      );
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({
+          html: join(FIXTURES, "sample4.html"),
+          target,
+          out,
+          motion: censusPath,
+          authored: true,
+        });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings.join("\n")).not.toContain("no anims or gsapTriggers");
+        const manifest = JSON.parse(readFileSync(join(out, "motion.manifest.json"), "utf8")) as MotionManifest;
+        expect(manifest.measured).toBe(true);
+        expect(manifest.sections[0]?.triggers[0]).toMatchObject({
+          selector: "#a .title",
+          start: 0,
+          end: 900,
+          scrub: true,
+          pin: true,
+          motionKind: "scrub",
+        });
+        expect(manifest.sections[0]?.triggers[0]?.keyframes).toHaveLength(3);
+        expect(manifest.pageTriggers[0]).toMatchObject({ selector: ".floating-badge", motionKind: "enter" });
+        expect(manifest.pageTriggers[0]?.keyframes).toHaveLength(2);
+      }
+      const next = readTree(join(dir, "next"));
+      expect(next["hooks/useSection01Motion.ts"]).toContain('.fromTo("#a .title"');
+      expect(next["hooks/useSection01Motion.ts"]).toContain("scrub: true");
+      expect(next["hooks/useSection01Motion.ts"]).not.toContain("TODO");
+      expect(next["hooks/useSection02Motion.ts"]).toContain('toggleActions: "play none none reverse"');
+      expect(next["hooks/usePageMotion.ts"]).toContain('.fromTo(".floating-badge"');
+      expect(next["app/layout.tsx"]).toContain("<MotionRoot />");
+
+      const vite = readTree(join(dir, "vite"));
+      expect(vite["src/animations/section01.js"]).toContain('.fromTo("#a .title"');
+      expect(vite["src/animations/section01.js"]).not.toContain("TODO");
+      expect(vite["src/main.js"]).toContain("initAnimations();");
+
+      const astro = readTree(join(dir, "astro"));
+      expect(astro["src/animations/section01.js"]).toContain('.fromTo("#a .title"');
+      expect(astro["src/components/Section01.astro"]).toContain("initSection01();");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

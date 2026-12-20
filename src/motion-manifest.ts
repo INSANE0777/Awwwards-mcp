@@ -4,6 +4,11 @@
 
 import type { RebuildSection, Split } from "./build-project.js";
 
+export interface MotionKeyframe {
+  progress: number;
+  styles: Record<string, string>;
+}
+
 export interface MotionTrigger {
   selector: string;
   start: number | null; // viewport px from gsapTriggers/scrubCurves, null when unmeasured
@@ -12,6 +17,10 @@ export interface MotionTrigger {
   pin: boolean;
   durationMs: number | null;
   ease: string | null;
+  keyframes?: MotionKeyframe[];
+  props?: string[];
+  motionKind?: "scrub" | "enter" | "census";
+  staggerGroup?: string;
 }
 
 export interface HiddenHint {
@@ -65,10 +74,33 @@ interface CensusCurve {
   endPx: number | null;
 }
 
+export interface ObservedTrackNormalized {
+  selector: string;
+  tag: string;
+  props: string[];
+  startPx: number;
+  endPx: number;
+  scrub: boolean;
+  pin: boolean;
+  keyframes: MotionKeyframe[];
+  source: "observed";
+  staggerGroup?: string;
+}
+
+export interface ObservedGroupNormalized {
+  id: string;
+  startPx: number;
+  endPx: number;
+  selectors: string[];
+  kind: "stagger" | "shared-range";
+}
+
 export interface NormalizedCensus {
   anims: CensusAnim[];
   gsapTriggers: CensusTrigger[];
   scrubCurves: CensusCurve[];
+  observedTracks: ObservedTrackNormalized[];
+  observedGroups?: ObservedGroupNormalized[];
 }
 
 export interface CensusParse {
@@ -85,6 +117,13 @@ const MAX_HIDDEN = 24;
 const MAX_SELECTORS = 32;
 const MAX_ELEMENTS = 400;
 const MAX_SELECTOR_CHARS = 200;
+const MAX_OBSERVED_TRACKS = 60;
+const MAX_OBSERVED_KEYFRAMES = 6;
+const MAX_OBSERVED_GROUPS = 60;
+const MAX_OBSERVED_PROPS = 32;
+const MAX_OBSERVED_GROUP_SELECTORS = 64;
+const MAX_OBSERVED_VALUE_CHARS = 120;
+const MAX_OBSERVED_RAW_ROWS = 600;
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -178,6 +217,148 @@ export function poseCensusError(raw: unknown): string | null {
   return null;
 }
 
+export interface ObservedMotionParse {
+  tracks: ObservedTrackNormalized[];
+  groups: ObservedGroupNormalized[];
+  warnings: string[];
+}
+
+/**
+ * Lenient normalization of a raw `observed` scroll-motion block. Invalid
+ * blocks are ignored without throwing; malformed rows and caps are reported
+ * through warnings so the manifest stays bounded and honest.
+ */
+export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionParse {
+  const observed = asRecord(rawObserved);
+  const warnings: string[] = [];
+  if (!observed) return { tracks: [], groups: [], warnings };
+  const tracksRaw = Array.isArray(observed.tracks) ? observed.tracks : [];
+  const groupsRaw = Array.isArray(observed.groups) ? observed.groups : [];
+  let skippedRows = 0;
+  let skippedKeyframes = 0;
+  let cappedTracks = false;
+  let cappedKeyframes = false;
+  let cappedGroups = false;
+
+  const tracks: ObservedTrackNormalized[] = [];
+  for (const raw of tracksRaw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+    const row = asRecord(raw);
+    const selector = text(row?.selector);
+    if (!row || selector === "") {
+      skippedRows += 1;
+      continue;
+    }
+    if (tracks.length >= MAX_OBSERVED_TRACKS) {
+      cappedTracks = true;
+      break;
+    }
+    let keyframes: MotionKeyframe[] = [];
+    if (Array.isArray(row.keyframes)) {
+      for (const rawKf of row.keyframes.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+        const kf = asRecord(rawKf);
+        if (!kf) {
+          skippedKeyframes += 1;
+          continue;
+        }
+        const progress = finite(kf.progress);
+        if (progress === null) {
+          skippedKeyframes += 1;
+          continue;
+        }
+        const stylesRow = asRecord(kf.styles);
+        const styles: Record<string, string> = {};
+        if (stylesRow) {
+          for (const [rawKey, rawVal] of Object.entries(stylesRow)) {
+            const key = text(rawKey, MAX_OBSERVED_VALUE_CHARS);
+            if (key === "") continue;
+            const value =
+              typeof rawVal === "number" && Number.isFinite(rawVal)
+                ? text(String(rawVal), MAX_OBSERVED_VALUE_CHARS)
+                : text(rawVal, MAX_OBSERVED_VALUE_CHARS);
+            if (value === "") continue;
+            styles[key] = value;
+          }
+        }
+        keyframes.push({ progress: Math.min(1, Math.max(0, progress)), styles });
+      }
+      keyframes.sort((a, b) => a.progress - b.progress);
+      if (keyframes.length > MAX_OBSERVED_KEYFRAMES) {
+        cappedKeyframes = true;
+        // Keep both endpoints (first/last frame) and evenly sample the middle.
+        const sampled: MotionKeyframe[] = [];
+        for (let i = 0; i < MAX_OBSERVED_KEYFRAMES; i++) {
+          const at = Math.round((i * (keyframes.length - 1)) / (MAX_OBSERVED_KEYFRAMES - 1));
+          const frame = keyframes[at];
+          if (frame) sampled.push(frame);
+        }
+        keyframes = sampled;
+      }
+    }
+    if (Array.isArray(row.keyframes) && row.keyframes.length > MAX_OBSERVED_RAW_ROWS) cappedKeyframes = true;
+    const props: string[] = [];
+    if (Array.isArray(row.props)) {
+      for (const rawProp of row.props) {
+        const prop = text(rawProp, MAX_OBSERVED_VALUE_CHARS);
+        if (prop === "" || props.includes(prop)) continue;
+        if (props.length >= MAX_OBSERVED_PROPS) break;
+        props.push(prop);
+      }
+    }
+    const staggerGroup = text(row.staggerGroup, MAX_OBSERVED_VALUE_CHARS);
+    tracks.push({
+      selector,
+      tag: text(row.tag, 40),
+      props,
+      startPx: finite(row.startPx) ?? 0,
+      endPx: finite(row.endPx) ?? 0,
+      scrub: bool(row.scrub),
+      pin: bool(row.pin),
+      keyframes,
+      source: "observed",
+      ...(staggerGroup ? { staggerGroup } : {}),
+    });
+  }
+  if (tracksRaw.length > MAX_OBSERVED_RAW_ROWS) cappedTracks = true;
+
+  const groups: ObservedGroupNormalized[] = [];
+  for (const raw of groupsRaw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+    const row = asRecord(raw);
+    const id = text(row?.id, MAX_OBSERVED_VALUE_CHARS);
+    if (!row || id === "") {
+      skippedRows += 1;
+      continue;
+    }
+    if (groups.length >= MAX_OBSERVED_GROUPS) {
+      cappedGroups = true;
+      break;
+    }
+    const selectors: string[] = [];
+    if (Array.isArray(row.selectors)) {
+      for (const rawSel of row.selectors) {
+        const selector = text(rawSel);
+        if (selector === "" || selectors.includes(selector)) continue;
+        if (selectors.length >= MAX_OBSERVED_GROUP_SELECTORS) break;
+        selectors.push(selector);
+      }
+    }
+    groups.push({
+      id,
+      startPx: finite(row.startPx) ?? 0,
+      endPx: finite(row.endPx) ?? 0,
+      selectors,
+      kind: row.kind === "stagger" ? "stagger" : "shared-range",
+    });
+  }
+  if (groupsRaw.length > MAX_OBSERVED_RAW_ROWS) cappedGroups = true;
+
+  if (skippedRows > 0) warnings.push(`motion census: skipped ${skippedRows} malformed observed row(s)`);
+  if (skippedKeyframes > 0) warnings.push(`motion census: skipped ${skippedKeyframes} malformed observed keyframe(s)`);
+  if (cappedTracks) warnings.push(`motion census: observed tracks capped at ${MAX_OBSERVED_TRACKS}`);
+  if (cappedKeyframes) warnings.push(`motion census: observed keyframes capped at ${MAX_OBSERVED_KEYFRAMES}`);
+  if (cappedGroups) warnings.push(`motion census: observed groups capped at ${MAX_OBSERVED_GROUPS}`);
+  return { tracks, groups, warnings };
+}
+
 /**
  * Validates and normalizes an analyze_scroll_map payload. Missing required
  * arrays are errors; malformed rows are skipped with a warning. A verify_build
@@ -192,6 +373,7 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
   const animsRaw = source.anims as unknown[];
   const triggersRaw = source.gsapTriggers as unknown[];
   const curvesRaw = Array.isArray(source.scrubCurves) ? source.scrubCurves : [];
+  const observed = normalizeObservedMotion(source.observed);
 
   const anims = normalizeRows(animsRaw, MAX_ANIMS, (row, selector) => ({
     selector,
@@ -221,11 +403,18 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
   const skipped = anims.skipped + triggers.skipped + curves.skipped;
   const warnings: string[] = [];
   if (skipped > 0) warnings.push(`motion census: skipped ${skipped} malformed row(s)`);
-  if (anims.rows.length === 0 && triggers.rows.length === 0) {
+  warnings.push(...observed.warnings);
+  if (anims.rows.length === 0 && triggers.rows.length === 0 && observed.tracks.length === 0) {
     warnings.push("motion census: no anims or gsapTriggers — manifest has no measured triggers");
   }
   return {
-    census: { anims: anims.rows, gsapTriggers: triggers.rows, scrubCurves: curves.rows },
+    census: {
+      anims: anims.rows,
+      gsapTriggers: triggers.rows,
+      scrubCurves: curves.rows,
+      observedTracks: observed.tracks,
+      observedGroups: observed.groups,
+    },
     warnings,
   };
 }
@@ -473,6 +662,67 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     });
   });
 
+  // Observed motion is measured directly, so it wins over census guesses for
+  // the same selector: merge keyframes + range into the existing trigger when
+  // present (keeping census duration/ease), otherwise add a new trigger.
+  const markAnimated = (index: number, selector: string) => {
+    if (index === -1) {
+      if (pageAnimatedSelectors.length < MAX_SELECTORS && !pageAnimatedSeen.has(selector)) {
+        pageAnimatedSeen.add(selector);
+        pageAnimatedSelectors.push(selector);
+      }
+      return;
+    }
+    const section = result[index];
+    if (section) addAnimated(section, selector);
+  };
+  const observedTracks = Array.isArray(census.observedTracks) ? census.observedTracks : [];
+  for (const track of observedTracks) {
+    if (!track || typeof track.selector !== "string" || track.selector === "") continue;
+    const index = owner(track.selector);
+    const list = index === -1 ? pageTriggers : result[index]?.triggers;
+    if (!list) continue;
+    const keyframes = Array.isArray(track.keyframes)
+      ? track.keyframes.map((k) => ({ progress: k.progress, styles: { ...k.styles } }))
+      : [];
+    const props = Array.isArray(track.props) ? [...track.props] : [];
+    const motionKind: MotionTrigger["motionKind"] = track.scrub ? "scrub" : "enter";
+    const matches = list.filter((t) => t.selector === track.selector);
+    const existing = matches[0];
+    if (existing) {
+      existing.durationMs ??= matches.find((t) => t.durationMs !== null)?.durationMs ?? null;
+      existing.ease ??= matches.find((t) => t.ease !== null)?.ease ?? null;
+      existing.start = track.startPx;
+      existing.end = track.endPx;
+      existing.scrub = track.scrub;
+      existing.pin = track.pin;
+      existing.keyframes = keyframes;
+      existing.props = props;
+      existing.motionKind = motionKind;
+      if (track.staggerGroup) existing.staggerGroup = track.staggerGroup;
+      else delete existing.staggerGroup;
+      for (const duplicate of matches.slice(1)) {
+        const at = list.indexOf(duplicate);
+        if (at !== -1) list.splice(at, 1);
+      }
+      markAnimated(index, track.selector);
+      continue;
+    }
+    add(index, {
+      selector: track.selector,
+      start: track.startPx,
+      end: track.endPx,
+      scrub: track.scrub,
+      pin: track.pin,
+      durationMs: null,
+      ease: null,
+      keyframes,
+      props,
+      motionKind,
+      ...(track.staggerGroup ? { staggerGroup: track.staggerGroup } : {}),
+    });
+  }
+
   return {
     version: 1,
     measured: true,
@@ -591,7 +841,8 @@ export function scaffoldMotionManifest(input: unknown): MotionManifestScaffold |
     const hasMeasurement =
       censusAnims > 0 ||
       parsed.census.gsapTriggers.length > 0 ||
-      parsed.census.scrubCurves.length > 0;
+      parsed.census.scrubCurves.length > 0 ||
+      parsed.census.observedTracks.length > 0;
     const warnings = [...parsed.warnings];
     if (!hasMeasurement) warnings.push("census has no anims or gsapTriggers: manifest.measured stays false");
     const manifest = buildMotionManifest(split, parsed.census);
