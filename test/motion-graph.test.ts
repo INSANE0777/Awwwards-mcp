@@ -1,0 +1,208 @@
+import { describe, expect, it } from "vitest";
+import {
+  MOTION_EVIDENCE_LIMITS,
+  type MotionTrackEvidence,
+} from "../src/motion-evidence.js";
+import {
+  buildMotionEvidenceGraph,
+  legacyKeyframesFromTrack,
+} from "../src/motion-graph.js";
+import { scrollRaw } from "./fixtures/motion-graph-fixture.js";
+
+describe("buildMotionEvidenceGraph", () => {
+  it("maps scroll/runtime evidence to triggers/tracks with exact channels and provenance", () => {
+    const { graph } = buildMotionEvidenceGraph({ scroll: scrollRaw(), runtime: {
+      waapi: [], gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+      opaque: { crossOriginIframes: 1, workers: 1, offscreenCanvases: 0 }, truncated: false, limitations: ["opaque frame"],
+    } });
+    expect(graph.triggers[0]).toMatchObject({ kind: "scroll-scrub", mechanism: "gsap-scrolltrigger", provenance: "gsap-registry", confidence: 0.95 });
+    expect(graph.triggers[0]!.range).toMatchObject({ startPx: 100, endPx: 900, scrub: true, pin: false });
+    expect(graph.triggers[0]!.range?.snap?.points).toEqual([0, 0.5, 1]);
+    expect(graph.tracks[0]!.channels[0]).toMatchObject({ property: "opacity", provenance: "gsap-registry" });
+    expect(graph.tracks[0]!.channels[0]!.keyframes[0]).toMatchObject({ offset: 0, value: "0" });
+    expect(graph.gaps).toEqual(expect.arrayContaining(["cross-origin-frame", "worker-canvas"]));
+    expect(legacyKeyframesFromTrack(graph.tracks[0]!, 6).length).toBeLessThanOrEqual(6);
+    expect(graph.limitations.join(" ")).toContain("opaque frame");
+  });
+
+  it("keeps easing/duration honest and never fabricates default easing", () => {
+    const raw = scrollRaw();
+    raw.tracks[0]!.provenance = "observed-time-series";
+    raw.tracks[0]!.mechanism = "css-scroll-timeline";
+    const { graph } = buildMotionEvidenceGraph({ scroll: raw });
+    const track = graph.tracks[0]!;
+    expect(track.timing.durationMs).toBeNull();
+    expect(track.gaps).toContain("unmeasured-duration");
+    expect(track.timing.easing.source).not.toBe("exact");
+    expect(track.timing.easing.source).not.toBe("default");
+    if (track.timing.easing.source === "unknown") {
+      expect(track.gaps).toContain("unmeasured-easing");
+    }
+
+    const { graph: exact } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [{
+          selector: "html>body>div:nth-of-type(1)", tag: "div", animationName: null,
+          keyframes: [
+            { offset: 0, easing: "ease-out", props: { opacity: "0" } },
+            { offset: 1, easing: "ease-out", props: { opacity: "1" } },
+          ],
+          timing: { durationMs: 400, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "power2.out" },
+          timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+        }],
+        gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const waapi = exact.tracks.find((t) => t.provenance === "runtime-api")!;
+    expect(waapi.timing.durationMs).toBe(400);
+    expect(waapi.timing.easing).toMatchObject({ raw: "power2.out", normalized: "power2.out", source: "exact" });
+    expect(waapi.gaps).not.toContain("unmeasured-duration");
+    expect(waapi.gaps).not.toContain("unmeasured-easing");
+
+    const { graph: missing } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [{
+          selector: "html>body>div:nth-of-type(2)", tag: "div", animationName: null,
+          keyframes: [{ offset: 0, easing: null, props: { opacity: "0" } }],
+          timing: { durationMs: null, delayMs: null, iterations: null, direction: null, fill: null, easing: null },
+          timeline: "document", timelineRange: null, pseudoElement: null, playState: null,
+        }],
+        gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const blank = missing.tracks.find((t) => t.selector.includes("div:nth-of-type(2)"))!;
+    expect(blank.timing.durationMs).toBeNull();
+    expect(blank.timing.easing.source).toBe("unknown");
+    expect(blank.gaps).toEqual(expect.arrayContaining(["unmeasured-easing", "unmeasured-duration"]));
+  });
+
+  it("maps runtime WAAPI/GSAP, timeline stagger grouping, CDP attach/enrich and renderers", () => {
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [{
+          selector: "html>body>main>div:nth-of-type(1)", tag: "div", animationName: "fade",
+          keyframes: [
+            { offset: 0, easing: "ease-out", props: { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 20)" } },
+            { offset: 1, easing: "ease-out", props: { opacity: "1", transform: "matrix(1, 0, 0, 1, 0, 0)" } },
+          ],
+          timing: { durationMs: 300, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "ease-out" },
+          timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+        }],
+        gsap: [{
+          selector: "html>body>section:nth-of-type(1)", scrub: true, pin: true, startPx: 50, endPx: 650,
+          pinSpacingPx: 500, snap: { points: [0, 1], direction: null, delayMs: null },
+          timelineId: "tl-hero", timelinePositionMs: 0,
+          children: [
+            { selector: "html>body>section:nth-of-type(1)>div:nth-of-type(1)", startTimeMs: 0, durationMs: 400, ease: "power2.out", staggerMs: 80, props: ["opacity", "y"] },
+            { selector: "html>body>section:nth-of-type(1)>div:nth-of-type(2)", startTimeMs: 80, durationMs: 400, ease: "power2.out", staggerMs: 80, props: ["opacity"] },
+          ],
+          vars: { ease: "power2.out", duration: "0.4" },
+        }],
+        io: [], mutations: [], viewTransitions: [], routeChanges: [],
+        renderers: [{ selector: "html>body>canvas", renderer: "webgl", roi: { x: 0, y: 0, width: 320, height: 180 } }],
+        opaque: { crossOriginIframes: 0, workers: 1, offscreenCanvases: 1 }, truncated: false, limitations: [],
+      },
+      cdp: [
+        { id: "a1", kind: "started", type: "CSSTransition", name: "opacity", playState: "running", currentTimeMs: 10, durationMs: 250, easing: "ease-in", targetSelector: "html>body>main>div:nth-of-type(1)" },
+        { id: "b1", kind: "updated", type: "WebAnimation", name: null, playState: "running", currentTimeMs: 0, durationMs: 500, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", targetSelector: "html>body>aside" },
+      ],
+    });
+
+    const gsapTrigger = graph.triggers.find((t) => t.selector === "html>body>section:nth-of-type(1)")!;
+    expect(gsapTrigger).toMatchObject({ mechanism: "gsap-scrolltrigger", provenance: "gsap-registry", kind: "scroll-scrub" });
+    expect(gsapTrigger.range).toMatchObject({ startPx: 50, endPx: 650, scrub: true, pin: true, pinSpacingPx: 500 });
+    expect(gsapTrigger.range?.snap?.points).toEqual([0, 1]);
+    expect(gsapTrigger.timelineId).toBe("tl-hero");
+    const siblings = graph.tracks.filter((t) => t.selector.includes("section:nth-of-type(1)") && t.selector.includes("div"));
+    expect(siblings).toHaveLength(2);
+    expect(siblings[0]!.timelineId).toBe("tl-hero");
+    expect(siblings[0]!.staggerGroup).toBeTruthy();
+    expect(siblings[0]!.staggerGroup).toBe(siblings[1]!.staggerGroup);
+    expect(siblings.map((t) => t.staggerIndex)).toEqual([0, 1]);
+    expect(siblings[0]!.timing.staggerMs).toBe(80);
+    expect(siblings[0]!.timing.easing).toMatchObject({ normalized: "power2.out", source: "exact" });
+    expect(siblings[0]!.channels.map((c) => c.property)).toEqual(expect.arrayContaining(["opacity", "transform.y"]));
+    expect(graph.timelines.some((t) => t.id === "tl-hero" && t.triggerIds.includes(gsapTrigger.id))).toBe(true);
+
+    const waapi = graph.tracks.find((t) => t.selector === "html>body>main>div:nth-of-type(1)")!;
+    expect(waapi.provenance).toBe("runtime-api");
+    expect(waapi.channels.map((c) => c.property)).toEqual(expect.arrayContaining(["opacity", "transform.y"]));
+    expect(waapi.channels.find((c) => c.property === "transform.y")!.keyframes.map((k) => k.value)).toEqual([20, 0]);
+
+    const cdpAside = graph.tracks.find((t) => t.selector === "html>body>aside")!;
+    expect(cdpAside).toMatchObject({ provenance: "cdp", confidence: 0.9 });
+    expect(cdpAside.timing.durationMs).toBe(500);
+    expect(cdpAside.timing.easing.source).toBe("exact");
+    expect(cdpAside.timing.easing.normalized ?? "").toContain("cubic-bezier");
+    const cdpTrigger = graph.triggers.find((t) => t.selector === "html>body>aside")!;
+    expect(cdpTrigger.provenance).toBe("cdp");
+    // CDP enriches the matched WAAPI track without duplicating it or downgrading provenance.
+    const matched = graph.tracks.filter((t) => t.selector === "html>body>main>div:nth-of-type(1)");
+    expect(matched).toHaveLength(1);
+    expect(matched[0]!.provenance).toBe("runtime-api");
+
+    expect(graph.visualTracks).toHaveLength(1);
+    expect(graph.visualTracks[0]).toMatchObject({
+      selector: "html>body>canvas",
+      renderer: "webgl",
+      opaque: true,
+      provenance: "visual-inference",
+      confidence: 0.3,
+    });
+    expect(graph.visualTracks[0]!.gaps).toContain("opaque-renderer");
+    expect(graph.gaps).toEqual(expect.arrayContaining(["worker-canvas", "opaque-renderer"]));
+  });
+});
+
+describe("legacyKeyframesFromTrack", () => {
+  const track = (channels: MotionTrackEvidence["channels"]): MotionTrackEvidence => ({
+    id: "t1",
+    selector: "html>body>div:nth-of-type(1)",
+    channels,
+    timing: {
+      durationMs: null, delayMs: null, staggerMs: null, iterations: null, direction: null, fill: null,
+      easing: { raw: null, normalized: null, source: "unknown", fitError: null },
+    },
+    provenance: "observed-time-series",
+    confidence: 0.8,
+    gaps: [],
+  });
+
+  it("recombines transform.* channels, interpolates numbers, holds strings and bounds output", () => {
+    const frames = legacyKeyframesFromTrack(track([
+      { property: "transform.x", provenance: "observed-time-series", confidence: 0.8, gaps: [], keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 100 }] },
+      { property: "transform.y", provenance: "observed-time-series", confidence: 0.8, gaps: [], keyframes: [{ offset: 0, value: 10 }, { offset: 1, value: 30 }] },
+      { property: "opacity", provenance: "observed-time-series", confidence: 0.8, gaps: [], keyframes: [{ offset: 0, value: "0" }, { offset: 1, value: "1" }] },
+      { property: "color", provenance: "observed-time-series", confidence: 0.8, gaps: [], keyframes: [{ offset: 0, value: "rgb(0, 0, 0)" }, { offset: 1, value: "rgb(255, 0, 0)" }] },
+    ]), 4);
+    expect(frames.length).toBeLessThanOrEqual(4);
+    expect(frames[0]!.progress).toBe(0);
+    expect(frames[frames.length - 1]!.progress).toBe(1);
+    expect(frames[0]!.styles.opacity).toBe("0");
+    expect(frames[frames.length - 1]!.styles.opacity).toBe("1");
+    expect(frames[0]!.styles.color).toBe("rgb(0, 0, 0)");
+    expect(frames[0]!.styles.transform).toContain("translate");
+    expect(frames[0]!.styles.transform).toContain("0px");
+    const mid = frames.find((f) => f.progress === 0.5);
+    if (mid) {
+      expect(mid.styles.transform).toContain("50px");
+      expect(mid.styles.transform).toContain("20px");
+    }
+    for (const frame of frames) {
+      for (const value of Object.values(frame.styles)) {
+        expect(value.length).toBeLessThanOrEqual(MOTION_EVIDENCE_LIMITS.maxValueChars);
+      }
+    }
+  });
+
+  it("keeps raw transform channels and excludes empty styles", () => {
+    const rawFrames = legacyKeyframesFromTrack(track([
+      { property: "transform", provenance: "observed-time-series", confidence: 0.8, gaps: [], keyframes: [{ offset: 0, value: "matrix(1, 0, 0, 1, 0, 20)" }, { offset: 1, value: "matrix(1, 0, 0, 1, 0, 0)" }] },
+    ]), 6);
+    expect(rawFrames).toHaveLength(2);
+    expect(rawFrames[0]!.styles.transform).toBe("matrix(1, 0, 0, 1, 0, 20)");
+    expect(legacyKeyframesFromTrack(track([]), 6)).toEqual([]);
+  });
+});

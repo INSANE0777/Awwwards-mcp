@@ -4,6 +4,20 @@
 
 import type { RebuildSection, Split } from "./build-project.js";
 import { redactCssUrls, redactUrlsInText } from "./public-net.js";
+import { legacyKeyframesFromTrack } from "./motion-graph.js";
+import {
+  normalizeMotionEvidence,
+  type MotionEasingEvidence,
+  type MotionEvidenceGraph,
+  type MotionGapCode,
+  type MotionMechanism,
+  type MotionPropertyChannel,
+  type MotionProvenance,
+  type MotionSnap,
+  type MotionTrackEvidence,
+  type MotionTriggerEvidence,
+  type MotionVariant,
+} from "./motion-evidence.js";
 
 export interface MotionKeyframe {
   progress: number;
@@ -24,6 +38,18 @@ export interface MotionTrigger {
   staggerGroup?: string;
   scrollMode?: "document" | "element";
   scrollRoot?: string;
+  channels?: MotionPropertyChannel[];
+  mechanism?: MotionMechanism;
+  timelineId?: string;
+  timelinePositionMs?: number | null;
+  staggerIndex?: number;
+  staggerMs?: number | null;
+  snap?: MotionSnap | null;
+  pinSpacingPx?: number | null;
+  easeEvidence?: MotionEasingEvidence;
+  provenance?: MotionProvenance;
+  confidence?: number;
+  gaps?: MotionGapCode[];
 }
 
 export interface HiddenHint {
@@ -46,6 +72,8 @@ export interface MotionManifest {
   sections: SectionMotion[];
   pageTriggers: MotionTrigger[]; // measured triggers whose selector owned no section
   pageAnimatedSelectors: string[];
+  evidence?: MotionEvidenceGraph;
+  variants?: MotionVariant[];
 }
 
 export interface MotionEmitOptions {
@@ -106,6 +134,7 @@ export interface NormalizedCensus {
   scrubCurves: CensusCurve[];
   observedTracks: ObservedTrackNormalized[];
   observedGroups?: ObservedGroupNormalized[];
+  evidence?: MotionEvidenceGraph;
 }
 
 export interface CensusParse {
@@ -497,6 +526,13 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
   const triggersRaw = source.gsapTriggers as unknown[];
   const curvesRaw = Array.isArray(source.scrubCurves) ? source.scrubCurves : [];
   const observed = normalizeObservedMotion(source.observed);
+  let evidence: MotionEvidenceGraph | undefined;
+  let evidenceWarnings: string[] = [];
+  if (source.evidence !== undefined && source.evidence !== null) {
+    const parsedEvidence = normalizeMotionEvidence(source.evidence);
+    evidence = parsedEvidence.graph;
+    evidenceWarnings = parsedEvidence.warnings;
+  }
 
   const anims = normalizeRows(animsRaw, MAX_ANIMS, (row, selector) => ({
     selector,
@@ -527,7 +563,15 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
   const warnings: string[] = [];
   if (skipped > 0) warnings.push(`motion census: skipped ${skipped} malformed row(s)`);
   warnings.push(...observed.warnings);
-  if (anims.rows.length === 0 && triggers.rows.length === 0 && observed.tracks.length === 0) {
+  warnings.push(...evidenceWarnings);
+  const evidenceHasContent =
+    evidence !== undefined &&
+    (evidence.triggers.length > 0 ||
+      evidence.tracks.length > 0 ||
+      evidence.visualTracks.length > 0 ||
+      evidence.interactions.length > 0 ||
+      evidence.textAnimations.length > 0);
+  if (anims.rows.length === 0 && triggers.rows.length === 0 && observed.tracks.length === 0 && !evidenceHasContent) {
     warnings.push("motion census: no anims or gsapTriggers — manifest has no measured triggers");
   }
   return {
@@ -537,6 +581,7 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
       scrubCurves: curves.rows,
       observedTracks: observed.tracks,
       observedGroups: observed.groups,
+      ...(evidence !== undefined ? { evidence } : {}),
     },
     warnings,
   };
@@ -785,6 +830,43 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     });
   });
 
+  const easeFromEvidence = (easing: MotionEasingEvidence | null | undefined): string | null => {
+    if (!easing || typeof easing !== "object") return null;
+    if (easing.source === "exact" || easing.source === "fitted" || easing.source === "none") {
+      if (typeof easing.normalized === "string" && easing.normalized.trim()) {
+        return manifestLabel(easing.normalized, 80) || null;
+      }
+      if (typeof easing.raw === "string" && easing.raw.trim()) {
+        return manifestLabel(easing.raw, 80) || null;
+      }
+    }
+    return null;
+  };
+  const legacyPropsFromChannels = (channels: MotionPropertyChannel[]): string[] => {
+    const out: string[] = [];
+    for (const channel of channels) {
+      if (!channel || typeof channel.property !== "string") continue;
+      const prop = channel.property.startsWith("transform.") ? "transform" : channel.property;
+      if (!SAFE_CSS_PROP_RE.test(prop) || out.includes(prop)) continue;
+      if (out.length >= MAX_OBSERVED_PROPS) break;
+      out.push(prop);
+    }
+    return out;
+  };
+  const mergeGapLists = (...lists: unknown[]): MotionGapCode[] => {
+    const out: MotionGapCode[] = [];
+    const seen = new Set<string>();
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const gap of list) {
+        if (typeof gap !== "string" || seen.has(gap)) continue;
+        seen.add(gap);
+        out.push(gap as MotionGapCode);
+      }
+    }
+    return out;
+  };
+
   // Observed motion is measured directly, so it wins over census guesses for
   // the same selector: merge keyframes + range into the existing trigger when
   // present (keeping census duration/ease), otherwise add a new trigger.
@@ -868,13 +950,267 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     });
   }
 
-  return {
+  let manifestEvidence: MotionEvidenceGraph | undefined;
+  if (census.evidence !== undefined && census.evidence !== null) {
+    try {
+      const evidenceRecord = asRecord(census.evidence);
+      const evidence = evidenceRecord
+        ? (census.evidence as MotionEvidenceGraph)
+        : normalizeMotionEvidence(census.evidence).graph;
+      manifestEvidence = evidence;
+      const evidenceTriggersRaw = Array.isArray(evidence.triggers) ? evidence.triggers : [];
+      const evidenceTracksRaw = Array.isArray(evidence.tracks) ? evidence.tracks : [];
+      const validTracks: MotionTrackEvidence[] = [];
+      const trackById = new Map<string, MotionTrackEvidence>();
+      for (const rawTrack of evidenceTracksRaw) {
+        if (!rawTrack || typeof rawTrack !== "object") continue;
+        if (typeof rawTrack.selector !== "string" || rawTrack.selector === "") continue;
+        validTracks.push(rawTrack);
+        if (typeof rawTrack.id === "string" && rawTrack.id) trackById.set(rawTrack.id, rawTrack);
+      }
+      const validTriggers: MotionTriggerEvidence[] = [];
+      for (const rawTrigger of evidenceTriggersRaw) {
+        if (!rawTrigger || typeof rawTrigger !== "object") continue;
+        if (typeof rawTrigger.selector !== "string" || rawTrigger.selector === "") continue;
+        validTriggers.push(rawTrigger);
+      }
+      const usedTracks = new Set<MotionTrackEvidence>();
+      const candidates: { trigger: MotionTriggerEvidence | null; track: MotionTrackEvidence | null }[] = [];
+      for (const trigger of validTriggers) {
+        const attached: MotionTrackEvidence[] = [];
+        if (Array.isArray(trigger.trackIds)) {
+          for (const id of trigger.trackIds) {
+            const track = typeof id === "string" ? trackById.get(id) : undefined;
+            if (!track || usedTracks.has(track)) continue;
+            attached.push(track);
+            usedTracks.add(track);
+          }
+        }
+        if (attached.length === 0) {
+          for (const track of validTracks) {
+            if (usedTracks.has(track) || track.selector !== trigger.selector) continue;
+            attached.push(track);
+            usedTracks.add(track);
+          }
+        }
+        if (attached.length === 0) candidates.push({ trigger, track: null });
+        else for (const track of attached) candidates.push({ trigger, track });
+      }
+      for (const track of validTracks) {
+        if (usedTracks.has(track)) continue;
+        usedTracks.add(track);
+        candidates.push({ trigger: null, track });
+      }
+
+      for (const candidate of candidates) {
+        try {
+          const trigger = candidate.trigger;
+          const track = candidate.track;
+          if (!track && !trigger) continue;
+          const rawSelector = track?.selector ?? trigger?.selector;
+          const selector = manifestLabel(rawSelector);
+          if (!selector) continue;
+          const range = trigger?.range ?? null;
+          const channels =
+            track && Array.isArray(track.channels)
+              ? track.channels.filter((c): c is MotionPropertyChannel => Boolean(c && typeof c === "object"))
+              : [];
+          const keyframes = track && Array.isArray(track.channels)
+            ? legacyKeyframesFromTrack(track, 6)
+            : [];
+          const props = legacyPropsFromChannels(channels);
+          const timing =
+            (track && track.timing && typeof track.timing === "object" ? track.timing : null) ??
+            (trigger && trigger.timing && typeof trigger.timing === "object" ? trigger.timing : null);
+          const easing = timing?.easing ?? null;
+          const candScrub = Boolean(range?.scrub) || trigger?.kind === "scroll-scrub";
+          const candPin = Boolean(range?.pin);
+          const candDuration =
+            timing && typeof timing.durationMs === "number" && Number.isFinite(timing.durationMs)
+              ? Math.max(0, timing.durationMs)
+              : null;
+          const candEase = easeFromEvidence(easing);
+          const candSnap = range?.snap ?? null;
+          const candPinSpacing =
+            range && typeof range.pinSpacingPx === "number" && Number.isFinite(range.pinSpacingPx)
+              ? Math.max(0, range.pinSpacingPx)
+              : null;
+          const candScrollMode: MotionTrigger["scrollMode"] | undefined =
+            range?.scrollMode === "element" || range?.scrollMode === "document"
+              ? range.scrollMode
+              : undefined;
+          const candScrollRoot =
+            candScrollMode === "element" && typeof range?.scrollRoot === "string"
+              ? manifestLabel(range.scrollRoot)
+              : "";
+          const rawStaggerGroup =
+            typeof track?.staggerGroup === "string" && track.staggerGroup
+              ? track.staggerGroup
+              : typeof trigger?.staggerGroup === "string" && trigger.staggerGroup
+                ? trigger.staggerGroup
+                : "";
+          const candStaggerGroup = rawStaggerGroup
+            ? manifestLabel(rawStaggerGroup, MAX_OBSERVED_VALUE_CHARS)
+            : "";
+          const candTimelineId =
+            (typeof track?.timelineId === "string" && track.timelineId) ||
+            (typeof trigger?.timelineId === "string" && trigger.timelineId) ||
+            "";
+          const candTimelinePos =
+            track?.timelinePositionMs ?? trigger?.timelinePositionMs ?? null;
+          const candStaggerIndex =
+            typeof track?.staggerIndex === "number" && Number.isFinite(track.staggerIndex)
+              ? track.staggerIndex
+              : undefined;
+          const candStaggerMs =
+            track?.timing?.staggerMs ?? trigger?.timing?.staggerMs ?? null;
+          const candMechanism = trigger?.mechanism;
+          const candProvenance = trigger?.provenance ?? track?.provenance;
+          const candConfidence =
+            typeof trigger?.confidence === "number" && Number.isFinite(trigger.confidence)
+              ? Math.min(1, Math.max(0, trigger.confidence))
+              : typeof track?.confidence === "number" && Number.isFinite(track.confidence)
+                ? Math.min(1, Math.max(0, track.confidence))
+                : undefined;
+          const candGaps = mergeGapLists(
+            trigger?.gaps,
+            track?.gaps,
+            ...channels.map((channel) => channel.gaps),
+          );
+
+          const index = owner(selector);
+          const list = index === -1 ? pageTriggers : result[index]?.triggers;
+          if (!list) continue;
+          const matches = list.filter((t) => t.selector === selector);
+          if (matches.length === 0) {
+            const next: MotionTrigger = {
+              selector,
+              start: range?.startPx ?? null,
+              end: range?.endPx ?? null,
+              scrub: candScrub,
+              pin: candPin,
+              durationMs: candDuration,
+              ease: candEase,
+              ...(track || keyframes.length > 0 ? { keyframes } : {}),
+              ...(track || props.length > 0 ? { props } : {}),
+              motionKind: candScrub ? "scrub" : "enter",
+              ...(candStaggerGroup ? { staggerGroup: candStaggerGroup } : {}),
+              ...(candScrollMode ? { scrollMode: candScrollMode } : {}),
+              ...(candScrollMode === "element" && candScrollRoot ? { scrollRoot: candScrollRoot } : {}),
+              ...(track ? { channels } : {}),
+              ...(candMechanism ? { mechanism: candMechanism } : {}),
+              ...(candTimelineId ? { timelineId: manifestLabel(candTimelineId, MAX_OBSERVED_VALUE_CHARS) } : {}),
+              timelinePositionMs: candTimelinePos,
+              ...(candStaggerIndex !== undefined ? { staggerIndex: candStaggerIndex } : {}),
+              staggerMs: candStaggerMs,
+              snap: candSnap,
+              pinSpacingPx: candPinSpacing,
+              ...(easing ? { easeEvidence: easing } : {}),
+              ...(candProvenance ? { provenance: candProvenance } : {}),
+              ...(candConfidence !== undefined ? { confidence: candConfidence } : {}),
+              gaps: candGaps,
+            };
+            add(index, next);
+            continue;
+          }
+
+          const base = matches[0]!;
+          const existingRanges = matches.filter(
+            (m) => typeof m.start === "number" && typeof m.end === "number",
+          );
+          const existingNonZeroMatch = existingRanges.find(
+            (m) => (m.end as number) > (m.start as number),
+          );
+          const existingMeasuredRange = existingNonZeroMatch ?? existingRanges[0] ?? null;
+          const existingStart =
+            existingMeasuredRange?.start ?? matches.find((m) => m.start !== null)?.start ?? null;
+          const existingEnd =
+            existingMeasuredRange?.end ?? matches.find((m) => m.end !== null)?.end ?? null;
+          const existingNonZero =
+            typeof existingStart === "number" &&
+            typeof existingEnd === "number" &&
+            existingEnd > existingStart;
+          const candStart = range?.startPx ?? null;
+          const candEnd = range?.endPx ?? null;
+          const candHasRange = candStart !== null || candEnd !== null;
+          const candCollapsed =
+            typeof candStart === "number" && typeof candEnd === "number" && candEnd <= candStart;
+          let finalStart = existingStart;
+          let finalEnd = existingEnd;
+          if (candHasRange && !(candCollapsed && existingNonZero)) {
+            finalStart = candStart ?? existingStart;
+            finalEnd = candEnd ?? existingEnd;
+          }
+          const finalScrub = base.scrub || matches.some((m) => m.scrub) || candScrub;
+          const finalPin = base.pin || matches.some((m) => m.pin) || candPin;
+          const existingDuration = matches.find((m) => m.durationMs !== null)?.durationMs ?? null;
+          const finalDuration = candDuration !== null ? candDuration : existingDuration;
+          const existingEase = matches.find((m) => m.ease !== null)?.ease ?? null;
+          const finalEase = candEase ?? existingEase;
+          const existingKeyframes = matches.find((m) => Array.isArray(m.keyframes))?.keyframes;
+          const finalKeyframes =
+            keyframes.length > 0 ? keyframes : track ? [] : existingKeyframes;
+          const existingProps = matches.find((m) => Array.isArray(m.props))?.props;
+          const finalProps = props.length > 0 ? props : track ? [] : existingProps;
+
+          base.start = finalStart;
+          base.end = finalEnd;
+          base.scrub = finalScrub;
+          base.pin = finalPin;
+          base.durationMs = finalDuration;
+          base.ease = finalEase;
+          if (finalKeyframes !== undefined) base.keyframes = finalKeyframes;
+          if (finalProps !== undefined) base.props = finalProps;
+          base.motionKind = finalScrub ? "scrub" : "enter";
+          if (candStaggerGroup) base.staggerGroup = candStaggerGroup;
+          if (candScrollMode === "element") {
+            base.scrollMode = "element";
+            if (candScrollRoot) base.scrollRoot = candScrollRoot;
+          } else if (candScrollMode === "document") {
+            base.scrollMode = "document";
+            delete base.scrollRoot;
+          }
+          if (track) base.channels = channels;
+          if (candMechanism) base.mechanism = candMechanism;
+          if (candTimelineId) base.timelineId = manifestLabel(candTimelineId, MAX_OBSERVED_VALUE_CHARS);
+          if (candTimelinePos !== null) base.timelinePositionMs = candTimelinePos;
+          else if (base.timelinePositionMs === undefined) base.timelinePositionMs = null;
+          if (candStaggerIndex !== undefined) base.staggerIndex = candStaggerIndex;
+          if (candStaggerMs !== null) base.staggerMs = candStaggerMs;
+          else if (base.staggerMs === undefined) base.staggerMs = null;
+          base.snap = candSnap;
+          base.pinSpacingPx = candPinSpacing;
+          if (easing) base.easeEvidence = easing;
+          if (candProvenance) base.provenance = candProvenance;
+          if (candConfidence !== undefined) base.confidence = candConfidence;
+          base.gaps = mergeGapLists(base.gaps, candGaps);
+
+          for (const duplicate of matches.slice(1)) {
+            const at = list.indexOf(duplicate);
+            if (at !== -1) list.splice(at, 1);
+          }
+          markAnimated(index, selector);
+        } catch {
+          // Malformed evidence rows are skipped; the manifest build never throws.
+        }
+      }
+    } catch {
+      // Malformed evidence blocks are ignored; the manifest build never throws.
+    }
+  }
+
+  const manifest: MotionManifest = {
     version: 1,
     measured: true,
     sections: result,
     pageTriggers,
     pageAnimatedSelectors,
   };
+  if (manifestEvidence) {
+    manifest.evidence = manifestEvidence;
+    manifest.variants = Array.isArray(manifestEvidence.variants) ? manifestEvidence.variants : [];
+  }
+  return manifest;
 }
 
 export const motionManifestJson = (manifest: MotionManifest): string =>
@@ -953,7 +1289,18 @@ export function scaffoldMotionManifest(input: unknown): MotionManifestScaffold |
     }
     if (sections.length === 0) return { error: "bands: no bands to scaffold from" };
 
-    const parsed = normalizeScrollCensus(root?.scrollCensus);
+    let censusRaw = root?.scrollCensus;
+    const censusRecord = asRecord(censusRaw);
+    if (
+      censusRecord &&
+      root &&
+      root.evidence !== undefined &&
+      root.evidence !== null &&
+      censusRecord.evidence === undefined
+    ) {
+      censusRaw = { ...censusRecord, evidence: root.evidence };
+    }
+    const parsed = normalizeScrollCensus(censusRaw);
     if ("error" in parsed) return { error: parsed.error };
 
     const split: Split = {
@@ -983,11 +1330,13 @@ export function scaffoldMotionManifest(input: unknown): MotionManifestScaffold |
       rehost: null,
     };
     const censusAnims = parsed.census.anims.length;
+    const evidence = parsed.census.evidence;
     const hasMeasurement =
       censusAnims > 0 ||
       parsed.census.gsapTriggers.length > 0 ||
       parsed.census.scrubCurves.length > 0 ||
-      parsed.census.observedTracks.length > 0;
+      parsed.census.observedTracks.length > 0 ||
+      (evidence !== undefined && (evidence.triggers.length > 0 || evidence.tracks.length > 0));
     const warnings = [...parsed.warnings];
     if (!hasMeasurement) warnings.push("census has no anims or gsapTriggers: manifest.measured stays false");
     const manifest = buildMotionManifest(split, parsed.census);

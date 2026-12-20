@@ -144,6 +144,7 @@ export type ScrollMapFn = (
     reducedMotion?: boolean;
     scrubProbe?: boolean;
     observedMotion?: boolean;
+    motionEvidence?: boolean;
   },
 ) => Promise<ScrollCensus | { error: string }>;
 
@@ -609,6 +610,7 @@ export interface Handlers {
     reducedMotion?: boolean;
     scrubProbe?: boolean;
     observedMotion?: boolean;
+    motionEvidence?: boolean;
     compact?: boolean;
   }): Promise<ToolResponse>;
   analyze_hover_census(args: {

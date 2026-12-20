@@ -6,6 +6,7 @@ import {
 } from "./observed-motion.js";
 import { installSnippetShims, preScroll, type WaitStrategy } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
+import type { MotionEvidenceGraph } from "./motion-evidence.js";
 
 export * from "./observed-motion.js";
 
@@ -97,6 +98,8 @@ export interface ScrollCensus {
   scrubCurves?: ScrubCurve[];
   /** Opt-in generic observed-motion sampler — present ONLY when opts.observedMotion was true; absent when off so disabled payloads are unchanged. */
   observed?: ObservedMotion;
+  /** Opt-in measured motion evidence graph — present ONLY when opts.motionEvidence was true; absent when off so disabled payloads are unchanged. */
+  evidence?: MotionEvidenceGraph;
   reducedMotion: boolean;
   /** What the fixed waits actually sampled. Absent when the census does not carry it (legacy/saved evidence). */
   acquisition?: CensusAcquisition;
@@ -647,12 +650,15 @@ export async function captureScrollCensus(
     observedMotion?: boolean;
     /** Internal/advanced: observed sweep step count (default 15, clamped 5-25). */
     observedMotionSteps?: number;
+    /** Opt-in measured motion evidence graph (scroll sweep + runtime/CDP recorder). */
+    motionEvidence?: boolean;
     loader?: () => Promise<any>;
     /** Route every browser connection through this loopback guard proxy. */
     proxyServer?: string;
   },
 ): Promise<ScrollCensus | { error: string }> {
   let chrome: any;
+  let evidenceRecorder: import("./motion-recorder.js").MotionRecorderSession | null = null;
   try {
     // Lazy default: playwright is only touched when the tool actually runs.
     const loader = opts?.loader ?? (() => import("playwright" as string));
@@ -672,6 +678,27 @@ export async function captureScrollCensus(
         ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
       });
       await installSnippetShims(page);
+      let evidenceModules: {
+        scroll: typeof import("./motion-scroll.js");
+        graph: typeof import("./motion-graph.js");
+        evidence: typeof import("./motion-evidence.js");
+      } | null = null;
+      let evidenceSetupError = "";
+      let motionEvidence: MotionEvidenceGraph | undefined;
+      if (opts?.motionEvidence) {
+        try {
+          const [recorderMod, scrollMod, graphMod, evidenceMod] = await Promise.all([
+            import("./motion-recorder.js"),
+            import("./motion-scroll.js"),
+            import("./motion-graph.js"),
+            import("./motion-evidence.js"),
+          ]);
+          evidenceModules = { scroll: scrollMod, graph: graphMod, evidence: evidenceMod };
+          evidenceRecorder = await recorderMod.installMotionRecorder(page, { cdp: true });
+        } catch (err) {
+          evidenceSetupError = err instanceof Error ? err.message : String(err);
+        }
+      }
       await page.goto(url, {
         waitUntil: opts?.waitStrategy ?? "networkidle",
         timeout: opts?.timeoutMs ?? 45_000,
@@ -709,6 +736,62 @@ export async function captureScrollCensus(
               ("observed motion capture failed: " + safeFull).slice(0, 300),
             ],
           };
+        }
+      }
+      if (opts?.motionEvidence) {
+        let partialScroll: import("./motion-scroll.js").ScrollEvidenceRaw | undefined;
+        try {
+          if (evidenceSetupError) throw new Error(evidenceSetupError);
+          if (!evidenceModules || !evidenceRecorder) throw new Error("motion evidence modules unavailable");
+          partialScroll = await evidenceModules.scroll.captureScrollEvidence(page, {
+            recorder: evidenceRecorder,
+          });
+          const runtime = await evidenceRecorder.read();
+          const cdp = evidenceRecorder.cdp?.events ?? [];
+          motionEvidence = evidenceModules.graph.buildMotionEvidenceGraph({
+            scroll: partialScroll,
+            runtime,
+            cdp,
+          }).graph;
+        } catch (err) {
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          const safeMessage =
+            (evidenceModules
+              ? evidenceModules.evidence.redactMotionText(rawMessage, 240)
+              : redactObservedFreeText(rawMessage).slice(0, 240)) || "unknown error";
+          let partial: any = null;
+          if (partialScroll && evidenceModules) {
+            try {
+              partial = evidenceModules.graph.buildMotionEvidenceGraph({ scroll: partialScroll }).graph;
+            } catch {
+              partial = null;
+            }
+          }
+          const rawGraph = {
+            ...(partial ?? { version: 1 }),
+            truncated: true,
+            gaps: [...((partial?.gaps ?? []) as string[]), "verification-partial"],
+            limitations: [
+              ...((partial?.limitations ?? []) as string[]),
+              `motion evidence capture failed: ${safeMessage}`,
+            ],
+          };
+          motionEvidence = evidenceModules
+            ? evidenceModules.evidence.normalizeMotionEvidence(rawGraph).graph
+            : {
+                version: 1 as const,
+                scenes: [],
+                triggers: [],
+                tracks: [],
+                timelines: [],
+                interactions: [],
+                textAnimations: [],
+                visualTracks: [],
+                variants: [],
+                truncated: true,
+                gaps: ["verification-partial"],
+                limitations: [`motion evidence capture failed: ${safeMessage}`],
+              };
         }
       }
       await preScroll(page);
@@ -751,6 +834,7 @@ export async function captureScrollCensus(
         })(),
       };
       if (observedBlock) census.observed = observedBlock;
+      if (opts?.motionEvidence && motionEvidence) census.evidence = motionEvidence;
       // L3 scrub probe: opt-in second phase, page still open after the census
       // evaluate. Drives ≤8 evenly spaced scrollTo steps across 0..maxScroll
       // and samples the same triggers' live progress each step. ZERO extra
@@ -850,6 +934,11 @@ export async function captureScrollCensus(
       }
       return census;
     } finally {
+      try {
+        if (evidenceRecorder) await evidenceRecorder.dispose();
+      } catch {
+        /* best-effort recorder cleanup */
+      }
       try {
         await browser.close();
       } catch {
