@@ -73,6 +73,22 @@ describe("redactUrl", () => {
     const quoted = redactUrlsInText("failed javascript:alert('SECRET') here");
     expect(quoted).not.toContain("SECRET");
     expect(quoted).toContain("javascript:");
+
+    // Wrapped opaque URLs and backtick/quoted payloads must redact fully.
+    for (const input of [
+      "blob:javascript:alert('SECRET')",
+      "view-source:javascript:alert('SECRET')",
+      "filesystem:javascript:alert('SECRET')",
+      "javascript:alert(`SECRET`)",
+      'filter: url("blob:javascript:alert(\'SECRET\')")',
+    ]) {
+      const cleaned = redactCssUrls(input);
+      expect(cleaned, input).not.toContain("SECRET");
+    }
+    expect(redactCssUrls("blob:javascript:alert('SECRET')")).toBe("blob:javascript:");
+    expect(
+      redactCssUrls('filter: url("blob:javascript:alert(\'SECRET\')")'),
+    ).toBe('filter: url("blob:javascript:")');
   });
 
   it("redacts full srcset candidates before capping", () => {

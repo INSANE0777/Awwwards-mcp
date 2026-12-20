@@ -1710,10 +1710,10 @@ export const keepAuthoredHeadScript = (entry: LoaderScript): boolean =>
   entry.kind === "inline" || keepAuthoredExternalScript(entry.src);
 
 // Parse5-decoded attrs captured on the HeadTag are authoritative; legacy/
-// hand-built tags without the field decode the raw attribute once. Never
-// regex-scan raw tags (a ` src=` inside an earlier attribute value would fool it).
+// hand-built tags without the field fail closed (empty). Never regex-scan raw
+// tags (a ` src=` inside an earlier attribute value would fool it).
 const headTagSrc = (tag: Extract<HeadTag, { kind: "external" }>): string =>
-  typeof tag.src === "string" ? tag.src : decodeHTMLAttribute(attr(tag.tag, "src"));
+  typeof tag.src === "string" ? tag.src : "";
 
 export const keepAuthoredHeadTag = (tag: HeadTag): boolean =>
   tag.kind !== "external" || keepAuthoredExternalScript(headTagSrc(tag));

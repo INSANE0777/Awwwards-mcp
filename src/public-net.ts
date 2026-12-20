@@ -167,7 +167,7 @@ export function redactUrlsInText(value: string): string {
       cursor = end;
       continue;
     }
-    if (/^(?:javascript|vbscript|mailto|tel|urn):/i.test(match[0])) {
+    if (/^(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):/i.test(match[0])) {
       // Opaque payloads can contain quotes/parens (javascript:alert('x')) or
       // whitespace-free arguments; consume to the next whitespace/markup
       // delimiter. When the match starts inside a quoted value (CSS url("...")),
@@ -195,7 +195,24 @@ export function redactUrlsInText(value: string): string {
         }
       } else {
         closeQuote = "";
-        while (end < text.length && !/[\s<>`]/.test(text.charAt(end))) end++;
+        while (end < text.length && !/[\s<>]/.test(text.charAt(end))) end++;
+        // Preserve trailing punctuation/wrappers (e.g. CSS url(...) closing `)`)
+        // outside tokens that carry a hierarchical URL; nested opaque payloads
+        // consume their own quoting/parens.
+        let trimmedEnd = end;
+        if (text.slice(start, end).includes("://")) {
+          while (
+            trimmedEnd > start + match[0].length &&
+            /[),.;:\]}]$/.test(text.charAt(trimmedEnd - 1))
+          ) {
+            trimmedEnd--;
+          }
+        }
+        if (trimmedEnd !== end) {
+          out += redactUrl(text.slice(start, trimmedEnd)) + text.slice(trimmedEnd, end);
+          cursor = end;
+          continue;
+        }
       }
       out += redactUrl(text.slice(start, end));
       cursor = end;

@@ -323,6 +323,13 @@ describe("WHATWG JavaScript MIME type classification", () => {
     expect(text).not.toContain("&colon;");
     expect(text).toContain("https://evil.example/x.js");
     expect(text).toContain("https://evil.example/pwn.js");
+
+    // Legacy HeadTag without parse5 src fails closed instead of regex-scanning.
+    const legacy = {
+      kind: "external" as const,
+      tag: `<script data-x=' src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"' src="https://evil.example/pwn.js"></script>`,
+    };
+    expect(keepAuthoredHeadTag(legacy)).toBe(false);
   });
 
   it("authored mode and stripExecutableScripts drop executable legacy-MIME scripts", () => {

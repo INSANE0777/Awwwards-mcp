@@ -443,6 +443,7 @@ describe("observed motion normalization", () => {
           opacity: "0",
           "bad key": "url(https://user:SECRET@host/x)",
           backgroundImage: "url(https://user:SECRET@host/y?token=SECRET)",
+          filter: "blob:javascript:alert('SECRET')",
         },
       },
       { progress: 1, styles: { opacity: "1" } },
@@ -451,8 +452,9 @@ describe("observed motion normalization", () => {
     const trigger = manifest.sections[0]?.triggers[0];
     expect(trigger?.props).toEqual(["opacity"]);
     const styles = trigger?.keyframes?.[0]?.styles ?? {};
-    expect(Object.keys(styles)).toEqual(["opacity", "backgroundImage"]);
+    expect(Object.keys(styles).sort()).toEqual(["backgroundImage", "filter", "opacity"]);
     expect(styles.backgroundImage).toContain("https://host/y");
+    expect(styles.filter).toBe("blob:javascript:");
     expect(JSON.stringify(manifest)).not.toContain("SECRET");
     expect(JSON.stringify(manifest)).not.toContain("token=");
   });
