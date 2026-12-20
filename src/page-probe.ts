@@ -2037,7 +2037,7 @@ function normalizeStyles(raw: any, props: string[]): Record<string, string> {
     try {
       const v = raw && typeof raw === "object" ? raw[p] : undefined;
       if (v !== undefined && v !== null) {
-        value = redactCssUrls(String(v).slice(0, 8000)).slice(0, 240);
+        value = redactCssUrls(String(v)).slice(0, 240);
       }
     } catch {}
     out[p] = value;
@@ -2052,23 +2052,23 @@ function normalizeError(err: unknown): string {
   } catch {
     msg = "Unknown error";
   }
-  msg = redactUrlsInText(String(msg || "Unknown error").slice(0, 10_000));
+  msg = redactUrlsInText(String(msg || "Unknown error"));
   msg = msg.slice(0, MAX_ERROR_CHARS);
   return msg || "Unknown error";
 }
 
 function redactUrlField(value: unknown, max = 1000): string {
-  return clipStr(redactUrl(clipStr(value, 8000)), max);
+  return clipStr(redactUrl(String(value ?? "")), max);
 }
 
 function redactSrcsetField(value: unknown, max = 500): string {
-  return clipStr(redactSrcset(clipStr(value, 8000)), max);
+  return clipStr(redactSrcset(String(value ?? "")), max);
 }
 
 function redactErrorField(value: unknown, fallback: string): string {
   let raw = "";
   try {
-    raw = String(value ?? "").slice(0, 10_000);
+    raw = String(value ?? "");
   } catch {
     raw = "";
   }
@@ -2378,10 +2378,10 @@ function normalizeDumpNode(raw: any, props: string[], includeHtml: boolean): Dum
   };
   const id = clipStr(raw && raw.id, 60);
   if (id) node.id = id;
-  const text = clipStr(redactUrlsInText(clipStr(raw && raw.text, 8000)), 200);
+  const text = clipStr(redactUrlsInText(String(raw && raw.text != null ? raw.text : "")), 200);
   if (text) node.text = text;
   if (includeHtml && raw && raw.html !== undefined && raw.html !== null) {
-    node.html = clipStr(redactHtmlUrls(clipStr(raw.html, 8000)), 500);
+    node.html = clipStr(redactHtmlUrls(String(raw.html)), 500);
   }
   return node;
 }

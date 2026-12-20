@@ -261,8 +261,17 @@ export function synthesizeTimelineCode(trigger: SynthesizeTriggerInput, indent =
   const pin = trigger.pin === true;
   const sel = jsString(selector);
   const elementMode = trigger.scrollMode === "element" || (trigger.motionKind as unknown) === "element";
-  const scrollRoot =
-    elementMode && typeof trigger.scrollRoot === "string" ? trigger.scrollRoot.trim().slice(0, MAX_SCROLL_ROOT_CHARS) : "";
+  const rawScrollRoot =
+    elementMode && typeof trigger.scrollRoot === "string" ? trigger.scrollRoot.trim() : "";
+  const rootSegments = rawScrollRoot.split(">");
+  const structuralLike =
+    rawScrollRoot.includes(">") && rootSegments.every((segment) => /^[a-z][a-z0-9-]*/i.test(segment));
+  const scrollRootValid =
+    rawScrollRoot.length > 0 &&
+    rawScrollRoot.length <= MAX_SCROLL_ROOT_CHARS &&
+    (!structuralLike ||
+      rootSegments.every((segment) => /^[a-z][a-z0-9-]*(?::nth-of-type\(\d+\))?$/i.test(segment)));
+  const scrollRoot = scrollRootValid ? rawScrollRoot : "";
   // Clamp to the emitted ScrollTrigger range before comparing, so negative or
   // >NUM_LIMIT bounds cannot collapse into an equal (zero-length) range.
   const clampScroll = (value: unknown): number | null =>

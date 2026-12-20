@@ -46,6 +46,20 @@ describe("redactUrl", () => {
     const text = redactUrlsInText("failed javascript:alert(SECRET) here");
     expect(text).not.toContain("SECRET");
     expect(text).toContain("javascript:");
+
+    const protocolRelative = redactUrlsInText(
+      "failed at //user:pass@host/path?token=SECRET now",
+    );
+    expect(protocolRelative).not.toContain("user:pass");
+    expect(protocolRelative).not.toContain("SECRET");
+    expect(protocolRelative).not.toContain("token=");
+    expect(protocolRelative).toContain("//host/path");
+
+    const opaque = redactUrlsInText("tel:+123SECRET urn:secret-value");
+    expect(opaque).not.toContain("SECRET");
+    expect(opaque).not.toContain("secret-value");
+    expect(opaque).toContain("tel:");
+    expect(opaque).toContain("urn:");
   });
 
   it("recursively redacts embedded http(s) URLs in opaque schemes", () => {

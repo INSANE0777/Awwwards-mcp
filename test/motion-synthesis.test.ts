@@ -178,6 +178,32 @@ describe("synthesizeTimelineCode", () => {
     expect(code).not.toContain("end: 600");
   });
 
+  it("omits overlong or invalid structural scrollRoot instead of emitting a cut selector", () => {
+    const longRoot = Array.from({ length: 30 }, (_, i) => `div:nth-of-type(${i + 1})`).join(">");
+    const cutRoot = "html>body>div:nth-of-type(123456";
+    for (const scrollRoot of [longRoot, cutRoot]) {
+      const code = synthesizeTimelineCode({
+        selector: "html>body>div:nth-of-type(1)",
+        start: 0,
+        end: 500,
+        scrub: true,
+        pin: false,
+        durationMs: null,
+        ease: null,
+        motionKind: "scrub",
+        scrollMode: "element",
+        scrollRoot,
+        keyframes: [
+          { progress: 0, styles: { opacity: "0" } },
+          { progress: 1, styles: { opacity: "1" } },
+        ],
+      });
+      expect(code).toBeTruthy();
+      expect(code).not.toContain("querySelector");
+      expect(code).not.toContain("scroller");
+    }
+  });
+
   it("scrub falls back to viewport strings when start/end are missing and omits pin when false", () => {
     const code = synthesizeTimelineCode(scrubTrigger({ start: null, end: null, pin: false, motionKind: "census" }));
     expect(code).toContain('start: "top 85%"');
@@ -391,13 +417,18 @@ describe("synthesizeTimelineCode", () => {
     expect(noMode).not.toContain("scroller");
     const blankRoot = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: "   " }), "  ");
     expect(blankRoot).not.toContain("scroller");
-    const hostileRoot = "</script><script>" + "x".repeat(500);
+    const hostileRoot = "</script" + "x".repeat(40);
     const hostile = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: hostileRoot }), "  ");
-    expect(hostile).toContain('document.querySelector("\\u003c/script>\\u003cscript>x');
+    expect(hostile).toContain(`document.querySelector(${jsString(hostileRoot)})`);
     expect(hostile).not.toContain("</script");
-    expect(hostile).toContain(`document.querySelector(${jsString(hostileRoot.slice(0, 200))})`);
-    expect(hostile).not.toContain("x".repeat(184));
     expect(hostile).not.toContain('scroller: "');
+    const overlongHostile = "</script" + "x".repeat(500);
+    const droppedHostile = synthesizeTimelineCode(
+      scrubTrigger({ scrollMode: "element", scrollRoot: overlongHostile }),
+      "  ",
+    );
+    expect(droppedHostile).not.toContain("querySelector");
+    expect(droppedHostile).not.toContain("scroller");
   });
 
   it("runs synthesized scrub and enter timelines against a mock gsap with exact tween positions", () => {

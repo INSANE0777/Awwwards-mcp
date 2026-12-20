@@ -609,6 +609,33 @@ describe("reduceObservedMotion", () => {
     expect(serialized).not.toContain("fragment-secret");
   });
 
+  it("redacts protocol-relative credentials and tel/urn payloads in free text and selectors", () => {
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 100, 200],
+        { 1: [{ index: 0, props: { opacity: "1" } }] },
+        [candidate("div.//user:pass@host/card?token=SECRET", "div", { opacity: "0" })],
+        {
+          limitations: [
+            "failed at //user:pass@host/path?token=SECRET",
+            "tel:+123SECRET",
+            "urn:secret-value",
+          ],
+          note: "//user:pass@host/note?token=SECRET",
+        },
+      ),
+    );
+    expect(result.tracks[0]!.selector).toBe("div.//host/card");
+    const serialized = JSON.stringify(result);
+    for (const secret of ["user:pass", "token=SECRET", "SECRET", "+123SECRET", "secret-value"]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(result.limitations.join("\n")).toContain("//host/path");
+    expect(result.limitations.join("\n")).toContain("tel:");
+    expect(result.limitations.join("\n")).toContain("urn:");
+    expect(result.note).toBe("//host/note");
+  });
+
   it("bounds oversized tampered candidates, steps and rows before iterating them", () => {
     let candidateIndexReads = 0;
     let stepIndexReads = 0;

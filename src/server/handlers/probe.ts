@@ -40,7 +40,7 @@ function sanitizeErrorText(value: unknown, fallback: string): string {
   } catch {
     message = "";
   }
-  const redacted = redactUrlsInText((message || fallback).slice(0, 10_000));
+  const redacted = redactUrlsInText(message || fallback);
   return redacted.slice(0, MAX_ERROR_CHARS) || fallback;
 }
 
@@ -199,7 +199,7 @@ function redactDumpNodeForOutput(node: any): any {
   }
   if (typeof copy.text === "string") copy.text = redactTextValue(copy.text, 200);
   if (typeof copy.html === "string") {
-    copy.html = redactHtmlUrls(copy.html.slice(0, 8000)).slice(0, 500);
+    copy.html = redactHtmlUrls(copy.html).slice(0, 500);
   }
   return copy;
 }

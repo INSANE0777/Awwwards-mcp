@@ -146,7 +146,12 @@ const text = (v: unknown, max = MAX_SELECTOR_CHARS): string =>
 const manifestLabel = (v: unknown, max = MAX_SELECTOR_CHARS): string => {
   const raw =
     typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
-  return redactUrlsInText(raw).replace(/\?[\s\S]*$/, "").trim().slice(0, max);
+  const cleaned = redactUrlsInText(raw).replace(/\?[\s\S]*$/, "").trim();
+  // Structural > paths are positional; slicing one mid-segment yields an
+  // invalid selector (e.g. a half-written :nth-of-type(). Drop overlong paths
+  // instead (callers skip the row / root and report it via warnings).
+  if (cleaned.includes(">") && cleaned.length > max) return "";
+  return cleaned.slice(0, max);
 };
 
 const bool = (v: unknown): boolean => v === true;
@@ -263,6 +268,9 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
     v === "document" || v === "element" ? v : null;
   const rootScrollMode = scrollModeOf(observed.scrollMode);
   const rootScrollRoot = observedText(observed.scrollRoot);
+  let droppedRoots = 0;
+  const rawRootText = typeof observed.scrollRoot === "string" ? observed.scrollRoot.trim() : "";
+  if (rawRootText !== "" && rootScrollRoot === "") droppedRoots += 1;
   let skippedRows = 0;
   let skippedKeyframes = 0;
   let cappedTracks = false;
@@ -339,8 +347,12 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
     }
     const staggerGroup = observedText(row.staggerGroup, MAX_OBSERVED_VALUE_CHARS);
     const scrollMode = scrollModeOf(row.scrollMode) ?? rootScrollMode;
-    const scrollRoot =
-      scrollMode === "element" ? observedText(row.scrollRoot) || rootScrollRoot : "";
+    const rowRootText = typeof row.scrollRoot === "string" ? row.scrollRoot.trim() : "";
+    const rowRoot = scrollMode === "element" ? observedText(row.scrollRoot) : "";
+    if (scrollMode === "element" && rowRootText !== "" && rowRoot === "" && !rootScrollRoot) {
+      droppedRoots += 1;
+    }
+    const scrollRoot = scrollMode === "element" ? rowRoot || rootScrollRoot : "";
     tracks.push({
       selector,
       tag: observedText(row.tag, 40),
@@ -389,6 +401,7 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
   }
   if (groupsRaw.length > MAX_OBSERVED_RAW_ROWS) cappedGroups = true;
 
+  if (droppedRoots > 0) warnings.push(`motion census: dropped ${droppedRoots} overlong/invalid observed scroll root(s)`);
   if (skippedRows > 0) warnings.push(`motion census: skipped ${skippedRows} malformed observed row(s)`);
   if (skippedKeyframes > 0) warnings.push(`motion census: skipped ${skippedKeyframes} malformed observed keyframe(s)`);
   if (cappedTracks) warnings.push(`motion census: observed tracks capped at ${MAX_OBSERVED_TRACKS}`);

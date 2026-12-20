@@ -97,7 +97,7 @@ export function redactUrl(value: string): string {
   }
 }
 
-const URL_START_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:)/i;
+const URL_START_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/)/i;
 
 function findDataUrlEnd(text: string, start: number): number {
   const len = text.length;

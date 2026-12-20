@@ -546,6 +546,8 @@ describe("rebuild precision documentation", () => {
       "host-capped with `truncated`/limitations",
       "host-side on the FULL value before any slicing",
       "restricted to safe CSS property names",
+      "no scroller/querySelector is emitted",
+      "downstream build_project motion modules resolve it at runtime",
     ]) {
       expect(docs, claim).toContain(claim);
     }

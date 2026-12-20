@@ -405,6 +405,34 @@ describe("observed motion normalization", () => {
     expect(invalidMode.tracks[0]?.scrollMode).toBeUndefined();
     expect(invalidMode.tracks[0]?.scrollRoot).toBeUndefined();
   });
+
+  it("drops overlong structural paths instead of cutting them mid-segment", () => {
+    const longPath = Array.from({ length: 30 }, (_, i) => `div:nth-of-type(${i + 1})`).join(">");
+    expect(longPath.length).toBeGreaterThan(200);
+    const parsed = normalizeObservedMotion({
+      scrollMode: "element",
+      scrollRoot: longPath,
+      tracks: [
+        {
+          selector: longPath,
+          tag: "div",
+          props: ["opacity"],
+          startPx: 0,
+          endPx: 100,
+          scrub: true,
+          pin: false,
+          keyframes: [
+            { progress: 0, styles: { opacity: "0" } },
+            { progress: 1, styles: { opacity: "1" } },
+          ],
+        },
+      ],
+    });
+    expect(parsed.tracks).toEqual([]);
+    expect(parsed.warnings.join("\n")).toContain("skipped 1 malformed observed row");
+    expect(parsed.warnings.join("\n")).toContain("dropped 1 overlong/invalid observed scroll root");
+    expect(JSON.stringify(parsed)).not.toContain(":nth-of-type(12345");
+  });
 });
 
 describe("observed tracks in motion.manifest.json", () => {
