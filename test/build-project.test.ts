@@ -218,6 +218,39 @@ describe("copyAssets", () => {
     }
   });
 
+  it("strips query/hash tails when resolving source and destination paths (initial and nested jobs)", async () => {
+    const src = mkdtempSync(join(tmpdir(), "awwwards-bp-src-"));
+    const out = mkdtempSync(join(tmpdir(), "awwwards-bp-out-"));
+    try {
+      mkdirSync(join(src, "assets", "fonts"), { recursive: true });
+      mkdirSync(join(src, "images"));
+      writeFileSync(join(src, "assets", "hero.png"), Buffer.from([1, 2, 3]));
+      writeFileSync(join(src, "assets", "site.css"), '@font-face { src: url("fonts/f.woff2?v=2#x"); }\n');
+      writeFileSync(join(src, "assets", "fonts", "f.woff2"), Buffer.from([4, 5, 6]));
+      writeFileSync(join(src, "images", "plain.png"), Buffer.from([7, 8, 9]));
+      const html =
+        '<link rel="stylesheet" href="assets/site.css?v=1">' +
+        '<img src="images/plain.png?v=2#frag" srcset="./assets/hero.png?v=2 1x">';
+      const result = await copyAssets(html, src, out, { into: "public" });
+      expect(result.missing).toEqual([]);
+      expect(result.copied).toEqual(
+        expect.arrayContaining([
+          "assets/site.css?v=1",
+          "images/plain.png?v=2#frag",
+          "./assets/hero.png?v=2",
+          "fonts/f.woff2?v=2#x",
+        ]),
+      );
+      expect([...readFileSync(join(out, "public", "assets", "hero.png"))]).toEqual([1, 2, 3]);
+      expect([...readFileSync(join(out, "public", "images", "plain.png"))]).toEqual([7, 8, 9]);
+      expect([...readFileSync(join(out, "public", "assets", "fonts", "f.woff2"))]).toEqual([4, 5, 6]);
+      expect(existsSync(join(out, "public", "assets", "hero.png?v=2"))).toBe(false);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it("missing sources land in missing[]; traversal refs are refused outright", async () => {
     const src = mkdtempSync(join(tmpdir(), "awwwards-bp-src-"));
     const out = mkdtempSync(join(tmpdir(), "awwwards-bp-out-"));
@@ -1053,6 +1086,49 @@ describe("buildProject core (bin + MCP handler both call this)", () => {
       expect(existsSync(join(out, "index.html"))).toBe(true);
       expect(existsSync(join(out, "src", "main.js"))).toBe(true);
       expect([...readFileSync(join(out, "assets", "pic.png"))]).toEqual([1, 2, 3]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("copies and rewrites local srcset/poster assets with query/hash tails across all targets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-tails-"));
+    try {
+      mkdirSync(join(dir, "assets"));
+      mkdirSync(join(dir, "images"));
+      mkdirSync(join(dir, "media"));
+      writeFileSync(join(dir, "assets", "a.png"), Buffer.from([1, 1, 1]));
+      writeFileSync(join(dir, "images", "plain.png"), Buffer.from([2, 2, 2]));
+      writeFileSync(join(dir, "media", "p.jpg"), Buffer.from([3, 3, 3]));
+      const html =
+        '<!doctype html><html><head><title>x</title></head><body><section class="c-0">' +
+        '<img srcset="./assets/a.png?v=2 1x, images/plain.png?v=2#frag 2x" alt="">' +
+        '<video poster="media/p.jpg?x=1#t"></video>' +
+        "</section></body></html>";
+      const src = join(dir, "site.html");
+      writeFileSync(src, html);
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({ html: src, target, out });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings).toEqual([]);
+        const assetRoot = target === "vite" ? out : join(out, "public");
+        expect(existsSync(join(assetRoot, "assets", "a.png"))).toBe(true);
+        expect(existsSync(join(assetRoot, "images", "plain.png"))).toBe(true);
+        expect(existsSync(join(assetRoot, "media", "p.jpg"))).toBe(true);
+        if (target === "next") {
+          const s1 = readFileSync(join(out, "components", "Section01.tsx"), "utf8");
+          expect(s1).toContain('srcSet="/assets/a.png?v=2 1x, /images/plain.png?v=2#frag 2x"');
+          expect(s1).toContain('poster="/media/p.jpg?x=1#t"');
+        } else {
+          const markup =
+            target === "vite"
+              ? readFileSync(join(out, "index.html"), "utf8")
+              : readFileSync(join(out, "src", "components", "Section01.astro"), "utf8");
+          expect(markup).toContain("./assets/a.png?v=2 1x, images/plain.png?v=2#frag 2x");
+          expect(markup).toContain('poster="media/p.jpg?x=1#t"');
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

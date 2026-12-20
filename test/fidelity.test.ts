@@ -10,6 +10,7 @@ import {
   compareFidelityBlocks,
   diffRgbaYiq,
   emptyFidelityMetrics,
+  fidelityTamperGuardSource,
   matchFidelityBlocks,
   parseCssColor,
   rectCenterDistance,
@@ -741,15 +742,23 @@ describe("sanitizeBlockExtraction", () => {
 });
 
 describe("extraction hidden-by-ancestor filtering", () => {
-  it("skips ancestor opacity 0, visibility hidden and display none, and keeps a visible child under opacity 0.5", () => {
+  it("skips ancestor opacity 0, near-zero/cumulative opacity, visibility hidden and display none, and keeps a visible child under opacity 0.5", () => {
     const visible = fakeElement({ tagName: "P", text: "visible copy" });
     const halfParent = fakeElement({ tagName: "DIV", computed: { opacity: "0.5" } });
     const halfChild = fakeElement({ tagName: "P", text: "visible half child" });
     (halfChild as any).parentElement = halfParent;
+    // Chromium checkVisibility reports true for near-zero opacity chains; the
+    // cumulative walk must still exclude them.
+    (halfChild as any).checkVisibility = () => true;
 
     const zeroParent = fakeElement({ tagName: "DIV", computed: { opacity: "0" } });
     const zeroChild = fakeElement({ tagName: "P", text: "hidden opacity ancestor" });
     (zeroChild as any).parentElement = zeroParent;
+
+    const nearZeroParent = fakeElement({ tagName: "DIV", computed: { opacity: "0.04" } });
+    const nearZeroChild = fakeElement({ tagName: "P", text: "hidden near-zero ancestor" });
+    (nearZeroChild as any).parentElement = nearZeroParent;
+    (nearZeroChild as any).checkVisibility = () => true;
 
     const visibilityParent = fakeElement({ tagName: "DIV", computed: { visibility: "hidden" } });
     const visibilityChild = fakeElement({ tagName: "P", text: "hidden visibility ancestor" });
@@ -765,6 +774,7 @@ describe("extraction hidden-by-ancestor filtering", () => {
     (inner as any).parentElement = outer;
     const cumulativeChild = fakeElement({ tagName: "P", text: "hidden cumulative opacity" });
     (cumulativeChild as any).parentElement = inner;
+    (cumulativeChild as any).checkVisibility = () => true;
 
     const elements = [
       visible,
@@ -772,6 +782,8 @@ describe("extraction hidden-by-ancestor filtering", () => {
       halfChild,
       zeroParent,
       zeroChild,
+      nearZeroParent,
+      nearZeroChild,
       visibilityParent,
       visibilityChild,
       displayParent,
@@ -797,24 +809,22 @@ describe("extraction hidden-by-ancestor filtering", () => {
     expect(raw.blocks).toHaveLength(2);
   });
 
-  it("honors Element.checkVisibility when the page provides it", () => {
+  it("does not trust a dynamic element checkVisibility without the frozen guard", () => {
+    let calls = 0;
     const hidden = fakeElement({ tagName: "P", text: "check visibility hidden" });
-    const seenOptions: any[] = [];
-    (hidden as any).checkVisibility = (opts: any) => {
-      seenOptions.push(opts);
+    (hidden as any).checkVisibility = () => {
+      calls++;
       return false;
     };
-    const visible = fakeElement({ tagName: "P", text: "check visibility visible" });
-    (visible as any).checkVisibility = () => true;
     const raw = withFakeDom(
       {
-        document: { querySelectorAll: () => [hidden, visible] },
+        document: { querySelectorAll: () => [hidden] },
         getComputedStyle: (el: any) => el._computed,
       },
       () => EXTRACT_BLOCKS_SNIPPET({ maxBlocks: 10, maxTextChars: 160, maxStyleChars: 120 }),
     );
-    expect(raw.blocks.map((block) => block.text)).toEqual(["check visibility visible"]);
-    expect(seenOptions).toEqual([{ checkOpacity: true, checkVisibilityCSS: true }]);
+    expect(raw.blocks.map((block) => block.text)).toEqual(["check visibility hidden"]);
+    expect(calls).toBe(0);
   });
 
   it("keeps content visible when the ancestor opacity chain stays above the threshold", () => {
@@ -941,6 +951,106 @@ describe("extraction tamper resistance", () => {
     expect(JSON.stringify(raw).length).toBeLessThan(10_000);
   });
 
+  it("freezes the tamper guard, captures native checkVisibility and ignores page overrides", () => {
+    const g = globalThis as any;
+    const key = `test_guard_${Math.random().toString(36).slice(2)}`;
+    const savedElement = g.Element;
+    const savedDocumentCtor = g.Document;
+    const checkVisibilityCalls: any[] = [];
+    function FakeElement(this: any) {}
+    FakeElement.prototype.closest = function () {
+      return null;
+    };
+    FakeElement.prototype.getBoundingClientRect = function () {
+      return { left: 0, top: 0, width: 200, height: 40 };
+    };
+    FakeElement.prototype.checkVisibility = function (this: any, opts: any) {
+      checkVisibilityCalls.push(opts);
+      return this._nativeHidden !== true;
+    };
+
+    const visible = fakeElement({ tagName: "P", text: "guard visible" });
+    const nativeHidden = fakeElement({ tagName: "P", text: "native hidden" });
+    (nativeHidden as any)._nativeHidden = true;
+    (nativeHidden as any).checkVisibility = () => true;
+
+    const nearZeroParent = fakeElement({ tagName: "DIV", computed: { opacity: "0.04" } });
+    const nearZeroChild = fakeElement({ tagName: "P", text: "hidden near-zero opacity" });
+    (nearZeroChild as any).parentElement = nearZeroParent;
+
+    const halfParent = fakeElement({ tagName: "DIV", computed: { opacity: "0.5" } });
+    const halfChild = fakeElement({ tagName: "P", text: "visible half opacity" });
+    (halfChild as any).parentElement = halfParent;
+
+    const elements = [
+      visible,
+      nativeHidden,
+      nearZeroParent,
+      nearZeroChild,
+      halfParent,
+      halfChild,
+    ];
+    const document = { querySelectorAll: () => elements };
+    function FakeDocument(this: any) {}
+    FakeDocument.prototype.querySelectorAll = () => elements;
+    g.Element = FakeElement;
+    g.Document = FakeDocument;
+    try {
+      const raw = withFakeDom(
+        {
+          document,
+          getComputedStyle: (el: any) => el._computed,
+        },
+        () => {
+          new Function(fidelityTamperGuardSource(key))();
+          const guard = g[key];
+          expect(guard).toBeDefined();
+          expect(Object.isFrozen(guard)).toBe(true);
+          const descriptor = Object.getOwnPropertyDescriptor(g, key)!;
+          expect(descriptor.writable).toBe(false);
+          expect(descriptor.configurable).toBe(false);
+          expect(descriptor.enumerable).toBe(false);
+          expect(() => {
+            guard.querySelectorAll = () => ({ length: 1_000_000_000 });
+          }).toThrow(TypeError);
+          expect(() => {
+            guard.String = () => "tampered";
+          }).toThrow(TypeError);
+          expect(() => {
+            guard.checkVisibility = () => false;
+          }).toThrow(TypeError);
+          expect(() => {
+            Object.defineProperty(g, key, { value: { querySelectorAll: () => [] } });
+          }).toThrow(TypeError);
+          // Page overrides after guard install must not affect extraction.
+          FakeElement.prototype.checkVisibility = () => true;
+          return EXTRACT_BLOCKS_SNIPPET({
+            maxBlocks: 10,
+            maxTextChars: 160,
+            maxStyleChars: 120,
+            tamperGuardKey: key,
+          });
+        },
+      );
+      expect(raw.blocks.map((block) => block.text)).toEqual([
+        "guard visible",
+        "visible half opacity",
+      ]);
+      expect(raw.blocks).toHaveLength(2);
+      expect(raw.truncated).toBe(false);
+      expect(checkVisibilityCalls.length).toBeGreaterThan(0);
+      expect(
+        checkVisibilityCalls.every(
+          (opts) =>
+            opts && opts.checkOpacity === true && opts.checkVisibilityCSS === true,
+        ),
+      ).toBe(true);
+    } finally {
+      g.Element = savedElement;
+      g.Document = savedDocumentCtor;
+    }
+  });
+
   it("bounds a hostile querySelectorAll collection before allocating output", () => {
     const raw = withFakeDom(
       {
@@ -1050,6 +1160,9 @@ describe("verifyFidelity (fake Playwright)", () => {
     expect(result.limitations.some((l) => l.includes("off-canvas") && l.includes("clipped"))).toBe(
       true,
     );
+    expect(
+      result.limitations.some((l) => l.includes("cumulative") && l.includes("0.05")),
+    ).toBe(true);
     expect("error" in result).toBe(false);
     expect(fake.gotoCalls.map((c) => [c.kind, c.url, c.waitUntil])).toEqual([
       ["reference", "https://ref.test/page?secret=1", "load"],
@@ -1345,16 +1458,6 @@ describe("verifyFidelity (fake Playwright)", () => {
     expect(fake.launches).toEqual([
       { proxy: { server: "http://127.0.0.1:4321", bypass: "<-loopback>" } },
     ]);
-    const refPage = fake.contexts[0]!.page as any;
-    const scripts = refPage.addInitScript.mock.calls.map((call: any[]) => call[0]);
-    expect(
-      scripts.some(
-        (script: any) =>
-          typeof script === "string" &&
-          script.includes("__awwwards_fidelity_guard_") &&
-          script.includes("configurable:false"),
-      ),
-    ).toBe(true);
     const extractCall = fake.evaluations.find(
       (e) =>
         e.kind === "reference" &&
@@ -1362,7 +1465,25 @@ describe("verifyFidelity (fake Playwright)", () => {
         typeof e.arg === "object" &&
         "maxBlocks" in e.arg,
     );
-    expect(typeof extractCall!.arg.tamperGuardKey).toBe("string");
+    expect(extractCall!.arg.tamperGuardKey).toMatch(/^[0-9a-f]{32}$/);
+    const guardKey = extractCall!.arg.tamperGuardKey;
+    const scripts = fake.contexts[0]!.page.addInitScript.mock.calls.map((call: any[]) => call[0]);
+    expect(
+      scripts.some(
+        (script: any) =>
+          typeof script === "string" &&
+          script.includes(JSON.stringify(guardKey)) &&
+          script.includes("O.freeze(guard)") &&
+          script.includes("checkVisibility") &&
+          script.includes("configurable:false"),
+      ),
+    ).toBe(true);
+    expect(
+      scripts.some(
+        (script: any) =>
+          typeof script === "string" && script.includes("__awwwards_fidelity_guard_"),
+      ),
+    ).toBe(false);
   });
 
   it("pins the 120s default budget covering two worst-case navigations", () => {

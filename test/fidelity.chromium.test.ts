@@ -45,6 +45,8 @@ p { margin: 0 60px; font: 400 18px/1.4 Arial, sans-serif; color: rgb(68, 68, 68)
 <div style="opacity: 0.5"><p>Visible nested half</p></div>
 <p>Visible base</p>
 <div style="opacity: 0"><p>Hidden ancestor opacity</p></div>
+<div style="opacity: 0.04"><p>Hidden near-zero parent</p></div>
+<div style="opacity: 0.2"><div style="opacity: 0.2"><p>Hidden nested near-zero</p></div></div>
 <div style="visibility: hidden"><p>Hidden ancestor visibility</p></div>
 <div style="display: none"><p>Hidden ancestor display</p></div>
 </body></html>`;
@@ -72,6 +74,31 @@ document.querySelectorAll = function () { return { length: 1000000000 }; };
 window.getComputedStyle = function () { throw new Error("tampered getComputedStyle"); };
 Element.prototype.getBoundingClientRect = function () { throw new Error("tampered rect"); };
 Element.prototype.closest = function () { throw new Error("tampered closest"); };
+Element.prototype.checkVisibility = function () { return false; };
+(function () {
+  var guard = null;
+  Object.getOwnPropertyNames(window).some(function (key) {
+    var value;
+    try { value = window[key]; } catch (e) { return false; }
+    if (value && typeof value === "object" &&
+        typeof value.querySelectorAll === "function" &&
+        typeof value.getComputedStyle === "function") {
+      guard = value;
+      return true;
+    }
+    return false;
+  });
+  if (guard) {
+    try { guard.querySelectorAll = function () { return { length: 1000000000 }; }; } catch (e) {}
+    try { guard.String = function () { return "tampered"; }; } catch (e) {}
+    try { guard.checkVisibility = function () { return false; }; } catch (e) {}
+    try {
+      Object.defineProperty(guard, "querySelectorAll", {
+        value: function () { return { length: 1000000000 }; }
+      });
+    } catch (e) {}
+  }
+})();
 </script>
 <h1>Design rebuilt</h1>
 <p>Fidelity comparison fixture paragraph.</p>
@@ -162,7 +189,7 @@ describe("verifyFidelity Chromium parity", () => {
   );
 
   it.skipIf(!available)(
-    "excludes content hidden by ancestor opacity, visibility or display from blocks and counts",
+    "excludes content hidden by ancestor/near-zero opacity, visibility or display from blocks and counts",
     async () => {
       const result = await verifyFidelity({
         referenceUrl: `${baseUrl}/hidden`,
@@ -177,12 +204,14 @@ describe("verifyFidelity Chromium parity", () => {
       expect(result.counts.buildOnly).toBe(0);
       const serialized = JSON.stringify(result.deltas);
       expect(serialized).not.toContain("Hidden ancestor");
+      expect(serialized).not.toContain("Hidden near-zero");
+      expect(serialized).not.toContain("Hidden nested near-zero");
     },
     60_000,
   );
 
   it.skipIf(!available)(
-    "resists hostile page tampering with document.images, querySelectorAll and DOM probes",
+    "resists hostile page tampering with document.images, querySelectorAll, the tamper guard and DOM probes",
     async () => {
       const result = await verifyFidelity({
         referenceUrl: `${baseUrl}/tampered`,

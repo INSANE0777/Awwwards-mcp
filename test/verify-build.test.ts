@@ -1722,6 +1722,53 @@ describe("verifyBuild scene3d network guard", () => {
       expect(report.evidence.join(" ")).toContain("not acquired");
       expect(report.scene3d?.status).toBe("inconclusive");
       expect(report.scene3d?.limitations.join(" ")).toMatch(/public addresses|loopback|private|reserved/);
+      expect(Object.keys(report)).not.toContain("fidelity");
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("includes an inconclusive fidelity block when the scene guard refuses a private URL", async () => {
+    const { server, origin } = await listen((_req, res) => {
+      res.end("must not be reached");
+    });
+    try {
+      let fidelityCalls = 0;
+      const report = await verifyBuild({
+        buildUrl: `${origin}/build`,
+        referenceUrl: `${origin}/reference`,
+        scene3d,
+        fidelity: true,
+        fidelityFn: async () => {
+          fidelityCalls++;
+          throw new Error("fidelityFn must not run after guard refusal");
+        },
+        resolveHost: async () => ["127.0.0.1"],
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(fidelityCalls).toBe(0);
+      expect(report.scene3d?.status).toBe("inconclusive");
+      expect(report.fidelity).toBeDefined();
+      const f = report.fidelity!;
+      expect(f.status).toBe("inconclusive");
+      expect(Object.values(f.metrics).every((v) => v === null)).toBe(true);
+      expect(f.counts).toEqual({
+        referenceBlocks: 0,
+        buildBlocks: 0,
+        matched: 0,
+        refOnly: 0,
+        buildOnly: 0,
+        truncated: false,
+      });
+      expect(f.deltas).toEqual([]);
+      expect(f.pixel).toBeNull();
+      expect(f.error).toMatch(/public addresses|not http/);
+      expect(f.limitations[0]).toBe(f.error);
+      const line = report.evidence.at(-1)!;
+      expect(line).toBe(fidelityEvidenceLine(f));
+      expect(line).toMatch(/^fidelity: inconclusive \(/);
+      expect(line).toContain("public addresses");
     } finally {
       await close(server);
     }

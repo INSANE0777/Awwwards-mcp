@@ -849,10 +849,12 @@ function normalizeFidelityResult(raw: unknown): FidelityResult {
 }
 
 function sceneGuardUnavailableReport(
-  args: { buildUrl: string; referenceUrl: string },
+  args: { buildUrl: string; referenceUrl: string; fidelity?: boolean },
   reason: string,
 ): VerifyReport {
   const unavailable = (what: string): string => `${what}: not acquired (${reason})`;
+  const fidelity = args.fidelity ? fidelityErrorResult(reason) : undefined;
+  const fidelityLine = fidelity ? fidelityEvidenceLine(fidelity) : null;
   return {
     buildUrl: args.buildUrl,
     referenceUrl: args.referenceUrl,
@@ -867,8 +869,10 @@ function sceneGuardUnavailableReport(
       unavailable("Hover"),
       unavailable("perf"),
       unavailable("anti-patterns"),
+      ...(fidelityLine ? [fidelityLine] : []),
     ],
     scene3d: sceneErrorResult(reason),
+    ...(fidelity ? { fidelity } : {}),
   };
 }
 

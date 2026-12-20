@@ -268,8 +268,8 @@ describe("htmlToJsx: text-brace escaping (port add-on — the next-side twin of 
     );
     expect(htmlToJsx('<div title="a>b" class="c">x</div>')).toBe('<div title="a>b" className="c">x</div>');
     expect(htmlToJsx('<img alt="1>0" src="x.png"/>')).toBe('<img alt="1>0" src="x.png"/>');
-    // Text that is not a tag is untouched.
-    expect(htmlToJsx('<p>a < b</p>')).toBe('<p>a < b</p>');
+    // A literal `<` that is not a tag renders as an entity (TSX rejects raw `<`).
+    expect(htmlToJsx('<p>a < b</p>')).toBe('<p>a &lt; b</p>');
   });
 
   it("ordinary attributes decode entities with HTML rules, not JSX rules", () => {
@@ -675,12 +675,42 @@ describe("htmlToJsx hardening: unquoted/case/handlers/whitespace", () => {
     expect(htmlToJsx('<DIV CLASS="hero" ID="main" DATA-X="1">x</DIV>')).toBe(
       '<div className="hero" id="main" data-x="1">x</div>',
     );
+    expect(htmlToJsx('<DiV class="hero">x</dIv>')).toBe('<div className="hero">x</div>');
+    expect(htmlToJsx("<MyTag>y</MyTag>")).toBe("<mytag>y</mytag>");
     const media = htmlToJsx('<IMG SRCSET="a.png 1x, b.png 2x" POSTER="p.jpg">');
     expect(media).toContain('srcSet="a.png 1x, b.png 2x"');
     expect(media).toContain('poster="p.jpg"');
-    const svg = htmlToJsx('<svg VIEWBOX="0 0 1 1" PRESERVEASPECTRATIO="none"></svg>');
+    const svg = htmlToJsx('<svg VIEWBOX="0 0 1 1" PRESERVEASPECTRATIO="none"><clipPath id="c"><DiV>z</DiV></clipPath></svg>');
     expect(svg).toContain('viewBox="0 0 1 1"');
     expect(svg).toContain('preserveAspectRatio="none"');
+    expect(svg).toContain("<clipPath");
+    expect(svg).toContain("<div>z</div>");
+    expect(transpileErrors(`const a = <div>${htmlToJsx("<DiV>x</DiV><MyTag>y</MyTag>")}</div>;`, "x.tsx")).toEqual([]);
+
+    const emitted = emitNext(
+      splitBuild(`<!doctype html><html><body><section class="c-0"><DiV class="c-1">x</DiV><MyTag>y</MyTag></section></body></html>`),
+      "unused",
+      "x",
+    );
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('<div className="c-1">x</div>');
+    expect(s1).toContain("<mytag>y</mytag>");
+    expect(s1).not.toContain("DiV");
+    expect(s1).not.toContain("MyTag");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
+  it("escapes literal < in text so generated TSX parses", () => {
+    expect(htmlToJsx("<p>1 < 2</p>")).toBe("<p>1 &lt; 2</p>");
+    expect(transpileErrors(`const a = ${htmlToJsx("<p>1 < 2</p>")};`, "x.tsx")).toEqual([]);
+    const emitted = emitNext(
+      splitBuild(`<!doctype html><html><body><section class="c-0"><p>1 < 2</p></section></body></html>`),
+      "unused",
+      "x",
+    );
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain("<p>1 &lt; 2</p>");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
   });
 
   it("drops inline on* handlers from converted markup", () => {
@@ -732,6 +762,22 @@ describe("emitNext: section JSX hardening", () => {
     expect(layout).toContain('href="/assets/hero.jpg"');
     expect(layout).toContain('imageSrcSet="/assets/hero.jpg 1x, /assets/hero@2x.jpg 2x, https://cdn.test/hero.jpg 3x"');
     expect(transpileErrors(layout)).toEqual([]);
+  });
+
+  it("preserves non-JS script bodies verbatim as raw scripts in converted sections (JSON-LD)", () => {
+    const body = '{"x":"<b>y</b>","z":1,"m":"@@AW_STYLE_0@@"}';
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><script type="application/ld+json">${body}</script><style>.j { color: red; }</style><p>after</p></section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('type="application/ld+json"');
+    expect(s1).toContain("dangerouslySetInnerHTML");
+    expect(s1).not.toContain("<b>");
+    const payload = /__html: ("(?:[^"\\]|\\.)*")/.exec(s1);
+    expect(payload).not.toBeNull();
+    expect(JSON.parse(payload![1]!)).toBe(body);
+    expect(s1).toContain("<style");
+    expect(s1).toContain("<p>after</p>");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
   });
 
   it("classifies unquoted section script src and type attributes", () => {
@@ -914,5 +960,122 @@ describe("htmlToJsx hardening: hostile tag names, whitespace frames, warning cap
     expect(direct).toHaveLength(2);
     expect(direct.join(" ")).not.toContain("secret");
     expect(direct.some((w) => w.includes("onfoo"))).toBe(true);
+  });
+});
+
+describe("emitNext: opaque HTML tokenizer alignment and srcdoc hardening", () => {
+  const opaqueHtml = (source: string): string => {
+    const m = /__html: ("(?:[^"\\]|\\.)*")/.exec(source);
+    if (!m) throw new Error("expected opaque dangerouslySetInnerHTML payload");
+    return JSON.parse(m[1]!) as string;
+  };
+  const opaqueEmit = (payload: string) => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="x">${payload}</section><section class="y">y</section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const tsx = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    return { emitted, tsx, html: opaqueHtml(tsx) };
+  };
+
+  it("ends comments where the HTML tokenizer does (<!-->, <!--->, --!>, nested <!-->)", () => {
+    for (const comment of ["<!-->", "<!--->", "<!-- x --!>", "<!-- <!-->"]) {
+      const payload = `${comment}<img src=x onerror="window.__hits=1">`;
+      const { html, emitted, tsx } = opaqueEmit(payload);
+      expect(html).toContain(`${comment}<img src=x>`);
+      expect(html).not.toContain("onerror");
+      expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
+      expect(transpileErrors(tsx, "Section01.tsx")).toEqual([]);
+    }
+  });
+
+  it("ends bogus comments and non-letter end tags at the first > ignoring quotes", () => {
+    for (const prefix of ['<!x "', '<?x "', '</ "']) {
+      const payload = `${prefix}><img src=x onerror="window.__hits=1">`;
+      const { html, emitted } = opaqueEmit(payload);
+      expect(html).toBe(`${prefix}><img src=x>`);
+      expect(html).not.toContain("onerror");
+      expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
+    }
+    // A quote in an end tag's attribute name is not a quote delimiter.
+    const odd = opaqueEmit(`</foo "><img src=x onerror="window.__hits=1">`);
+    expect(odd.html).toBe(`</foo "><img src=x>`);
+    expect(odd.html).not.toContain("onerror");
+  });
+
+  it("recognizes raw/RCDATA end tags with attributes or a trailing slash", () => {
+    const cases: Array<[string, string, string]> = [
+      ["<script>", "</script foo>", "</script>"],
+      ["<script>", "</script/>", "</script>"],
+      ["<style>", "</style x>", "</style>"],
+      ["<textarea>", "</textarea x>", "</textarea>"],
+      ["<script>", '</script x=">">', "</script>"],
+    ];
+    for (const [open, close, trailing] of cases) {
+      const payload = `${open}${close}<img src=x onerror="window.__hits=1">${trailing}`;
+      const { html, emitted } = opaqueEmit(payload);
+      expect(html).toBe(`${open}${close}<img src=x>${trailing}`);
+      expect(html).not.toContain("onerror");
+      expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
+    }
+  });
+
+  it("scans foreign-content script/style bodies so svg/math breakout handlers are stripped", () => {
+    for (const payload of [
+      `<svg><script><img src=x onerror="window.__hits=1"></script></svg>`,
+      `<svg><style><img src=x onerror="window.__hits=1"></style></svg>`,
+      `<math><mtext><img src=x onerror="window.__hits=1"></mtext></math>`,
+      `<svg><foreignObject><p></svg></p></foreignObject><script><img src=x onerror="window.__hits=1"></script></svg>`,
+      `<svg/ ><script><img src=x onerror="window.__hits=1"></script>`,
+    ]) {
+      const { html, emitted, tsx } = opaqueEmit(payload);
+      expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(html).not.toContain("__hits");
+      expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
+      expect(transpileErrors(tsx, "Section01.tsx")).toEqual([]);
+    }
+  });
+
+  it("drops srcdoc in both JSX and opaque paths with a sanitized warning", () => {
+    const jsx = htmlToJsx('<iframe srcdoc="x" SRCDOC="y"></iframe>', () => {});
+    expect(jsx).toBe("<iframe></iframe>");
+    const warnings: string[] = [];
+    expect(htmlToJsx('<iframe srcdoc="&lt;img src=x onerror=alert(1)&gt;"></iframe>', (w) => warnings.push(w))).toBe(
+      "<iframe></iframe>",
+    );
+    expect(warnings.filter((w) => w.includes("dropped srcdoc")).length).toBe(1);
+
+    const rebuild = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><iframe srcdoc="&lt;img src=x onerror=window.__hits=1&gt;"></iframe></section></body></html>`;
+    const emittedJsx = emitNext(splitBuild(rebuild), "unused", "x");
+    const tsx = byPath(emittedJsx.files)["components/Section01.tsx"] ?? "";
+    expect(tsx).not.toContain("srcdoc");
+    expect(tsx).not.toContain("__hits");
+    expect(emittedJsx.warnings.some((w) => w.includes("dropped srcdoc"))).toBe(true);
+    expect(transpileErrors(tsx, "Section01.tsx")).toEqual([]);
+
+    for (const payload of [
+      `<iframe srcdoc="&lt;img src=x onerror=window.__hits=1&gt;"></iframe>`,
+      `<iframe srcdoc=javascript:window.__hits=1></iframe>`,
+    ]) {
+      const opaque = opaqueEmit(payload);
+      expect(opaque.html).not.toContain("srcdoc");
+      expect(opaque.html).not.toContain("__hits");
+      expect(opaque.html).toContain("<iframe></iframe>");
+      expect(opaque.emitted.warnings.some((w) => w.includes("dropped srcdoc"))).toBe(true);
+      for (const w of opaque.emitted.warnings) expect(w.length).toBeLessThanOrEqual(500);
+    }
+  });
+
+  it("escapes rewritten unquoted asset attributes so they cannot create new handlers", () => {
+    const srcset = opaqueEmit(`<img srcset=./a.png"onerror="window.__hits=1>`);
+    expect(srcset.html).toBe(`<img srcset="/a.png&quot;onerror=&quot;window.__hits=1">`);
+    expect(srcset.html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(srcset.html).not.toContain(" onerror=");
+    const poster = opaqueEmit(`<video poster=./p.jpg"onerror="window.__hits=1></video>`);
+    expect(poster.html).toBe(`<video poster="/p.jpg&quot;onerror=&quot;window.__hits=1"></video>`);
+    expect(poster.html).not.toMatch(/\son[a-z]+\s*=/i);
+    // Unchanged unquoted values (including their entities) keep their bytes.
+    const untouched = opaqueEmit(`<img srcset=https://cdn.test/a.png?x=1&amp;y=2 1x alt=""></img>`);
+    expect(untouched.html).toContain(`srcset=https://cdn.test/a.png?x=1&amp;y=2`);
+    const entity = opaqueEmit(`<img srcset=./a.png?x=1&amp;y=2>`);
+    expect(entity.html).toContain(`srcset="/a.png?x=1&amp;y=2"`);
   });
 });

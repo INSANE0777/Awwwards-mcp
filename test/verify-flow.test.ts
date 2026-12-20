@@ -305,7 +305,7 @@ describe("verifyFlow", () => {
       status: "same",
       differences: [],
     });
-    expect(report.steps[0].build.path).toBe("/flow?x=1");
+    expect(report.steps[0].build.path).toBe("/flow");
     expect(report.evidenceCoverage).toEqual({
       status: "complete",
       collected: 1,
@@ -699,7 +699,7 @@ describe("verifyFlow", () => {
       scrollY: 700,
       scrollMode: "element",
       scrollRoot: "div#scroller.page",
-      path: "/flow?x=1",
+      path: "/flow",
       elementCount: 1,
       complete: true,
     });
@@ -961,6 +961,201 @@ describe("verifyFlow", () => {
     expect(captureSerialized).not.toContain("token=abc123");
     expect(captureReport.steps[0]!.build.error).toContain("[redacted]");
     expect(captureReport.steps[0]!.status).toBe("unknown");
+  });
+
+  it("redacts every typed secret from emitted paths, labels and later-step errors", async () => {
+    const secretA = "hunter2-super-secret-token";
+    const secretB = "second-secret-9f3a2b";
+    const queues = new Map<string, FlowState[]>([
+      [
+        buildUrl,
+        [
+          state(),
+          state({ path: `/search/${secretA}/${secretB}?q=${secretA}#${secretB}` }),
+          state(),
+          state(),
+          state(),
+        ],
+      ],
+      [
+        referenceUrl,
+        [
+          state(),
+          state({ path: `/search/${secretA}/${secretB}?q=${secretA}#${secretB}` }),
+          state(),
+          state(),
+          state(),
+        ],
+      ],
+    ]);
+    const counts = new Map<string, number>();
+    const openFn = vi.fn(async (url: string) => ({
+      page: { url },
+      close: vi.fn(async () => {}),
+    }));
+    const stateFn = vi.fn(async (page: { url: string }) => {
+      const n = (counts.get(page.url) ?? 0) + 1;
+      counts.set(page.url, n);
+      if (page.url === buildUrl && n === 3) {
+        throw new Error(
+          `state read failed: value=${secretA} at https://user:pass@example.test/x?token=abc123#frag`,
+        );
+      }
+      return queues.get(page.url)!.shift() ?? state();
+    });
+    const clickFn = vi.fn(async (page: { url: string }) => {
+      if (page.url === buildUrl) {
+        throw new Error(
+          `click failed for ${secretA} at https://user:pass@example.test/x?token=abc123#frag`,
+        );
+      }
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [
+          { action: "type", selector: "#search", text: secretA },
+          { action: "wait", ms: 5 },
+          { action: "click", selector: `.row-${secretA}` },
+          { action: "type", selector: `#field[data-token="${secretB}"]`, text: secretB },
+        ],
+      },
+      {
+        openFn,
+        stateFn,
+        clickFn,
+        typeFn: vi.fn(async () => {}),
+        waitFn: vi.fn(async () => {}),
+      },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain(secretA);
+    expect(serialized).not.toContain(secretB);
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).not.toContain("second-secret");
+    expect(serialized).not.toContain("token=abc123");
+    expect(serialized).not.toContain("user:pass");
+
+    expect(report.steps[0].build.path).toBe("/search/[redacted]/[redacted]");
+    expect(report.steps[0].reference.path).toBe("/search/[redacted]/[redacted]");
+    expect(report.steps[0].action).toBe(
+      `type #search [redacted, ${secretA.length} chars]`,
+    );
+    expect(report.steps[0].status).toBe("same");
+
+    expect(report.steps[1].build.error).toContain("state read failed");
+    expect(report.steps[1].build.error).toContain("[redacted]");
+    expect(report.steps[1].build.error).not.toContain(secretA);
+    expect(report.steps[1].build.error).not.toContain("token=abc123");
+    expect(report.steps[1].status).toBe("unknown");
+
+    expect(report.steps[2].action).toBe("click .row-[redacted]");
+    expect(report.steps[2].build.error).toContain("click failed");
+    expect(report.steps[2].build.error).toContain("[redacted]");
+    expect(report.steps[2].build.error).not.toContain(secretA);
+    expect(report.steps[2].status).toBe("unknown");
+
+    expect(report.steps[3].action).toBe(
+      `type #field[data-token="[redacted]"] [redacted, ${secretB.length} chars]`,
+    );
+    expect(report.steps[3].status).toBe("same");
+  });
+
+  it("compares raw path queries while reporting redacted paths", async () => {
+    const secret = "hunter2-super-secret-token";
+    const deps = scriptedStates({
+      [buildUrl]: [
+        state({ path: "/search?q=initial" }),
+        state({ path: `/search?q=${secret}` }),
+      ],
+      [referenceUrl]: [
+        state({ path: "/search?q=initial" }),
+        state({ path: "/search?q=other" }),
+      ],
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#q", text: secret }],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.steps[0].status).toBe("changed");
+    expect(report.steps[0].differences).toContain("path");
+    expect(report.steps[0].build.path).toBe("/search");
+    expect(report.steps[0].reference.path).toBe("/search");
+    expect(JSON.stringify(report)).not.toContain(secret);
+  });
+
+  it("scrubs typed secrets from returned state fields and scroll roots", async () => {
+    const secret = "hunter2-super-secret-token";
+    const leaked = state({
+      scrollMode: "element",
+      scrollRoot: `div#${secret}`,
+      error: `page leaked ${secret}`,
+      skeletonHash: secret,
+      textHash: secret,
+    });
+    const deps = scriptedStates({
+      [buildUrl]: [state(), leaked],
+      [referenceUrl]: [state(), leaked],
+    });
+    const scrollRootFn = vi.fn(async () => ({
+      scrollMode: "element" as const,
+      scrollRoot: `div#${secret}`,
+      detectionTruncated: false,
+    }));
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#q", text: secret }],
+      },
+      { ...deps, scrollRootFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(JSON.stringify(report)).not.toContain(secret);
+    expect(report.steps[0].build.scrollRoot).toBe("div#[redacted]");
+    expect(report.scroll?.build.scrollRoot).toBe("div#[redacted]");
+    expect(report.steps[0].build.error).toBe("page leaked [redacted]");
+    expect(report.steps[0].build.skeletonHash).toBe("[redacted]");
+    expect(report.steps[0].build.textHash).toBe("[redacted]");
+  });
+
+  it("scrubs future typed secrets from baseline capture errors", async () => {
+    const secret = "hunter2-super-secret-token";
+    const deps = scriptedStates({
+      [buildUrl]: [state()],
+      [referenceUrl]: [state(), state()],
+    });
+    deps.stateFn.mockImplementationOnce(async () => {
+      throw new Error(`baseline leaked ${secret}`);
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#q", text: secret }],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(JSON.stringify(report)).not.toContain(secret);
+    expect(report.evidenceCoverage.limitations).toContain(
+      "build baseline capture failed: baseline leaked [redacted]",
+    );
   });
 
   it("marks no-op scroll steps unknown instead of same", async () => {
@@ -1317,6 +1512,17 @@ describe("stateFromRaw", () => {
     expect(result.scrollRoot).not.toContain("frag");
   });
 
+  it("redacts query strings and hashes from raw state paths", () => {
+    const base = rawState(2);
+    expect(stateFromRaw({ ...base, path: "/search?q=hunter2#frag" }).path).toBe("/search");
+    expect(
+      stateFromRaw({
+        ...base,
+        path: "https://user:pass@example.test/x?token=abc#frag",
+      }).path,
+    ).toBe("https://example.test/x");
+  });
+
   it("carries additive scroll info without changing hashes", () => {
     const base = rawState(2);
     const plain = stateFromRaw(base);
@@ -1360,7 +1566,7 @@ describe("readPageState", () => {
       expect(body.querySelectorAll).toHaveBeenCalledWith("*");
       expect(result.elementCount).toBe(2);
       expect(result.scrollY).toBe(33);
-      expect(result.path).toBe("/flow?x=1");
+      expect(result.path).toBe("/flow");
     } finally {
       g.document = saved.document;
       g.window = saved.window;

@@ -318,15 +318,17 @@ describe("S1b layered tokens, import conditions, string-safe imports", () => {
     );
   });
 
-  it("keeps the original import and warns when media-tagged import conditions cannot combine", () => {
+  it("drops the import and warns when media-tagged import conditions cannot combine", () => {
     for (const inner of ["print", "print, tv", "not print"]) {
       const styles = splitStyles(
         `<style media="screen">@import "https://user:pass@cdn.test/x.css?token=secret" ${inner}; .x { color: red; }</style>`,
       );
-      expect(styles.warnings?.some((w) => w.includes("uncombined"))).toBe(true);
-      expect(styles.siteCss).toContain(
-        `@import "https://user:pass@cdn.test/x.css?token=secret" ${inner};`,
-      );
+      expect(styles.warnings?.some((w) => w.includes("uncombined") && w.includes("import dropped"))).toBe(true);
+      expect(styles.siteCss).not.toContain("@import");
+      expect(styles.siteCss).toContain(".x { color: red; }");
+      if (inner === "print") {
+        expect(styles.warnings?.some((w) => w.includes("empty intersection") && w.includes("import dropped"))).toBe(true);
+      }
       const warnings = styles.warnings?.join(" ") ?? "";
       expect(warnings).not.toContain("user:pass");
       expect(warnings).not.toContain("token=secret");
@@ -335,8 +337,14 @@ describe("S1b layered tokens, import conditions, string-safe imports", () => {
     const split = splitBuild(
       '<style media="screen">@import "https://user:pass@cdn.test/x.css?token=secret" print;</style>',
     );
-    expect(split.warnings.some((w) => w.includes("uncombined"))).toBe(true);
+    expect(split.warnings.some((w) => w.includes("uncombined") && w.includes("import dropped"))).toBe(true);
+    expect(split.styles.siteCss).not.toContain("@import");
     expect(split.warnings.join(" ")).not.toContain("token=secret");
+    const malformed = splitStyles(
+      '<style media="screen">@import "https://cdn.test/m.css" supports(display: grid; .x { color: red; }</style>',
+    );
+    expect(malformed.warnings?.some((w) => w.includes("uncombined") && w.includes("import dropped"))).toBe(true);
+    expect(malformed.siteCss).not.toContain("@import");
   });
 
   it("does not treat @import inside quoted strings as a stylesheet import", () => {

@@ -198,6 +198,123 @@ describe("rebuild-shape local stylesheet folding", () => {
     }
   });
 
+  it("keeps inline <style> before a later stylesheet link in place (cascade barrier)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rebuild-stylebarrier-"));
+    try {
+      writeFileSync(join(dir, "local.css"), ".c-0 p { color: rgb(4, 5, 6); }\n");
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head>
+<style media="screen">.c-0 p { color: rgb(1, 2, 3); }</style>
+<link rel="stylesheet" href="https://cdn.test/remote.css">
+<link rel="stylesheet" href="local.css">
+</head><body><section class="c-0"><p>x</p></section></body></html>`,
+      );
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({ html: join(dir, "index.html"), target, out });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings.some((w) => w.includes("preserve cascade order"))).toBe(false);
+        const headPath =
+          target === "next"
+            ? join(out, "app", "layout.tsx")
+            : target === "vite"
+              ? join(out, "index.html")
+              : join(out, "src", "pages", "index.astro");
+        const head = readFileSync(headPath, "utf8");
+        const styleAt = head.indexOf("rgb(1, 2, 3)");
+        const remoteAt = head.indexOf("https://cdn.test/remote.css");
+        expect(styleAt).toBeGreaterThan(-1);
+        expect(remoteAt).toBeGreaterThan(styleAt);
+        if (target === "astro") expect(head).toContain("<style is:inline");
+        if (target === "next") {
+          expect(head).toContain('media="screen"');
+          expect(head).toContain("dangerouslySetInnerHTML");
+        }
+        const cssPath = target === "next" ? join(out, "app", "globals.css") : join(out, "src", "styles", "site.css");
+        const css = readFileSync(cssPath, "utf8");
+        expect(css).not.toContain("rgb(1, 2, 3)");
+        expect(css).not.toContain("remote.css");
+        // The local link after the remote link still folds into the aggregate CSS.
+        expect(css).toContain("rgb(4, 5, 6)");
+        const assetRoot = target === "vite" ? out : join(out, "public");
+        expect(existsSync(join(assetRoot, "local.css"))).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns when an @import in a later style block hoists across earlier rules", async () => {
+    const html = `<!doctype html><html><head>
+<style>.x { color: rgb(1, 0, 0); }</style>
+<style>@import "https://cdn.test/a.css"; .y { color: rgb(0, 0, 1); }</style>
+</head><body><section class="c-0"><p class="x y">x</p></section></body></html>`;
+    const split = splitBuild(html);
+    expect(split.styles.hoistedImports).toEqual(['@import "https://cdn.test/a.css";']);
+    expect(
+      split.warnings.some((w) => w.includes("late CSS @import") && w.includes("https://cdn.test/a.css")),
+    ).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-late-style-"));
+    try {
+      writeFileSync(join(dir, "index.html"), html);
+      const res = await buildProject({ html: join(dir, "index.html"), target: "next", out: join(dir, "out") });
+      if ("error" in res) throw new Error(res.error);
+      expect(
+        res.warnings.some((w) => w.includes("late CSS @import") && w.includes("https://cdn.test/a.css")),
+      ).toBe(true);
+      const css = readFileSync(join(dir, "out", "app", "globals.css"), "utf8");
+      expect(css.indexOf('@import "https://cdn.test/a.css";')).toBeLessThan(css.indexOf(".x {"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps pinned head style relative asset URLs working at the site root in every target", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-pinned-asset-"));
+    try {
+      mkdirSync(join(dir, "img"));
+      writeFileSync(join(dir, "img", "pinned.png"), Buffer.from([9, 8, 7]));
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head>
+<style>.c-0 .hero { background-image: url("img/pinned.png?v=1"); }</style>
+<link rel="stylesheet" href="https://cdn.test/remote.css">
+</head><body><section class="c-0"><div class="hero">x</div></section></body></html>`,
+      );
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({ html: join(dir, "index.html"), target, out });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings).toEqual([]);
+        const headPath =
+          target === "next"
+            ? join(out, "app", "layout.tsx")
+            : target === "vite"
+              ? join(out, "index.html")
+              : join(out, "src", "pages", "index.astro");
+        const head = readFileSync(headPath, "utf8");
+        expect(head).toContain('img/pinned.png?v=1');
+        expect(head.indexOf("img/pinned.png?v=1")).toBeLessThan(head.indexOf("https://cdn.test/remote.css"));
+        const cssPath = target === "next" ? join(out, "app", "globals.css") : join(out, "src", "styles", "site.css");
+        if (existsSync(cssPath)) expect(readFileSync(cssPath, "utf8")).not.toContain("img/pinned.png");
+        const assetRoot = target === "vite" ? out : join(out, "public");
+        expect(existsSync(join(assetRoot, "img", "pinned.png"))).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("inline <style> after the last kept stylesheet link still moves to site CSS", () => {
+    const split = splitBuild(
+      `<!doctype html><html><head><link rel="stylesheet" href="https://cdn.test/remote.css"><style>.c-0 p { color: rgb(2, 2, 2); }</style></head><body><section class="c-0"><p>x</p></section></body></html>`,
+    );
+    expect(split.styles.siteCss).toContain(".c-0 p { color: rgb(2, 2, 2); }");
+    expect(split.headTags.some((t) => t.kind === "styleBlock")).toBe(false);
+  });
+
   it("does not fold @import text inside CSS strings (linked and inline styles)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rebuild-cssstring-"));
     try {
@@ -265,7 +382,7 @@ describe("rebuild-shape local stylesheet folding", () => {
     }
   });
 
-  it("warns (without dropping silently) when media-tagged remote imports cannot combine", async () => {
+  it("drops media-tagged remote imports with a redacted warning when conditions conflict (empty intersection)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rebuild-uncombined-"));
     try {
       writeFileSync(
@@ -275,13 +392,17 @@ describe("rebuild-shape local stylesheet folding", () => {
       const out = join(dir, "out");
       const res = await buildProject({ html: join(dir, "index.html"), target: "next", out });
       if ("error" in res) throw new Error(res.error);
-      expect(res.warnings.some((w) => w.includes("uncombined"))).toBe(true);
+      expect(
+        res.warnings.some((w) => w.includes("uncombined") && w.includes("empty intersection") && w.includes("import dropped")),
+      ).toBe(true);
       for (const w of res.warnings) {
         expect(w).not.toContain("user:pass");
         expect(w).not.toContain("token=secret");
+        expect(w.length).toBeLessThanOrEqual(500);
       }
       const css = readFileSync(join(out, "app", "globals.css"), "utf8");
-      expect(css).toContain('@import "https://user:pass@cdn.test/x.css?token=secret" print;');
+      expect(css).not.toContain("@import");
+      expect(css).not.toContain("{ @import");
       expect(css).toContain("@media screen { .c-0 p { color: rgb(1, 2, 3); } }");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -321,13 +442,13 @@ describe("rebuild-shape local stylesheet folding", () => {
     }
   });
 
-  it("warns and keeps the conditional block when a child remote import condition is not representable", async () => {
+  it("drops a child remote import with a warning when its condition is not representable (never nests @import)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rebuild-unrep-"));
     try {
       writeFileSync(join(dir, "a.css"), '@import "child.css" screen;\n.c-0 .a { color: rgb(4, 5, 6); }\n');
       writeFileSync(
         join(dir, "child.css"),
-        '@import "https://cdn.test/font.css" print;\n.c-0 p { color: rgb(1, 2, 3); }\n',
+        `@import "https://user:pass@cdn.test/font.css?token=secret" print;\n.c-0 p { color: rgb(1, 2, 3); }\n`,
       );
       writeFileSync(
         join(dir, "index.html"),
@@ -336,11 +457,54 @@ describe("rebuild-shape local stylesheet folding", () => {
       const out = join(dir, "out");
       const res = await buildProject({ html: join(dir, "index.html"), target: "next", out });
       if ("error" in res) throw new Error(res.error);
-      expect(res.warnings.some((w) => w.includes("condition kept as block") && w.includes("a.css"))).toBe(true);
-      expect(res.warnings.some((w) => w.includes("remote CSS @import retained"))).toBe(true);
+      expect(
+        res.warnings.some(
+          (w) => w.includes("remote import dropped") && w.includes("a.css") && w.includes("child.css"),
+        ),
+      ).toBe(true);
+      expect(res.warnings.some((w) => w.includes("condition kept as block"))).toBe(false);
+      for (const w of res.warnings) {
+        expect(w).not.toContain("user:pass");
+        expect(w).not.toContain("token=secret");
+        expect(w.length).toBeLessThanOrEqual(500);
+      }
       const css = readFileSync(join(out, "app", "globals.css"), "utf8");
-      expect(css).toContain('@media screen { @import "https://cdn.test/font.css" print;');
-      expect(css).toContain(".c-0 p { color: rgb(1, 2, 3); }");
+      expect(css).not.toContain("@import");
+      expect(css).not.toContain("@media screen { @import");
+      expect(css).toContain("@media screen { .c-0 p { color: rgb(1, 2, 3); } }");
+      expect(css).toContain(".c-0 .a { color: rgb(4, 5, 6); }");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts and caps the dropped-child-import warning for an unrepresentable condition", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rebuild-unrep-cap-"));
+    try {
+      const longUrl = `https://user:pass@cdn.test/${"a".repeat(700)}.css?token=secret`;
+      writeFileSync(join(dir, "a.css"), '@import "child.css" screen;\n.c-0 .a { color: rgb(4, 5, 6); }\n');
+      writeFileSync(
+        join(dir, "child.css"),
+        `@import "${longUrl}" print;\n.c-0 p { color: rgb(1, 2, 3); }\n`,
+      );
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head><link rel="stylesheet" href="a.css"></head><body><section class="c-0"><p>x</p></section></body></html>`,
+      );
+      const out = join(dir, "out");
+      const res = await buildProject({ html: join(dir, "index.html"), target: "next", out });
+      if ("error" in res) throw new Error(res.error);
+      const dropped = res.warnings.filter((w) => w.includes("remote import dropped"));
+      expect(dropped.length).toBeGreaterThanOrEqual(1);
+      expect(dropped.some((w) => w.length <= 500 && w.endsWith("..."))).toBe(true);
+      for (const w of res.warnings) {
+        expect(w).not.toContain("user:pass");
+        expect(w).not.toContain("token=secret");
+        expect(w.length).toBeLessThanOrEqual(500);
+      }
+      const css = readFileSync(join(out, "app", "globals.css"), "utf8");
+      expect(css).not.toContain("@import");
+      expect(css).toContain("@media screen { .c-0 p { color: rgb(1, 2, 3); } }");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -532,5 +696,19 @@ describe("cascade order across former bucket boundaries", () => {
     expect(css).toContain("@media (min-width: 700px) { :root { --ink: rgb(9, 8, 7); } }");
     expect(css).toContain("@supports (display: grid) { :root { --sup: rgb(7, 8, 9); } }");
     expect(css).toContain("@layer base { :root { --layer: rgb(5, 6, 7); --layer-only: rgb(4, 5, 6); } }");
+  });
+});
+
+describe("rehost script src URL hardening", () => {
+  it("escapes unquoted script src so loader rewriting cannot create new on* attributes", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main><script src=./app.js"onload="window.__hits=1></script></body></html>`;
+    const split = splitBuild(html);
+    const vite = byPath(emitForTarget("vite", html))["index.html"] ?? "";
+    const astro = byPath(emitForTarget("astro", html))["src/pages/index.astro"] ?? "";
+    expect(split.rehost).not.toBeNull();
+    for (const out of [vite, astro]) {
+      expect(out).toContain("&quot;onload=&quot;");
+      expect(out).not.toMatch(/\son[a-z]+\s*=/i);
+    }
   });
 });

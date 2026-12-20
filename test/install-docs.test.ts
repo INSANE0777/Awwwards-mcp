@@ -519,11 +519,14 @@ describe("rebuild precision documentation", () => {
     for (const token of [
       "fidelity: true",
       "ONE source-ordered stylesheet",
-      "typed text is never echoed in the report",
+      "all typed text is scrubbed from every report field",
       "strict HTML/SVG syntax",
       "detected active scroller",
       "remote CSS @import retained",
       "root-absolute",
+      "CSS @import condition not representable",
+      "`srcdoc` is dropped",
+      "late CSS @import rule(s) hoisted",
     ]) {
       expect(section, token).toContain(token);
     }

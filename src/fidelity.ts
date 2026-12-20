@@ -159,7 +159,7 @@ const LIMITATIONS = {
   evidenceOnly:
     "DOM+visual evidence only: fidelity metrics and deltas never change verify_build's legacy overall score or verdict.",
   blocks:
-    "Blocks are visible text-bearing elements and media elements capped at maxBlocks; text and style values are truncated; elements hidden by display/visibility/opacity (own or up to 16 ancestors) and zero-size elements are skipped.",
+    "Blocks are visible text-bearing elements and media elements capped at maxBlocks; text and style values are truncated; elements hidden by display/visibility or opacity (own <= 0.05 or cumulative up to 16 ancestors <= 0.05) and zero-size elements are skipped.",
   offscreen:
     "Elements hidden only by clipping/off-canvas positioning or occlusion by other elements are not filtered out: clipped and off-canvas content is still measured.",
   noAntiAlias:
@@ -917,12 +917,13 @@ export interface FidelityExtraction {
 
 /**
  * Init script registered before any page script runs. Captures pristine
- * intrinsics into a non-writable, non-configurable random-key closure property
- * so a hostile page cannot tamper with Array.prototype.push, DOM probes or
- * String/Number helpers used by the extraction/wait snippets.
+ * intrinsics into a frozen object installed under a random non-enumerable,
+ * non-writable, non-configurable global key so a hostile page cannot find and
+ * overwrite the DOM probes or String/Number helpers used by the extraction and
+ * wait snippets.
  */
 export function fidelityTamperGuardSource(key: string): string {
-  return `(function(key){try{var g=globalThis;var O=g.Object;var R=g.Reflect;var dp=g.Document&&g.Document.prototype;var ep=g.Element&&g.Element.prototype;var et=g.EventTarget&&g.EventTarget.prototype;var sp=g.String&&g.String.prototype;var guard={defineProperty:O.defineProperty,apply:R&&R.apply,querySelectorAll:(dp&&dp.querySelectorAll)||(ep&&ep.querySelectorAll)||null,closest:(ep&&ep.closest)||null,getBoundingClientRect:(ep&&ep.getBoundingClientRect)||null,getComputedStyle:g.getComputedStyle||null,setTimeout:g.setTimeout||null,addEventListener:(et&&et.addEventListener)||null,String:g.String,Number:g.Number,parseFloat:g.parseFloat,stringReplace:sp&&sp.replace,stringSlice:sp&&sp.slice,stringTrim:sp&&sp.trim,stringToLowerCase:sp&&sp.toLowerCase,stringSearch:sp&&sp.search,numberIsFinite:g.Number&&g.Number.isFinite,mathRound:g.Math&&g.Math.round,mathMin:g.Math&&g.Math.min,mathMax:g.Math&&g.Math.max,mathFloor:g.Math&&g.Math.floor};O.defineProperty(g,key,{value:guard,writable:false,configurable:false,enumerable:false});}catch(e){}})(${JSON.stringify(key)});`;
+  return `(function(key){try{var g=globalThis;var O=g.Object;var R=g.Reflect;var dp=g.Document&&g.Document.prototype;var ep=g.Element&&g.Element.prototype;var et=g.EventTarget&&g.EventTarget.prototype;var sp=g.String&&g.String.prototype;var guard={defineProperty:O.defineProperty,apply:R&&R.apply,querySelectorAll:(dp&&dp.querySelectorAll)||(ep&&ep.querySelectorAll)||null,closest:(ep&&ep.closest)||null,getBoundingClientRect:(ep&&ep.getBoundingClientRect)||null,checkVisibility:(ep&&ep.checkVisibility)||null,getComputedStyle:g.getComputedStyle||null,setTimeout:g.setTimeout||null,addEventListener:(et&&et.addEventListener)||null,String:g.String,Number:g.Number,parseFloat:g.parseFloat,stringReplace:sp&&sp.replace,stringSlice:sp&&sp.slice,stringTrim:sp&&sp.trim,stringToLowerCase:sp&&sp.toLowerCase,stringSearch:sp&&sp.search,numberIsFinite:g.Number&&g.Number.isFinite,mathRound:g.Math&&g.Math.round,mathMin:g.Math&&g.Math.min,mathMax:g.Math&&g.Math.max,mathFloor:g.Math&&g.Math.floor};O.freeze(guard);O.defineProperty(g,key,{value:guard,writable:false,configurable:false,enumerable:false});}catch(e){}})(${JSON.stringify(key)});`;
 }
 
 /**
@@ -1166,16 +1167,18 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
       }
       return el.closest(selector);
     };
-    // Element.checkVisibility handles display:none, visibility overrides and the
-    // opacity chain; the bounded ancestor walk is the fallback for fake/old DOMs
-    // (up to 16 ancestors, cumulative opacity <= 0.05 counts as hidden).
+    // Element.checkVisibility is called through the guard's captured native
+    // reference (page overrides cannot reach it) and trusted only when it
+    // returns false: Chromium reports near-zero opacity chains as visible, so
+    // the bounded ancestor walk (up to 16 ancestors, cumulative opacity <= 0.05
+    // counts as hidden) always runs before a block is kept.
     const isHidden = function (el: any, ownOpacity: number): boolean {
       try {
-        if (el && typeof el.checkVisibility === "function") {
-          const visible = call(el.checkVisibility, el, [
+        if (guard && typeof guard.checkVisibility === "function") {
+          const visible = call(guard.checkVisibility, el, [
             { checkOpacity: true, checkVisibilityCSS: true },
           ]);
-          if (typeof visible === "boolean") return !visible;
+          if (visible === false) return true;
         }
       } catch {
         /* fall through to the bounded ancestor walk */
@@ -1842,7 +1845,8 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         FIDELITY_LIMITS.defaultMaxBlocks,
       );
       const includePixels = args.includePixels !== false;
-      const tamperGuardKey = `__awwwards_fidelity_guard_${randomUUID().replace(/-/g, "")}`;
+      // Opaque random key: no predictable prefix for page scripts to scan for.
+      const tamperGuardKey = randomUUID().replace(/-/g, "");
 
       const capture = async (
         url: string,

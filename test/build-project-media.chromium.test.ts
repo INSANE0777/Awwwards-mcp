@@ -256,5 +256,40 @@ if (!browser && REQUIRED) {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it("inline style before a remote stylesheet keeps cascade parity after build", { timeout: 60_000 }, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-media-style-order-"));
+      try {
+        const remoteCss = "data:text/css," + encodeURIComponent(".hero { color: rgb(9, 8, 7); }");
+        const source = `<!doctype html><html><head><title>style-order</title>
+<style>.hero { color: rgb(1, 2, 3); }</style>
+<link rel="stylesheet" href="${remoteCss}">
+</head><body><section class="c-0"><p class="hero">H</p></section></body></html>`;
+        const sourcePath = join(dir, "index.html");
+        writeFileSync(sourcePath, source);
+        const res = await buildProject({ html: sourcePath, target: "vite", out: join(dir, "out") });
+        if ("error" in res) throw new Error(res.error);
+        const built = await builtViteHtml(sourcePath);
+        const styleAt = built.indexOf(".hero { color: rgb(1, 2, 3); }");
+        expect(styleAt).toBeGreaterThan(-1);
+        expect(styleAt).toBeLessThan(built.indexOf("data:text/css"));
+        const page = await browser!.newPage({ viewport: { width: 800, height: 600 } });
+        try {
+          for (const html of [source, built]) {
+            await load(page, html);
+            const color = await page.evaluate(() => {
+              const hero = document.querySelector(".hero");
+              if (!hero) throw new Error("fixture element missing");
+              return getComputedStyle(hero).color;
+            });
+            expect(color).toBe("rgb(9, 8, 7)");
+          }
+        } finally {
+          await page.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 }

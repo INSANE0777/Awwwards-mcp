@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { coverageFrom, type EvidenceCoverage } from "./coverage.js";
-import { redactUrlsInText } from "./public-net.js";
+import { redactUrl, redactUrlsInText } from "./public-net.js";
 import type { WaitStrategy } from "./structure.js";
 import { resolveViewport } from "./viewport.js";
 
@@ -182,6 +182,16 @@ export function textHash(text: string): string {
   return sha1(collapseWhitespace(text).slice(0, MAX_TEXT_CHARS));
 }
 
+// Keep raw paths out of the report (queried URLs can carry typed secrets) while
+// preserving raw-path comparison semantics between build and reference.
+const RAW_PATHS = new WeakMap<FlowState, string>();
+const rawPathOf = (state: FlowState): string => RAW_PATHS.get(state) ?? state.path;
+const carryRawPath = (from: FlowState, to: FlowState): FlowState => {
+  const rawPath = RAW_PATHS.get(from);
+  if (rawPath !== undefined) RAW_PATHS.set(to, rawPath);
+  return to;
+};
+
 export function stateFromRaw(raw: FlowRawState): FlowState {
   const text = collapseWhitespace(typeof raw.text === "string" ? raw.text : "");
   const skeleton = Array.isArray(raw.skeleton)
@@ -195,9 +205,10 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
     scrollMode === "element" && typeof raw.scrollRoot === "string" && raw.scrollRoot.trim()
       ? redactUrlsInText(raw.scrollRoot.trim()).slice(0, MAX_SCROLL_ROOT_LABEL)
       : undefined;
+  const rawPath = typeof raw.path === "string" ? raw.path : "";
 
-  return {
-    path: typeof raw.path === "string" ? raw.path : "",
+  const state: FlowState = {
+    path: redactUrl(rawPath),
     scrollY: Number.isFinite(raw.scrollY) ? raw.scrollY : 0,
     scrollMode,
     ...(scrollRoot ? { scrollRoot } : {}),
@@ -209,6 +220,8 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
     textTruncated: text.length > MAX_TEXT_CHARS,
     complete: true,
   };
+  RAW_PATHS.set(state, rawPath);
+  return state;
 }
 
 // Runs IN THE PAGE via page.evaluate(SCROLL_ROOT_SNIPPET, { scanLimit }).
@@ -599,11 +612,11 @@ export async function readPageState(
   )) as FlowRawState;
   const state = stateFromRaw(raw);
   if (elementMode && state.scrollMode !== "element") {
-    return {
+    return carryRawPath(state, {
       ...state,
       complete: false,
       error: "scroll root disappeared: the marked inner scroller is no longer in the DOM",
-    };
+    });
   }
   if (elementMode && state.scrollMode === "element" && scrollInfo?.scrollRoot && !state.scrollRoot) {
     state.scrollRoot = scrollInfo.scrollRoot;
@@ -641,11 +654,97 @@ async function openWithPlaywright(
   }
 }
 
-const message = (err: unknown, secret?: string): string => {
-  let text = redactUrlsInText(err instanceof Error ? err.message : String(err));
-  if (secret) text = text.split(secret).join("[redacted]");
+const pickRedactionMarker = (secrets: readonly string[]): string =>
+  ["[redacted]", "[hidden]", "[masked]", "[***]", "###"].find(
+    (marker) => !secrets.some((secret) => marker.includes(secret)),
+  ) ?? "";
+
+const scrubSecrets = (
+  value: string,
+  secrets: readonly string[],
+  marker: string,
+): string => {
+  let out = value;
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join(marker);
+  }
+  return out;
+};
+
+const collectTypeSecrets = (steps: readonly FlowAction[]): string[] =>
+  Array.from(
+    new Set(steps.flatMap((step) => (step.action === "type" ? [step.text] : []))),
+  )
+    .filter((secret) => secret.length > 0)
+    .sort((a, b) => b.length - a.length);
+
+const message = (
+  err: unknown,
+  secrets: readonly string[] = [],
+  marker = "[redacted]",
+): string => {
+  const text = scrubSecrets(
+    redactUrlsInText(err instanceof Error ? err.message : String(err)),
+    secrets,
+    marker,
+  );
   return text.slice(0, 500);
 };
+
+const sanitizeText = (
+  value: string,
+  secrets: readonly string[],
+  marker: string,
+): string => scrubSecrets(redactUrlsInText(value), secrets, marker);
+
+const sanitizeState = (
+  state: FlowState,
+  secrets: readonly string[],
+  marker: string,
+): FlowState => {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(state)) {
+    if (typeof value !== "string") out[key] = value;
+    else if (key === "path") out[key] = scrubSecrets(redactUrl(value), secrets, marker);
+    else if (key === "error" || key === "scrollRoot") {
+      out[key] = sanitizeText(value, secrets, marker);
+    } else out[key] = scrubSecrets(value, secrets, marker);
+  }
+  return out as unknown as FlowState;
+};
+
+const sanitizeScrollInfo = (
+  info: FlowScrollInfo,
+  secrets: readonly string[],
+  marker: string,
+): FlowScrollInfo => ({
+  ...info,
+  ...(info.scrollRoot === undefined
+    ? {}
+    : { scrollRoot: sanitizeText(info.scrollRoot, secrets, marker) }),
+});
+
+// Difference labels are fixed tool vocabulary, not page text; leave them
+// intact so short typed values ("x" in "text") don't corrupt comparisons.
+const DIFFERENCE_LABELS = new Set([
+  "path",
+  "scrollMode",
+  "scrollDelta",
+  "skeleton",
+  "text",
+  "elementCount",
+  "scroll root disappeared",
+]);
+const sanitizeDifferences = (
+  differences: readonly string[],
+  secrets: readonly string[],
+  marker: string,
+): string[] =>
+  differences.map((difference) =>
+    DIFFERENCE_LABELS.has(difference)
+      ? difference
+      : sanitizeText(difference, secrets, marker),
+  );
 
 function errorState(error: string): FlowState {
   return {
@@ -662,18 +761,23 @@ function errorState(error: string): FlowState {
 }
 
 function withError(state: FlowState, error: string): FlowState {
-  return { ...state, complete: false, error };
+  return carryRawPath(state, { ...state, complete: false, error });
 }
 
-function actionLabel(step: FlowAction): string {
+function actionLabel(
+  step: FlowAction,
+  secrets: readonly string[] = [],
+  marker = "[redacted]",
+): string {
   if (step.action === "scroll") return `scroll y=${step.y}`;
   if (step.action === "wait") return `wait ${step.ms}ms`;
-  const selector = redactUrlsInText(step.selector);
+  const selector = scrubSecrets(redactUrlsInText(step.selector), secrets, marker);
   if (step.action === "click") return `click ${selector}`;
   if (step.action === "hover") return `hover ${selector}`;
   if (step.action === "focus") return `focus ${selector}`;
   // Typed text may be a password/token: never include it in report labels.
-  return `type ${selector} [redacted, ${step.text.length} chars]`;
+  const tag = marker.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, "") || "hidden";
+  return `type ${selector} [${tag}, ${step.text.length} chars]`;
 }
 
 function compareStates(
@@ -705,7 +809,7 @@ function compareStates(
   const buildMode = build.scrollMode ?? "document";
   const referenceMode = reference.scrollMode ?? "document";
   const changed: Array<[string, boolean]> = [
-    ["path", build.path !== reference.path],
+    ["path", rawPathOf(build) !== rawPathOf(reference)],
     ["scrollMode", buildMode !== referenceMode],
     ["scrollDelta", buildDelta !== referenceDelta],
     ["skeleton", build.skeletonHash !== reference.skeletonHash],
@@ -737,6 +841,8 @@ export async function verifyFlow(
   args: VerifyFlowArgs,
   deps: VerifyFlowDeps = {},
 ): Promise<FlowReport | { error: string }> {
+  const secrets = collectTypeSecrets(args.steps);
+  const marker = pickRedactionMarker(secrets);
   const scrollInfoByPage = new Map<any, FlowScrollInfo>();
   const open = deps.openFn ?? openWithPlaywright;
   const readState =
@@ -794,11 +900,11 @@ export async function verifyFlow(
     return info;
   };
 
-  const capture = async (page: any, secret?: string): Promise<FlowState> => {
+  const capture = async (page: any): Promise<FlowState> => {
     try {
       return await readState(page);
     } catch (err) {
-      return errorState(message(err, secret));
+      return errorState(message(err, secrets, marker));
     }
   };
 
@@ -824,7 +930,7 @@ export async function verifyFlow(
       }
       return null;
     } catch (err) {
-      return message(err, step.action === "type" ? step.text : undefined);
+      return message(err, secrets, marker);
     }
   };
 
@@ -832,7 +938,7 @@ export async function verifyFlow(
   try {
     buildOpened = await open(args.buildUrl, opts);
   } catch (err) {
-    return { error: `build page could not be opened: ${message(err)}` };
+    return { error: `build page could not be opened: ${message(err, secrets, marker)}` };
   }
 
   let referenceOpened: OpenedFlowPage;
@@ -840,7 +946,7 @@ export async function verifyFlow(
     referenceOpened = await open(args.referenceUrl, opts);
   } catch (err) {
     await buildOpened.close().catch(() => {});
-    return { error: `reference page could not be opened: ${message(err)}` };
+    return { error: `reference page could not be opened: ${message(err, secrets, marker)}` };
   }
 
   try {
@@ -868,9 +974,8 @@ export async function verifyFlow(
       const buildActionError = await runAction(buildOpened.page, step);
       const referenceActionError = await runAction(referenceOpened.page, step);
 
-      const stepSecret = step.action === "type" ? step.text : undefined;
-      let buildState = await capture(buildOpened.page, stepSecret);
-      let referenceState = await capture(referenceOpened.page, stepSecret);
+      let buildState = await capture(buildOpened.page);
+      let referenceState = await capture(referenceOpened.page);
       if (buildActionError) buildState = withError(buildState, buildActionError);
       if (referenceActionError) referenceState = withError(referenceState, referenceActionError);
 
@@ -903,12 +1008,19 @@ export async function verifyFlow(
         );
       }
 
+      const comparison = compareStates(
+        buildState,
+        referenceState,
+        buildBaseline,
+        referenceBaseline,
+      );
       steps.push({
         index: offset + 1,
-        action: actionLabel(step),
-        build: buildState,
-        reference: referenceState,
-        ...compareStates(buildState, referenceState, buildBaseline, referenceBaseline),
+        action: actionLabel(step, secrets, marker),
+        build: sanitizeState(buildState, secrets, marker),
+        reference: sanitizeState(referenceState, secrets, marker),
+        status: comparison.status,
+        differences: sanitizeDifferences(comparison.differences, secrets, marker),
       });
       buildBefore = buildState;
       referenceBefore = referenceState;
@@ -922,7 +1034,7 @@ export async function verifyFlow(
         step.reference.skeletonTruncated ||
         step.reference.textTruncated,
     );
-    const limitations = [...baselineErrors];
+    const limitations = baselineErrors.map((line) => sanitizeText(line, secrets, marker));
     if (buildScroll.detectionTruncated) {
       limitations.push(
         `build scroll-root detection was truncated at ${MAX_SCROLL_ROOT_SCAN} elements; an inner scroller may have been missed`,
@@ -948,13 +1060,16 @@ export async function verifyFlow(
       buildUrl: args.buildUrl,
       referenceUrl: args.referenceUrl,
       steps,
-      scroll: { build: buildScroll, reference: referenceScroll },
+      scroll: {
+        build: sanitizeScrollInfo(buildScroll, secrets, marker),
+        reference: sanitizeScrollInfo(referenceScroll, secrets, marker),
+      },
       // collected = steps with decisive same/changed evidence.
       evidenceCoverage: coverageFrom({
         collected: steps.length - unknown,
         excluded: unknown,
         total: steps.length,
-        limitations,
+        limitations: limitations.map((line) => sanitizeText(line, secrets, marker)),
       }),
     };
   } finally {

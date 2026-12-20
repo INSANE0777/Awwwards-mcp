@@ -55,7 +55,7 @@ export interface SplitStyles {
   headLinks: string[]; // verbatim <link rel=stylesheet> tags (font services ship; content urls never)
   perSection: Map<string, string>; // className -> rules mentioning it (organizational; not emitted: bucket order can invert cascade)
   sharedCss: string; // rules not attributed to a section (organizational; not emitted for rebuild targets)
-  siteCss: string; // every rule (including :root and @layer statements) in original source order (cascade-safe stylesheet for all shapes)
+  siteCss: string; // every rule (including :root and @layer statements) in original source order except head styles pinned before a kept link
   hoistedImports: string[]; // @import rules that appeared after a rule and were moved to the top
   warnings?: string[]; // split-local warnings (e.g. uncombinable media on a remote @import)
 }
@@ -118,7 +118,8 @@ export interface EmitResult {
 export type HeadTag =
   | { kind: "external"; tag: string }
   | { kind: "inline"; js: string }
-  | { kind: "style"; tag: string };
+  | { kind: "style"; tag: string }
+  | { kind: "styleBlock"; tag: string }; // inline <style> pinned before a kept stylesheet link
 
 export interface Split {
   html: string;
@@ -682,10 +683,31 @@ const combineMediaQueries = (a: string, b: string): string | null => {
   return [type, cond].filter(Boolean).join(" and ");
 };
 
+const mediaTypePredicate = (query: string): { negated: boolean; type: string } | null => {
+  const parsed = splitMediaQuery(query);
+  if (!parsed || parsed.type === "") return null;
+  const m = /^(not|only)?\s*([A-Za-z][\w-]*)$/i.exec(parsed.type);
+  if (!m) return null;
+  const type = (m[2] ?? "").toLowerCase();
+  if (type === "all") return null;
+  return { negated: (m[1] ?? "").toLowerCase() === "not", type };
+};
+
+// True when two media queries match disjoint device classes (e.g. screen vs
+// print): their intersection is empty, so an import carrying both can be
+// dropped rather than reverting to the inner condition alone.
+const mediaQueriesDisjoint = (a: string, b: string): boolean => {
+  const pa = mediaTypePredicate(a);
+  const pb = mediaTypePredicate(b);
+  if (!pa || !pb || (pa.negated && pb.negated)) return false;
+  return pa.negated !== pb.negated ? pa.type === pb.type : pa.type !== pb.type;
+};
+
 // Places the style element's media condition in the media slot of the @import
-// grammar (after layer()/supports()). When the two media conditions cannot be
-// combined (conflicting types, comma lists, `not`), the original import is kept
-// unchanged and reported so the outer condition is never silently dropped.
+// grammar (after layer()/supports()). An @import is only valid at the top
+// level: when the two media conditions cannot be combined, the import is
+// dropped with a warning instead of emitting it with its original condition
+// (which would lose the enclosing media or nest it in an invalid block).
 const appendImportMedia = (raw: string, media: string): { css: string; warning: string } => {
   const m = new RegExp(CSS_IMPORT_ONE.source, "i").exec(raw);
   if (!m) return { css: raw, warning: "" };
@@ -693,16 +715,21 @@ const appendImportMedia = (raw: string, media: string): { css: string; warning: 
   const parsed = parseImportCondition(rawCondition);
   if (!parsed) {
     return {
-      css: raw,
-      warning: `CSS @import media condition uncombined (kept original import): ${raw.trim()}`,
+      css: "",
+      warning: `CSS @import media condition uncombined (import dropped): ${raw.trim()}`,
     };
   }
   const existing = parsed.media;
-  const combined = existing === "" ? media : combineMediaQueries(existing, media);
+  if (existing === "") {
+    const urlPart = raw.slice(0, raw.length - 1 - rawCondition.length).trimEnd();
+    return { css: `${urlPart} ${formatImportCondition({ ...parsed, media })};`, warning: "" };
+  }
+  const combined = combineMediaQueries(existing, media);
   if (combined === null) {
+    const reason = mediaQueriesDisjoint(existing, media) ? "empty intersection, " : "";
     return {
-      css: raw,
-      warning: `CSS @import media condition uncombined (kept original import): ${raw.trim()}`,
+      css: "",
+      warning: `CSS @import media condition uncombined (${reason}import dropped): ${raw.trim()}`,
     };
   }
   if (combined === "") return { css: raw, warning: "" };
@@ -791,6 +818,43 @@ const scanLayerOrder = (
   }
 };
 
+const STYLE_BLOCK_RE = /<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi;
+const STYLESHEET_LINK_RE = /<link\s[^>]*rel\s*=\s*["']?stylesheet["']?[^>]*>/gi;
+
+export interface PinnedHeadStyle {
+  start: number; // offset within the scanned head markup
+  tag: string;
+}
+
+// A stylesheet link that stays in emitted head (remote/absolute, media-
+// constrained, or disabled) rather than folding into the aggregate stylesheet.
+// Plain local links are foldable in the build pipeline and are not barriers.
+const isCascadeBarrierLink = (tag: string): boolean => {
+  const href = attr(tag, "href");
+  if (!isLocalRef(href)) return true;
+  const media = decodeHTMLAttribute(attr(tag, "media")).trim();
+  return (media !== "" && media.toLowerCase() !== "all") || /\bdisabled\b/i.test(tag);
+};
+
+// Inline <style> blocks that sit before a later cascade-barrier stylesheet
+// <link> must stay in the document head: moving their rules to site.css (which
+// loads after every kept link) would invert the cascade. Links folded to
+// <style data-folded> are no longer links, so only kept links act as barriers.
+export const pinnedHeadStyles = (headHtml: string): PinnedHeadStyle[] => {
+  let lastLink = -1;
+  for (const m of headHtml.matchAll(STYLESHEET_LINK_RE)) {
+    if (isCascadeBarrierLink(m[0])) lastLink = m.index ?? 0;
+  }
+  if (lastLink === -1) return [];
+  const pinned: PinnedHeadStyle[] = [];
+  for (const m of headHtml.matchAll(STYLE_BLOCK_RE)) {
+    const start = m.index ?? 0;
+    if (start >= lastLink) break;
+    pinned.push({ start, tag: m[0] });
+  }
+  return pinned;
+};
+
 export function splitStyles(html: string, classNames: string[] = autoSectionClasses(html)): SplitStyles {
   const tokens: string[] = [];
   const imports: string[] = [];
@@ -801,6 +865,10 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   const layerStatements: string[] = [];
   const styleWarnings: string[] = [];
   let layerBlocksSeen = false;
+  let priorRulesEmitted = false;
+  const { start: hStart, end: hEnd } = headBounds(html);
+  const headHtml = hEnd > hStart ? html.slice(hStart, hEnd) : "";
+  const pinnedHeadStyleStarts = new Set(pinnedHeadStyles(headHtml).map((p) => hStart + p.start));
 
   const addRule = (wrapped: string, selector: string) => {
     const owner = classNames.find((cls) => cls !== "" && mentions(selector, cls));
@@ -813,7 +881,10 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     }
   };
 
-  for (const m of html.matchAll(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi)) {
+  for (const m of html.matchAll(STYLE_BLOCK_RE)) {
+    // Pinned head styles are emitted in place (preserving cascade against a
+    // later kept <link>), so they do not enter the aggregate stylesheet.
+    if (pinnedHeadStyleStarts.has(m.index ?? 0)) continue;
     const open = `<style${m[1] ?? ""}>`;
     const media = styleMediaCondition(open);
     let css = stripCssComments(m[2] ?? "");
@@ -825,7 +896,9 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     const firstBrace = firstBraceOutsideStrings(css);
     const foundImports = findCssImports(css);
     for (const imp of foundImports) {
-      if (firstBrace !== -1 && imp.start > firstBrace) hoisted.push(imp.raw);
+      // site.css puts every @import before every rule, so an import in a block
+      // that follows earlier rules is hoisted across them too.
+      if ((firstBrace !== -1 && imp.start > firstBrace) || priorRulesEmitted) hoisted.push(imp.raw);
       if (media !== "") {
         const appended = appendImportMedia(imp.raw, media);
         imports.push(appended.css);
@@ -835,6 +908,8 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
       }
     }
     const sourceOrder = removeCssSpans(css, foundImports);
+    const sourceRules = parseRules(sourceOrder);
+    if (sourceRules.length > 0) priorRulesEmitted = true;
     // Extracted :root rules remain an API view (tokensCss) only; emitted CSS
     // keeps every rule in original source order in one stylesheet so equal-
     // specificity selectors, @layer order statements and anonymous @layer
@@ -844,7 +919,7 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
       const trimmed = rule.trim();
       return media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
     };
-    for (const rule of parseRules(sourceOrder)) siteRules.push(wrapMedia(rule));
+    for (const rule of sourceRules) siteRules.push(wrapMedia(rule));
     for (const rule of parseRules(extraction.css)) {
       const trimmed = rule.trim();
       addRule(wrapMedia(rule), ruleSelector(trimmed));
@@ -852,9 +927,7 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   }
 
   const headLinks: string[] = [];
-  const { start: hStart, end: hEnd } = headBounds(html);
-  const headHtml = hEnd > hStart ? html.slice(hStart, hEnd) : "";
-  for (const m of headHtml.matchAll(/<link\s[^>]*rel\s*=\s*["']?stylesheet["']?[^>]*>/gi)) {
+  for (const m of headHtml.matchAll(STYLESHEET_LINK_RE)) {
     if (!headLinks.includes(m[0])) headLinks.push(m[0]);
   }
   const perSection = new Map<string, string>();
@@ -992,9 +1065,16 @@ export const collectHeadTags = (html: string): HeadTag[] => {
   const { start, end } = headBounds(html);
   if (end <= start) return [];
   const head = html.slice(start, end);
+  const pinned = new Set(pinnedHeadStyles(head).map((p) => p.start));
   const tags: HeadTag[] = [];
-  for (const m of head.matchAll(/<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>/gi)) {
+  for (const m of head.matchAll(
+    /<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>|<style\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/style\s*>/gi,
+  )) {
     const tag = m[0];
+    if (/^<style/i.test(tag)) {
+      if (pinned.has(m.index ?? 0)) tags.push({ kind: "styleBlock", tag });
+      continue;
+    }
     if (/^<link/i.test(tag)) {
       if (/rel\s*=\s*["']?stylesheet/i.test(tag)) tags.push({ kind: "style", tag });
       continue;
@@ -1166,8 +1246,14 @@ const ASSET_ROOT = /^(?:\.{1,2}\/|(?:assets|static|public|vendor|fonts|images|im
 const CSS_URL_RE = /url\(\s*["']?([^)"'\s]+)["']?\s*\)/g;
 const JS_STRING_RE = /["'`]([^"'`\s]+)["'`]/g;
 
-const isAssetRef = (ref: string): boolean =>
-  ASSET_EXT.test(ref) || ref.replace(/^\.\//, "").startsWith("assets/");
+// Query/hash tails are runtime-only: filesystem lookup and extension checks
+// use the path portion while labels/runtime URLs keep the original ref.
+const refPathPart = (ref: string): string => ref.split(/[?#]/)[0] ?? "";
+
+const isAssetRef = (ref: string): boolean => {
+  const path = refPathPart(ref);
+  return ASSET_EXT.test(path) || path.replace(/^\.\//, "").startsWith("assets/");
+};
 
 const collectAssetRefs = (html: string): string[] => {
   const seen = new Set<string>();
@@ -1233,7 +1319,7 @@ export const collectTextAssetRefs = (text: string, js: boolean): TextAssetRefs =
     if (/^%23/i.test(ref)) return; // url(%23id) nested inside a css data URI
     if (/[<>{}()\s]/.test(ref)) return; // markup/template fragments are not paths
     if (js && !ref.includes("/")) return;
-    if (ref.includes("..") || !ASSET_EXT.test(ref)) {
+    if (ref.includes("..") || !ASSET_EXT.test(refPathPart(ref))) {
       // css url() is always a dependency; in JS only path-like strings warn,
       // so labels like "Europe/Warsaw" stay silent.
       if (!js || ref.includes("..") || ASSET_ROOT.test(ref)) rejected.push(ref);
@@ -1366,11 +1452,14 @@ export async function copyAssets(html: string, srcDir: string, outDir: string, o
   const inlineRefs = collectInlineScriptAssetRefs(html);
   inlineRefs.rejected.forEach(addMissing);
   const seed = [...collectAssetRefs(html), ...inlineRefs.refs];
-  const jobs = seed.map((ref) => ({
-    from: resolve(srcRoot, ref),
-    to: join(root, ref.replace(/^\.\//, "")),
-    label: ref,
-  }));
+  const jobs = seed.map((ref) => {
+    const path = refPathPart(ref);
+    return {
+      from: resolve(srcRoot, path),
+      to: join(root, path.replace(/^\.\//, "")),
+      label: ref,
+    };
+  });
   while (jobs.length > 0) {
     const job = jobs.shift()!;
     const dest = await containedOutput(outRootReal, job.to);
@@ -1409,9 +1498,10 @@ export async function copyAssets(html: string, srcDir: string, outDir: string, o
       const found = collectTextAssetRefs(text, JS_TEXT_ASSET.test(from));
       found.rejected.forEach(addMissing);
       for (const ref of found.refs) {
+        const path = refPathPart(ref);
         jobs.push({
-          from: resolve(dirname(logicalFrom), ref),
-          to: join(dirname(job.to), ref.replace(/^\.\//, "")),
+          from: resolve(dirname(logicalFrom), path),
+          to: join(dirname(job.to), path.replace(/^\.\//, "")),
           label: ref,
         });
       }
@@ -1918,7 +2008,13 @@ export function splitBuild(html: string): Split {
   const styles = splitStyles(html, fallback ? [] : parsedRoots.map((s) => s.className));
   const warnings = fallback ? [FULL_BODY_WARNING] : [];
   if (styles.hoistedImports.length > 0) {
-    warnings.push(`${styles.hoistedImports.length} late CSS @import rule(s) hoisted to the top of site.css`);
+    warnings.push(
+      sanitizeWarning(
+        `${styles.hoistedImports.length} late CSS @import rule(s) hoisted to the top of site.css: ${styles.hoistedImports
+          .map((raw) => raw.trim())
+          .join(" ")}`,
+      ),
+    );
   }
   warnings.push(...(styles.warnings ?? []).map(sanitizeWarning));
   return {
@@ -2096,7 +2192,8 @@ const wrapCssImport = (child: string, condition: string): string => {
 // the top with a warning; missing/unsafe local imports are dropped with a
 // warning. A folded child's top-level remote imports inherit the enclosing
 // import condition in their @import prelude when representable; otherwise the
-// conditional block is kept intact with a warning.
+// remote import is dropped with a warning (an @import is never nested in a
+// conditional block, where browsers would ignore it).
 interface FoldedCss {
   imports: string[]; // top-level @import rules (remote, condition-merged)
   body: string; // rules and conditional blocks, in source order
@@ -2159,25 +2256,16 @@ const foldCss = async (
       if (child.body.trim() !== "") foldedBlocks.push(child.body.trim());
       continue;
     }
-    const merged: string[] = [];
-    let representable = true;
     for (const childImport of child.imports) {
       const conditioned = mergeImportCondition(childImport, condition);
       if (conditioned === null) {
-        representable = false;
-        break;
+        warnings.push(
+          `CSS @import condition not representable (remote import dropped): ${childImport.trim()} (in ${ref}, from ${rel})`,
+        );
+        continue;
       }
-      merged.push(conditioned);
+      outImports.push(conditioned);
     }
-    if (!representable) {
-      warnings.push(
-        `CSS @import condition kept as block (remote import condition not representable): ${ref} (from ${rel})`,
-      );
-      const intact = [...child.imports, child.body].filter(Boolean).join("\n");
-      if (intact.trim() !== "") foldedBlocks.push(wrapCssImport(intact, condition));
-      continue;
-    }
-    outImports.push(...merged);
     if (child.body.trim() !== "") foldedBlocks.push(wrapCssImport(child.body.trim(), condition));
   }
   const rest = rebaseCssUrls(removeCssSpans(clean, imports), dir, "").trim();
@@ -2210,8 +2298,8 @@ const foldCssText = async (
 // CSS urls/@imports are resolved before injection (file's directory is base);
 // @import detection is quote/comment-aware and top-level only. In a
 // media-tagged <style>, splitStyles appends the outer media in the @import
-// media slot (after layer()/supports()) or keeps the original import with a
-// warning when the two conditions cannot combine.
+// media slot (after layer()/supports()) or drops the import with a warning
+// when the two conditions cannot combine.
 const inlineLocalStyles = async (
   html: string,
   srcDir: string,
@@ -2376,7 +2464,10 @@ export const nn = (i: number): string => `Section${String(i + 1).padStart(2, "0"
 export const scriptFile = (src: string): string => (src.split(/[?#]/)[0] ?? "").replace(/^\.\//, "");
 
 const withSrc = (tag: string, src: string): string =>
-  tag.replace(/(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)/i, (_m, prefix: string) => `${prefix}"${src}"`);
+  tag.replace(
+    /(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\t\n\f\r >]+)/i,
+    (_m, prefix: string) => `${prefix}"${src.replace(/"/g, "&quot;")}"`,
+  );
 
 const rehostScriptUrl = (entry: Extract<LoaderScript, { kind: "external" }>, dir: string): string =>
   entry.local ? `/${dir}/${scriptFile(entry.src)}` : entry.src;
@@ -2411,13 +2502,19 @@ const headScriptTag = (entry: LoaderScript, dir: string, astro: boolean): string
 // and a link inside noscript is promoted; extend the tag set when a real site
 // depends on them.
 const rehostHeadReplay = (rehost: RehostSplit, dir: string, astro: boolean, authored = false): string => {
-  const head = rehost.headHtml.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "");
+  const head = rehost.headHtml;
+  const pinned = new Set(pinnedHeadStyles(head).map((p) => p.start));
   const lines: string[] = [];
   let scriptIndex = 0;
   for (const m of head.matchAll(
-    /<title\b[^>]*>[\s\S]*?<\/title\s*>|<meta\b[^>]*>|<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,
+    /<title\b[^>]*>[\s\S]*?<\/title\s*>|<meta\b[^>]*>|<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>|<style\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/style\s*>/gi,
   )) {
     const tag = m[0];
+    if (/^<style/i.test(tag)) {
+      if (!pinned.has(m.index ?? 0)) continue;
+      lines.push(astro ? tag.replace(/^<style\b/i, "<style is:inline") : tag);
+      continue;
+    }
     if (astro && /^<title/i.test(tag)) {
       // An astro template parses `<` and `{` in text as syntax; the title is
       // data (same guard the JSX twin applies).
@@ -2575,7 +2672,11 @@ ${authored ? astroMotionScript(i) : ""}`,
   const headTags = split.headTags
     .filter((t) => (authored ? keepAuthoredHeadTag(t) : generic || t.kind !== "inline"))
     .map((t) =>
-      t.kind === "inline" ? `<script is:inline>\n${t.js}\n</script>` : astroInlineTags(t.tag),
+      t.kind === "inline"
+        ? `<script is:inline>\n${t.js}\n</script>`
+        : t.kind === "styleBlock"
+          ? t.tag.replace(/^<style\b/i, "<style is:inline")
+          : astroInlineTags(t.tag),
     );
   const bodyTags = (authored
     ? split.scripts.bodyScripts.filter(keepAuthoredBodyScript)
