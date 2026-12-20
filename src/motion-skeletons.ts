@@ -3,9 +3,14 @@
 // wires them; no legacy page script is imported here.
 
 import type { MotionManifest, MotionTrigger, SectionMotion } from "./motion-manifest.js";
-import { synthesizeTimelineCode, synthesizeTimelineGroupCode } from "./motion-synthesis.js";
+import type { MotionVisualTrack } from "./motion-evidence.js";
 import {
-  chooseScrollSynthesisTarget,
+  hasEnrichedTriggerFields,
+  synthesizeTimelineCode,
+  synthesizeTimelineGroupCode,
+  type SynthesizeTriggerInput,
+} from "./motion-synthesis.js";
+import {
   renderCssScrollAnimation,
   renderInitialStateCss,
   renderReducedMotionCss,
@@ -70,6 +75,7 @@ const partitionTriggers = (
   triggers: MotionTrigger[],
   indent: string,
   remapSelector?: (selector: string) => string,
+  visualTracks?: MotionVisualTrack[],
 ): { code: string; placeholders: MotionTrigger[] } => {
   const code: string[] = [];
   const placeholders: MotionTrigger[] = [];
@@ -78,12 +84,15 @@ const partitionTriggers = (
     | { kind: "group"; triggers: MotionTrigger[] };
   const ordered: PartitionEntry[] = [];
   const groups = new Map<string, { kind: "group"; triggers: MotionTrigger[] }>();
+  const asSynthInput = (trigger: MotionTrigger): SynthesizeTriggerInput =>
+    visualTracks && visualTracks.length > 0 ? { ...trigger, visualTracks } : trigger;
   for (const trigger of triggers) {
     const effective = remapSelector ? remapNextTrigger(trigger, remapSelector) : trigger;
-    if (chooseScrollSynthesisTarget(effective) === "css-scroll") continue;
+    if (renderCssScrollAnimation(effective)?.css) continue;
     const timelineId = typeof effective.timelineId === "string" ? effective.timelineId.trim() : "";
-    const staggerGroup = typeof effective.staggerGroup === "string" ? effective.staggerGroup.trim() : "";
-    const key = timelineId || staggerGroup;
+    const staggerGroup =
+      typeof effective.staggerGroup === "string" ? effective.staggerGroup.trim() : "";
+    const key = hasEnrichedTriggerFields(effective) ? timelineId || staggerGroup : "";
     if (!key) {
       ordered.push({ kind: "single", trigger: effective });
       continue;
@@ -98,12 +107,12 @@ const partitionTriggers = (
   }
   for (const entry of ordered) {
     if (entry.kind === "group") {
-      const generated = synthesizeTimelineGroupCode(entry.triggers, indent);
+      const generated = synthesizeTimelineGroupCode(entry.triggers.map(asSynthInput), indent);
       if (generated) code.push(generated);
       else placeholders.push(...entry.triggers);
       continue;
     }
-    const generated = synthesizeTimelineCode(entry.trigger, indent);
+    const generated = synthesizeTimelineCode(asSynthInput(entry.trigger), indent);
     if (generated) code.push(generated);
     else placeholders.push(entry.trigger);
   }
@@ -122,9 +131,15 @@ export function prefersReducedMotion(): boolean {
 const nextSectionHook = (
   section: SectionMotion,
   remap: ((selector: string) => string) | undefined,
+  visualTracks?: MotionVisualTrack[],
 ): string => {
   const nn = sectionNN(section);
-  const { code: synth, placeholders } = partitionTriggers(section.triggers, "      ", remap);
+  const { code: synth, placeholders } = partitionTriggers(
+    section.triggers,
+    "      ",
+    remap,
+    visualTracks,
+  );
   const todo = placeholders.length
     ? `      // TODO: author steps — one timeline per ${synth ? "remaining " : ""}TRIGGERS entry (selector + range).
       void TRIGGERS;
@@ -172,7 +187,12 @@ export function usePageMotion(): void {
 }
 `;
   }
-  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "      ", remap);
+  const { code: synth, placeholders } = partitionTriggers(
+    manifest.pageTriggers,
+    "      ",
+    remap,
+    manifest.evidence?.visualTracks,
+  );
   const pageSelectors = remap ? manifest.pageAnimatedSelectors.map(remap) : manifest.pageAnimatedSelectors;
   const todo = placeholders.length
     ? `      // TODO: author steps — one page-level timeline per ${synth ? "remaining " : ""}PAGE_TRIGGERS entry.
@@ -253,6 +273,14 @@ const remapMotionManifest = (
   };
 };
 
+const sanitizeCssComment = (value: unknown, max = 300): string =>
+  String(value ?? "")
+    .replace(/\*\//g, "* /")
+    .replace(/\/\*/g, "/ *")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/</g, "\\3c ")
+    .slice(0, max);
+
 const motionCssContent = (
   manifest: MotionManifest,
   remap?: (selector: string) => string,
@@ -262,9 +290,12 @@ const motionCssContent = (
   const initial = renderInitialStateCss(cssManifest);
   if (initial) parts.push(initial);
   for (const trigger of allTriggersOf(cssManifest)) {
-    if (chooseScrollSynthesisTarget(trigger) !== "css-scroll") continue;
     const rendered = renderCssScrollAnimation(trigger);
-    if (rendered?.css) parts.push(rendered.css);
+    if (!rendered?.css) continue;
+    const commentLines = rendered.warnings.map(
+      (warning) => `/* css-scroll warning: ${sanitizeCssComment(warning)} */`,
+    );
+    parts.push(commentLines.length ? `${commentLines.join("\n")}\n${rendered.css}` : rendered.css);
   }
   const reduced = renderReducedMotionCss(cssManifest);
   if (reduced) parts.push(reduced);
@@ -306,7 +337,7 @@ export function nextMotionSkeletons(
     const nn = sectionNN(section);
     files.push({
       path: `hooks/useSection${nn}Motion.ts`,
-      content: nextSectionHook(section, remap),
+      content: nextSectionHook(section, remap, manifest.evidence?.visualTracks),
     });
   }
   const sections = wired(manifest);
@@ -325,7 +356,7 @@ export function nextMotionSkeletons(
   return files;
 }
 
-const webSectionModule = (section: SectionMotion): string => {
+const webSectionModule = (section: SectionMotion, visualTracks?: MotionVisualTrack[]): string => {
   if (section.triggers.length === 0) {
     return `// ${section.component} motion skeleton — no measured triggers; author from motion.manifest.json hints.
 const TRIGGERS = [];
@@ -338,7 +369,7 @@ export function init${section.component}() {
 }
 `;
   }
-  const { code: synth, placeholders } = partitionTriggers(section.triggers, "    ");
+  const { code: synth, placeholders } = partitionTriggers(section.triggers, "    ", undefined, visualTracks);
   const todo = placeholders.length
     ? `    // TODO: author steps — one timeline per ${synth ? "remaining " : ""}TRIGGERS entry (selector + range).
     for (const trigger of TRIGGERS) void trigger;
@@ -374,7 +405,12 @@ export function initPageMotion() {
 }
 `;
   }
-  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "    ");
+  const { code: synth, placeholders } = partitionTriggers(
+    manifest.pageTriggers,
+    "    ",
+    undefined,
+    manifest.evidence?.visualTracks,
+  );
   const todo = placeholders.length
     ? `    // TODO: author steps — one page-level timeline per ${synth ? "remaining " : ""}PAGE_TRIGGERS entry.
     for (const trigger of PAGE_TRIGGERS) void trigger;
@@ -424,7 +460,7 @@ export function webMotionSkeletons(manifest: MotionManifest): SkeletonFile[] {
     { path: "src/animations/page.js", content: webPageModule(manifest) },
     ...manifest.sections.map((section) => ({
       path: `src/animations/section${sectionNN(section)}.js`,
-      content: webSectionModule(section),
+      content: webSectionModule(section, manifest.evidence?.visualTracks),
     })),
   ];
   if (includeCss) {

@@ -4,7 +4,7 @@
 
 import type { MotionManifest, MotionTrigger } from "./motion-manifest.js";
 import type { MotionPropertyChannel } from "./motion-evidence.js";
-import { redactMotionLabel, redactMotionStyle } from "./motion-evidence.js";
+import { MOTION_EVIDENCE_LIMITS, redactMotionLabel, redactMotionStyle } from "./motion-evidence.js";
 import { gsapEaseFromEvidence } from "./motion-synthesis.js";
 
 const MAX_CSS_SELECTOR_CHARS = 200;
@@ -12,6 +12,11 @@ const MAX_CSS_VALUE_CHARS = 160;
 const MAX_CSS_DECLS = 16;
 const MAX_CSS_RULES = 200;
 const MAX_CSS_PROP_CHARS = 80;
+const MAX_CSS_CHANNELS = MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack;
+const MAX_CSS_KEYFRAMES = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
+const MAX_CSS_LEGACY_KEYFRAMES = 64;
+const MAX_CSS_FRAMES = 64;
+const MAX_CSS_SOURCE_ENTRIES = 64;
 const SAFE_CSS_PROP_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
 const PX_LIMIT = 1e9;
 
@@ -36,6 +41,24 @@ const escapeCssText = (value: string): string =>
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .replace(/</g, "\\3c ");
 
+const hasBalancedCssQuotes = (value: string): boolean => {
+  let quote = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= value.length) return false;
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+  }
+  return quote === "";
+};
+
 const sanitizeCssSelector = (raw: unknown): string | null => {
   if (typeof raw !== "string") return null;
   const cleaned = redactMotionLabel(raw.trim(), MAX_CSS_SELECTOR_CHARS);
@@ -43,6 +66,7 @@ const sanitizeCssSelector = (raw: unknown): string | null => {
   if (/[{};@]/.test(cleaned)) return null;
   if (/\/\*|\*\//.test(cleaned)) return null;
   if (/[\u0000-\u001f\u007f]/.test(cleaned)) return null;
+  if (!hasBalancedCssQuotes(cleaned)) return null;
   const escaped = escapeCssText(cleaned.replace(/\s+/g, " ").trim());
   return escaped || null;
 };
@@ -80,6 +104,7 @@ const sanitizeCssValue = (raw: unknown): string | null => {
   if (/[;{}]/.test(value)) return null;
   if (/\/\*|\*\//.test(value)) return null;
   if (/(?:expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding|@import)/i.test(value)) return null;
+  if (!hasBalancedCssQuotes(value)) return null;
   return escapeCssText(value);
 };
 
@@ -199,7 +224,8 @@ const buildStylesDeclarations = (styles: unknown): ExtractedDeclarations => {
   if (!styles || typeof styles !== "object" || Array.isArray(styles)) {
     return { declarations: [], skipped: 0 };
   }
-  for (const [key, value] of Object.entries(styles as Record<string, unknown>)) {
+  const entries = Object.entries(styles as Record<string, unknown>).slice(0, MAX_CSS_SOURCE_ENTRIES);
+  for (const [key, value] of entries) {
     addStyleEntry(acc, key, value);
   }
   return finalizeAcc(acc);
@@ -222,7 +248,7 @@ const mergeDeclarations = (...lists: CssDeclaration[][]): CssDeclaration[] => {
 const channelFirstFrame = (
   channel: MotionPropertyChannel,
 ): { offset: number; value: unknown; easing?: string } | null => {
-  const keyframes = Array.isArray(channel.keyframes) ? channel.keyframes : [];
+  const keyframes = Array.isArray(channel.keyframes) ? channel.keyframes.slice(0, MAX_CSS_KEYFRAMES) : [];
   for (const kf of keyframes) {
     if (!kf || typeof kf.offset !== "number" || !Number.isFinite(kf.offset)) continue;
     if (clamp01(kf.offset) === 0) {
@@ -239,7 +265,7 @@ const channelFirstFrame = (
 const channelLastFrame = (
   channel: MotionPropertyChannel,
 ): { offset: number; value: unknown; easing?: string } | null => {
-  const keyframes = Array.isArray(channel.keyframes) ? channel.keyframes : [];
+  const keyframes = Array.isArray(channel.keyframes) ? channel.keyframes.slice(0, MAX_CSS_KEYFRAMES) : [];
   let best: { offset: number; value: unknown; easing?: string } | null = null;
   for (const kf of keyframes) {
     if (!kf || typeof kf.offset !== "number" || !Number.isFinite(kf.offset)) continue;
@@ -261,7 +287,7 @@ const channelFrameDeclarations = (
 ): ExtractedDeclarations => {
   if (!Array.isArray(channels) || channels.length === 0) return { declarations: [], skipped: 0 };
   const acc = createAcc();
-  for (const rawChannel of channels) {
+  for (const rawChannel of channels.slice(0, MAX_CSS_CHANNELS)) {
     if (!rawChannel || typeof rawChannel !== "object") continue;
     const channel = rawChannel as MotionPropertyChannel;
     if (typeof channel.property !== "string") {
@@ -276,7 +302,7 @@ const channelFrameDeclarations = (
 };
 
 const legacyKeyframe = (trigger: MotionTrigger, which: "first" | "last"): ExtractedDeclarations => {
-  const keyframes = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
+  const keyframes = Array.isArray(trigger.keyframes) ? trigger.keyframes.slice(0, MAX_CSS_LEGACY_KEYFRAMES) : [];
   let selected: { progress: number; styles: Record<string, string> } | null = null;
   for (const kf of keyframes) {
     if (!kf || typeof kf.progress !== "number" || !Number.isFinite(kf.progress)) continue;
@@ -291,6 +317,33 @@ const legacyKeyframe = (trigger: MotionTrigger, which: "first" | "last"): Extrac
   return buildStylesDeclarations(selected.styles);
 };
 
+const channelsHaveFinalFrame = (channels: unknown): boolean => {
+  if (!Array.isArray(channels)) return false;
+  for (const rawChannel of channels.slice(0, MAX_CSS_CHANNELS)) {
+    if (!rawChannel || typeof rawChannel !== "object") continue;
+    const channel = rawChannel as MotionPropertyChannel;
+    const offsets: number[] = [];
+    for (const kf of (Array.isArray(channel.keyframes) ? channel.keyframes : []).slice(0, MAX_CSS_KEYFRAMES)) {
+      if (!kf || typeof kf.offset !== "number" || !Number.isFinite(kf.offset)) continue;
+      offsets.push(clamp01(kf.offset));
+    }
+    if (offsets.length >= 2 && Math.max(...offsets) > Math.min(...offsets)) return true;
+  }
+  return false;
+};
+
+const legacyHasFinalFrame = (trigger: MotionTrigger): boolean => {
+  const offsets: number[] = [];
+  for (const kf of (Array.isArray(trigger.keyframes) ? trigger.keyframes : []).slice(0, MAX_CSS_LEGACY_KEYFRAMES)) {
+    if (!kf || typeof kf.progress !== "number" || !Number.isFinite(kf.progress)) continue;
+    offsets.push(clamp01(kf.progress));
+  }
+  return offsets.length >= 2 && Math.max(...offsets) > Math.min(...offsets);
+};
+
+const hasCapturedFinalFrame = (trigger: MotionTrigger): boolean =>
+  channelsHaveFinalFrame(trigger.channels) || legacyHasFinalFrame(trigger);
+
 const firstFrameDeclarations = (trigger: MotionTrigger): ExtractedDeclarations => {
   const channelResult = channelFrameDeclarations(trigger.channels, "first");
   const legacyResult = legacyKeyframe(trigger, "first");
@@ -299,7 +352,10 @@ const firstFrameDeclarations = (trigger: MotionTrigger): ExtractedDeclarations =
 };
 
 const finalFrameDeclarations = (trigger: MotionTrigger): ExtractedDeclarations => {
-  const channelResult = channelFrameDeclarations(trigger.channels, "last");
+  if (!hasCapturedFinalFrame(trigger)) return { declarations: [], skipped: 0 };
+  const channelResult = channelsHaveFinalFrame(trigger.channels)
+    ? channelFrameDeclarations(trigger.channels, "last")
+    : { declarations: [], skipped: 0 };
   const legacyResult = legacyKeyframe(trigger, "last");
   const declarations = mergeDeclarations(channelResult.declarations, legacyResult.declarations);
   return { declarations, skipped: channelResult.skipped + legacyResult.skipped };
@@ -446,9 +502,9 @@ const triggerEasingCandidates = (trigger: MotionTrigger): string[] => {
   }
   if (typeof trigger.ease === "string" && trigger.ease.trim()) values.push(trigger.ease.trim());
   if (Array.isArray(trigger.channels)) {
-    for (const channel of trigger.channels) {
+    for (const channel of trigger.channels.slice(0, MAX_CSS_CHANNELS)) {
       if (!channel || !Array.isArray(channel.keyframes)) continue;
-      for (const kf of channel.keyframes) {
+      for (const kf of channel.keyframes.slice(0, MAX_CSS_KEYFRAMES)) {
         if (kf && typeof kf.easing === "string" && kf.easing.trim()) values.push(kf.easing.trim());
       }
     }
@@ -456,14 +512,40 @@ const triggerEasingCandidates = (trigger: MotionTrigger): string[] => {
   return values;
 };
 
-const triggerHasUnknownEasing = (trigger: MotionTrigger): boolean => {
-  if (trigger.easeEvidence && typeof trigger.easeEvidence === "object") {
-    const ev = trigger.easeEvidence;
+const triggerHasNonExactEasing = (trigger: MotionTrigger): boolean => {
+  const hasEvidence = Boolean(trigger.easeEvidence && typeof trigger.easeEvidence === "object");
+  if (hasEvidence) {
+    const ev = trigger.easeEvidence!;
     if (ev.source === "unknown" || ev.source === "default") return true;
+    const value =
+      (typeof ev.normalized === "string" && ev.normalized.trim()) ||
+      (typeof ev.raw === "string" && ev.raw.trim()) ||
+      "";
+    const parsed = parseCssEasing(value);
+    if (!parsed || parsed.approximate) return true;
   }
-  const candidates = triggerEasingCandidates(trigger);
-  if (candidates.length === 0) return true;
-  return candidates.some((candidate) => parseCssEasing(candidate) === null);
+  const hasTriggerEase = typeof trigger.ease === "string" && Boolean(trigger.ease.trim());
+  if (!hasEvidence && hasTriggerEase) {
+    const parsed = parseCssEasing(trigger.ease);
+    if (!parsed || parsed.approximate) return true;
+  }
+  let sawChannelEasing = false;
+  if (Array.isArray(trigger.channels)) {
+    for (const channel of trigger.channels.slice(0, MAX_CSS_CHANNELS)) {
+      if (!channel || !Array.isArray(channel.keyframes)) continue;
+      for (const kf of channel.keyframes.slice(0, MAX_CSS_KEYFRAMES)) {
+        if (!kf || typeof kf.easing !== "string" || !kf.easing.trim()) continue;
+        if (typeof kf.offset !== "number" || !Number.isFinite(kf.offset) || clamp01(kf.offset) >= 1) {
+          continue;
+        }
+        sawChannelEasing = true;
+        const parsed = parseCssEasing(kf.easing.trim());
+        if (!parsed || parsed.approximate) return true;
+      }
+    }
+  }
+  if (!hasEvidence && !hasTriggerEase && !sawChannelEasing) return true;
+  return false;
 };
 
 const resolveTriggerCssEasing = (trigger: MotionTrigger): CssEase | null => {
@@ -487,9 +569,9 @@ const resolveTriggerCssEasing = (trigger: MotionTrigger): CssEase | null => {
     return parsed;
   }
   if (Array.isArray(trigger.channels)) {
-    for (const channel of trigger.channels) {
+    for (const channel of trigger.channels.slice(0, MAX_CSS_CHANNELS)) {
       if (!channel || !Array.isArray(channel.keyframes)) continue;
-      for (const kf of channel.keyframes) {
+      for (const kf of channel.keyframes.slice(0, MAX_CSS_KEYFRAMES)) {
         if (kf && typeof kf.easing === "string" && kf.easing.trim()) {
           const parsed = parseCssEasing(kf.easing.trim());
           if (parsed) return parsed;
@@ -504,88 +586,41 @@ const resolveTriggerCssEasing = (trigger: MotionTrigger): CssEase | null => {
 // Target selection and CSS scroll animation
 // ---------------------------------------------------------------------------
 
-const usableKeyframeCount = (trigger: MotionTrigger): number => {
-  const channels = Array.isArray(trigger.channels) ? trigger.channels : [];
-  if (channels.length > 0) {
-    const offsets = new Set<number>();
-    let entries = 0;
-    for (const channel of channels) {
-      if (!channel || typeof channel.property !== "string" || !Array.isArray(channel.keyframes)) continue;
-      for (const kf of channel.keyframes) {
-        if (!kf || typeof kf.offset !== "number" || !Number.isFinite(kf.offset)) continue;
-        if (typeof kf.value !== "number" && typeof kf.value !== "string") continue;
-        if (typeof kf.value === "number" && !Number.isFinite(kf.value)) continue;
-        if (typeof kf.value === "string" && !kf.value.trim()) continue;
-        offsets.add(clamp01(kf.offset));
-        entries += 1;
-      }
-    }
-    if (entries >= 2 && offsets.size >= 2) return offsets.size;
-  }
-  const legacy = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
-  const offsets = new Set<number>();
-  let usable = 0;
-  for (const kf of legacy) {
-    if (!kf || typeof kf.progress !== "number" || !Number.isFinite(kf.progress)) continue;
-    if (!kf.styles || typeof kf.styles !== "object" || Array.isArray(kf.styles)) continue;
-    if (Object.keys(kf.styles).length === 0) continue;
-    offsets.add(clamp01(kf.progress));
-    usable += 1;
-  }
-  return usable >= 2 ? offsets.size : 0;
-};
-
-export function chooseScrollSynthesisTarget(trigger: MotionTrigger): "css-scroll" | "gsap" {
-  if (!trigger || typeof trigger !== "object") return "gsap";
-  if (trigger.mechanism !== "css-scroll-timeline" && trigger.mechanism !== "css-view-timeline") {
-    return "gsap";
-  }
-  if (!sanitizeCssSelector(trigger.selector)) return "gsap";
-  if (trigger.scrub !== true) return "gsap";
-  if (trigger.pin === true) return "gsap";
-  if (trigger.snap !== undefined && trigger.snap !== null) return "gsap";
-  if (trigger.motionKind === "enter") return "gsap";
-  if (typeof trigger.staggerGroup === "string" && trigger.staggerGroup.trim()) return "gsap";
-  if (typeof trigger.timelineId === "string" && trigger.timelineId.trim()) return "gsap";
-  if (typeof trigger.staggerMs === "number" && Number.isFinite(trigger.staggerMs)) return "gsap";
-  if (typeof trigger.staggerIndex === "number" && Number.isFinite(trigger.staggerIndex)) return "gsap";
-  if (
-    typeof trigger.timelinePositionMs === "number" &&
-    Number.isFinite(trigger.timelinePositionMs) &&
-    trigger.timelinePositionMs !== 0
-  ) {
-    return "gsap";
-  }
-  if (trigger.scrollMode === "element") return "gsap";
-  if (typeof trigger.scrollRoot === "string" && trigger.scrollRoot.trim()) return "gsap";
-  if (
-    Array.isArray(trigger.gaps) &&
-    (trigger.gaps.includes("unmeasured-easing") || trigger.gaps.includes("unsupported-css"))
-  ) {
-    return "gsap";
-  }
-  const start = clampPx(trigger.start);
-  const end = clampPx(trigger.end);
-  if (start === null || end === null || end <= start) return "gsap";
-  if (usableKeyframeCount(trigger) < 2) return "gsap";
-  if (triggerHasUnknownEasing(trigger)) return "gsap";
-  return "css-scroll";
-}
-
 interface CssKeyframeFrame {
   offset: number;
   declarations: CssDeclaration[];
   easing?: string;
 }
 
-const collectCssKeyframes = (
-  trigger: MotionTrigger,
-): { frames: CssKeyframeFrame[]; skipped: number } => {
+interface CssKeyframeCollection {
+  frames: CssKeyframeFrame[];
+  skipped: number;
+  conflict: boolean;
+  warnings: string[];
+}
+
+const sampleFrames = (frames: CssKeyframeFrame[], max: number): CssKeyframeFrame[] => {
+  if (frames.length <= max) return frames;
+  const sampled: CssKeyframeFrame[] = [];
+  for (let i = 0; i < max; i++) {
+    const index = Math.round((i * (frames.length - 1)) / (max - 1));
+    const frame = frames[index];
+    if (frame) sampled.push(frame);
+  }
+  return sampled;
+};
+
+const collectCssKeyframes = (trigger: MotionTrigger): CssKeyframeCollection => {
   let skipped = 0;
+  let truncated = false;
+  let conflict = false;
+  const warnings: string[] = [];
   const channelAccs = new Map<number, DeclAccumulator>();
   const channelEasings = new Map<number, string>();
-  const channels = Array.isArray(trigger.channels) ? trigger.channels : [];
-  for (const rawChannel of channels) {
+  const easingSets = new Map<number, Set<string>>();
+  const allChannels = Array.isArray(trigger.channels) ? trigger.channels : [];
+  if (allChannels.length > MAX_CSS_CHANNELS) truncated = true;
+  for (const rawChannel of allChannels.slice(0, MAX_CSS_CHANNELS)) {
     if (!rawChannel || typeof rawChannel !== "object") {
       skipped += 1;
       continue;
@@ -595,7 +630,8 @@ const collectCssKeyframes = (
       skipped += 1;
       continue;
     }
-    for (const kf of channel.keyframes) {
+    if (channel.keyframes.length > MAX_CSS_KEYFRAMES) truncated = true;
+    for (const kf of channel.keyframes.slice(0, MAX_CSS_KEYFRAMES)) {
       if (!kf || typeof kf.offset !== "number" || !Number.isFinite(kf.offset)) {
         skipped += 1;
         continue;
@@ -604,12 +640,21 @@ const collectCssKeyframes = (
       const acc = channelAccs.get(offset) ?? createAcc();
       addChannelEntry(acc, channel.property, kf.value);
       channelAccs.set(offset, acc);
-      if (typeof kf.easing === "string" && kf.easing.trim() && !channelEasings.has(offset)) {
-        channelEasings.set(offset, kf.easing.trim());
+      if (typeof kf.easing === "string" && kf.easing.trim()) {
+        const easing = kf.easing.trim();
+        const seen = easingSets.get(offset) ?? new Set<string>();
+        const key = easing.toLowerCase();
+        if (!easingSets.has(offset)) {
+          channelEasings.set(offset, easing);
+        } else if (!seen.has(key)) {
+          conflict = true;
+        }
+        seen.add(key);
+        easingSets.set(offset, seen);
       }
     }
   }
-  const channelFrames: CssKeyframeFrame[] = [];
+  let channelFrames: CssKeyframeFrame[] = [];
   for (const [offset, acc] of Array.from(channelAccs.entries()).sort((a, b) => a[0] - b[0])) {
     const result = finalizeAcc(acc);
     skipped += result.skipped;
@@ -617,10 +662,15 @@ const collectCssKeyframes = (
     const easing = channelEasings.get(offset);
     channelFrames.push({ offset, declarations: result.declarations, ...(easing ? { easing } : {}) });
   }
+  if (channelFrames.length > MAX_CSS_FRAMES) {
+    truncated = true;
+    channelFrames = sampleFrames(channelFrames, MAX_CSS_FRAMES);
+  }
 
   const legacyMap = new Map<number, CssKeyframeFrame>();
-  const legacy = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
-  for (const kf of legacy) {
+  const allLegacy = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
+  if (allLegacy.length > MAX_CSS_LEGACY_KEYFRAMES) truncated = true;
+  for (const kf of allLegacy.slice(0, MAX_CSS_LEGACY_KEYFRAMES)) {
     if (!kf || typeof kf.progress !== "number" || !Number.isFinite(kf.progress)) continue;
     const offset = clamp01(kf.progress);
     const result = buildStylesDeclarations(kf.styles);
@@ -628,7 +678,14 @@ const collectCssKeyframes = (
     if (result.declarations.length === 0) continue;
     legacyMap.set(offset, { offset, declarations: result.declarations });
   }
-  const legacyFrames = Array.from(legacyMap.values()).sort((a, b) => a.offset - b.offset);
+  let legacyFrames = Array.from(legacyMap.values()).sort((a, b) => a.offset - b.offset);
+  if (legacyFrames.length > MAX_CSS_FRAMES) {
+    truncated = true;
+    legacyFrames = sampleFrames(legacyFrames, MAX_CSS_FRAMES);
+  }
+
+  if (truncated) warnings.push("css-scroll: truncated channels/keyframes at evidence limits (budget-truncated)");
+  if (conflict) warnings.push("css-scroll: conflicting channel keyframe easings");
 
   if (channelFrames.length >= 2) {
     for (const frame of channelFrames) {
@@ -641,11 +698,72 @@ const collectCssKeyframes = (
         existing.add(decl.prop);
       }
     }
-    return { frames: channelFrames, skipped };
+    return { frames: channelFrames, skipped, conflict, warnings };
   }
-  if (legacyFrames.length >= 2) return { frames: legacyFrames, skipped };
-  return { frames: channelFrames.length >= legacyFrames.length ? channelFrames : legacyFrames, skipped };
+  if (legacyFrames.length >= 2) return { frames: legacyFrames, skipped, conflict, warnings };
+  return {
+    frames: channelFrames.length >= legacyFrames.length ? channelFrames : legacyFrames,
+    skipped,
+    conflict,
+    warnings,
+  };
 };
+
+interface CssScrollCandidate {
+  selector: string;
+  start: number;
+  end: number;
+  easing: CssEase;
+  frames: CssKeyframeFrame[];
+  collected: CssKeyframeCollection;
+}
+
+const resolveCssScrollCandidate = (trigger: MotionTrigger): CssScrollCandidate | null => {
+  if (!trigger || typeof trigger !== "object") return null;
+  if (trigger.mechanism !== "css-scroll-timeline" && trigger.mechanism !== "css-view-timeline") {
+    return null;
+  }
+  const selector = sanitizeCssSelector(trigger.selector);
+  if (!selector) return null;
+  if (trigger.scrub !== true) return null;
+  if (trigger.pin === true) return null;
+  if (trigger.snap !== undefined && trigger.snap !== null) return null;
+  if (trigger.motionKind === "enter") return null;
+  if (typeof trigger.staggerGroup === "string" && trigger.staggerGroup.trim()) return null;
+  if (typeof trigger.timelineId === "string" && trigger.timelineId.trim()) return null;
+  if (typeof trigger.staggerMs === "number" && Number.isFinite(trigger.staggerMs)) return null;
+  if (typeof trigger.staggerIndex === "number" && Number.isFinite(trigger.staggerIndex)) return null;
+  if (
+    typeof trigger.timelinePositionMs === "number" &&
+    Number.isFinite(trigger.timelinePositionMs) &&
+    trigger.timelinePositionMs !== 0
+  ) {
+    return null;
+  }
+  if (trigger.scrollMode === "element") return null;
+  if (typeof trigger.scrollRoot === "string" && trigger.scrollRoot.trim()) return null;
+  if (
+    Array.isArray(trigger.gaps) &&
+    (trigger.gaps.includes("unmeasured-easing") || trigger.gaps.includes("unsupported-css"))
+  ) {
+    return null;
+  }
+  const start = clampPx(trigger.start);
+  const end = clampPx(trigger.end);
+  if (start === null || end === null || end <= start) return null;
+  if (triggerHasNonExactEasing(trigger)) return null;
+  const easing = resolveTriggerCssEasing(trigger);
+  if (!easing || easing.approximate) return null;
+  const collected = collectCssKeyframes(trigger);
+  if (collected.conflict) return null;
+  const frames = collected.frames.filter((frame) => frame.declarations.length > 0);
+  if (frames.length < 2) return null;
+  return { selector, start, end, easing, frames, collected };
+};
+
+export function chooseScrollSynthesisTarget(trigger: MotionTrigger): "css-scroll" | "gsap" {
+  return resolveCssScrollCandidate(trigger) ? "css-scroll" : "gsap";
+}
 
 const hashCssName = (value: string): string => {
   let hash = 0x811c9dc5;
@@ -663,23 +781,15 @@ const formatOffset = (offset: number): string => `${roundNumber(clamp01(offset) 
 export function renderCssScrollAnimation(
   trigger: MotionTrigger,
 ): { css: string; warnings: string[] } | null {
-  if (chooseScrollSynthesisTarget(trigger) !== "css-scroll") return null;
-  if (!trigger || typeof trigger !== "object") return null;
-  const selector = sanitizeCssSelector(trigger.selector);
-  if (!selector) return null;
-  const start = clampPx(trigger.start);
-  const end = clampPx(trigger.end);
-  if (start === null || end === null || end <= start) return null;
-  const easing = resolveTriggerCssEasing(trigger);
-  if (!easing) return null;
-  const collected = collectCssKeyframes(trigger);
-  const frames = collected.frames.filter((frame) => frame.declarations.length > 0);
-  if (frames.length < 2) return null;
+  const candidate = resolveCssScrollCandidate(trigger);
+  if (!candidate) return null;
+  const { selector, start, end, easing, frames, collected } = candidate;
 
   const warnings: string[] = [];
   const warn = (message: string): void => {
     if (!warnings.includes(message)) warnings.push(message);
   };
+  for (const warning of collected.warnings) warn(warning);
   if (Array.isArray(trigger.gaps)) {
     for (const gap of trigger.gaps) {
       if (typeof gap === "string" && gap) warn(`css-scroll: evidence gap ${gap}`);
@@ -815,6 +925,28 @@ export function renderInitialStateCss(manifest: MotionManifest): string {
   return lines.join("\n");
 }
 
+const neutralReducedDeclarations = (initial: CssDeclaration[]): CssDeclaration[] => {
+  const out: CssDeclaration[] = [];
+  const seen = new Set<string>();
+  const add = (prop: string, value: string): void => {
+    if (out.length >= MAX_CSS_DECLS || seen.has(prop)) return;
+    seen.add(prop);
+    out.push({ prop, value });
+  };
+  for (const decl of initial) {
+    if (decl.prop === "opacity") {
+      if (decl.value.trim() !== "1") add("opacity", "1");
+    } else if (decl.prop === "visibility") {
+      if (decl.value.trim().toLowerCase() !== "visible") add("visibility", "visible");
+    } else if (decl.prop === "transform" || decl.prop === "translate" || decl.prop === "rotate" || decl.prop === "scale") {
+      add(decl.prop, "none");
+    } else if (decl.prop === "clip-path" || decl.prop === "filter" || decl.prop === "mask" || decl.prop === "mask-image") {
+      add(decl.prop, "none");
+    }
+  }
+  return out;
+};
+
 export function renderReducedMotionCss(manifest: MotionManifest): string {
   if (!manifest || typeof manifest !== "object") return "";
   const rules = new Map<string, Map<string, string>>();
@@ -830,7 +962,13 @@ export function renderReducedMotionCss(manifest: MotionManifest): string {
     const selector = ensureSelector(trigger.selector);
     if (!selector) continue;
     const { declarations } = finalFrameDeclarations(trigger);
-    if (declarations.length > 0) addSelectorDeclarations(rules, selector, declarations, resetSkip);
+    if (declarations.length > 0) {
+      addSelectorDeclarations(rules, selector, declarations, resetSkip);
+    } else {
+      const initial = firstFrameDeclarations(trigger).declarations;
+      const neutral = neutralReducedDeclarations(initial);
+      if (neutral.length > 0) addSelectorDeclarations(rules, selector, neutral, resetSkip);
+    }
   }
   if (Array.isArray(manifest.pageAnimatedSelectors)) {
     for (const selector of manifest.pageAnimatedSelectors) ensureSelector(selector);
@@ -847,8 +985,18 @@ export function renderReducedMotionCss(manifest: MotionManifest): string {
       if (!track || typeof track !== "object") continue;
       const selector = ensureSelector(track.selector);
       if (!selector) continue;
-      const { declarations } = channelFrameDeclarations(track.channels, "last");
-      if (declarations.length > 0) addSelectorDeclarations(rules, selector, declarations, resetSkip);
+      const hasFinal = channelsHaveFinalFrame(track.channels);
+      const extracted: ExtractedDeclarations = hasFinal
+        ? channelFrameDeclarations(track.channels, "last")
+        : { declarations: [], skipped: 0 };
+      const declarations = extracted.declarations;
+      if (declarations.length > 0) {
+        addSelectorDeclarations(rules, selector, declarations, resetSkip);
+      } else {
+        const initial = channelFrameDeclarations(track.channels, "first").declarations;
+        const neutral = neutralReducedDeclarations(initial);
+        if (neutral.length > 0) addSelectorDeclarations(rules, selector, neutral, resetSkip);
+      }
     }
   }
   const reducedVariants = Array.isArray(manifest.variants)

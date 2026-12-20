@@ -4,9 +4,11 @@
 
 import type {
   MotionEasingEvidence,
+  MotionGapCode,
   MotionMechanism,
   MotionPropertyChannel,
   MotionSnap,
+  MotionVisualTrack,
 } from "./motion-evidence.js";
 
 // ---------------------------------------------------------------------------
@@ -105,6 +107,8 @@ export interface SynthesizeTriggerInput {
   snap?: MotionSnap | null;
   pinSpacingPx?: number | null;
   easeEvidence?: MotionEasingEvidence;
+  gaps?: MotionGapCode[];
+  visualTracks?: MotionVisualTrack[];
 }
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
@@ -450,17 +454,16 @@ export function gsapEaseFromEvidence(
   const value = normalized || raw;
   if (!value) return { ease: FALLBACK_EASE, approximate: true };
   if (source !== "exact" && source !== "fitted") return { ease: FALLBACK_EASE, approximate: true };
-  const fittedApprox =
-    source === "fitted" &&
-    !(typeof evidence.fitError === "number" && Number.isFinite(evidence.fitError) && evidence.fitError <= 0.01);
+  const sourceApprox = source !== "exact";
   const compact = value.replace(/\s+/g, "").toLowerCase();
-  if (compact === "none" || compact === "linear") return { ease: "none", approximate: fittedApprox };
+  if (compact === "none" || compact === "linear") return { ease: "none", approximate: sourceApprox };
   const token = normalizeGsapEaseToken(value);
-  if (token) return { ease: token, approximate: fittedApprox };
-  if (compact === "ease") return { ease: "power2.out", approximate: fittedApprox };
-  if (compact === "ease-in") return { ease: "power2.in", approximate: fittedApprox };
-  if (compact === "ease-out") return { ease: "power2.out", approximate: fittedApprox };
-  if (compact === "ease-in-out") return { ease: "power2.inOut", approximate: fittedApprox };
+  if (token) return { ease: token, approximate: sourceApprox };
+  // CSS keywords and cubic-bezier curves are only approximated by a GSAP token.
+  if (compact === "ease") return { ease: "power2.out", approximate: true };
+  if (compact === "ease-in") return { ease: "power2.in", approximate: true };
+  if (compact === "ease-out") return { ease: "power2.out", approximate: true };
+  if (compact === "ease-in-out") return { ease: "power2.inOut", approximate: true };
   const bezier = parseCubicBezier(compact);
   if (bezier) {
     let exact: string | null = null;
@@ -470,7 +473,7 @@ export function gsapEaseFromEvidence(
         break;
       }
     }
-    if (exact) return { ease: exact, approximate: fittedApprox };
+    if (exact) return { ease: exact, approximate: true };
     let best = FALLBACK_EASE;
     let bestD = Infinity;
     for (const [candidate, candidateToken] of BEZIER_TABLE) {
@@ -519,22 +522,24 @@ interface TweenChain {
 interface TweenPlan {
   lines: string[];
   approximateComments: string[];
+  headerComments: string[];
   allLinear: boolean;
   hasTweens: boolean;
   scrub: boolean;
 }
 
-const hasEnrichedTriggerFields = (trigger: SynthesizeTriggerInput): boolean => {
+export const hasEnrichedTriggerFields = (trigger: SynthesizeTriggerInput): boolean => {
   if (Array.isArray(trigger.channels) && trigger.channels.length > 0) return true;
   if (trigger.easeEvidence !== undefined && trigger.easeEvidence !== null) return true;
   if (trigger.mechanism !== undefined && trigger.mechanism !== null) return true;
   if (typeof trigger.timelineId === "string" && trigger.timelineId.trim()) return true;
   if (typeof trigger.timelinePositionMs === "number" && Number.isFinite(trigger.timelinePositionMs)) return true;
-  if (typeof trigger.staggerGroup === "string" && trigger.staggerGroup.trim()) return true;
   if (typeof trigger.staggerIndex === "number" && Number.isFinite(trigger.staggerIndex)) return true;
   if (typeof trigger.staggerMs === "number" && Number.isFinite(trigger.staggerMs)) return true;
   if (trigger.snap !== undefined && trigger.snap !== null) return true;
   if (typeof trigger.pinSpacingPx === "number" && Number.isFinite(trigger.pinSpacingPx)) return true;
+  if (Array.isArray(trigger.gaps) && trigger.gaps.length > 0) return true;
+  if (Array.isArray(trigger.visualTracks) && trigger.visualTracks.length > 0) return true;
   return false;
 };
 
@@ -624,15 +629,21 @@ const cssChannelToGsapVars = (property: string, value: string | number): GsapVar
   return stylesToGsapVars({ [prop]: value });
 };
 
+const MAX_SYNTH_CHANNELS = 16;
+const MAX_SYNTH_KEYFRAMES = 24;
+
 const resolveChannels = (
   trigger: SynthesizeTriggerInput,
   triggerEase: ResolvedEaseInfo,
-): ResolvedChannel[] => {
-  const channels = Array.isArray(trigger.channels) ? trigger.channels : [];
+): { channels: ResolvedChannel[]; truncated: boolean } => {
+  const allChannels = Array.isArray(trigger.channels) ? trigger.channels : [];
+  let truncated = allChannels.length > MAX_SYNTH_CHANNELS;
   const out: ResolvedChannel[] = [];
-  for (const channel of channels) {
+  for (const channel of allChannels.slice(0, MAX_SYNTH_CHANNELS)) {
     if (!channel || typeof channel !== "object" || typeof channel.property !== "string") continue;
-    const rawFrames = Array.isArray(channel.keyframes) ? channel.keyframes : [];
+    const allFrames = Array.isArray(channel.keyframes) ? channel.keyframes : [];
+    if (allFrames.length > MAX_SYNTH_KEYFRAMES) truncated = true;
+    const rawFrames = allFrames.slice(0, MAX_SYNTH_KEYFRAMES);
     const byOffset = new Map<number, ResolvedChannelFrame>();
     for (const rawFrame of rawFrames) {
       if (!rawFrame || typeof rawFrame !== "object") continue;
@@ -656,26 +667,19 @@ const resolveChannels = (
     const frames = Array.from(byOffset.values()).sort((a, b) => a.offset - b.offset);
     if (frames.length < 2) continue;
     if (!((frames[frames.length - 1]?.offset ?? 0) > (frames[0]?.offset ?? 0))) continue;
-    const easingEntries = frames
-      .map((frame) => frame.easing)
-      .filter((easing): easing is string => Boolean(easing));
-    const distinct = new Set(easingEntries);
-    const hasNonFinalEasing = frames.some((frame, index) => index < frames.length - 1 && Boolean(frame.easing));
-    const lastEasing = frames
-      .slice()
-      .reverse()
-      .find((frame) => frame.easing)?.easing ?? null;
-    const specific = distinct.size > 1 || hasNonFinalEasing;
+    const lastEasing =
+      frames
+        .slice()
+        .reverse()
+        .find((frame) => frame.easing)?.easing ?? null;
     const provenance = typeof channel.provenance === "string" ? channel.provenance : "unknown";
     const segmentEases: ResolvedEaseInfo[] = [];
-    if (specific) {
+    if (lastEasing) {
+      // Explicit channel easing governs its segment even when trigger easeEvidence exists.
       for (let i = 0; i < frames.length - 1; i++) {
-        const raw = frames[i]?.easing ?? frames[i + 1]?.easing ?? lastEasing;
+        const raw = frames[i]?.easing ?? lastEasing;
         segmentEases.push(raw ? resolveRawChannelEase(raw, provenance, triggerEase) : triggerEase);
       }
-    } else if (lastEasing && !trigger.easeEvidence) {
-      const info = resolveRawChannelEase(lastEasing, provenance, triggerEase);
-      for (let i = 0; i < frames.length - 1; i++) segmentEases.push(info);
     } else {
       for (let i = 0; i < frames.length - 1; i++) segmentEases.push(triggerEase);
     }
@@ -684,7 +688,7 @@ const resolveChannels = (
       `${segmentEases.map((info) => `${info.ease}:${info.approximate ? "approx" : "exact"}`).join(">")}|${sourceLabel}`;
     out.push({ property: channel.property, provenance, frames, segmentEases, groupKey });
   }
-  return out;
+  return { channels: out, truncated };
 };
 
 const mergeVarsList = (list: GsapVars[]): GsapVars => {
@@ -786,26 +790,21 @@ const chainFromLegacyKeyframes = (
   };
 };
 
+const clampNonNegative = (value: unknown, max = NUM_LIMIT): number => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(max, value);
+};
+
 const resolveBaseSeconds = (trigger: SynthesizeTriggerInput): number => {
-  let ms = 0;
-  if (
-    typeof trigger.timelinePositionMs === "number" &&
-    Number.isFinite(trigger.timelinePositionMs) &&
-    trigger.timelinePositionMs >= 0
-  ) {
-    ms = trigger.timelinePositionMs;
+  let ms = clampNonNegative(trigger.timelinePositionMs);
+  const staggerIndex = clampNonNegative(trigger.staggerIndex, 1e6);
+  const staggerMs = clampNonNegative(trigger.staggerMs);
+  if (staggerIndex > 0 && staggerMs > 0) {
+    const product = staggerIndex * staggerMs;
+    const bounded = Number.isFinite(product) ? Math.min(NUM_LIMIT, product) : NUM_LIMIT;
+    ms = Math.min(NUM_LIMIT, ms + bounded);
   }
-  if (
-    typeof trigger.staggerIndex === "number" &&
-    Number.isFinite(trigger.staggerIndex) &&
-    trigger.staggerIndex >= 0 &&
-    typeof trigger.staggerMs === "number" &&
-    Number.isFinite(trigger.staggerMs) &&
-    trigger.staggerMs >= 0
-  ) {
-    ms += trigger.staggerIndex * trigger.staggerMs;
-  }
-  return roundNumber(Math.max(0, ms) / 1000, 4);
+  return roundNumber(Math.max(0, Math.min(NUM_LIMIT, ms)) / 1000, 4);
 };
 
 const resolveEnterDurationSeconds = (trigger: SynthesizeTriggerInput): number => {
@@ -847,7 +846,6 @@ const emitChainTweens = (
     const span = lastOffset - firstOffset;
     if (!(span > 0)) continue;
     let chainStarted = false;
-    let enterCursor = 0;
     for (let i = 0; i < chain.offsets.length - 1; i++) {
       const startOffset = chain.offsets[i] ?? 0;
       const endOffset = chain.offsets[i + 1] ?? 0;
@@ -860,9 +858,8 @@ const emitChainTweens = (
         duration = Math.max(0.0001, roundNumber(delta, 4));
         position = roundNumber(baseSec + startOffset, 4);
       } else {
-        duration = Math.max(0.001, roundNumber(durationSec * (delta / span), 4));
-        position = roundNumber(baseSec + enterCursor, 4);
-        enterCursor = roundNumber(enterCursor + duration, 4);
+        duration = Math.max(0.001, roundNumber(durationSec * delta, 4));
+        position = roundNumber(baseSec + startOffset * durationSec, 4);
       }
       const fromVars = chain.frames[i] ?? {};
       const toVars: Record<string, unknown> = { ...(chain.frames[i + 1] ?? {}) };
@@ -883,37 +880,52 @@ const emitChainTweens = (
     const last = lines[lines.length - 1]!;
     lines[lines.length - 1] = last.endsWith(";") ? last : `${last};`;
   }
+  const comments = Array.from(commentSet);
   return {
     lines,
-    approximateComments: Array.from(commentSet),
+    approximateComments: comments,
+    headerComments: comments,
     allLinear,
     hasTweens: lines.length > 0,
     scrub,
   };
 };
 
-const formatSnapValue = (snap: MotionSnap | null | undefined): string | null => {
-  if (!snap || typeof snap !== "object" || !Array.isArray(snap.points)) return null;
+const formatSnapValue = (
+  snap: MotionSnap | null | undefined,
+): { value: string | null; comments: string[] } => {
+  const comments: string[] = [];
+  if (!snap || typeof snap !== "object") return { value: null, comments };
   const points: number[] = [];
-  for (const point of snap.points.slice(0, 24)) {
-    if (typeof point !== "number" || !Number.isFinite(point)) continue;
-    points.push(safeNumber(point));
+  if (Array.isArray(snap.points)) {
+    for (const point of snap.points.slice(0, 24)) {
+      if (typeof point !== "number" || !Number.isFinite(point)) continue;
+      points.push(safeNumber(Math.min(1, Math.max(0, point))));
+    }
   }
-  if (points.length === 0) return null;
-  const pointText = `[${points.join(", ")}]`;
-  const direction =
-    typeof snap.direction === "string" && snap.direction.trim()
-      ? sanitizeCommentText(snap.direction.trim(), 40)
-      : "";
+  const rawDirection = typeof snap.direction === "string" ? snap.direction.trim() : "";
+  const directional = rawDirection.toLowerCase() === "directional";
+  if (rawDirection && !directional) {
+    comments.push(`// snap: unsupported direction label ${sanitizeCommentText(rawDirection, 40)} ignored`);
+  }
   const delayMs =
     typeof snap.delayMs === "number" && Number.isFinite(snap.delayMs) && snap.delayMs >= 0
-      ? snap.delayMs
+      ? Math.min(NUM_LIMIT, snap.delayMs)
       : null;
-  if (!direction && delayMs === null) return pointText;
+  if (points.length === 0) {
+    if (rawDirection || delayMs !== null) {
+      comments.push("// snap: empty points captured; directional/delay snap omitted");
+    }
+    return { value: null, comments };
+  }
+  const pointText = `[${points.join(", ")}]`;
+  const delaySec =
+    delayMs !== null ? safeNumber(roundNumber(Math.min(1e6, delayMs) / 1000, 4)) : null;
+  if (!directional && delaySec === null) return { value: pointText, comments };
   const parts = [`snapTo: ${pointText}`];
-  if (direction) parts.push(`direction: ${jsString(direction)}`);
-  if (delayMs !== null) parts.push(`delay: ${safeNumber(roundNumber(delayMs / 1000, 4))}`);
-  return `{ ${parts.join(", ")} }`;
+  if (directional) parts.push("directional: true");
+  if (delaySec !== null) parts.push(`delay: ${delaySec}`);
+  return { value: `{ ${parts.join(", ")} }`, comments };
 };
 
 const scrollRootOf = (trigger: SynthesizeTriggerInput): string => {
@@ -957,15 +969,8 @@ const buildEnrichedScrollTriggerLines = (
     `start: ${start}`,
     `end: ${endValue}`,
     ...(scrub ? ["scrub: true"] : [`toggleActions: ${jsString("play none none reverse")}`]),
-    ...(pin ? ["pin: true"] : []),
-    ...(pin && trigger.pinSpacingPx === 0 ? ["pinSpacing: false"] : []),
-    ...(pin &&
-    typeof trigger.pinSpacingPx === "number" &&
-    Number.isFinite(trigger.pinSpacingPx) &&
-    trigger.pinSpacingPx > 0
-      ? ["pinSpacing: true"]
-      : []),
-    ...(snapValue ? [`snap: ${snapValue}`] : []),
+    ...(pin ? ["pin: true", trigger.pinSpacingPx === 0 ? "pinSpacing: false" : "pinSpacing: true"] : []),
+    ...(snapValue.value ? [`snap: ${snapValue.value}`] : []),
     ...(scrollRoot
       ? [
           `...(function () { try { const scroller = document.querySelector(${jsString(scrollRoot)}); return scroller ? { scroller } : {}; } catch (e) { return {}; } })()`,
@@ -973,6 +978,54 @@ const buildEnrichedScrollTriggerLines = (
       : []),
   ];
   return lines;
+};
+
+const addPlanHeaderComments = (
+  trigger: SynthesizeTriggerInput,
+  plan: TweenPlan,
+  truncated: boolean,
+): TweenPlan => {
+  const comments = plan.headerComments.slice();
+  const add = (line: string | null): void => {
+    if (line && !comments.includes(line)) comments.push(line);
+  };
+  for (const comment of formatSnapValue(trigger.snap).comments) add(comment);
+  if (
+    !plan.scrub &&
+    !(typeof trigger.durationMs === "number" && Number.isFinite(trigger.durationMs) && trigger.durationMs > 0)
+  ) {
+    add("// unmeasured-duration: enter duration fallback 0.6s");
+  }
+  if (trigger.pin === true) {
+    const pinSpacing = trigger.pinSpacingPx;
+    if (typeof pinSpacing === "number" && Number.isFinite(pinSpacing)) {
+      add(`// measured pinSpacingPx: ${safeNumber(Math.max(0, pinSpacing))}`);
+    } else {
+      add("// gap: unmeasured-pin — pinSpacingPx not measured; using GSAP default spacer");
+    }
+  }
+  if (Array.isArray(trigger.gaps)) {
+    for (const gap of trigger.gaps.slice(0, 30)) {
+      if (typeof gap === "string" && gap.trim()) add(`// gap: ${sanitizeCommentText(gap.trim(), 60)}`);
+    }
+  }
+  if (truncated) add("// budget-truncated: channel/keyframe cap reached");
+  if (Array.isArray(trigger.visualTracks)) {
+    for (const raw of trigger.visualTracks.slice(0, 20)) {
+      if (!raw || typeof raw !== "object") continue;
+      const selector = sanitizeCommentText(
+        typeof raw.selector === "string" && raw.selector.trim() ? raw.selector : "visual",
+        100,
+      );
+      const renderer = sanitizeCommentText(
+        typeof raw.renderer === "string" && raw.renderer.trim() ? raw.renderer : "unknown",
+        24,
+      );
+      add(`// opaque-renderer: ${selector} (${renderer}) not recreated`);
+    }
+  }
+  plan.headerComments = comments;
+  return plan;
 };
 
 const prepareTweenPlan = (
@@ -983,8 +1036,8 @@ const prepareTweenPlan = (
   const scrub =
     trigger.motionKind === "scrub" ? true : trigger.motionKind === "enter" ? false : trigger.scrub === true;
   const triggerEase = resolveTriggerEase(trigger, scrub);
-  const resolvedChannels = resolveChannels(trigger, triggerEase);
-  let chains = buildChannelChains(resolvedChannels);
+  const resolved = resolveChannels(trigger, triggerEase);
+  let chains = buildChannelChains(resolved.channels);
   if (chains.length === 0) {
     const legacy = chainFromLegacyKeyframes(trigger, triggerEase, scrub);
     if (!legacy) return null;
@@ -993,7 +1046,8 @@ const prepareTweenPlan = (
   const baseSec = resolveBaseSeconds(trigger);
   const durationSec = resolveEnterDurationSeconds(trigger);
   const plan = emitChainTweens(chains, selector, scrub, durationSec, baseSec, indent, triggerEase);
-  return plan.hasTweens ? plan : null;
+  if (!plan.hasTweens) return null;
+  return addPlanHeaderComments(trigger, plan, resolved.truncated);
 };
 
 const synthesizeEnrichedTimelineCode = (
@@ -1006,15 +1060,7 @@ const synthesizeEnrichedTimelineCode = (
   const scrub = plan.scrub;
   const stLines = buildEnrichedScrollTriggerLines(trigger, selector);
   const header: string[] = [];
-  for (const comment of plan.approximateComments) header.push(`${indent}${comment}`);
-  if (
-    trigger.pin === true &&
-    typeof trigger.pinSpacingPx === "number" &&
-    Number.isFinite(trigger.pinSpacingPx) &&
-    trigger.pinSpacingPx > 0
-  ) {
-    header.push(`${indent}// measured pinSpacingPx: ${safeNumber(trigger.pinSpacingPx)}`);
-  }
+  for (const comment of plan.headerComments) header.push(`${indent}${comment}`);
   header.push(`${indent}gsap.timeline({`);
   if (scrub && plan.allLinear) header.push(`${indent}  defaults: { ease: "none" },`);
   header.push(`${indent}  scrollTrigger: {`);
@@ -1033,41 +1079,104 @@ export function synthesizeTimelineGroupCode(
   indent = "",
 ): string | null {
   if (!Array.isArray(triggers) || triggers.length === 0) return null;
-  const usable: { trigger: SynthesizeTriggerInput; selector: string; plan: TweenPlan }[] = [];
+  const candidates: { trigger: SynthesizeTriggerInput; selector: string; enriched: boolean }[] = [];
   for (const trigger of triggers) {
     if (!trigger || typeof trigger.selector !== "string") continue;
     const selector = trigger.selector.trim();
     if (!selector) continue;
-    const plan = prepareTweenPlan(trigger, selector, `${indent}  `);
-    if (!plan) continue;
-    usable.push({ trigger, selector, plan });
+    candidates.push({ trigger, selector, enriched: hasEnrichedTriggerFields(trigger) });
+  }
+  if (candidates.length === 0) return null;
+  const fallbackPerTrigger = (): string | null => {
+    const parts: string[] = [];
+    for (const candidate of candidates) {
+      const code = synthesizeTimelineCode(candidate.trigger, indent);
+      if (code) parts.push(code);
+    }
+    return parts.length ? parts.join("\n") : null;
+  };
+  // Legacy triggers are never regrouped: their ranges/placeholders stay untouched.
+  if (!candidates.every((candidate) => candidate.enriched)) return fallbackPerTrigger();
+
+  const keys = candidates.map((candidate) => {
+    const timelineId =
+      typeof candidate.trigger.timelineId === "string" ? candidate.trigger.timelineId.trim() : "";
+    const staggerGroup =
+      typeof candidate.trigger.staggerGroup === "string" ? candidate.trigger.staggerGroup.trim() : "";
+    return timelineId || staggerGroup || "";
+  });
+  const sharedKey = keys[0] ?? "";
+  if (!keys.every((key) => key === sharedKey)) return fallbackPerTrigger();
+
+  const clampScrollSig = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value)
+      ? roundNumber(Math.max(0, Math.min(NUM_LIMIT, value)), 2)
+      : null;
+  const snapSignature = (snap: MotionSnap | null | undefined): unknown => {
+    if (!snap || typeof snap !== "object") return null;
+    return {
+      points: Array.isArray(snap.points)
+        ? snap.points
+            .slice(0, 24)
+            .filter((point): point is number => typeof point === "number" && Number.isFinite(point))
+            .map((point) => safeNumber(Math.min(1, Math.max(0, point))))
+        : [],
+      direction:
+        typeof snap.direction === "string"
+          ? snap.direction.trim().toLowerCase().slice(0, 80)
+          : "",
+      delayMs:
+        typeof snap.delayMs === "number" && Number.isFinite(snap.delayMs) && snap.delayMs >= 0
+          ? roundNumber(Math.min(NUM_LIMIT, snap.delayMs), 2)
+          : null,
+    };
+  };
+  const scrollConfigSignature = (trigger: SynthesizeTriggerInput): string => {
+    const scrub =
+      trigger.motionKind === "scrub" ? true : trigger.motionKind === "enter" ? false : trigger.scrub === true;
+    return JSON.stringify({
+      scrub,
+      pin: trigger.pin === true,
+      pinSpacingPx:
+        trigger.pin === true &&
+        typeof trigger.pinSpacingPx === "number" &&
+        Number.isFinite(trigger.pinSpacingPx)
+          ? roundNumber(Math.max(0, Math.min(NUM_LIMIT, trigger.pinSpacingPx)), 2)
+          : null,
+      start: clampScrollSig(trigger.start),
+      end: clampScrollSig(trigger.end),
+      snap: snapSignature(trigger.snap),
+      scrollMode: trigger.scrollMode === "element" ? "element" : "document",
+      scrollRoot: scrollRootOf(trigger),
+    });
+  };
+  const sharedConfig = scrollConfigSignature(candidates[0]!.trigger);
+  if (!candidates.every((candidate) => scrollConfigSignature(candidate.trigger) === sharedConfig)) {
+    return fallbackPerTrigger();
+  }
+
+  const usable: { trigger: SynthesizeTriggerInput; selector: string; plan: TweenPlan }[] = [];
+  for (const candidate of candidates) {
+    const plan = prepareTweenPlan(candidate.trigger, candidate.selector, `${indent}  `);
+    if (plan) usable.push({ trigger: candidate.trigger, selector: candidate.selector, plan });
   }
   if (usable.length === 0) return null;
   if (usable.length === 1) {
     return synthesizeTimelineCode(usable[0]!.trigger, indent) ?? usable[0]!.plan.lines.join("\n");
   }
-  const keys = usable.map((entry) => {
-    const timelineId = typeof entry.trigger.timelineId === "string" ? entry.trigger.timelineId.trim() : "";
-    const staggerGroup =
-      typeof entry.trigger.staggerGroup === "string" ? entry.trigger.staggerGroup.trim() : "";
-    return timelineId || staggerGroup || "";
-  });
-  const sharedKey = keys[0] ?? "";
-  const allShareGroup = keys.every((key) => key === sharedKey);
-  if (!allShareGroup) {
-    const parts: string[] = [];
-    for (const entry of usable) {
-      const code = synthesizeTimelineCode(entry.trigger, indent);
-      if (code) parts.push(code);
-    }
-    return parts.length ? parts.join("\n") : null;
-  }
   const ordered = usable.slice();
-  if (ordered.every((entry) => typeof entry.trigger.staggerIndex === "number" && Number.isFinite(entry.trigger.staggerIndex))) {
+  if (
+    ordered.every(
+      (entry) =>
+        typeof entry.trigger.staggerIndex === "number" && Number.isFinite(entry.trigger.staggerIndex),
+    )
+  ) {
     ordered.sort((a, b) => {
       const ai = a.trigger.staggerIndex as number;
       const bi = b.trigger.staggerIndex as number;
-      return ai - bi || a.selector.localeCompare(b.selector);
+      if (ai < bi) return -1;
+      if (ai > bi) return 1;
+      return a.selector < b.selector ? -1 : a.selector > b.selector ? 1 : 0;
     });
   }
   const commonStaggerMs =
@@ -1101,16 +1210,7 @@ export function synthesizeTimelineGroupCode(
   const stLines = buildEnrichedScrollTriggerLines(first.trigger, first.selector);
   const header: string[] = [];
   const comments = new Set<string>();
-  for (const entry of ordered) for (const comment of entry.plan.approximateComments) comments.add(comment);
-  for (const comment of comments) header.push(`${indent}${comment}`);
-  if (
-    first.trigger.pin === true &&
-    typeof first.trigger.pinSpacingPx === "number" &&
-    Number.isFinite(first.trigger.pinSpacingPx) &&
-    first.trigger.pinSpacingPx > 0
-  ) {
-    header.push(`${indent}// measured pinSpacingPx: ${safeNumber(first.trigger.pinSpacingPx)}`);
-  }
+  for (const entry of ordered) for (const comment of entry.plan.headerComments) comments.add(comment);
   const staggerMsValues = ordered
     .map((entry) => entry.trigger.staggerMs)
     .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
@@ -1118,8 +1218,10 @@ export function synthesizeTimelineGroupCode(
     staggerMsValues.length > 0 &&
     ordered.some((entry) => typeof entry.trigger.staggerIndex === "number" && Number.isFinite(entry.trigger.staggerIndex))
   ) {
-    header.push(`${indent}// stagger: ${safeNumber(staggerMsValues[0]! / 1000)}`);
+    const boundedStagger = clampNonNegative(staggerMsValues[0], NUM_LIMIT);
+    comments.add(`// stagger: ${safeNumber(roundNumber(boundedStagger / 1000, 4))}`);
   }
+  for (const comment of comments) header.push(`${indent}${comment}`);
   header.push(`${indent}gsap.timeline({`);
   if (scrub && allLinear) header.push(`${indent}  defaults: { ease: "none" },`);
   header.push(`${indent}  scrollTrigger: {`);

@@ -43,7 +43,10 @@ const num = (v: unknown, fallback = 0) => (Number.isFinite(Number(v)) ? Number(v
 interface EvidenceStubData {
   codeLines: string[];
   css: string;
+  selectors: string[];
 }
+
+type EvidenceRow = MotionTrigger & { visualTracks?: MotionEvidenceGraph["visualTracks"] };
 
 const buildEvidenceStubData = (
   rawEvidence: unknown,
@@ -66,7 +69,7 @@ const buildEvidenceStubData = (
       }
     }
   }
-  const rows: MotionTrigger[] = [];
+  const rows: EvidenceRow[] = [];
   const seenTrackIds = new Set<string>();
   for (const track of graph.tracks) {
     if (!track || typeof track.selector !== "string" || !track.selector.trim()) continue;
@@ -112,7 +115,7 @@ const buildEvidenceStubData = (
       typeof timing?.staggerMs === "number" && Number.isFinite(timing.staggerMs)
         ? Math.max(0, timing.staggerMs)
         : null;
-    const row: MotionTrigger = {
+    const row: EvidenceRow = {
       selector: track.selector,
       start: range?.startPx ?? null,
       end: range?.endPx ?? null,
@@ -138,14 +141,17 @@ const buildEvidenceStubData = (
       ...(track.provenance ? { provenance: track.provenance } : {}),
       ...(typeof track.confidence === "number" ? { confidence: track.confidence } : {}),
       ...(Array.isArray(track.gaps) ? { gaps: track.gaps } : {}),
+      ...(Array.isArray(graph.visualTracks) && graph.visualTracks.length > 0
+        ? { visualTracks: graph.visualTracks }
+        : {}),
     };
     rows.push(row);
   }
   if (rows.length === 0) return null;
 
   const codeLines: string[] = [];
-  const groups = new Map<string, MotionTrigger[]>();
-  const ordered: (MotionTrigger | MotionTrigger[])[] = [];
+  const groups = new Map<string, EvidenceRow[]>();
+  const ordered: (EvidenceRow | EvidenceRow[])[] = [];
   for (const row of rows) {
     const key = row.timelineId?.trim() || row.staggerGroup?.trim() || "";
     if (!key) {
@@ -187,8 +193,13 @@ const buildEvidenceStubData = (
   const initialCss = renderInitialStateCss(manifestLike);
   const reducedCss = renderReducedMotionCss(manifestLike);
   const css = [initialCss, reducedCss].filter(Boolean).join("\n\n");
-  if (codeLines.length === 0 && !css) return null;
-  return { codeLines, css };
+  const selectors = new Set<string>(rows.map((row) => row.selector));
+  for (const trigger of Array.isArray(graph.triggers) ? graph.triggers : []) {
+    if (trigger && typeof trigger.selector === "string" && trigger.selector.trim()) {
+      selectors.add(trigger.selector);
+    }
+  }
+  return { codeLines, css, selectors: Array.from(selectors) };
 };
 
 // Lenient lenses over the captured shapes: real inputs are PoseGrid /
@@ -271,6 +282,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
         ? rawRecord.evidence
         : null;
   const evidenceData = rawEvidence ? buildEvidenceStubData(rawEvidence, noteText) : null;
+  const evidenceSels = new Set(evidenceData?.selectors ?? []);
   // Observed tracks supersede matching census/measured timelines, so inherit
   // their measured pin/scrub flags instead of dropping them.
   const inheritedPin = new Set(supersededPins);
@@ -287,6 +299,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
   inheritFlags(Array.isArray(observedRoot?.gsapTriggers) ? observedRoot.gsapTriggers : []);
   const measuredBoundsBySelector = new Map(measured.map((m) => [m.selector, m]));
   const observedEntries = observed.tracks.flatMap((track) => {
+    if (evidenceSels.has(track.selector)) return [];
     const inherited = inheritedScrub.has(track.selector);
     const scrub = track.scrub || inherited;
     const pin = track.pin || inheritedPin.has(track.selector);
@@ -341,6 +354,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
     // the guessed tween would fight the measured one on the same trigger
     .filter((a) => !(a.scrub === true && measuredSels.has(a.selector as string)))
     .filter((a) => !observedSels.has(a.selector as string))
+    .filter((a) => !evidenceSels.has(a.selector as string))
     .map((a) => {
       const ms = num(a.durationMs, 0);
       return {
@@ -376,6 +390,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
   const emitSels = new Set(timelines.map((t) => t.selector));
   const measuredLines = measured
     .filter((m) => !observedSels.has(m.selector))
+    .filter((m) => !evidenceSels.has(m.selector))
     .filter((m) => m.tos.length > 0 || !emitSels.has(m.selector))
     .map((m) => {
       const note = `// measured scrub curve: ${noteText(m.selector)} ${m.startPx}->${m.endPx}`;
