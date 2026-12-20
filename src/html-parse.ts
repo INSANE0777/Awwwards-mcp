@@ -18,6 +18,10 @@ import {
 export const HTML_NAMESPACE = parse5Html.NS.HTML;
 export const SVG_NAMESPACE = parse5Html.NS.SVG;
 export const MATHML_NAMESPACE = parse5Html.NS.MATHML;
+export type HtmlNamespace =
+  | typeof HTML_NAMESPACE
+  | typeof SVG_NAMESPACE
+  | typeof MATHML_NAMESPACE;
 
 export type Parse5Node = DefaultTreeAdapterTypes.Node;
 export type Parse5Parent = DefaultTreeAdapterTypes.ParentNode;
@@ -29,16 +33,20 @@ const parserOptions = (location: boolean): ParserOptions<DefaultTreeAdapterTypes
   scriptingEnabled: true,
 });
 
-const createContext = (tagName: string): Parse5Element =>
-  defaultTreeAdapter.createElement(tagName, HTML_NAMESPACE, []);
+const createContext = (tagName: string, namespace: HtmlNamespace = HTML_NAMESPACE): Parse5Element =>
+  defaultTreeAdapter.createElement(tagName, namespace, []);
 
-/** Parse a fragment the way element.innerHTML does (div context by default). */
+/** Parse a fragment the way element.innerHTML does (div HTML context by default). */
 export function parseHtmlFragment(
   html: string,
-  options: { contextTag?: string; sourceCodeLocationInfo?: boolean } = {},
+  options: {
+    contextTag?: string;
+    contextNamespace?: HtmlNamespace;
+    sourceCodeLocationInfo?: boolean;
+  } = {},
 ): Parse5Fragment {
   return parseFragment(
-    createContext(options.contextTag ?? "div"),
+    createContext(options.contextTag ?? "div", options.contextNamespace ?? HTML_NAMESPACE),
     html,
     parserOptions(options.sourceCodeLocationInfo === true),
   );

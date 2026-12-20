@@ -1164,3 +1164,28 @@ describe("emitNext: head raw-text parsing and JSON-LD preservation", () => {
     expect(transpileErrors(layout)).toEqual([]);
   });
 });
+
+
+describe("emitNext: marker injection and foreign host context hardening", () => {
+  it("decoded section content cannot synthesize a sectionJsx marker", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><style>,globalThis.__pwn=3,</style><div title="&#64;&#64;AW_STYLE_0@@"></div><pre>&#64;&#64;AW_STYLE_0@@</pre><textarea>&#64;&#64;AW_STYLE_0@@</textarea><p>ok</p></section></body></html>`;
+    const s1 = byPath(nextByName(html))["components/Section01.tsx"] ?? "";
+    expect(s1).not.toContain("title={<style");
+    expect(s1).not.toContain("{\"<style");
+    expect(s1).toContain("\\u0040");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
+  it("rehost SVG/MathML opaque sections are sanitized in their host namespace", () => {
+    for (const tag of ["svg", "math"]) {
+      const html = `<!doctype html><html><head><title>x</title></head><body><main id="main"><${tag} id="a"><script type="application/ld+json">{"x":"{{"}<img src=x onerror="window.__hits=1"></script></${tag}><section id="b">B</section></main></body></html>`;
+      const files = byPath(nextByName(html));
+      const s1 = files["components/Section01.tsx"] ?? "";
+      const m = /__html: ("(?:[^"\\]|\\.)*")/.exec(s1);
+      expect(m, s1).not.toBeNull();
+      const payload = JSON.parse(m![1]!) as string;
+      expect(payload).not.toContain("onerror");
+      expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+    }
+  });
+});

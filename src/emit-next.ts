@@ -42,11 +42,13 @@ import {
   HTML_NAMESPACE,
   isHtmlElementNode,
   JS_SCRIPT_TYPES,
+  MATHML_NAMESPACE,
   parseHtmlFragment,
   scanHeadElements,
   scanHtmlElements,
   serializeHtmlFragment,
   spliceHtmlRanges,
+  SVG_NAMESPACE,
   SVG_TAG_NAMES,
   type HtmlElementInfo,
   type Parse5Parent,
@@ -190,6 +192,12 @@ const splitCssDeclarations = (css: string): string[] => {
 // the CSSProperties cast. Attribute values are HTML, so entities are decoded
 // before parsing; a fragment without a property name, or a name that is not a
 // plain CSS property, is dropped rather than emitted.
+// JSON.stringify for HTML-derived JS/JSX string literals. Escape every "@" as
+// \u0040 so decoded content can never spell a sectionJsx marker and be replaced
+// inside a string literal (e.g. title="&#64;&#64;AW_STYLE_0@@").
+const markerSafeJson = (value: unknown): string =>
+  JSON.stringify(value).replace(/@/g, "\\u0040");
+
 const styleToObject = (css: string): { body: string; custom: boolean } => {
   let custom = false;
   const body = splitCssDeclarations(stripCssComments(decodeAttr(css)))
@@ -200,7 +208,7 @@ const styleToObject = (css: string): { body: string; custom: boolean } => {
       if (!isCustom && !PLAIN_PROPERTY.test(key)) return [];
       if (isCustom) custom = true;
       const name = isCustom ? key : cssKeyToJsx(key);
-      return [`${JSON.stringify(name)}: ${JSON.stringify(stripImportant(d.slice(i + 1).trim()))}`];
+      return [`${markerSafeJson(name)}: ${markerSafeJson(stripImportant(d.slice(i + 1).trim()))}`];
     })
     .join(", ");
   return { body, custom };
@@ -277,13 +285,13 @@ const decodeAttr = (raw: string): string => decodeHTMLAttribute(normalizeNewline
 // and re-emit it as a JSON literal.
 const jsString = (raw: string): string => {
   const text = normalizeNewlines(raw);
-  return JSON.stringify(text.includes("&") ? decodeHTMLAttribute(text) : text);
+  return markerSafeJson(text.includes("&") ? decodeHTMLAttribute(text) : text);
 };
 
 // Every spread value is a string: an empty or valueless HTML attribute is ""
 // in the DOM, and React would render `true` as the text "true".
 const spreadAttr = (name: string, raw: string): string =>
-  `{...{${JSON.stringify(name)}: ${jsString(raw)}}}`;
+  `{...{${markerSafeJson(name)}: ${jsString(raw)}}}`;
 
 interface ParsedAttr {
   name: string;
@@ -382,7 +390,7 @@ const convertAttr = (a: ParsedAttr, warn?: (message: string) => void, options?: 
     // xlink:href carries the reference — keep it as JSX's xlinkHref; other
     // namespaced attrs (xmlns:*, xml:*) are inert in React and get dropped.
     if (key !== "xlink:href") return "";
-    if (a.quote === "") return `xlinkHref={${JSON.stringify(normalizeNewlines(value))}}`;
+    if (a.quote === "") return `xlinkHref={${markerSafeJson(normalizeNewlines(value))}}`;
     return `xlinkHref${a.eq}${a.quote}${value}${a.quote}`;
   }
   if (key === "style") {
@@ -402,7 +410,7 @@ const convertAttr = (a: ParsedAttr, warn?: (message: string) => void, options?: 
     // browser-decoded JS string.
     return decoded === original && !/["<]/.test(decoded)
       ? `${name}${a.eq}"${decoded}"`
-      : `${name}={${JSON.stringify(decoded)}}`;
+      : `${name}={${markerSafeJson(decoded)}}`;
   }
   // JSX string literals decode entities with JSX rules, not HTML attribute
   // rules (`&#128;` becomes U+0080, not `€`). When the browser decoder (or the
@@ -411,7 +419,7 @@ const convertAttr = (a: ParsedAttr, warn?: (message: string) => void, options?: 
   // shape. `style` has its own decoder above.
   return decoded === original
     ? `${name}${a.eq}${a.quote}${original}${a.quote}`
-    : `${name}={${JSON.stringify(decoded)}}`;
+    : `${name}={${markerSafeJson(decoded)}}`;
 };
 
 const hasPreservedWhitespace = (attrs: ParsedAttr[]): boolean =>
@@ -457,7 +465,7 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
     if (text === "") return;
     if (inPreserve()) {
       const decoded = decodeHTML(normalizeNewlines(text));
-      if (decoded !== "") out += `{${JSON.stringify(decoded)}}`;
+      if (decoded !== "") out += `{${markerSafeJson(decoded)}}`;
       return;
     }
     out += text.replace(/\{/g, "&#123;").replace(/\}/g, "&#125;").replace(/>/g, "&gt;");
@@ -559,7 +567,7 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
         let raw = normalizeNewlines(noComments.slice(i, close.index));
         if (raw.startsWith("\n")) raw = raw.slice(1); // HTML parser drops first LF
         const decoded = decodeHTML(raw);
-        if (decoded !== "") out += `{${JSON.stringify(decoded)}}`;
+        if (decoded !== "") out += `{${markerSafeJson(decoded)}}`;
         out += "</textarea>";
         i = close.index + close[0].length;
       }
@@ -723,8 +731,18 @@ const scanHtmlTag = (html: string, start: number): HtmlTagScan => {
 // states, foreign content or CDATA handling. Inline on* handlers and srcdoc are
 // stripped from every element (including template content) and local asset
 // refs are rebased before serialization.
-const sanitizeOpaqueHtml = (html: string, warn?: (message: string) => void): string => {
-  const fragment = parseHtmlFragment(html);
+const sanitizeOpaqueHtml = (
+  html: string,
+  warn?: (message: string) => void,
+  hostTag?: string,
+): string => {
+  const host = (hostTag ?? "").toLowerCase();
+  const contextNamespace =
+    host === "svg" ? SVG_NAMESPACE : host === "math" ? MATHML_NAMESPACE : HTML_NAMESPACE;
+  const fragment = parseHtmlFragment(html, {
+    contextTag: host === "svg" || host === "math" ? host : "div",
+    contextNamespace,
+  });
   const visit = (parent: Parse5Parent): void => {
     for (const node of parent.childNodes) {
       if (!isHtmlElementNode(node)) continue;
@@ -1040,7 +1058,7 @@ const rehostSection = (
   }
   const open = htmlToJsx(s.startTag, warn, { rewriteAssetUrls: true }).replace(/\s*\/?>$/, "");
   const styleImport = reactStyleImport(open);
-  const html = JSON.stringify(sanitizeOpaqueHtml(innerHtml, warn)).replace(/</g, "\\u003c");
+  const html = JSON.stringify(sanitizeOpaqueHtml(innerHtml, warn, s.tag)).replace(/</g, "\\u003c");
   return {
     content: `${header}${styleImport}${styleImport ? "\n" : ""}export default function ${nn(i)}() {
   return (
@@ -1236,7 +1254,7 @@ const section = (
     const open = htmlToJsx(s.startTag, warn, { rewriteAssetUrls: true }).replace(/\s*\/?>$/, "");
     const styleImport = reactStyleImport(open);
     const rawHtml = authored ? stripExecutableScripts(s.innerHtml) : s.innerHtml;
-    const html = JSON.stringify(sanitizeOpaqueHtml(rawHtml, warn)).replace(/</g, "\\u003c");
+    const html = JSON.stringify(sanitizeOpaqueHtml(rawHtml, warn, s.tag)).replace(/</g, "\\u003c");
     return `${header}${styleImport}${styleImport ? "\n" : ""}export default function ${nn(i)}() {
   return (
     ${open} dangerouslySetInnerHTML={{ __html: ${html} }} />
