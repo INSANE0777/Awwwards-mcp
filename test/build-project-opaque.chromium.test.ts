@@ -71,6 +71,12 @@ function sectionMarkup(source: string, index = 0): string {
 // payload ships through the opaque dangerouslySetInnerHTML section path.
 const opaqueSource = (payload: string): string =>
   `<!doctype html><html><head><title>t</title></head><body><section class="x">${payload}</section><section class="y">y</section></body></html>`;
+// Rebuild shape c-0 goes through the JSX section converter (sectionJsx).
+const rebuildSource = (payload: string): string =>
+  `<!doctype html><html><head><title>t</title></head><body><section class="c-0">${payload}</section></body></html>`;
+// Native rehost shape routes section markup through rehostSection JSX/opaque.
+const rehostSource = (payload: string): string =>
+  `<!doctype html><html><head><title>t</title></head><body><main id="main"><section id="a">${payload}</section><section id="b">B</section></main></body></html>`;
 
 const load = (page: Page, bodyHtml: string) =>
   page.goto("data:text/html;charset=utf-8," + encodeURIComponent(`<!doctype html><html><head><title>t</title></head><body>${bodyHtml}</body></html>`), {
@@ -109,6 +115,15 @@ if (!browser && REQUIRED) {
       ["svg integration point foreign breakout", `<svg><foreignObject><p></svg></p></foreignObject><script><img src=x onerror="window.__hits=1"></script></svg>`],
       ["math text integration foreign breakout", `<math><mtext><img src=x onerror="window.__hits=1"></mtext></math>`],
       ["non-self-closed foreign root <svg/ >", `<svg/ ><script><img src=x onerror="window.__hits=1"></script>`],
+      // S1: dropping on*/srcdoc attrs must not merge tag/attribute boundaries.
+      ["S1 dropped attr boundary fusion <sv onload=\"x\"g><style>", `<sv onload="x"g><style><img onerror>`],
+      ["S1 dropped srcdoc boundary fusion <sv srcdoc=\"x\"g><style>", `<sv srcdoc="x"g><style><img onerror>`],
+      // S2: script double-escaped state matches browser parsing.
+      ["S2 script double-escaped state", `<script><!--<script>foo</script><style></script><img onerror="window.__hits=1"></style>`],
+      // S3: <svg foo=bar/> is not self-closed (slash is part of unquoted value).
+      ["S3 foreign root unquoted trailing slash", `<svg foo=bar/><script><img src=x onerror="window.__hits=1"></script>`],
+      // S4: CDATA in foreign content is text, not an HTML tag opener.
+      ["S4 foreign CDATA then breakout", `<svg><![CDATA[x></svg>]]><script><img onerror="window.__hits=1"></script></svg>`],
     ];
 
     for (const [label, payload] of bypasses) {
@@ -153,6 +168,57 @@ if (!browser && REQUIRED) {
         expect(await hits(page)).toBeUndefined();
       } finally {
         await page.close();
+      }
+    });
+
+    const jsxPayloads: Array<[string, string]> = [
+      ["Q8 unquoted quote attr injection", `<img src=x" onerror="window.__hits=1">`],
+      ["S1 attribute boundary fusion", `<sv onload="x"g><style><img onerror>`],
+      ["S2 script double-escaped state", `<script><!--<script>foo</script><style></script><img onerror="window.__hits=1"></style>`],
+      ["S3 foreign root unquoted trailing slash", `<svg foo=bar/><script><img src=x onerror="window.__hits=1"></script>`],
+      ["S4 foreign CDATA breakout", `<svg><![CDATA[x></svg>]]><script><img onerror="window.__hits=1"></script></svg>`],
+      ["S5 style end tag with attributes", `<style>p{color:red}</style x><img src=x onerror="window.__hits=1"></style>`],
+      ["S5 script end tag with attributes", `<script>window.__x = 1;</script foo><img src=x onerror="window.__hits=1"></script>`],
+      ["S5 script end tag trailing slash", `<script></script/><img src=x onerror="window.__hits=1"></script>`],
+      ["S5 svg script foreign content", `<svg><script><img src=x onerror="window.__hits=1"></script></svg>`],
+      ["S5 svg style foreign content", `<svg><style><img src=x onerror="window.__hits=1"></style></svg>`],
+    ];
+
+    for (const [label, payload] of jsxPayloads) {
+      it(`${label}: no handler executes from Next JSX section or rehost section`, { timeout: 60_000 }, async () => {
+        for (const source of [rebuildSource(payload), rehostSource(payload)]) {
+          const markup = sectionMarkup(source);
+          expect(markup).not.toMatch(/\son[a-z]+\s*=/i);
+          expect(markup).not.toContain("srcdoc");
+          const page = await browser!.newPage();
+          try {
+            await load(page, markup);
+            await page.waitForTimeout(200);
+            expect(await hits(page)).toBeUndefined();
+          } finally {
+            await page.close();
+          }
+        }
+      });
+    }
+
+    it("S5 head raw end tags: pinned/style extraction does not leak a raw handler into the Next layout", { timeout: 60_000 }, async () => {
+      const source = `<!doctype html><html><head><title>t</title><style>.c-0 p { color: red; }</style x><link rel="stylesheet" href="https://cdn.test/remote.css"><img src=x onerror="window.__hits=1"></style></head><body><section class="c-0"><p>x</p></section></body></html>`;
+      const emitted = emitNext(splitBuild(source), "unused", "x");
+      const files = byPath(emitted.files);
+      const layoutMarkup = renderTsx(files["app/layout.tsx"] ?? "");
+      const sectionMarkupHtml = renderTsx(files["components/Section01.tsx"] ?? "");
+      for (const markup of [layoutMarkup, sectionMarkupHtml]) {
+        expect(markup).not.toMatch(/\son[a-z]+\s*=/i);
+        expect(markup).not.toContain("__hits");
+        const page = await browser!.newPage();
+        try {
+          await load(page, markup);
+          await page.waitForTimeout(200);
+          expect(await hits(page)).toBeUndefined();
+        } finally {
+          await page.close();
+        }
       }
     });
   });

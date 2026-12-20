@@ -182,6 +182,86 @@ export function textHash(text: string): string {
   return sha1(collapseWhitespace(text).slice(0, MAX_TEXT_CHARS));
 }
 
+const pickRedactionMarker = (secrets: readonly string[]): string =>
+  ["[redacted]", "[hidden]", "[masked]", "[***]", "###"].find(
+    (marker) => !secrets.some((secret) => marker.includes(secret)),
+  ) ?? "";
+
+const TYPE_TAG_CANDIDATES = ["redacted", "hidden", "masked", "secret", "value", "text"];
+
+const pickTypeTag = (secrets: readonly string[], marker: string): string => {
+  const stripped = marker.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, "");
+  return (
+    [stripped, ...TYPE_TAG_CANDIDATES].find(
+      (tag) => tag.length > 0 && !secrets.some((secret) => tag.includes(secret)),
+    ) ?? ""
+  );
+};
+
+const escapeRegexChar = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Match percent-encoded variants per character with case-insensitive hex
+// digits, covering encodeURIComponent/encodeURI and either hex letter case.
+const hexCasePattern = (encoded: string): string =>
+  encoded.replace(/%[0-9a-fA-F]{2}/g, (sequence) => {
+    let out = "%";
+    for (let index = 1; index < sequence.length; index++) {
+      const char = sequence.charAt(index);
+      out += /[a-f]/i.test(char) ? `[${char.toLowerCase()}${char.toUpperCase()}]` : char;
+    }
+    return out;
+  });
+
+const secretPattern = (secret: string): string => {
+  let pattern = "";
+  for (const char of Array.from(secret)) {
+    const literal = escapeRegexChar(char);
+    let encoded = char;
+    try {
+      encoded = encodeURIComponent(char);
+    } catch {
+      encoded = char;
+    }
+    pattern += encoded !== char ? `(?:${hexCasePattern(encoded)}|${literal})` : literal;
+  }
+  return pattern;
+};
+
+const scrubPatternSource = (secrets: readonly string[]): string => {
+  const unique = Array.from(new Set(secrets.filter((secret) => secret.length > 0))).sort(
+    (a, b) => b.length - a.length,
+  );
+  return unique.map(secretPattern).join("|");
+};
+
+// Simultaneous single-pass replacement followed by fixed-point rescans so
+// removing or replacing one secret cannot synthesize another across it.
+const scrubSecrets = (
+  value: string,
+  secrets: readonly string[],
+  marker: string,
+): string => {
+  const source = scrubPatternSource(secrets);
+  if (!source) return value;
+  const regex = new RegExp(source, "g");
+  let out = value;
+  for (let pass = 0; pass < 100; pass++) {
+    regex.lastIndex = 0;
+    const next = out.replace(regex, () => marker);
+    if (next === out) return out;
+    out = next;
+  }
+  return out;
+};
+
+const collectTypeSecrets = (steps: readonly FlowAction[]): string[] =>
+  Array.from(
+    new Set(steps.flatMap((step) => (step.action === "type" ? [step.text] : []))),
+  )
+    .filter((secret) => secret.length > 0)
+    .sort((a, b) => b.length - a.length);
+
 // Keep raw paths out of the report (queried URLs can carry typed secrets) while
 // preserving raw-path comparison semantics between build and reference.
 const RAW_PATHS = new WeakMap<FlowState, string>();
@@ -192,7 +272,10 @@ const carryRawPath = (from: FlowState, to: FlowState): FlowState => {
   return to;
 };
 
-export function stateFromRaw(raw: FlowRawState): FlowState {
+export function stateFromRaw(
+  raw: FlowRawState,
+  redaction?: { secrets?: readonly string[]; marker?: string },
+): FlowState {
   const text = collapseWhitespace(typeof raw.text === "string" ? raw.text : "");
   const skeleton = Array.isArray(raw.skeleton)
     ? raw.skeleton.filter((line): line is string => typeof line === "string")
@@ -201,10 +284,17 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
     ? Math.max(0, Math.trunc(raw.elementCount))
     : skeleton.length;
   const scrollMode: "document" | "element" = raw.scrollMode === "element" ? "element" : "document";
-  const scrollRoot =
+  const rawScrollRoot =
     scrollMode === "element" && typeof raw.scrollRoot === "string" && raw.scrollRoot.trim()
-      ? redactUrlsInText(raw.scrollRoot.trim()).slice(0, MAX_SCROLL_ROOT_LABEL)
+      ? raw.scrollRoot.trim()
       : undefined;
+  const scrollRoot = rawScrollRoot
+    ? scrubSecrets(
+        redactUrlsInText(rawScrollRoot),
+        redaction?.secrets ?? [],
+        redaction?.marker ?? "[redacted]",
+      ).slice(0, MAX_SCROLL_ROOT_LABEL)
+    : undefined;
   const rawPath = typeof raw.path === "string" ? raw.path : "";
 
   const state: FlowState = {
@@ -231,7 +321,11 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
 // detected. The viewport wins only when it scrolls at least as far as the best
 // inner candidate. Bounded to scanLimit scanned elements and flags truncation.
 // Plain function expression, zero outer references (page.evaluate re-serializes).
-export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
+export const SCROLL_ROOT_SNIPPET = function (arg: {
+  scanLimit: number;
+  scrubPattern?: string;
+  scrubMarker?: string;
+}): {
   mode: "document" | "element";
   scrollRoot?: string;
   truncated: boolean;
@@ -243,13 +337,36 @@ export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
   const vw = Number(g.innerWidth || (de && de.clientWidth) || 0);
   const vh = Number(g.innerHeight || (de && de.clientHeight) || 0);
   const scanLimit = Math.max(0, Math.floor(Number(arg && arg.scanLimit) || 0));
+  const scrubPattern =
+    arg && typeof arg.scrubPattern === "string" ? arg.scrubPattern : "";
+  const scrubMarker =
+    arg && typeof arg.scrubMarker === "string" ? arg.scrubMarker : "[redacted]";
+  let scrubRegex: RegExp | null = null;
+  try {
+    if (scrubPattern) scrubRegex = new RegExp(scrubPattern, "g");
+  } catch {
+    scrubRegex = null;
+  }
+  const scrubSecretsText = function (value: any): string {
+    let out = String(value == null ? "" : value);
+    if (!scrubRegex) return out;
+    for (let pass = 0; pass < 100; pass++) {
+      scrubRegex.lastIndex = 0;
+      const next = out.replace(scrubRegex, function (): string {
+        return scrubMarker;
+      });
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  };
   const scrubBare = function (value: string): string {
     return String(value == null ? "" : value)
       .replace(/\/\/[^\s/]*@/g, "//")
       .replace(/[?#][\s\S]*$/, "");
   };
   const scrubUrlValue = function (value: any): string {
-    const raw = String(value == null ? "" : value)
+    const raw = scrubSecretsText(value)
       .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
       .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
     if (!raw) return "";
@@ -289,7 +406,7 @@ export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
     return scrubBare(raw);
   };
   const scrubLabel = function (value: any): string {
-    let out = String(value == null ? "" : value);
+    let out = scrubSecretsText(value);
     out = out.replace(/data:[^\s"'`<>)]*/gi, function (m: string): string {
       return scrubUrlValue(m);
     });
@@ -575,11 +692,25 @@ const READ_STATE_SNIPPET = function (
 };
 
 /** Detect the page scroller (window or largest visible inner scroller), bounded to MAX_SCROLL_ROOT_SCAN nodes. */
-export async function detectScrollRoot(page: any): Promise<FlowScrollInfo> {
+export async function detectScrollRoot(
+  page: any,
+  secrets: readonly string[] = [],
+  marker = "[redacted]",
+): Promise<FlowScrollInfo> {
   try {
-    const raw = (await page.evaluate(SCROLL_ROOT_SNIPPET, {
+    const arg: { scanLimit: number; scrubPattern?: string; scrubMarker?: string } = {
       scanLimit: MAX_SCROLL_ROOT_SCAN,
-    })) as { mode?: string; scrollRoot?: string; truncated?: boolean } | null;
+    };
+    const scrubPattern = scrubPatternSource(secrets);
+    if (scrubPattern) {
+      arg.scrubPattern = scrubPattern;
+      arg.scrubMarker = marker;
+    }
+    const raw = (await page.evaluate(SCROLL_ROOT_SNIPPET, arg)) as {
+      mode?: string;
+      scrollRoot?: string;
+      truncated?: boolean;
+    } | null;
     if (
       raw &&
       raw.mode === "element" &&
@@ -588,7 +719,11 @@ export async function detectScrollRoot(page: any): Promise<FlowScrollInfo> {
     ) {
       return {
         scrollMode: "element",
-        scrollRoot: redactUrlsInText(raw.scrollRoot.trim()).slice(0, MAX_SCROLL_ROOT_LABEL),
+        scrollRoot: scrubSecrets(
+          redactUrlsInText(raw.scrollRoot.trim()),
+          secrets,
+          marker,
+        ).slice(0, MAX_SCROLL_ROOT_LABEL),
         detectionTruncated: raw.truncated === true,
       };
     }
@@ -602,6 +737,8 @@ export async function detectScrollRoot(page: any): Promise<FlowScrollInfo> {
 export async function readPageState(
   page: any,
   scrollInfo?: FlowScrollInfo,
+  secrets: readonly string[] = [],
+  marker = "[redacted]",
 ): Promise<FlowState> {
   const elementMode = scrollInfo?.scrollMode === "element";
   const raw = (await page.evaluate(
@@ -610,7 +747,7 @@ export async function readPageState(
       ? { limit: MAX_SKELETON_ELEMENTS, mode: "element" }
       : MAX_SKELETON_ELEMENTS,
   )) as FlowRawState;
-  const state = stateFromRaw(raw);
+  const state = stateFromRaw(raw, { secrets, marker });
   if (elementMode && state.scrollMode !== "element") {
     return carryRawPath(state, {
       ...state,
@@ -653,30 +790,6 @@ async function openWithPlaywright(
     throw err;
   }
 }
-
-const pickRedactionMarker = (secrets: readonly string[]): string =>
-  ["[redacted]", "[hidden]", "[masked]", "[***]", "###"].find(
-    (marker) => !secrets.some((secret) => marker.includes(secret)),
-  ) ?? "";
-
-const scrubSecrets = (
-  value: string,
-  secrets: readonly string[],
-  marker: string,
-): string => {
-  let out = value;
-  for (const secret of secrets) {
-    if (secret) out = out.split(secret).join(marker);
-  }
-  return out;
-};
-
-const collectTypeSecrets = (steps: readonly FlowAction[]): string[] =>
-  Array.from(
-    new Set(steps.flatMap((step) => (step.action === "type" ? [step.text] : []))),
-  )
-    .filter((secret) => secret.length > 0)
-    .sort((a, b) => b.length - a.length);
 
 const message = (
   err: unknown,
@@ -776,8 +889,10 @@ function actionLabel(
   if (step.action === "hover") return `hover ${selector}`;
   if (step.action === "focus") return `focus ${selector}`;
   // Typed text may be a password/token: never include it in report labels.
-  const tag = marker.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, "") || "hidden";
-  return `type ${selector} [${tag}, ${step.text.length} chars]`;
+  const tag = pickTypeTag(secrets, marker);
+  return tag
+    ? `type ${selector} [${tag}, ${step.text.length} chars]`
+    : `type ${selector}`;
 }
 
 function compareStates(
@@ -847,7 +962,8 @@ export async function verifyFlow(
   const open = deps.openFn ?? openWithPlaywright;
   const readState =
     deps.stateFn ??
-    ((page: any) => readPageState(page, scrollInfoByPage.get(page)));
+    ((page: any) =>
+      readPageState(page, scrollInfoByPage.get(page), secrets, marker));
   const click = deps.clickFn ?? ((page: any, selector: string) => page.click(selector));
   const hover =
     deps.hoverFn ??
@@ -867,7 +983,9 @@ export async function verifyFlow(
         mode: scrollInfoByPage.get(page)?.scrollMode === "element" ? "element" : "document",
       }));
   const wait = deps.waitFn ?? ((page: any, ms: number) => page.waitForTimeout(ms));
-  const detectScroll = deps.scrollRootFn ?? detectScrollRoot;
+  const detectScroll =
+    deps.scrollRootFn ??
+    ((page: any) => detectScrollRoot(page, secrets, marker));
 
   const opts: FlowOpenOptions = {
     viewport: args.viewport,
@@ -886,7 +1004,11 @@ export async function verifyFlow(
           ? "element"
           : "document";
       const root = mode === "element"
-        ? redactUrlsInText(String(raw.scrollRoot).trim()).slice(0, MAX_SCROLL_ROOT_LABEL)
+        ? scrubSecrets(
+            redactUrlsInText(String(raw.scrollRoot).trim()),
+            secrets,
+            marker,
+          ).slice(0, MAX_SCROLL_ROOT_LABEL)
         : undefined;
       info = {
         scrollMode: mode,
@@ -1057,8 +1179,8 @@ export async function verifyFlow(
     }
 
     return {
-      buildUrl: args.buildUrl,
-      referenceUrl: args.referenceUrl,
+      buildUrl: scrubSecrets(args.buildUrl, secrets, marker),
+      referenceUrl: scrubSecrets(args.referenceUrl, secrets, marker),
       steps,
       scroll: {
         build: sanitizeScrollInfo(buildScroll, secrets, marker),

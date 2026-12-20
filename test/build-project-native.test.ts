@@ -13,6 +13,42 @@ const byPath = (files: Array<{ path: string; content: string }>) =>
   Object.fromEntries(files.map((f) => [f.path, f.content]));
 const order = (text: string, needles: string[]): number[] => needles.map((n) => text.indexOf(n));
 
+describe("JSON-LD data scripts across targets (Q6)", () => {
+  const data = '{"@context":"https://schema.org","@type":"Thing","name":"A <i>B</i>","n":1}';
+  const count = (files: Record<string, string>, paths: string[]): number =>
+    paths.reduce((n, p) => n + ((files[p] ?? "").match(/application\/ld\+json/g) ?? []).length, 0);
+
+  it("keeps head + loose body JSON-LD in rebuild outputs", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><p>x</p></section><script type="application/ld+json">${data}</script></body></html>`;
+    const split = splitBuild(html);
+    expect(split.sections.detected).toBe("rebuild");
+    expect(split.headTags.map((t) => t.kind)).toEqual(["raw"]);
+    expect(split.scripts.bodyScripts.map((b) => b.kind)).toEqual(["raw"]);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    const layout = next["app/layout.tsx"] ?? "";
+    expect(count(next, ["app/layout.tsx"])).toBe(2);
+    expect(layout).toContain("dangerouslySetInnerHTML");
+    expect(layout).not.toContain("<i>B</i>");
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro"])).toBe(2);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(2);
+  });
+
+  it("keeps head + loose body + section JSON-LD in rehost outputs", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><main id="main"><section id="a"><script type="application/ld+json">${data}</script><p>A</p></section></main><script type="application/ld+json">${data}</script></body></html>`;
+    const split = splitBuild(html);
+    expect(split.rehost).not.toBeNull();
+    expect(split.rehost?.sections[0]?.text).toContain("application/ld+json");
+    const next = byPath(emitNext(split, "unused", "x").files);
+    expect(count(next, ["app/layout.tsx", "app/page.tsx", "components/Section01.tsx"])).toBe(3);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro", "src/components/Section01.astro"])).toBe(3);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(3);
+  });
+});
+
 describe("splitRehost: content container -> ordered sections + chrome shell", () => {
   it("finds main, turns id/section children into sections, keeps chrome in the shell", () => {
     const rehost = splitRehost(sample4());

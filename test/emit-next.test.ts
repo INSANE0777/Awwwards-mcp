@@ -847,7 +847,7 @@ describe("emitNext: section JSX hardening", () => {
       'srcset="../up.png?x=1 1x, data:image/png;base64,AAAA 2x, https://cdn.test/r.png 3x, /assets/ok.png?x=1#h 4x"',
     );
     expect(gHtml).toContain('srcset="/assets/unquoted.png?q=2#h"');
-    expect(gHtml).toContain("poster=../p.jpg?q=1");
+    expect(gHtml).toContain('poster="../p.jpg?q=1"');
     expect(gHtml).toContain('poster="/motion/p.jpg?q=1#h"');
     const handler = emitted.warnings.find((w) => w.includes("dropped inline event handler onfoo"));
     expect(handler).toBeDefined();
@@ -977,10 +977,18 @@ describe("emitNext: opaque HTML tokenizer alignment and srcdoc hardening", () =>
   };
 
   it("ends comments where the HTML tokenizer does (<!-->, <!--->, --!>, nested <!-->)", () => {
-    for (const comment of ["<!-->", "<!--->", "<!-- x --!>", "<!-- <!-->"]) {
+    for (const [comment, serialized] of [
+      ["<!-->", "<!---->"],
+      ["<!--->", "<!---->"],
+      ["<!-- x --!>", "<!-- x -->"],
+      ["<!-- <!-->", "<!-- <!-->"],
+    ] as const) {
       const payload = `${comment}<img src=x onerror="window.__hits=1">`;
       const { html, emitted, tsx } = opaqueEmit(payload);
-      expect(html).toContain(`${comment}<img src=x>`);
+      // parse5 re-serializes comments canonically; live markup after the
+      // comment still follows it and is sanitized.
+      expect(html).toContain(serialized);
+      expect(html.replace(serialized, "")).toContain('<img src="x">');
       expect(html).not.toContain("onerror");
       expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
       expect(transpileErrors(tsx, "Section01.tsx")).toEqual([]);
@@ -988,31 +996,37 @@ describe("emitNext: opaque HTML tokenizer alignment and srcdoc hardening", () =>
   });
 
   it("ends bogus comments and non-letter end tags at the first > ignoring quotes", () => {
-    for (const prefix of ['<!x "', '<?x "', '</ "']) {
+    for (const [prefix, serialized] of [
+      ['<!x "', '<!--x "-->'],
+      ['<?x "', '<!--?x "-->'],
+      ['</ "', '<!-- "-->'],
+    ] as const) {
       const payload = `${prefix}><img src=x onerror="window.__hits=1">`;
       const { html, emitted } = opaqueEmit(payload);
-      expect(html).toBe(`${prefix}><img src=x>`);
+      expect(html).toBe(`${serialized}<img src="x">`);
       expect(html).not.toContain("onerror");
       expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
     }
-    // A quote in an end tag's attribute name is not a quote delimiter.
+    // Junk end tags are dropped by the HTML parser; the live img is sanitized.
     const odd = opaqueEmit(`</foo "><img src=x onerror="window.__hits=1">`);
-    expect(odd.html).toBe(`</foo "><img src=x>`);
+    expect(odd.html).toBe('<img src="x">');
     expect(odd.html).not.toContain("onerror");
   });
 
   it("recognizes raw/RCDATA end tags with attributes or a trailing slash", () => {
-    const cases: Array<[string, string, string]> = [
-      ["<script>", "</script foo>", "</script>"],
-      ["<script>", "</script/>", "</script>"],
-      ["<style>", "</style x>", "</style>"],
-      ["<textarea>", "</textarea x>", "</textarea>"],
-      ["<script>", '</script x=">">', "</script>"],
+    const cases: Array<[string, string]> = [
+      ["<script>", "</script foo>"],
+      ["<script>", "</script/>"],
+      ["<style>", "</style x>"],
+      ["<textarea>", "</textarea x>"],
+      ["<script>", '</script x=">">'],
     ];
-    for (const [open, close, trailing] of cases) {
-      const payload = `${open}${close}<img src=x onerror="window.__hits=1">${trailing}`;
+    for (const [open, close] of cases) {
+      const payload = `${open}${close}<img src=x onerror="window.__hits=1"></script>`;
       const { html, emitted } = opaqueEmit(payload);
-      expect(html).toBe(`${open}${close}<img src=x>${trailing}`);
+      // parse5 normalizes the raw end tag to the element close and keeps the
+      // following img as a real (sanitized) element.
+      expect(html).toContain('<img src="x">');
       expect(html).not.toContain("onerror");
       expect(emitted.warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
     }
@@ -1072,10 +1086,81 @@ describe("emitNext: opaque HTML tokenizer alignment and srcdoc hardening", () =>
     const poster = opaqueEmit(`<video poster=./p.jpg"onerror="window.__hits=1></video>`);
     expect(poster.html).toBe(`<video poster="/p.jpg&quot;onerror=&quot;window.__hits=1"></video>`);
     expect(poster.html).not.toMatch(/\son[a-z]+\s*=/i);
-    // Unchanged unquoted values (including their entities) keep their bytes.
-    const untouched = opaqueEmit(`<img srcset=https://cdn.test/a.png?x=1&amp;y=2 1x alt=""></img>`);
-    expect(untouched.html).toContain(`srcset=https://cdn.test/a.png?x=1&amp;y=2`);
+    // parse5 decodes attribute entities then re-serializes them canonically
+    // (quoted); an unchanged remote URL keeps its entity bytes.
+    const untouched = opaqueEmit(`<img srcset="https://cdn.test/a.png?x=1&amp;y=2 1x" alt=""></img>`);
+    expect(untouched.html).toContain(`srcset="https://cdn.test/a.png?x=1&amp;y=2 1x"`);
     const entity = opaqueEmit(`<img srcset=./a.png?x=1&amp;y=2>`);
     expect(entity.html).toContain(`srcset="/a.png?x=1&amp;y=2"`);
+  });
+});
+
+describe("htmlToJsx hardening: SVG camelCase tags and HTML tokenizer attribute grammar", () => {
+  it("maps SVG camelCase tags from the spec table (feDropShadow/animateTransform) and lowercases HTML case noise", () => {
+    const out = htmlToJsx(
+      '<svg><defs><filter id="f"><feDropShadow dx="2" stdDeviation="3"/><animateTransform attributeName="transform" type="rotate"/></filter></defs></svg><DiV class="x">A</DiV><MyTag>B</MyTag>',
+    );
+    expect(out).toContain("<feDropShadow");
+    expect(out).toContain("<animateTransform");
+    expect(out).toContain('stdDeviation="3"');
+    expect(out).toContain('attributeName="transform"');
+    expect(out).toContain('<div className="x">A</div>');
+    expect(out).toContain("<mytag>B</mytag>");
+    expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+    const lowercased = htmlToJsx("<svg><filter><fedropshadow/><animatetransform/><fegaussianblur/></filter></svg>");
+    expect(lowercased).toContain("<feDropShadow");
+    expect(lowercased).toContain("<animateTransform");
+    expect(lowercased).toContain("<feGaussianBlur");
+    expect(transpileErrors(`const a = <div>${lowercased}</div>;`, "x.tsx")).toEqual([]);
+  });
+
+  it("parses quotes inside unquoted attribute values and neutralizes unterminated tags", () => {
+    const warnings: string[] = [];
+    const out = htmlToJsx('<img src=x" onerror="window.__hits=1">', (m) => warnings.push(m));
+    expect(out).not.toMatch(/onerror/i);
+    expect(out).not.toContain("__hits");
+    expect(out).toContain("src={");
+    expect(warnings.some((w) => w.includes("dropped inline event handler onerror"))).toBe(true);
+    expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+
+    const rebuild = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><img src=x" onerror="window.__hits=1"></section></body></html>`;
+    const emitted = emitNext(splitBuild(rebuild), "unused", "x");
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).not.toMatch(/onerror/i);
+    expect(s1).not.toContain("__hits");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+
+    const unterminated = htmlToJsx('<div title="never closed {x}');
+    expect(unterminated).not.toContain("<div");
+    expect(unterminated).not.toContain("<");
+    expect(unterminated).toContain("&#x3c;");
+    expect(transpileErrors(`const a = <div>${unterminated}</div>;`, "x.tsx")).toEqual([]);
+  });
+});
+
+describe("emitNext: head raw-text parsing and JSON-LD preservation", () => {
+  it("parses head style/script end tags with attributes so CSS and scripts survive and nothing is swallowed", () => {
+    const html = `<!doctype html><html><head><title>x</title><style>.c-0 p { color: rgb(1, 2, 3); }</style x><link rel="stylesheet" href="https://cdn.test/remote.css"><script>window.__boot = 1;</script foo></head><body><section class="c-0"><p>x</p></section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const layout = byPath(emitted.files)["app/layout.tsx"] ?? "";
+    expect(layout).toContain("rgb(1, 2, 3)");
+    expect(layout).toContain("https://cdn.test/remote.css");
+    expect(layout).toContain("window.__boot = 1;");
+    expect(layout.indexOf("rgb(1, 2, 3)")).toBeLessThan(layout.indexOf("https://cdn.test/remote.css"));
+    expect(layout).not.toContain("</style x>");
+    expect(layout).not.toContain("</script foo>");
+    expect(transpileErrors(layout)).toEqual([]);
+  });
+
+  it("preserves JSON-LD in rebuild head and loose body scripts verbatim", () => {
+    const data = '{"@context":"https://schema.org","@type":"Thing","name":"<i>A</i>","n":1}';
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><p>x</p></section><script type="application/ld+json">${data}</script></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const layout = byPath(emitted.files)["app/layout.tsx"] ?? "";
+    const matches = layout.match(/type="application\/ld\+json"/g) ?? [];
+    expect(matches).toHaveLength(2);
+    expect(layout).toContain("dangerouslySetInnerHTML");
+    expect(layout).not.toContain("<i>A</i>");
+    expect(transpileErrors(layout)).toEqual([]);
   });
 });

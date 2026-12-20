@@ -15,6 +15,17 @@
 import { copyFile, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { decodeHTMLAttribute } from "entities/decode";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  attrOf,
+  hasAttr,
+  HTML_NAMESPACE,
+  removeHtmlRanges,
+  scanDocumentTags,
+  scanHeadElements,
+  scanHtmlElements,
+  spliceHtmlRanges,
+  type HtmlElementInfo,
+} from "./html-parse.js";
 // Call-time-only cycle (house precedent: capture.ts/structure.ts) — the
 // vite/next emit dispatch below and emit-next's cssTo/nn/attributeBlocks both
 // resolve at invocation, never at module eval.
@@ -92,7 +103,8 @@ export interface ExternalScript {
 
 export type BodyScript =
   | { kind: "external"; tag: string; src: string; local: boolean }
-  | { kind: "inline"; js: string };
+  | { kind: "inline"; js: string }
+  | { kind: "raw"; tag: string; open: string; body: string };
 
 export interface ExtractedScripts {
   cdns: string[]; // verbatim gsap/ScrollTrigger <script src> tags (dependency law)
@@ -119,7 +131,8 @@ export type HeadTag =
   | { kind: "external"; tag: string }
   | { kind: "inline"; js: string }
   | { kind: "style"; tag: string }
-  | { kind: "styleBlock"; tag: string }; // inline <style> pinned before a kept stylesheet link
+  | { kind: "styleBlock"; tag: string } // inline <style> pinned before a kept stylesheet link
+  | { kind: "raw"; tag: string; open: string; body: string }; // non-JS data script (JSON-LD/importmap)
 
 export interface Split {
   html: string;
@@ -130,6 +143,7 @@ export interface Split {
   warnings: string[];
   assetRefs: string[]; // unique local refs in document order
   rehost: RehostSplit | null; // native generic split when a content container was proven
+  keptLinksAreBarriers?: boolean; // after inlineLocalStyles, every remaining head stylesheet link is kept
 }
 
 // Generic rehost pages (e.g. a Webflow export) carry nav/loader/utility as
@@ -137,7 +151,6 @@ export interface Split {
 const GENERIC_CONTAINERS = new Set(["section", "header", "footer", "main", "nav", "aside", "article", "div", "form"]);
 const REBUILD_ROOT_CLASS = /^c-\d+$/;
 const CDN_SRC = /(gsap|scrolltrigger)/i;
-const SCRIPT_RE = /(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi;
 const JS_TYPES = new Set([
   "",
   "module",
@@ -191,11 +204,13 @@ const findClose = (html: string, from: number, tag: string): number => {
       if (j === -1) return -1;
       re.lastIndex = j + 3;
     } else if (t.startsWith("<script")) {
-      const sc = /<\/script\s*>/gi;
+      const sc = /<\/script(?=[\t\n\f\r />])/gi;
       sc.lastIndex = m.index;
       const end = sc.exec(html);
       if (!end) return -1;
-      re.lastIndex = end.index + end[0].length;
+      const gt = tagEnd(html, end.index);
+      if (gt === -1) return -1;
+      re.lastIndex = gt + 1;
     } else if (t.startsWith("</")) {
       depth -= 1;
       if (depth === 0) return m.index;
@@ -620,13 +635,6 @@ const mediaQueryBalanced = (value: string): boolean => {
   }
   return depth === 0 && quote === "";
 };
-const styleMediaCondition = (openTag: string): string => {
-  const media = scanTagAttrs(openTag).find(([name]) => name === "media")?.[1] ?? "";
-  const raw = decodeHTMLAttribute(media).trim();
-  if (raw === "" || raw.toLowerCase() === "all") return "";
-  return STYLE_MEDIA_ATTR.test(raw) && mediaQueryBalanced(raw) ? raw : "";
-};
-
 // Splits a single media query into its optional type prefix and feature
 // condition so two constraints can be combined as `<type> and <a> and <b>`.
 const splitMediaQuery = (query: string): { type: string; cond: string } | null => {
@@ -818,8 +826,13 @@ const scanLayerOrder = (
   }
 };
 
-const STYLE_BLOCK_RE = /<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi;
-const STYLESHEET_LINK_RE = /<link\s[^>]*rel\s*=\s*["']?stylesheet["']?[^>]*>/gi;
+const isStylesheetLink = (el: HtmlElementInfo): boolean => {
+  if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "link") return false;
+  const rel = (attrOf(el, "rel") ?? "").toLowerCase().trim();
+  return rel.split(/\s+/).includes("stylesheet");
+};
+
+const isStyleElement = (el: HtmlElementInfo): boolean => el.lowerName === "style";
 
 export interface PinnedHeadStyle {
   start: number; // offset within the scanned head markup
@@ -828,34 +841,39 @@ export interface PinnedHeadStyle {
 
 // A stylesheet link that stays in emitted head (remote/absolute, media-
 // constrained, or disabled) rather than folding into the aggregate stylesheet.
-// Plain local links are foldable in the build pipeline and are not barriers.
-const isCascadeBarrierLink = (tag: string): boolean => {
-  const href = attr(tag, "href");
-  if (!isLocalRef(href)) return true;
-  const media = decodeHTMLAttribute(attr(tag, "media")).trim();
-  return (media !== "" && media.toLowerCase() !== "all") || /\bdisabled\b/i.test(tag);
+// After inlineLocalStyles has run, every remaining <link rel=stylesheet> in
+// head is a kept link (folded local links became <style data-folded>), so
+// keptLinksAreBarriers makes even plain local links barriers.
+const isCascadeBarrierLink = (el: HtmlElementInfo): boolean => {
+  if (!isLocalRef(attrOf(el, "href") ?? "")) return true;
+  const media = (attrOf(el, "media") ?? "").trim();
+  return (media !== "" && media.toLowerCase() !== "all") || hasAttr(el, "disabled");
 };
 
 // Inline <style> blocks that sit before a later cascade-barrier stylesheet
 // <link> must stay in the document head: moving their rules to site.css (which
-// loads after every kept link) would invert the cascade. Links folded to
-// <style data-folded> are no longer links, so only kept links act as barriers.
-export const pinnedHeadStyles = (headHtml: string): PinnedHeadStyle[] => {
-  let lastLink = -1;
-  for (const m of headHtml.matchAll(STYLESHEET_LINK_RE)) {
-    if (isCascadeBarrierLink(m[0])) lastLink = m.index ?? 0;
-  }
-  if (lastLink === -1) return [];
+// loads after every kept link) would invert the cascade.
+export const pinnedHeadStyles = (headHtml: string, keptLinksAreBarriers = false): PinnedHeadStyle[] => {
+  const elements = scanHeadElements(headHtml);
+  const links = elements.filter(
+    (el) => isStylesheetLink(el) && (keptLinksAreBarriers || isCascadeBarrierLink(el)),
+  );
+  if (links.length === 0) return [];
+  const lastLink = Math.max(...links.map((el) => el.start));
   const pinned: PinnedHeadStyle[] = [];
-  for (const m of headHtml.matchAll(STYLE_BLOCK_RE)) {
-    const start = m.index ?? 0;
-    if (start >= lastLink) break;
-    pinned.push({ start, tag: m[0] });
+  for (const el of elements) {
+    if (el.namespace !== HTML_NAMESPACE || !isStyleElement(el)) continue;
+    if (el.start >= lastLink) break;
+    pinned.push({ start: el.start, tag: el.tag });
   }
   return pinned;
 };
 
-export function splitStyles(html: string, classNames: string[] = autoSectionClasses(html)): SplitStyles {
+export function splitStyles(
+  html: string,
+  classNames: string[] = autoSectionClasses(html),
+  keptLinksAreBarriers = false,
+): SplitStyles {
   const tokens: string[] = [];
   const imports: string[] = [];
   const hoisted: string[] = [];
@@ -866,9 +884,16 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   const styleWarnings: string[] = [];
   let layerBlocksSeen = false;
   let priorRulesEmitted = false;
-  const { start: hStart, end: hEnd } = headBounds(html);
-  const headHtml = hEnd > hStart ? html.slice(hStart, hEnd) : "";
-  const pinnedHeadStyleStarts = new Set(pinnedHeadStyles(headHtml).map((p) => hStart + p.start));
+  const elements = scanHtmlElements(html, { mode: "document" });
+  const headLinkStarts = elements
+    .filter((el) => el.inHead && isStylesheetLink(el) && (keptLinksAreBarriers || isCascadeBarrierLink(el)))
+    .map((el) => el.start);
+  const lastHeadLink = headLinkStarts.length ? Math.max(...headLinkStarts) : -1;
+  const pinnedHeadStyleStarts = new Set(
+    elements
+      .filter((el) => el.inHead && el.namespace === HTML_NAMESPACE && isStyleElement(el) && lastHeadLink !== -1 && el.start < lastHeadLink)
+      .map((el) => el.start),
+  );
 
   const addRule = (wrapped: string, selector: string) => {
     const owner = classNames.find((cls) => cls !== "" && mentions(selector, cls));
@@ -881,13 +906,23 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     }
   };
 
-  for (const m of html.matchAll(STYLE_BLOCK_RE)) {
+  const styleElements = elements.filter(
+    (el) =>
+      isStyleElement(el) &&
+      (el.namespace === HTML_NAMESPACE || el.node.childNodes.every((child) => !("tagName" in child))),
+  );
+  for (const el of styleElements) {
     // Pinned head styles are emitted in place (preserving cascade against a
     // later kept <link>), so they do not enter the aggregate stylesheet.
-    if (pinnedHeadStyleStarts.has(m.index ?? 0)) continue;
-    const open = `<style${m[1] ?? ""}>`;
-    const media = styleMediaCondition(open);
-    let css = stripCssComments(m[2] ?? "");
+    if (pinnedHeadStyleStarts.has(el.start)) continue;
+    const rawMedia = (attrOf(el, "media") ?? "").trim();
+    const media =
+      rawMedia === "" || rawMedia.toLowerCase() === "all"
+        ? ""
+        : STYLE_MEDIA_ATTR.test(rawMedia) && mediaQueryBalanced(rawMedia)
+          ? rawMedia
+          : "";
+    let css = stripCssComments(el.body);
     // Layer order statements that precede every layer block establish the
     // cascade order for the extracted tokensCss API view too.
     const layerState: { blocksSeen: boolean } = { blocksSeen: layerBlocksSeen };
@@ -927,8 +962,8 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   }
 
   const headLinks: string[] = [];
-  for (const m of headHtml.matchAll(STYLESHEET_LINK_RE)) {
-    if (!headLinks.includes(m[0])) headLinks.push(m[0]);
+  for (const el of elements) {
+    if (el.inHead && isStylesheetLink(el) && !headLinks.includes(el.tag)) headLinks.push(el.tag);
   }
   const perSection = new Map<string, string>();
   for (const [cls, bucket] of buckets) perSection.set(cls, bucket.join("\n"));
@@ -1007,16 +1042,18 @@ export const isLocalRef = (ref: string): boolean =>
 // scripts after the body opener are never misclassified as head scripts; with
 // neither marker nothing is confidently head.
 export const headBounds = (html: string): { start: number; end: number } => {
-  // Same parser as the document tags: a `<head>`/`</head>` inside a script,
-  // template or raw-text body is text, not document structure.
-  const open = documentTagSpan(html, "head");
-  const start = open ? open.end : 0;
-  const close = closeTagAt(html, "head", start);
-  if (close !== -1) return { start, end: close };
-  // No </head>: the head ends where the real body starts (document walk, so an
-  // attribute carrying "<body>" does not end it early).
-  const body = documentTagSpan(html, "body");
-  return { start, end: body ? body.start : start };
+  // parse5's tokenizer sees the real document head/body tokens, so a
+  // `<head>`/`</head>` inside a script/style/template raw body is never structure.
+  const tags = scanDocumentTags(html);
+  const headStart = tags.headStart;
+  const headEnd = tags.headEnd;
+  const bodyStart = tags.bodyStart;
+  if (!headStart) {
+    return { start: 0, end: headEnd ? headEnd.start : bodyStart ? bodyStart.start : 0 };
+  }
+  if (headEnd) return { start: headStart.end, end: headEnd.start };
+  // No </head>: the head ends where the real body starts.
+  return { start: headStart.end, end: bodyStart ? bodyStart.start : headStart.end };
 };
 
 export function extractScripts(html: string): ExtractedScripts {
@@ -1025,12 +1062,11 @@ export function extractScripts(html: string): ExtractedScripts {
   const inline: string[] = [];
   const inlineBlocks: Array<{ js: string; head: boolean }> = [];
   const bodyScripts: BodyScript[] = [];
-  const { start: hStart, end: hEnd } = headBounds(html);
-  for (const m of html.matchAll(SCRIPT_RE)) {
-    const tag = (m[1] ?? "") + (m[2] ?? "") + (m[3] ?? "");
-    const at = m.index ?? 0;
-    const head = at >= hStart && at < hEnd;
-    const src = attr(m[1] ?? "", "src");
+  for (const el of scanHtmlElements(html, { mode: "document" })) {
+    if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
+    const tag = el.tag;
+    const head = el.inHead;
+    const src = attrOf(el, "src") ?? "";
     if (src !== "") {
       const local = isLocalRef(src);
       externals.push({ tag, src, local, head });
@@ -1038,9 +1074,13 @@ export function extractScripts(html: string): ExtractedScripts {
       if (CDN_SRC.test(src)) cdns.push(tag);
       continue;
     }
+    const type = attrOf(el, "type") ?? "";
     // importmap/ld+json modules are data, not page JS
-    if (!JS_TYPES.has(attr(m[1] ?? "", "type").toLowerCase().trim())) continue;
-    const js = (m[2] ?? "").trim();
+    if (!JS_TYPES.has(type.toLowerCase().trim())) {
+      if (!head) bodyScripts.push({ kind: "raw", tag, open: el.open, body: el.body });
+      continue;
+    }
+    const js = el.body.trim();
     inline.push(js);
     inlineBlocks.push({ js, head });
     if (!head) bodyScripts.push({ kind: "inline", js });
@@ -1061,32 +1101,39 @@ export function extractScripts(html: string): ExtractedScripts {
 // Head scripts and stylesheet links in source order. Emitters used to regroup
 // externals/styles/inline, which reordered a bootstrap inline script that ran
 // before an external dependency in the source.
-export const collectHeadTags = (html: string): HeadTag[] => {
-  const { start, end } = headBounds(html);
-  if (end <= start) return [];
-  const head = html.slice(start, end);
-  const pinned = new Set(pinnedHeadStyles(head).map((p) => p.start));
+export const collectHeadTags = (html: string, keptLinksAreBarriers = false): HeadTag[] => {
+  const elements = scanHtmlElements(html, { mode: "document" }).filter(
+    (el) => el.inHead && el.namespace === HTML_NAMESPACE,
+  );
+  const linkStarts = elements
+    .filter((el) => isStylesheetLink(el) && (keptLinksAreBarriers || isCascadeBarrierLink(el)))
+    .map((el) => el.start);
+  const lastLink = linkStarts.length ? Math.max(...linkStarts) : -1;
+  const pinned = new Set(
+    elements.filter((el) => isStyleElement(el) && lastLink !== -1 && el.start < lastLink).map((el) => el.start),
+  );
   const tags: HeadTag[] = [];
-  for (const m of head.matchAll(
-    /<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>|<style\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/style\s*>/gi,
-  )) {
-    const tag = m[0];
-    if (/^<style/i.test(tag)) {
-      if (pinned.has(m.index ?? 0)) tags.push({ kind: "styleBlock", tag });
+  for (const el of elements) {
+    const tag = el.tag;
+    if (isStyleElement(el)) {
+      if (pinned.has(el.start)) tags.push({ kind: "styleBlock", tag });
       continue;
     }
-    if (/^<link/i.test(tag)) {
-      if (/rel\s*=\s*["']?stylesheet/i.test(tag)) tags.push({ kind: "style", tag });
+    if (isStylesheetLink(el)) {
+      tags.push({ kind: "style", tag });
       continue;
     }
-    const open = /^<script\b[^>]*>/i.exec(tag)?.[0] ?? "";
-    if (attr(open, "src") !== "") {
+    if (el.lowerName !== "script") continue;
+    if ((attrOf(el, "src") ?? "") !== "") {
       tags.push({ kind: "external", tag });
       continue;
     }
-    if (!JS_TYPES.has(attr(open, "type").toLowerCase().trim())) continue;
-    const js = /^<script\b[^>]*>([\s\S]*?)<\/script\s*>$/i.exec(tag)?.[1]?.trim() ?? "";
-    tags.push({ kind: "inline", js });
+    const type = attrOf(el, "type") ?? "";
+    if (!JS_TYPES.has(type.toLowerCase().trim())) {
+      tags.push({ kind: "raw", tag, open: el.open, body: el.body });
+      continue;
+    }
+    tags.push({ kind: "inline", js: el.body.trim() });
   }
   return tags;
 };
@@ -1259,7 +1306,9 @@ const collectAssetRefs = (html: string): string[] => {
   const seen = new Set<string>();
   const refs: string[] = [];
   const push = (ref: string | undefined): void => {
-    if (!ref || ref.includes("..") || !isLocalRef(ref) || !isAssetRef(ref)) return;
+    if (!ref) return;
+    const path = refPathPart(ref);
+    if (!path || path.includes("..") || !isLocalRef(path) || !isAssetRef(ref)) return;
     const key = ref.replace(/^\.\//, "");
     if (seen.has(key)) return;
     seen.add(key);
@@ -1315,14 +1364,16 @@ export const collectTextAssetRefs = (text: string, js: boolean): TextAssetRefs =
   const refs: string[] = [];
   const rejected: string[] = [];
   const consider = (ref: string | undefined): void => {
-    if (!ref || !isLocalRef(ref)) return;
+    if (!ref) return;
+    const path = refPathPart(ref);
+    if (!path || !isLocalRef(path)) return;
     if (/^%23/i.test(ref)) return; // url(%23id) nested inside a css data URI
     if (/[<>{}()\s]/.test(ref)) return; // markup/template fragments are not paths
-    if (js && !ref.includes("/")) return;
-    if (ref.includes("..") || !ASSET_EXT.test(refPathPart(ref))) {
+    if (js && !path.includes("/")) return;
+    if (path.includes("..") || !ASSET_EXT.test(path)) {
       // css url() is always a dependency; in JS only path-like strings warn,
       // so labels like "Europe/Warsaw" stay silent.
-      if (!js || ref.includes("..") || ASSET_ROOT.test(ref)) rejected.push(ref);
+      if (!js || path.includes("..") || ASSET_ROOT.test(ref)) rejected.push(ref);
       return;
     }
     refs.push(ref);
@@ -1357,10 +1408,11 @@ export const collectTextAssetRefs = (text: string, js: boolean): TextAssetRefs =
 export const collectInlineScriptAssetRefs = (html: string): TextAssetRefs => {
   const refs: string[] = [];
   const rejected: string[] = [];
-  for (const m of html.matchAll(SCRIPT_RE)) {
-    if (attr(m[1] ?? "", "src") !== "") continue;
-    if (!JS_TYPES.has(attr(m[1] ?? "", "type").toLowerCase().trim())) continue;
-    const found = collectTextAssetRefs(m[2] ?? "", true);
+  for (const el of scanHtmlElements(html, { mode: "document" })) {
+    if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
+    if ((attrOf(el, "src") ?? "") !== "") continue;
+    if (!JS_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim())) continue;
+    const found = collectTextAssetRefs(el.body, true);
     refs.push(...found.refs);
     rejected.push(...found.rejected);
   }
@@ -1520,47 +1572,56 @@ const bodyInner = (html: string): string => {
 // All JS in document order, including scripts that sat inside a section. The
 // rehost loader runs this exact sequence; inline bodies keep their slots.
 const collectScriptEntries = (html: string): Array<LoaderScript & { head: boolean }> => {
-  const { start: hStart, end: hEnd } = headBounds(html);
   const scripts: Array<LoaderScript & { head: boolean }> = [];
-  for (const m of html.matchAll(SCRIPT_RE)) {
-    const open = m[1] ?? "";
-    const at = m.index ?? 0;
-    const head = at >= hStart && at < hEnd;
-    const src = attr(open, "src");
+  for (const el of scanHtmlElements(html, { mode: "document" })) {
+    if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
+    const head = el.inHead;
+    const src = attrOf(el, "src") ?? "";
+    const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
     if (src !== "") {
       scripts.push({
         kind: "external",
         src,
         local: isLocalRef(src),
-        tag: (m[1] ?? "") + (m[2] ?? "") + (m[3] ?? ""),
-        type: attr(open, "type").toLowerCase().trim(),
+        tag: el.tag,
+        type,
         head,
       });
       continue;
     }
-    const type = attr(open, "type").toLowerCase().trim();
     if (!JS_TYPES.has(type)) continue;
-    const js = (m[2] ?? "").trim();
+    const js = el.body.trim();
     if (js !== "") {
-      const attrs = open.replace(/^<script\b/i, "").replace(/>$/, "").trim();
+      const attrs = el.open.replace(/^<script\b/i, "").replace(/\/?>$/i, "").trim();
       scripts.push({ kind: "inline", js, type, attrs, head });
     }
   }
   return scripts;
 };
 
-// Section components never carry script/style tags: JS goes to the one loader,
-// CSS to tokens/site. (A data script inside a section is lost here, matching
-// the generated-page law that sections are markup only.)
+const isDataScript = (el: HtmlElementInfo): boolean =>
+  el.lowerName === "script" && (attrOf(el, "src") ?? "") === "" && !JS_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim());
+
+// Section components never carry style tags or executable scripts: JS goes to
+// the one loader, CSS to tokens/site. Inline non-JS data scripts (JSON-LD,
+// importmap) are metadata and stay in their section markup.
 const stripSectionAssets = (html: string): string =>
-  html.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "").replace(SCRIPT_RE, "");
+  removeHtmlRanges(
+    html,
+    scanHtmlElements(html)
+      .filter((el) => isStyleElement(el) || (el.lowerName === "script" && !isDataScript(el)))
+      .map((el) => ({ start: el.start, end: el.end })),
+  );
 
 // The shell keeps non-JS data scripts (ld+json/importmap) because they are
 // document metadata; executable/page scripts all move to the loader.
 const stripShellAssets = (html: string): string =>
-  html
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
-    .replace(SCRIPT_RE, (full: string, open: string) => (attr(open, "src") !== "" || JS_TYPES.has(attr(open, "type").toLowerCase().trim()) ? "" : full));
+  removeHtmlRanges(
+    html,
+    scanHtmlElements(html, { mode: "document" })
+      .filter((el) => isStyleElement(el) || (el.lowerName === "script" && !isDataScript(el)))
+      .map((el) => ({ start: el.start, end: el.end })),
+  );
 
 // `--authored` keeps the page's third-party animation libraries (known
 // basenames on local/CDN paths, plus npm-CDN package segments) and head inline
@@ -1590,14 +1651,20 @@ export const keepAuthoredHeadTag = (tag: HeadTag): boolean =>
   tag.kind !== "external" || keepAuthoredExternalScript(attr(tag.tag, "src"));
 
 export const stripExecutableScripts = (html: string): string =>
-  html.replace(SCRIPT_RE, (full: string, open: string) => {
-    const src = attr(open, "src");
-    if (src === "") {
-      // body inline JS is site logic; data scripts (ld+json/importmap) are metadata
-      return JS_TYPES.has(attr(open, "type").toLowerCase().trim()) ? "" : full;
-    }
-    return keepAuthoredExternalScript(src) ? full : "";
-  });
+  removeHtmlRanges(
+    html,
+    scanHtmlElements(html)
+      .filter((el) => {
+        if (el.lowerName !== "script") return false;
+        const src = attrOf(el, "src") ?? "";
+        if (src === "") {
+          // body inline JS is site logic; data scripts (ld+json/importmap) are metadata
+          return !isDataScript(el);
+        }
+        return !keepAuthoredExternalScript(src);
+      })
+      .map((el) => ({ start: el.start, end: el.end })),
+  );
 
 const HEAD_LOGIC = /gsap\.|ScrollTrigger|new\s+Lenis|addEventListener\(/;
 const MAX_SAFE_HEAD_INLINE = 2048;
@@ -1725,13 +1792,17 @@ export function splitRehost(html: string): RehostSplit | null {
   };
 }
 
-// Offset-safe body inner bounds for emitters that need the body only. The
-// opening tag comes from the document walk (attribute decoys cannot shift it).
+// Offset-safe body inner bounds for emitters that need the body only; parse5
+// gives the real document body start/end (raw bodies, comments and attribute
+// decoys cannot shift it).
 export const bodyBounds = (html: string): { start: number; end: number } => {
-  const open = documentTagSpan(html, "body");
-  if (!open) return { start: 0, end: html.length };
-  const close = closeTagAt(html, "body", open.end);
-  return { start: open.end, end: close === -1 ? html.length : close };
+  const tags = scanDocumentTags(html);
+  if (!tags.bodyStart) return { start: 0, end: html.length };
+  const end =
+    tags.bodyEnd && tags.bodyEnd.start >= tags.bodyStart.end
+      ? tags.bodyEnd.start
+      : html.length;
+  return { start: tags.bodyStart.end, end };
 };
 
 // Document-level attributes that survive conversion. The allowlist is the
@@ -1793,128 +1864,12 @@ const scanTagAttrs = (openTag: string): Array<[string, string]> => {
   return out;
 };
 
-// Opening <html>/<body> tag, found by a sequential quote-aware tag walk:
-// every tag is consumed as a whole (tagEnd honours quoted attribute values), so
-// markup inside `data-x="…<body …>…"`, `<meta content="The <body> element">` or
-// any other attribute can never be mistaken for a document tag. Comments,
-// raw-text bodies (script/style/title/textarea/…) and opaque bodies
-// (noscript/template) are skipped whole. `plaintext` swallows the rest of the
-// document, so a document that starts one has no readable document tags.
-const RAW_TEXT_TAGS = new Set(["iframe", "noembed", "noframes", "plaintext", "script", "style", "textarea", "title", "xmp"]);
-const OPAQUE_BODY_TAGS = new Set(["noscript", "template"]);
-
-interface TagSpan {
-  name: string;
-  start: number; // index of "<"
-  end: number; // just past ">"
-  closing: boolean;
-}
-
-const tagSpanAt = (html: string, at: number): TagSpan | null => {
-  const gt = tagEnd(html, at);
-  if (gt === -1) return null;
-  const closing = html[at + 1] === "/";
-  const nameStart = closing ? at + 2 : at + 1;
-  const m = /^[a-zA-Z][^\s/>]*/.exec(html.slice(nameStart, nameStart + 80));
-  if (!m) return null;
-  return { name: m[0].toLowerCase(), start: at, end: gt + 1, closing };
-};
-
-// Elements whose start tag never nests: a duplicate `<body>`/`<head>` in body
-// text is ignored by browsers (the tag is dropped or treated as attributes), so
-// depth-counting it would push the body past its real end.
-const NON_NESTING_TAGS = new Set(["body", "head"]);
-
-// Index of the "<" that opens the close tag for `name`, or -1. Raw-text
-// elements end at their first close tag (their body is never parsed as tags);
-// other elements are depth-counted, skipping comments as they go.
-const closeTagAt = (html: string, name: string, from: number): number => {
-  if (RAW_TEXT_TAGS.has(name)) {
-    const re = new RegExp(`</${name}\\s*>`, "gi");
-    re.lastIndex = from;
-    const m = re.exec(html);
-    return m ? m.index : -1;
-  }
-  let depth = 0;
-  let i = from;
-  while (i < html.length) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) return -1;
-    if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      if (end === -1) return -1;
-      i = end + 3;
-      continue;
-    }
-    const span = tagSpanAt(html, lt);
-    if (!span) {
-      i = lt + 1;
-      continue;
-    }
-    if (span.name === name) {
-      if (span.closing) {
-        if (depth === 0) return span.start;
-        depth -= 1;
-      } else if (!NON_NESTING_TAGS.has(name)) {
-        depth += 1;
-      }
-    } else if (!span.closing && (RAW_TEXT_TAGS.has(span.name) || OPAQUE_BODY_TAGS.has(span.name))) {
-      // A "close" inside a script/style/template body is text, not a close tag.
-      const skip = closeTagAt(html, span.name, span.end);
-      if (skip === -1) return -1;
-      const gt = tagEnd(html, skip);
-      if (gt === -1) return -1;
-      i = gt + 1;
-      continue;
-    }
-    i = span.end;
-  }
-  return -1;
-};
-
-const documentTagSpan = (html: string, tag: string): TagSpan | null => {
-  let i = 0;
-  while (i < html.length) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) return null;
-    if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      if (end === -1) return null;
-      i = end + 3;
-      continue;
-    }
-    const lead = html[lt + 1] ?? "";
-    if (lead === "!" || lead === "?") {
-      const end = tagEnd(html, lt);
-      if (end === -1) return null;
-      i = end + 1;
-      continue;
-    }
-    const span = tagSpanAt(html, lt);
-    if (!span) {
-      i = lt + 1;
-      continue;
-    }
-    if (!span.closing) {
-      if (span.name === tag) return span;
-      if (span.name === "plaintext") return null;
-      if (RAW_TEXT_TAGS.has(span.name) || OPAQUE_BODY_TAGS.has(span.name)) {
-        const close = closeTagAt(html, span.name, span.end);
-        if (close === -1) return null;
-        const gt = tagEnd(html, close);
-        if (gt === -1) return null;
-        i = gt + 1;
-        continue;
-      }
-    }
-    i = span.end;
-  }
-  return null;
-};
-
+// Opening <html>/<body> tag source, located by parse5's document tree so
+// comments, raw-text bodies, templates and attribute decoys never fake it.
 const documentOpenSource = (html: string, tag: "html" | "body"): string => {
-  const span = documentTagSpan(html, tag);
-  return span ? html.slice(span.start, span.end) : "";
+  const tags = scanDocumentTags(html);
+  const location = tag === "html" ? tags.htmlStart : tags.bodyStart;
+  return location ? html.slice(location.start, location.end) : "";
 };
 
 export function readDocumentAttrs(html: string): DocumentAttrs {
@@ -1971,17 +1926,24 @@ const residualBodyContent = (body: string, chosen: RebuildSection[]): string => 
     const at = rest.indexOf(s.text);
     if (at !== -1) rest = rest.slice(0, at) + rest.slice(at + s.text.length);
   }
-  return rest
+  return removeHtmlRanges(
+    rest,
+    scanHtmlElements(rest)
+      .filter((el) => el.lowerName === "script" || isStyleElement(el))
+      .map((el) => ({ start: el.start, end: el.end })),
+  )
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
     .trim();
 };
 
 export const FULL_BODY_WARNING =
   "body content outside recognised section roots; emitted as a single full-body block";
 
-export function splitBuild(html: string): Split {
+export function splitBuild(
+  html: string,
+  options: { keptLinksAreBarriers?: boolean } = {},
+): Split {
+  const keptLinksAreBarriers = options.keptLinksAreBarriers === true;
   const parsed = parseRebuildSections(html);
   const body = bodyInner(html);
   const parsedRoots = parsed.sections ?? [];
@@ -2003,9 +1965,15 @@ export function splitBuild(html: string): Split {
   scripts.bodyScripts = rehost
     ? []
     : scripts.bodyScripts.filter((b) =>
-        b.kind === "external" ? !roots.some((s) => s.text.includes(b.tag)) : !roots.some((s) => s.text.includes(b.js)),
+        b.kind === "external" || b.kind === "raw"
+          ? !roots.some((s) => s.text.includes(b.tag))
+          : !roots.some((s) => s.text.includes(b.js)),
       );
-  const styles = splitStyles(html, fallback ? [] : parsedRoots.map((s) => s.className));
+  const styles = splitStyles(
+    html,
+    fallback ? [] : parsedRoots.map((s) => s.className),
+    keptLinksAreBarriers,
+  );
   const warnings = fallback ? [FULL_BODY_WARNING] : [];
   if (styles.hoistedImports.length > 0) {
     warnings.push(
@@ -2022,10 +1990,11 @@ export function splitBuild(html: string): Split {
     sections,
     styles,
     scripts,
-    headTags: collectHeadTags(html),
+    headTags: collectHeadTags(html, keptLinksAreBarriers),
     warnings,
     assetRefs: collectAssetRefs(html),
     rehost,
+    ...(keptLinksAreBarriers ? { keptLinksAreBarriers: true } : {}),
   };
 }
 
@@ -2147,7 +2116,7 @@ export const cssTo = (css: string, base: string, fromDir = ""): string => {
 // when it is remote/absolute or would climb out of the project root — the same
 // policy copyAssets applies.
 const resolveProjectRef = (fromDir: string, ref: string): string | null => {
-  if (!isLocalRef(ref) || ref.includes("\\")) return null;
+  if (!isLocalRef(ref) || refPathPart(ref).includes("\\")) return null;
   const cut = ref.search(/[?#]/);
   const path = cut === -1 ? ref : ref.slice(0, cut);
   const tail = cut === -1 ? "" : ref.slice(cut);
@@ -2208,7 +2177,7 @@ const foldCss = async (
   root: string,
 ): Promise<FoldedCss> => {
   const clean = stripCssComments(source);
-  const dir = dirname(rel);
+  const dir = dirname(refPathPart(rel));
   const firstBrace = firstBraceOutsideStrings(clean);
   const imports = findCssImports(clean);
   const outImports: string[] = [];
@@ -2220,7 +2189,8 @@ const foldCss = async (
     }
     const ref = imp.ref;
     const condition = imp.condition;
-    if (ref.includes("\\")) {
+    const refPath = refPathPart(ref);
+    if (refPath.includes("\\")) {
       warnings.push(`CSS @import unsafe path dropped: ${ref} (from ${rel})`);
       continue;
     }
@@ -2238,7 +2208,7 @@ const foldCss = async (
       warnings.push(`CSS @import depth limit reached: ${ref} (from ${rel})`);
       continue;
     }
-    const childAbs = resolve(dirname(abs), ref.split(/[?#]/)[0] ?? "");
+    const childAbs = resolve(dirname(abs), refPath);
     if (seen.has(childAbs)) {
       warnings.push(`CSS @import cycle skipped: ${ref} (from ${rel})`);
       continue;
@@ -2249,7 +2219,7 @@ const foldCss = async (
       continue;
     }
     seen.add(childAbs);
-    const child = await foldCss(childSource, target, childAbs, depth + 1, seen, warnings, root);
+    const child = await foldCss(childSource, refPathPart(target), childAbs, depth + 1, seen, warnings, root);
     seen.delete(childAbs);
     if (condition.trim() === "") {
       outImports.push(...child.imports);
@@ -2319,15 +2289,14 @@ const inlineLocalStyles = async (
   const folded: string[] = [];
   const warnings: string[] = [];
   const entries: LinkEntry[] = [];
-  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
-    const tag = m[0];
-    const start = m.index ?? 0;
-    if (!/\brel\s*=\s*["']?stylesheet/i.test(tag)) continue;
+  for (const el of scanHtmlElements(html, { mode: "document" }).filter(isStylesheetLink)) {
+    const tag = el.tag;
+    const start = el.start;
     const entry: LinkEntry = {
       start,
-      end: start + tag.length,
+      end: el.end,
       tag,
-      href: attr(tag, "href"),
+      href: attrOf(el, "href") ?? "",
       rel: "",
       abs: "",
       media: "",
@@ -2335,8 +2304,8 @@ const inlineLocalStyles = async (
       action: "keep",
     };
     entries.push(entry);
-    if (/\bdisabled\b/i.test(tag)) continue;
-    const rawMedia = decodeHTMLAttribute(attr(tag, "media")).trim();
+    if (hasAttr(el, "disabled")) continue;
+    const rawMedia = (attrOf(el, "media") ?? "").trim();
     const media =
       rawMedia === "" || rawMedia.toLowerCase() === "all"
         ? ""
@@ -2346,12 +2315,13 @@ const inlineLocalStyles = async (
     // Unsupported media syntax keeps the link (and its condition) verbatim.
     if (media === null) continue;
     if (!isLocalRef(entry.href)) continue;
-    if (entry.href.includes("\\") || entry.href.split(/[?#]/)[0]?.includes("..") === true) {
+    const hrefPath = refPathPart(entry.href);
+    if (hrefPath.includes("\\") || hrefPath.includes("..")) {
       warnings.push(`stylesheet not folded (unsafe path): ${entry.href}`);
       entry.action = "drop";
       continue;
     }
-    const rel = entry.href.split(/[?#]/)[0] ?? "";
+    const rel = hrefPath;
     if (rel === "") continue;
     const abs = resolve(srcDir, rel);
     const source = await readContained(root, abs);
@@ -2387,20 +2357,22 @@ const inlineLocalStyles = async (
   }
   let out = changed ? parts.join("") + html.slice(last) : html;
 
-  // Inline <style>@import "x.css" — fold it too, otherwise the hoisted import
+  // Inline <style>@import "x.css" - fold it too, otherwise the hoisted import
   // points at a file that is never copied (404).
-  const styles = [...out.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi)];
+  const styleElements = scanHtmlElements(out, { mode: "document" }).filter(
+    (el) => el.namespace === HTML_NAMESPACE && isStyleElement(el),
+  );
   const styleParts: string[] = [];
   let styleLast = 0;
   let styleChanged = false;
-  for (const m of styles) {
-    if (/\bdata-folded=/i.test(m[1] ?? "")) continue;
-    const body = m[2] ?? "";
+  for (const el of styleElements) {
+    if (hasAttr(el, "data-folded")) continue;
+    const body = el.body;
     if (findCssImports(stripCssComments(body)).length === 0) continue;
     const css = await foldCssText(body, "inline.css", resolve(srcDir, "inline.css"), 0, new Set(), warnings, root);
-    styleParts.push(out.slice(styleLast, m.index));
-    styleParts.push(`<style${m[1] ?? ""}>${escapeStyleClose(css)}</style>`);
-    styleLast = (m.index ?? 0) + m[0].length;
+    styleParts.push(out.slice(styleLast, el.bodyStart));
+    styleParts.push(escapeStyleClose(css));
+    styleLast = el.bodyEnd;
     styleChanged = true;
   }
   if (styleChanged) {
@@ -2454,8 +2426,16 @@ ${blocks.map((b) => indent(b, 4)).join("\n\n")}
 `;
 
 // Astro bundles every <script> in a component by default (module, deferred);
-// `is:inline` keeps captured page scripts byte-verbatim and parse-time.
-const astroInlineTags = (html: string): string => html.replace(/<script\b/gi, "<script is:inline");
+// `is:inline` keeps captured page scripts byte-verbatim and parse-time. Only
+// HTML-namespace script start tags are touched (parse5 decides raw text and
+// foreign SVG/MathML script content, so bodies are never rewritten).
+const astroInlineTags = (html: string): string =>
+  spliceHtmlRanges(
+    html,
+    scanHtmlElements(html)
+      .filter((el) => el.namespace === HTML_NAMESPACE && el.lowerName === "script" && !hasAttr(el, "is:inline"))
+      .map((el) => ({ start: el.openStart + "<script".length, end: el.openStart + "<script".length, text: " is:inline" })),
+  );
 
 export const nn = (i: number): string => `Section${String(i + 1).padStart(2, "0")}`;
 
@@ -2498,39 +2478,47 @@ const headScriptTag = (entry: LoaderScript, dir: string, astro: boolean): string
 // Replays every captured head tag in source order: metadata, stylesheet links,
 // data scripts, and executable scripts at their original positions. <style>
 // blocks are skipped because their CSS is emitted through tokens/site.css.
-// shortcut: only title|meta|link|script replay — base/noscript are dropped,
-// and a link inside noscript is promoted; extend the tag set when a real site
-// depends on them.
-const rehostHeadReplay = (rehost: RehostSplit, dir: string, astro: boolean, authored = false): string => {
+// shortcut: only title|meta|link|script replay — base/noscript are dropped;
+// extend the tag set when a real site depends on them.
+const rehostHeadReplay = (
+  rehost: RehostSplit,
+  dir: string,
+  astro: boolean,
+  authored = false,
+  keptLinksAreBarriers = false,
+): string => {
   const head = rehost.headHtml;
-  const pinned = new Set(pinnedHeadStyles(head).map((p) => p.start));
+  const pinned = new Set(pinnedHeadStyles(head, keptLinksAreBarriers).map((p) => p.start));
   const lines: string[] = [];
   let scriptIndex = 0;
-  for (const m of head.matchAll(
-    /<title\b[^>]*>[\s\S]*?<\/title\s*>|<meta\b[^>]*>|<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>|<style\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/style\s*>/gi,
-  )) {
-    const tag = m[0];
-    if (/^<style/i.test(tag)) {
-      if (!pinned.has(m.index ?? 0)) continue;
+  for (const el of scanHeadElements(head)) {
+    if (el.namespace !== HTML_NAMESPACE) continue;
+    const tag = el.tag;
+    if (isStyleElement(el)) {
+      if (!pinned.has(el.start)) continue;
       lines.push(astro ? tag.replace(/^<style\b/i, "<style is:inline") : tag);
       continue;
     }
-    if (astro && /^<title/i.test(tag)) {
-      // An astro template parses `<` and `{` in text as syntax; the title is
-      // data (same guard the JSX twin applies).
-      lines.push(escapeTitleTag(tag, true));
+    if (el.lowerName === "title") {
+      const titleTag = el.close === "" ? `<title>${el.body}</title>` : tag;
+      lines.push(astro ? escapeTitleTag(titleTag, true) : titleTag);
       continue;
     }
-    if (/^<script/i.test(tag)) {
-      const open = /^<script\b[^>]*>/i.exec(tag)?.[0] ?? "";
-      if (JS_TYPES.has(attr(open, "type").toLowerCase())) {
+    if (el.lowerName === "meta" || el.lowerName === "link") {
+      lines.push(tag);
+      continue;
+    }
+    if (el.lowerName === "script") {
+      const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
+      if (JS_TYPES.has(type)) {
         const entry = rehost.headScripts[scriptIndex];
         scriptIndex += 1;
         if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptTag(entry, dir, astro));
         continue;
       }
+      lines.push(tag);
+      continue;
     }
-    lines.push(tag);
   }
   return lines.join("\n");
 };
@@ -2547,8 +2535,8 @@ const withRehostHead = (doc: string, head: string): string => {
 // template body would otherwise swallow the loader.
 const withLoader = (doc: string, block: string): string => {
   if (block === "") return doc;
-  const at = closeTagAt(doc, "body", 0);
-  return at === -1 ? `${doc}\n${block}\n` : `${doc.slice(0, at)}${block}\n${doc.slice(at)}`;
+  const { end } = bodyBounds(doc);
+  return end >= doc.length ? `${doc}\n${block}\n` : `${doc.slice(0, end)}${block}\n${doc.slice(end)}`;
 };
 
 const inlineShell = (rehost: RehostSplit): string => {
@@ -2627,7 +2615,7 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
     rehost.sections.forEach((_, i) => imports.push(`import ${nn(i)} from "../components/${nn(i)}.astro";`));
     const bodyScripts = authored ? rehost.scripts.filter(keepAuthoredBodyScript) : rehost.scripts;
     const loader = bodyScripts.map(astroRehostLoaderTag).join("\n");
-    const head = rehostHeadReplay(rehost, "scripts", true, authored);
+    const head = rehostHeadReplay(rehost, "scripts", true, authored, split.keptLinksAreBarriers === true);
     // The shell is the captured document itself (a rehost transfers nothing):
     // its own on* handlers and any other authored attribute stay as authored.
     // Only reconstructed document tags (Next layout, legacy html templates) are
@@ -2676,17 +2664,23 @@ ${authored ? astroMotionScript(i) : ""}`,
         ? `<script is:inline>\n${t.js}\n</script>`
         : t.kind === "styleBlock"
           ? t.tag.replace(/^<style\b/i, "<style is:inline")
-          : astroInlineTags(t.tag),
+          : t.kind === "raw"
+            ? t.tag
+            : astroInlineTags(t.tag),
     );
   const bodyTags = (authored
-    ? split.scripts.bodyScripts.filter(keepAuthoredBodyScript)
+    ? split.scripts.bodyScripts.filter((b) => b.kind === "raw" || keepAuthoredBodyScript(b))
     : generic
       ? split.scripts.bodyScripts
-      : split.scripts.bodyScripts.filter((b): b is Extract<BodyScript, { kind: "external" }> => b.kind === "external"))
+      : split.scripts.bodyScripts.filter(
+          (b): b is Extract<BodyScript, { kind: "external" } | { kind: "raw" }> => b.kind === "external" || b.kind === "raw",
+        ))
     .map((b) =>
       b.kind === "external"
         ? b.tag.replace(/^<script\b/i, "<script is:inline")
-        : `<script is:inline>\n${b.js}\n</script>`,
+        : b.kind === "raw"
+          ? b.tag
+          : `<script is:inline>\n${b.js}\n</script>`,
     )
     .join("\n");
   // Generic rehost bodies keep their inline scripts in place (section markup +
@@ -2824,7 +2818,10 @@ export default {
       // Only reconstructed document tags (Next layout, legacy html template) are
       // filtered by readDocumentAttrs.
       withLoader(
-        withRehostHead(inlineShell(rehost), rehostHeadReplay(rehost, "src/scripts", false, authored)),
+        withRehostHead(
+          inlineShell(rehost),
+          rehostHeadReplay(rehost, "src/scripts", false, authored, split.keptLinksAreBarriers === true),
+        ),
         loader,
       ),
     );
@@ -2842,9 +2839,11 @@ export default {
   const bodyTags = generic
     ? ""
     : (authored
-        ? split.scripts.bodyScripts.filter(keepAuthoredBodyScript)
-        : split.scripts.bodyScripts.filter((b): b is Extract<BodyScript, { kind: "external" }> => b.kind === "external"))
-        .map((b) => (b.kind === "external" ? b.tag : ""))
+        ? split.scripts.bodyScripts.filter((b) => b.kind === "raw" || keepAuthoredBodyScript(b))
+        : split.scripts.bodyScripts.filter(
+            (b): b is Extract<BodyScript, { kind: "external" } | { kind: "raw" }> => b.kind === "external" || b.kind === "raw",
+          ))
+        .map((b) => (b.kind === "external" || b.kind === "raw" ? b.tag : ""))
         .join("\n");
   add(
     "index.html",
@@ -2937,10 +2936,8 @@ export async function buildProject(args: BuildProjectArgs): Promise<BuildProject
   let assetHtml = html;
   if (split.rehost || split.sections.detected === "rebuild") {
     const inlined = await inlineLocalStyles(html, dirname(src), srcRoot);
-    if (inlined.changed) {
-      split = splitBuild(inlined.html);
-      assetHtml = inlined.html;
-    }
+    if (inlined.changed) assetHtml = inlined.html;
+    split = splitBuild(assetHtml, { keptLinksAreBarriers: true });
     foldedCss = inlined.folded;
     cssWarnings = inlined.warnings;
   }

@@ -36,6 +36,21 @@ import {
 import type { BodyScript, EmitResult, LoaderScript, RebuildSection, RehostSplit, ScaffoldFile, Split } from "./build-project.js";
 import { buildMotionManifest, motionManifestJson, type MotionEmitOptions } from "./motion-manifest.js";
 import { motionHasTriggers, nextMotionSkeletons } from "./motion-skeletons.js";
+import {
+  attrOf,
+  hasAttr,
+  HTML_NAMESPACE,
+  isHtmlElementNode,
+  JS_SCRIPT_TYPES,
+  parseHtmlFragment,
+  scanHeadElements,
+  scanHtmlElements,
+  serializeHtmlFragment,
+  spliceHtmlRanges,
+  SVG_TAG_NAMES,
+  type HtmlElementInfo,
+  type Parse5Parent,
+} from "./html-parse.js";
 
 // Dashed HTML/SVG attrs → JSX camelCase. Dashed-but-unlisted (data-*, aria-*,
 // unknown) stays as-is; class is a plain rename; style is special-cased in
@@ -115,24 +130,9 @@ const rewriteLocalAssetUrl = (url: string): string =>
 const ASSET_URL_ATTRS = new Set(["srcset", "imagesrcset", "poster"]);
 
 // SVG elements whose HTML-parser DOM name differs from the JSX/camelCase name
-// — <clippath> from lowercased captures is a compile error in TSX.
-const SVG_TAG_FIXES = new Map(Object.entries({
-  clippath: "clipPath",
-  foreignobject: "foreignObject",
-  lineargradient: "linearGradient",
-  radialgradient: "radialGradient",
-  gradienttransform: "gradientTransform",
-  textpath: "textPath",
-  fecolormatrix: "feColorMatrix",
-  fecomposite: "feComposite",
-  fegaussianblur: "feGaussianBlur",
-  feblend: "feBlend",
-  feoffset: "feOffset",
-  femerge: "feMerge",
-  femergenode: "feMergeNode",
-  floodcolor: "floodColor",
-  floodopacity: "floodOpacity",
-}));
+// — <clippath> from lowercased captures is a compile error in TSX. parse5's
+// spec table covers the SVG-adjusted names; feDropShadow is React's spelling.
+const SVG_TAG_FIXES = SVG_TAG_NAMES;
 
 // JSX forbids namespaced attributes — capture packs' verbatim svg strings
 // carry them, so strip to local name or map to jsxHref.
@@ -346,6 +346,8 @@ export interface HtmlToJsxOptions {
   // Preserve the rehost page's internal <SectionNN /> component markers while
   // ordinary mixed-case HTML tags lowercase to intrinsic JSX elements.
   keepSectionMarkers?: boolean;
+  // Emit closing tags for elements left open at EOF so JSX/TSX stays parseable.
+  closeUnclosed?: boolean;
 }
 
 const rewriteAssetAttr = (key: string, value: string): string =>
@@ -431,7 +433,7 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
   let i = 0;
   // One frame per open non-void element carries whether its text preserves
   // whitespace, so closing a nested same-tag element pops only its own frame.
-  const frames: Array<{ tag: string; preserve: boolean }> = [];
+  const frames: Array<{ tag: string; fixed: string; preserve: boolean }> = [];
   const inPreserve = (): boolean => frames.some((f) => f.preserve);
   const emitEscapedMarkup = (raw: string): void => {
     if (raw === "") return;
@@ -458,7 +460,7 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
       if (decoded !== "") out += `{${JSON.stringify(decoded)}}`;
       return;
     }
-    out += text.replace(/\{/g, "&#123;").replace(/\}/g, "&#125;");
+    out += text.replace(/\{/g, "&#123;").replace(/\}/g, "&#125;").replace(/>/g, "&gt;");
   };
   while (i < noComments.length) {
     const lt = noComments.indexOf("<", i);
@@ -480,16 +482,6 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
     const nameStart = j;
     while (j < noComments.length && !/[\s>/]/.test(noComments[j]!)) j += 1;
     const name = noComments.slice(nameStart, j);
-    // Quote-aware end: `>` closes the tag only outside a quoted value.
-    let q = j;
-    let quote = "";
-    for (; q < noComments.length; q += 1) {
-      const ch = noComments[q]!;
-      if (quote) {
-        if (ch === quote) quote = "";
-      } else if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === ">") break;
-    }
     if (!HTML_TAG_NAME.test(name)) {
       // Invalid/hostile tag name: escape it as text instead of emitting raw
       // tag-name bytes into JSX (which could parse as spread expressions).
@@ -512,11 +504,14 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
       i = closed ? end + 1 : noComments.length;
       continue;
     }
-    if (q >= noComments.length) {
-      // Unterminated tag: emit the rest untouched (text braces escaped).
-      out += noComments.slice(lt).replace(/\{/g, "&#123;").replace(/\}/g, "&#125;");
+    const tagScan = scanHtmlTag(noComments, lt);
+    if (tagScan.end === -1) {
+      // Unterminated tag (open quote or EOF): neutralize the rest as escaped
+      // text so no raw attribute bytes reach JSX/TSX.
+      emitEscapedMarkup(noComments.slice(lt));
       break;
     }
+    const q = tagScan.end;
     const lower = name.toLowerCase();
     const fixed =
       SVG_TAG_FIXES.get(lower) ??
@@ -533,17 +528,17 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
         // Unmatched close tags are ignored (browser parse behavior) instead of
         // emitting a stray JSX closing tag.
         if (match !== -1) {
-          frames.splice(match, 1);
-          out += `</${fixed}>`;
+          // Close any still-open inner elements before this outer close so
+          // misnested input still emits valid, balanced JSX.
+          for (let k = frames.length - 1; k >= match; k -= 1) out += `</${frames[k]!.fixed}>`;
+          frames.splice(match);
         }
       }
       i = q + 1;
       continue;
     }
-    let body = noComments.slice(j, q);
-    const trimmed = body.replace(/\s+$/, "");
-    const selfClosed = trimmed.endsWith("/");
-    if (selfClosed) body = trimmed.slice(0, -1);
+    const selfClosed = tagScan.selfClosing;
+    let body = noComments.slice(j, selfClosed ? tagScan.slash : q);
     // Only the whitespace *between* attributes normalizes; anything inside a
     // value is data (a browser keeps "one  two" verbatim).
     const attrs = parseAttrs(body);
@@ -575,7 +570,10 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
       if (noComments.startsWith("\r\n", i)) i += 2;
       else if (noComments.startsWith("\n", i)) i += 1;
     }
-    frames.push({ tag: lower, preserve: lower === "pre" || hasPreservedWhitespace(attrs) });
+    frames.push({ tag: lower, fixed, preserve: lower === "pre" || hasPreservedWhitespace(attrs) });
+  }
+  if (options?.closeUnclosed === true) {
+    for (let k = frames.length - 1; k >= 0; k -= 1) out += `</${frames[k]!.fixed}>`;
   }
   return out;
 }
@@ -643,28 +641,6 @@ const rewriteLocalUrlTag = (tag: string): string =>
         rewriteUrlAttr(full, prefix, dq, sq, unq, true),
     );
 
-const JS_SCRIPT_TYPES = new Set([
-  "",
-  "module",
-  "text/javascript",
-  "application/javascript",
-  "text/ecmascript",
-  "application/ecmascript",
-]);
-
-// Reads opening-tag attributes with the quote/unquoted-aware scanner so
-// `<script src=./app.js>` and `<script type=module>` classify correctly.
-const scriptAttrs = (open: string): Map<string, string> => {
-  const body = open.replace(/^<script\b/i, "").replace(/\s*\/?>$/, "");
-  const attrs = new Map<string, string>();
-  for (const a of parseAttrs(body)) {
-    const key = a.name.toLowerCase();
-    if (!attrs.has(key)) attrs.set(key, a.value ?? "");
-  }
-  return attrs;
-};
-const scriptSrc = (open: string): string => scriptAttrs(open).get("src") ?? "";
-
 // SSR-safe inline script for rebuild sections/head; generic rehost output keeps
 // its scripts raw inside section HTML or at body end. Module scripts keep their
 // type attribute so module semantics (imports/strict scope) survive SSR output.
@@ -675,52 +651,16 @@ const jsxInlineScript = (js: string, type = ""): string =>
 // instead of moving to globals.css. Its opening tag goes through htmlToJsx so
 // attributes are converted and handlers dropped; the CSS body is raw.
 const jsxHeadStyleBlock = (tag: string, warn?: (message: string) => void): string => {
-  const open = /^<style\b(?:"[^"]*"|'[^']*'|[^'">])*>/i.exec(tag)?.[0] ?? "";
-  const close = /<\/style\s*>$/i.exec(tag);
-  const body = tag.slice(open.length, close ? tag.length - close[0].length : tag.length);
-  const converted = htmlToJsx(`${open}</style>`, warn);
-  const headTag = converted.replace(/>\s*<\/style>$/, "");
-  return `${headTag} dangerouslySetInnerHTML={{ __html: ${JSON.stringify(body).replace(/</g, "\\u003c")} }} />`;
+  const el = scanHtmlElements(tag).find(
+    (candidate) => candidate.namespace === HTML_NAMESPACE && candidate.lowerName === "style",
+  );
+  if (!el) return "";
+  const headTag = htmlToJsx(el.open, warn).replace(/\s*\/?>$/, "");
+  return `${headTag} dangerouslySetInnerHTML={{ __html: ${JSON.stringify(el.body).replace(/</g, "\\u003c")} }} />`;
 };
 
 // Inline scripts/styles nested inside a section survive conversion as
 // executable/raw SSR tags. Token passes keep their bodies out of htmlToJsx's
-// text escaping (CSS `>` selectors and JS would otherwise break JSX parsing).
-const styleMediaAttr = (attrs: string): string => {
-  let i = 0;
-  while (i < attrs.length) {
-    while (i < attrs.length && /[\s/]/.test(attrs[i] ?? "")) i += 1;
-    let name = "";
-    while (i < attrs.length && !/[\s=/>]/.test(attrs[i] ?? "")) {
-      name += attrs[i] ?? "";
-      i += 1;
-    }
-    if (name === "") {
-      i += 1;
-      continue;
-    }
-    while (i < attrs.length && /\s/.test(attrs[i] ?? "")) i += 1;
-    let value = "";
-    if (attrs[i] === "=") {
-      i += 1;
-      while (i < attrs.length && /\s/.test(attrs[i] ?? "")) i += 1;
-      const q = attrs[i];
-      if (q === '"' || q === "'") {
-        i += 1;
-        const begin = i;
-        while (i < attrs.length && attrs[i] !== q) i += 1;
-        value = attrs.slice(begin, i);
-        if (attrs[i] === q) i += 1;
-      } else {
-        const begin = i;
-        while (i < attrs.length && !/[\s>]/.test(attrs[i] ?? "")) i += 1;
-        value = attrs.slice(begin, i);
-      }
-    }
-    if (name.toLowerCase() === "media") return decodeHTMLAttribute(value).trim();
-  }
-  return "";
-};
 
 const warnHandlersInAttrs = (attrs: string, warn?: (message: string) => void): void => {
   for (const m of attrs.matchAll(/(?:^|\s)(on[a-z][\w:-]*)\s*=/gi)) {
@@ -731,332 +671,137 @@ const warnHandlersInAttrs = (attrs: string, warn?: (message: string) => void): v
 const isHtmlSpace = (ch: string | undefined): boolean =>
   ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
 
-// Index of the ">" that closes the tag opened at `start`, mirroring the HTML
-// tokenizer's tag/attribute grammar (quotes only delimit values when they
-// appear in attribute value position; quotes inside attribute names or
-// unquoted values are ordinary name/value characters). Returns -1 when the
-// tag runs to EOF without closing.
-const htmlTagEnd = (html: string, start: number): number => {
+interface HtmlTagScan {
+  end: number;
+  selfClosing: boolean;
+  slash: number;
+}
+
+// Scanner mirroring the HTML tokenizer's tag/attribute grammar: quotes only
+// delimit values in attribute-value position, `/` before `>` is the
+// self-closing flag only outside unquoted values, and EOF inside a tag is -1.
+const scanHtmlTag = (html: string, start: number): HtmlTagScan => {
+  const len = html.length;
   let i = start + 1;
   if (html[i] === "/") i += 1;
-  while (i < html.length && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">") i += 1;
-  while (i < html.length) {
+  while (i < len && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">") i += 1;
+  while (i < len) {
     const ch = html[i]!;
-    if (ch === ">") return i;
-    if (isHtmlSpace(ch) || ch === "/") {
+    if (ch === ">") return { end: i, selfClosing: false, slash: -1 };
+    if (isHtmlSpace(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      if (html[i + 1] === ">") return { end: i + 1, selfClosing: true, slash: i };
       i += 1;
       continue;
     }
     // Attribute name: the first character is always part of the name (an "="
     // in before-attribute-name position starts the name, per the tokenizer).
     i += 1;
-    while (i < html.length && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">" && html[i] !== "=") i += 1;
-    while (i < html.length && isHtmlSpace(html[i])) i += 1;
+    while (i < len && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">" && html[i] !== "=") i += 1;
+    while (i < len && isHtmlSpace(html[i])) i += 1;
     if (html[i] === "=") {
       i += 1;
-      while (i < html.length && isHtmlSpace(html[i])) i += 1;
+      while (i < len && isHtmlSpace(html[i])) i += 1;
       const q = html[i];
       if (q === '"' || q === "'") {
         const close = html.indexOf(q, i + 1);
-        if (close === -1) return -1;
+        if (close === -1) return { end: -1, selfClosing: false, slash: -1 };
         i = close + 1;
-      } else {
-        while (i < html.length && !isHtmlSpace(html[i]) && html[i] !== ">") i += 1;
+      } else if (html[i] !== ">") {
+        while (i < len && !isHtmlSpace(html[i]) && html[i] !== ">") i += 1;
       }
     }
   }
-  return -1;
+  return { end: -1, selfClosing: false, slash: -1 };
 };
 
-// End index (just past the comment) for a comment opened with "<!--" at
-// `start`, following the HTML tokenizer comment states: `<!-->`, `<!--->`,
-// `-->`, `--!>`, and nested `<!-->` all close the comment where a browser does.
-const htmlCommentEnd = (html: string, start: number): number => {
-  let i = start + 4;
-  let state = "start";
-  while (i < html.length) {
-    const ch = html[i]!;
-    switch (state) {
-      case "start":
-        if (ch === "-") { state = "startDash"; i += 1; }
-        else if (ch === ">") return i + 1;
-        else state = "comment";
-        break;
-      case "startDash":
-        if (ch === "-") { state = "end"; i += 1; }
-        else if (ch === ">") return i + 1;
-        else state = "comment";
-        break;
-      case "comment":
-        if (ch === "<") { state = "lessThan"; i += 1; }
-        else if (ch === "-") { state = "endDash"; i += 1; }
-        else i += 1;
-        break;
-      case "lessThan":
-        if (ch === "!") { state = "lessThanBang"; i += 1; }
-        else if (ch === "<") { i += 1; }
-        else state = "comment";
-        break;
-      case "lessThanBang":
-        if (ch === "-") { state = "lessThanBangDash"; i += 1; }
-        else state = "comment";
-        break;
-      case "lessThanBangDash":
-        state = ch === "-" ? "lessThanBangDashDash" : "endDash";
-        if (ch === "-") i += 1;
-        break;
-      case "lessThanBangDashDash":
-        state = "end";
-        break;
-      case "endDash":
-        if (ch === "-") { state = "end"; i += 1; }
-        else state = "comment";
-        break;
-      case "end":
-        if (ch === ">") return i + 1;
-        if (ch === "!") { state = "endBang"; i += 1; }
-        else if (ch === "-") i += 1;
-        else state = "comment";
-        break;
-      case "endBang":
-        if (ch === ">") return i + 1;
-        if (ch === "-") { state = "endDash"; i += 1; }
-        else state = "comment";
-        break;
-    }
-  }
-  return html.length;
-};
-
-// Rewrites one raw opening tag's attributes (handlers and srcdoc dropped;
-// local srcset/imagesrcset/poster refs rebased) while preserving the rest of
-// the tag bytes. Used for opaque innerHTML strings where JSX conversion never
-// runs. Scanning follows the HTML tokenizer's attribute grammar so a hostile
-// value can never be split differently by the sanitizer and the browser.
-const rewriteOpeningTag = (tag: string, warn?: (message: string) => void): string => {
-  const bodyEnd = tag.length - 1; // trailing ">"
-  let i = 1;
-  while (i < bodyEnd && !isHtmlSpace(tag[i]) && tag[i] !== "/" && tag[i] !== ">") i += 1;
-  let out = tag.slice(0, i);
-  while (i < bodyEnd) {
-    const wsStart = i;
-    while (i < bodyEnd && isHtmlSpace(tag[i])) i += 1;
-    if (i >= bodyEnd) {
-      out += tag.slice(wsStart, i);
-      break;
-    }
-    if (tag[i] === "/") {
-      out += tag.slice(wsStart, i + 1);
-      i += 1;
-      continue;
-    }
-    const attrStart = i;
-    i += 1;
-    while (i < bodyEnd && !isHtmlSpace(tag[i]) && tag[i] !== "=" && tag[i] !== "/" && tag[i] !== ">") i += 1;
-    const name = tag.slice(attrStart, i);
-    let j = i;
-    while (j < bodyEnd && isHtmlSpace(tag[j])) j += 1;
-    let value: string | null = null;
-    let valueStart = -1;
-    let valueEnd = -1;
-    let quoted = false;
-    if (tag[j] === "=") {
-      j += 1;
-      while (j < bodyEnd && isHtmlSpace(tag[j])) j += 1;
-      if (tag[j] === '"' || tag[j] === "'") {
-        const q = tag[j]!;
-        quoted = true;
-        j += 1;
-        valueStart = j;
-        while (j < bodyEnd && tag[j] !== q) j += 1;
-        valueEnd = j;
-        if (j < bodyEnd) j += 1;
-      } else {
-        valueStart = j;
-        while (j < bodyEnd && !isHtmlSpace(tag[j]) && tag[j] !== ">") j += 1;
-        valueEnd = j;
-      }
-      value = tag.slice(valueStart, valueEnd);
-      i = j;
-    } else {
-      i = j;
-    }
-    const lower = name.toLowerCase();
-    if (/^on[a-z]/i.test(name)) {
-      warn?.(sanitizeWarning(`jsx: dropped inline event handler ${name}`));
-      continue;
-    }
-    if (lower === "srcdoc") {
-      warn?.(sanitizeWarning("jsx: dropped srcdoc attribute"));
-      continue;
-    }
-    let replacement: string | null = null;
-    if (value !== null && ASSET_URL_ATTRS.has(lower)) {
-      if (quoted) {
-        const next = rewriteAssetAttr(lower, value);
-        if (next !== value) replacement = `${tag.slice(attrStart, valueStart)}${next}${tag.slice(valueEnd, i)}`;
-      } else {
-        const decoded = decodeHTMLAttribute(value);
-        const next = rewriteAssetAttr(lower, decoded);
-        if (next !== decoded) {
-          replacement = `${tag.slice(attrStart, valueStart)}"${escapeQuotedAttr(next)}"${tag.slice(valueEnd, i)}`;
-        }
-      }
-    }
-    out += tag.slice(wsStart, attrStart) + (replacement ?? tag.slice(attrStart, i));
-  }
-  out += ">";
-  return out;
-};
-
-const OPAQUE_RAW_TEXT = new Set(["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
-
-// Foreign content (SVG/MathML) never enters the HTML raw-text states for
-// script/style/textarea/iframe: a `<script><img onerror>` inside `<svg>` is
-// parsed as markup by the browser, so handlers there must go through the tag
-// scanner. Integration points can switch parsing back and forth inside a
-// foreign subtree, so once one opens we stay conservative to the end.
-const FOREIGN_ROOTS = new Set(["svg", "math"]);
-const FOREIGN_INTEGRATION = new Set([
-  "foreignobject",
-  "desc",
-  "title",
-  "annotation-xml",
-  "mi",
-  "mo",
-  "mn",
-  "ms",
-  "mtext",
-]);
-
-// Opaque innerHTML keeps executing HTML/CSS/JS untouched except that inline
-// on* attributes and srcdoc are stripped and local asset refs are rebased.
-// Comments, bogus comments and raw-text end tags are delimited exactly where
-// the HTML tokenizer ends them so live markup after them is still sanitized.
-// Script/style raw-text bodies are copied verbatim (never attribute-scanned)
-// outside foreign content.
+// Opaque innerHTML goes through parse5's spec-compliant parser/serializer so
+// dropping attrs can never alter tag/attribute boundaries, comments, raw-text
+// states, foreign content or CDATA handling. Inline on* handlers and srcdoc are
+// stripped from every element (including template content) and local asset
+// refs are rebased before serialization.
 const sanitizeOpaqueHtml = (html: string, warn?: (message: string) => void): string => {
-  let out = "";
-  let i = 0;
-  const foreignStack: string[] = [];
-  let foreignSticky = false;
-  const inForeign = (): boolean => foreignSticky || foreignStack.length > 0;
-  while (i < html.length) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) {
-      out += html.slice(i);
-      break;
-    }
-    out += html.slice(i, lt);
-    if (html.startsWith("<!--", lt)) {
-      const next = htmlCommentEnd(html, lt);
-      out += html.slice(lt, next);
-      i = next;
-      continue;
-    }
-    const lead = html[lt + 1] ?? "";
-    if (lead === "!" || lead === "?" || (lead === "/" && !/[a-zA-Z]/.test(html[lt + 2] ?? ""))) {
-      // Bogus comments (and DOCTYPE/processing instructions) end at the first
-      // ">" regardless of quotes.
-      const gt = html.indexOf(">", lt + 1);
-      const next = gt === -1 ? html.length : gt + 1;
-      out += html.slice(lt, next);
-      i = next;
-      continue;
-    }
-    if (lead === "/") {
-      const gt = htmlTagEnd(html, lt);
-      if (gt === -1) {
-        out += html.slice(lt);
-        break;
+  const fragment = parseHtmlFragment(html);
+  const visit = (parent: Parse5Parent): void => {
+    for (const node of parent.childNodes) {
+      if (!isHtmlElementNode(node)) continue;
+      const kept = [];
+      for (const attr of node.attrs) {
+        const qualified = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name;
+        const lower = qualified.toLowerCase();
+        if (/^on[a-z]/i.test(qualified)) {
+          warn?.(sanitizeWarning(`jsx: dropped inline event handler ${qualified}`));
+          continue;
+        }
+        if (lower === "srcdoc") {
+          warn?.(sanitizeWarning("jsx: dropped srcdoc attribute"));
+          continue;
+        }
+        if (!attr.prefix && ASSET_URL_ATTRS.has(lower)) {
+          attr.value = rewriteAssetAttr(lower, attr.value);
+        }
+        kept.push(attr);
       }
-      const closeTag = html.slice(lt, gt + 1);
-      out += closeTag;
-      i = gt + 1;
-      if (!foreignSticky && foreignStack.length > 0) {
-        const closeName = /^<\/\s*([a-zA-Z][^\s/>]*)/.exec(closeTag)?.[1]?.toLowerCase() ?? "";
-        const at = foreignStack.lastIndexOf(closeName);
-        if (at !== -1) foreignStack.splice(at);
+      node.attrs = kept;
+      if (node.namespaceURI === HTML_NAMESPACE && node.tagName.toLowerCase() === "template") {
+        visit((node as { content: Parse5Parent }).content);
       }
-      continue;
+      visit(node);
     }
-    if (!/[a-zA-Z]/.test(lead)) {
-      out += "<";
-      i = lt + 1;
-      continue;
-    }
-    const gt = htmlTagEnd(html, lt);
-    if (gt === -1) {
-      out += html.slice(lt);
-      break;
-    }
-    const rawTag = html.slice(lt, gt + 1);
-    out += rewriteOpeningTag(rawTag, warn);
-    i = gt + 1;
-    let nameEnd = lt + 1;
-    while (nameEnd <= gt && !isHtmlSpace(html[nameEnd]) && html[nameEnd] !== "/" && html[nameEnd] !== ">") nameEnd += 1;
-    const lower = html.slice(lt + 1, nameEnd).toLowerCase();
-    // Only `/` directly before `>` sets the tokenizer self-closing flag; `<svg/ >`
-    // is an open foreign root in browsers.
-    const selfClosed = /\/>$/.test(rawTag);
-    if (FOREIGN_ROOTS.has(lower)) {
-      if (!foreignSticky && !selfClosed) foreignStack.push(lower);
-    } else if (inForeign() && FOREIGN_INTEGRATION.has(lower)) {
-      foreignSticky = true;
-    }
-    if (OPAQUE_RAW_TEXT.has(lower) && !selfClosed && !inForeign()) {
-      // Raw/RCDATA end tags match `</name` followed by whitespace, "/" or ">"
-      // (attributes are allowed on the end tag and do not stop recognition).
-      const closeRe = new RegExp(`</${lower}(?=[\\t\\n\\f\\r />])`, "gi");
-      closeRe.lastIndex = i;
-      const close = closeRe.exec(html);
-      if (!close) {
-        out += html.slice(i);
-        break;
-      }
-      const closeGt = htmlTagEnd(html, close.index);
-      if (closeGt === -1) {
-        out += html.slice(i);
-        break;
-      }
-      out += html.slice(i, closeGt + 1);
-      i = closeGt + 1;
-    }
-  }
-  return out;
+  };
+  visit(fragment);
+  return serializeHtmlFragment(fragment);
 };
 
 const sectionJsx = (html: string, warn?: (message: string) => void, options?: HtmlToJsxOptions): string => {
   const scripts: Array<{ js: string; type: string }> = [];
   const rawScripts: Array<{ open: string; body: string }> = [];
+  const externalScripts: string[] = [];
   const styles: Array<{ css: string; media: string }> = [];
-  const marked = html
-    .replace(
-      /(<script\b((?:"[^"]*"|'[^']*'|[^'">])*)>)([\s\S]*?)(<\/script\s*>)/gi,
-      (full, open: string, attrs: string, body: string, close: string) => {
-        const openAttrs = attrs ?? "";
-        if (scriptSrc(open) !== "") return `${rewriteLocalUrlTag(open)}${body}${close}`;
-        const type = (scriptAttrs(open).get("type") ?? "").toLowerCase().trim();
-        if (!JS_SCRIPT_TYPES.has(type)) {
-          rawScripts.push({ open, body });
-          return `@@AW_RAW_${rawScripts.length - 1}@@`;
-        }
-        warnHandlersInAttrs(openAttrs, warn);
-        scripts.push({ js: body.trim(), type });
-        return `@@AW_INLINE_${scripts.length - 1}@@`;
-      },
-    )
-    .replace(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi, (_, attrs: string, body: string) => {
-      warnHandlersInAttrs(attrs, warn);
-      const media = styleMediaAttr(attrs);
-      styles.push({ css: body, media });
-      return `@@AW_STYLE_${styles.length - 1}@@`;
-    });
+  // Avoid colliding with a literal "@@AW_...@@" string in the source.
+  let markerPrefix = "@@AW_";
+  while (html.includes(markerPrefix)) markerPrefix += "_";
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const el of scanHtmlElements(html)) {
+    if (el.namespace !== HTML_NAMESPACE) continue;
+    if (el.lowerName === "script") {
+      const src = attrOf(el, "src") ?? "";
+      if (src !== "") {
+        externalScripts.push(el.open);
+        edits.push({ start: el.start, end: el.end, text: `${markerPrefix}EXTERNAL_${externalScripts.length - 1}@@` });
+        continue;
+      }
+      const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
+      if (!JS_SCRIPT_TYPES.has(type)) {
+        rawScripts.push({ open: el.open, body: el.body });
+        edits.push({ start: el.start, end: el.end, text: `${markerPrefix}RAW_${rawScripts.length - 1}@@` });
+        continue;
+      }
+      warnHandlersInAttrs(el.open, warn);
+      scripts.push({ js: el.body.trim(), type });
+      edits.push({ start: el.start, end: el.end, text: `${markerPrefix}INLINE_${scripts.length - 1}@@` });
+      continue;
+    }
+    if (el.lowerName === "style") {
+      warnHandlersInAttrs(el.open, warn);
+      const media = (attrOf(el, "media") ?? "").trim();
+      styles.push({ css: el.body, media });
+      edits.push({ start: el.start, end: el.end, text: `${markerPrefix}STYLE_${styles.length - 1}@@` });
+    }
+  }
+  const marked = spliceHtmlRanges(html, edits);
+  const markerRe = new RegExp(
+    `${markerPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(INLINE|RAW|STYLE|EXTERNAL)_(\\d+)@@`,
+    "g",
+  );
   // One pass so bodies inserted for one placeholder can never be rescanned for
   // another placeholder (script/JSON-LD bodies stay verbatim even if they
   // contain marker-like text).
-  return htmlToJsx(marked, warn, options).replace(
-    /@@AW_(INLINE|RAW|STYLE)_(\d+)@@/g,
+  return htmlToJsx(marked, warn, { ...options, closeUnclosed: true }).replace(
+    markerRe,
     (marker, kind: string, index: string) => {
       const i = Number(index);
       if (kind === "INLINE") {
@@ -1066,6 +811,12 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
       if (kind === "RAW") {
         const raw = rawScripts[i];
         return raw ? jsxRawScript(htmlToJsx(raw.open, warn), raw.body) : marker;
+      }
+      if (kind === "EXTERNAL") {
+        const open = externalScripts[i];
+        if (!open) return marker;
+        const converted = htmlToJsx(rewriteLocalUrlTag(open), warn).replace(/\s*\/?>$/, "");
+        return `${converted}></script>`;
       }
       const style = styles[i];
       if (!style) return marker;
@@ -1077,10 +828,6 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
 
 const layoutHeadTags = (tags: string[]): string =>
   tags.length ? `\n${tags.map((t) => indent(t, 8)).join("\n")}\n      ` : "";
-
-// Head attribute read (head tags are never rewritten by htmlToJsx before this).
-const headAttr = (tag: string, name: string): string =>
-  new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag)?.slice(1).find(Boolean) ?? "";
 
 const escapeHtmlText = (text: string): string =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1097,45 +844,48 @@ const rehostHeadLines = (
   name: string,
   authored: boolean,
   warn?: (message: string) => void,
+  keptLinksAreBarriers = false,
 ): string[] => {
   const head = rehost.headHtml;
-  const pinned = new Set(pinnedHeadStyles(head).map((p) => p.start));
+  const pinned = new Set(pinnedHeadStyles(head, keptLinksAreBarriers).map((p) => p.start));
   const lines: string[] = [];
   let hasTitle = false;
   let scriptIndex = 0;
-  for (const m of head.matchAll(/<title\b[^>]*>[\s\S]*?<\/title\s*>|<meta\b[^>]*>|<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>|<style\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/style\s*>/gi)) {
-    const tag = m[0];
-    if (/^<style/i.test(tag)) {
+  for (const el of scanHeadElements(head)) {
+    if (el.namespace !== HTML_NAMESPACE) continue;
+    const tag = el.tag;
+    if (el.lowerName === "style") {
       // Pinned head <style> blocks keep their cascade position; moving them to
       // globals.css would land them after a later remote link.
-      if (pinned.has(m.index ?? 0)) lines.push(jsxHeadStyleBlock(tag, warn));
+      if (pinned.has(el.start)) lines.push(jsxHeadStyleBlock(tag, warn));
       continue;
     }
-    if (/^<title/i.test(tag)) {
+    if (el.lowerName === "title") {
       hasTitle = true;
-      lines.push(htmlToJsx(escapeTitleTag(tag), warn));
+      const titleTag = el.close === "" ? `<title>${el.body}</title>` : tag;
+      lines.push(htmlToJsx(escapeTitleTag(titleTag), warn));
       continue;
     }
-    if (/^<meta/i.test(tag)) {
+    if (el.lowerName === "meta") {
       // Next owns charset/viewport; carrying captured copies duplicates them.
-      if (/\bcharset\s*=/i.test(tag) || /\bname\s*=\s*["']?viewport/i.test(tag)) continue;
+      if (hasAttr(el, "charset") || (attrOf(el, "name") ?? "").trim().toLowerCase() === "viewport") continue;
       lines.push(jsxSelfClose(htmlToJsx(tag, warn)));
       continue;
     }
-    if (/^<link/i.test(tag)) {
+    if (el.lowerName === "link") {
       lines.push(jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(tag), warn)));
       continue;
     }
-    const open = /^<script\b[^>]*>/i.exec(tag)?.[0] ?? "";
-    const type = headAttr(open, "type").toLowerCase();
-    if (JS_SCRIPT_TYPES.has(type)) {
-      const entry = rehost.headScripts[scriptIndex];
-      scriptIndex += 1;
-      if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptJsx(entry, warn));
-      continue;
+    if (el.lowerName === "script") {
+      const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
+      if (JS_SCRIPT_TYPES.has(type)) {
+        const entry = rehost.headScripts[scriptIndex];
+        scriptIndex += 1;
+        if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptJsx(entry, warn));
+        continue;
+      }
+      lines.push(jsxRawScript(htmlToJsx(el.open, warn), el.body));
     }
-    const body = /^<script\b[^>]*>([\s\S]*?)<\/script\s*>$/i.exec(tag)?.[1] ?? "";
-    lines.push(jsxRawScript(htmlToJsx(open, warn), body));
   }
   if (!hasTitle) lines.unshift(htmlToJsx(`<title>${escapeHtmlText(name)}</title>`));
   return lines;
@@ -1239,7 +989,7 @@ const rehostBody = (rehost: RehostSplit): string => {
 
 const rehostPage = (rehost: RehostSplit, warn?: (message: string) => void): string => {
   const imports = rehost.sections.map((_, i) => `import ${nn(i)} from "../components/${nn(i)}";`).join("\n");
-  const jsx = htmlToJsx(rehostBody(rehost), warn, { rewriteAssetUrls: true, keepSectionMarkers: true })
+  const jsx = sectionJsx(rehostBody(rehost), warn, { rewriteAssetUrls: true, keepSectionMarkers: true })
     .trim()
     .replace(/<(Section\d+)\/>/g, "<$1 />");
   const styleImport = reactStyleImport(jsx);
@@ -1271,7 +1021,7 @@ const rehostSection = (
   let jsx: string | null = null;
   if (!mustache) {
     try {
-      jsx = htmlToJsx(text, warn, { rewriteAssetUrls: true });
+      jsx = sectionJsx(text, warn, { rewriteAssetUrls: true });
     } catch {
       jsx = null;
     }
@@ -1367,7 +1117,13 @@ export default function SiteScripts() {
 const layoutBodyScripts = (scripts: BodyScript[], warn?: (message: string) => void): string =>
   scripts.length
     ? `\n      ${scripts
-        .map((b) => (b.kind === "external" ? htmlToJsx(rewriteLocalUrlTag(b.tag), warn) : jsxInlineScript(b.js)))
+        .map((b) =>
+          b.kind === "external"
+            ? htmlToJsx(rewriteLocalUrlTag(b.tag), warn)
+            : b.kind === "raw"
+              ? jsxRawScript(htmlToJsx(b.open, warn), b.body)
+              : jsxInlineScript(b.js),
+        )
         .join("\n      ")}`
     : "";
 
@@ -1555,16 +1311,22 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
           ? jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(t.tag), warn))
           : t.kind === "styleBlock"
             ? jsxHeadStyleBlock(t.tag, warn)
-            : htmlToJsx(rewriteLocalUrlTag(t.tag), warn),
+            : t.kind === "raw"
+              ? jsxRawScript(htmlToJsx(t.open, warn), t.body)
+              : htmlToJsx(rewriteLocalUrlTag(t.tag), warn),
     );
   // Generic: every loose body script (external + inline) stays raw at body end.
   // Section-nested scripts already ship inside the raw section HTML, so they
-  // are not in bodyScripts (no double execution). Rebuild keeps externals only.
+  // are not in bodyScripts (no double execution). Rebuild keeps externals and
+  // non-JS data scripts (JSON-LD) outside sections.
   const bodyScripts = authored
-    ? split.scripts.bodyScripts.filter(keepAuthoredBodyScript)
+    ? split.scripts.bodyScripts.filter((b) => b.kind === "raw" || keepAuthoredBodyScript(b))
     : generic
       ? split.scripts.bodyScripts
-      : split.scripts.bodyScripts.filter((b): b is Extract<BodyScript, { kind: "external" }> => b.kind === "external");
+      : split.scripts.bodyScripts.filter(
+          (b): b is Extract<BodyScript, { kind: "external" } | { kind: "raw" }> =>
+            b.kind === "external" || b.kind === "raw",
+        );
 
   // kit samestack package.json shape (tsx sources ship, so the type deps must
   // too or `next dev` stalls); gsap when the source's CDN tags say gsap or a
@@ -1622,7 +1384,12 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
       : ["SiteScripts"];
     add(
       "app/layout.tsx",
-      rehostLayout(rehostHeadLines(rehost, name, authored, warn), cssImports, components, documentTags(split, warn)),
+      rehostLayout(
+        rehostHeadLines(rehost, name, authored, warn, split.keptLinksAreBarriers === true),
+        cssImports,
+        components,
+        documentTags(split, warn),
+      ),
     );
     add("app/page.tsx", rehostPage(rehost, warn));
     rehost.sections.forEach((s, i) => {

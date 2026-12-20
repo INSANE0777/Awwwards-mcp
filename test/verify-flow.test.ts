@@ -1158,6 +1158,213 @@ describe("verifyFlow", () => {
     );
   });
 
+  it("scrubs typed secrets longer than scroll-root caps before clipping in page snippets", async () => {
+    const secret = "leak-" + "s".repeat(160) + "-end";
+    expect(secret).toHaveLength(169);
+    const makeDom = () =>
+      makeFakeDom({
+        docHeight: 500,
+        scroller: { id: secret, className: secret, scrollHeight: 2000, clientHeight: 500 },
+      });
+    const buildPage = makeScrollPage(buildUrl, makeDom());
+    const referencePage = makeScrollPage(referenceUrl, makeDom());
+    const openFn = vi.fn(async (url: string) => ({
+      page: url === buildUrl ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#q", text: secret }],
+      },
+      { openFn, typeFn: vi.fn(async () => {}) },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(JSON.stringify(report)).not.toContain(secret.slice(0, 60));
+    expect(report.scroll?.build.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.scroll?.build.scrollRoot!.length).toBeLessThanOrEqual(MAX_SCROLL_ROOT_LABEL);
+    expect(report.steps[0].build.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.steps[0].build.scrollMode).toBe("element");
+  });
+
+  it("scrubs over-limit injected scroll roots before clipping", async () => {
+    const secret = "leak-" + "t".repeat(160) + "-end";
+    const deps = scriptedStates({
+      [buildUrl]: [state(), state()],
+      [referenceUrl]: [state(), state()],
+    });
+    const scrollRootFn = vi.fn(async () => ({
+      scrollMode: "element" as const,
+      scrollRoot: `div#${secret}.${secret}`,
+      detectionTruncated: false,
+    }));
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#q", text: secret }],
+      },
+      { ...deps, scrollRootFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(JSON.stringify(report)).not.toContain(secret.slice(0, 60));
+    expect(report.scroll?.build.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.scroll?.build.scrollRoot!.length).toBeLessThanOrEqual(MAX_SCROLL_ROOT_LABEL);
+    expect(report.scroll?.reference.scrollRoot).toBe("div#[redacted].[redacted]");
+  });
+
+  it("scrubs percent-encoded typed secrets from paths and URL-bearing errors", async () => {
+    const secret = "my secret/token";
+    const encodedComponent = encodeURIComponent(secret);
+    const encodedLower = encodedComponent.replace(/[A-F]/g, (char) => char.toLowerCase());
+    const encodedUri = encodeURI(secret);
+    const deps = scriptedStates({
+      [buildUrl]: [
+        state(),
+        state({ path: `/search/${encodedComponent}` }),
+        state({ path: `/search/${encodedUri}` }),
+      ],
+      [referenceUrl]: [
+        state(),
+        state({ path: `/search/${encodedLower}` }),
+        state({ path: `/search/${encodedUri}` }),
+      ],
+    });
+    deps.clickFn.mockImplementation(async (page: { url: string }) => {
+      if (page.url === buildUrl) {
+        throw new Error(
+          `click failed at https://example.test/search/${encodedLower}?q=${encodedComponent}`,
+        );
+      }
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [
+          { action: "type", selector: "#q", text: secret },
+          { action: "click", selector: ".go" },
+        ],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.steps[0].build.path).toBe("/search/[redacted]");
+    expect(report.steps[0].reference.path).toBe("/search/[redacted]");
+    expect(report.steps[1].build.error).toContain("click failed");
+    expect(report.steps[1].build.error).toContain("[redacted]");
+    expect(report.steps[1].reference.path).toBe("/search/[redacted]");
+    const serialized = JSON.stringify(report);
+    for (const leaked of [secret, encodedComponent, encodedLower, encodedUri]) {
+      expect(serialized).not.toContain(leaked);
+    }
+    expect(serialized).not.toContain("my%20secret");
+    expect(serialized).not.toContain("my secret");
+  });
+
+  it("scrubs typed secrets from returned build and reference URLs", async () => {
+    const secret = "my secret token";
+    const encoded = encodeURIComponent(secret);
+    const buildWithSecret = `https://build.example/search/${encoded}?q=${encoded}`;
+    const referenceWithSecret = `https://reference.example/?q=${encoded}#${encoded}`;
+    const deps = scriptedStates({
+      [buildWithSecret]: [state(), state()],
+      [referenceWithSecret]: [state(), state()],
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl: buildWithSecret,
+        referenceUrl: referenceWithSecret,
+        steps: [{ action: "type", selector: "#q", text: secret }],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.buildUrl).toBe("https://build.example/search/[redacted]?q=[redacted]");
+    expect(report.referenceUrl).toBe("https://reference.example/?q=[redacted]#[redacted]");
+    expect(JSON.stringify(report)).not.toContain(encoded);
+    expect(JSON.stringify(report)).not.toContain(secret);
+  });
+
+  it("does not leak a typed secret through the type label when redaction markers collide", async () => {
+    const deps = scriptedStates({
+      [buildUrl]: Array.from({ length: 3 }, () => state()),
+      [referenceUrl]: Array.from({ length: 3 }, () => state()),
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [
+          { action: "type", selector: "#a", text: "[" },
+          { action: "type", selector: "#a", text: "hidden" },
+        ],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.steps[0].action).toBe("type #a [redacted, 1 chars]");
+    expect(report.steps[1].action).toBe("type #a [redacted, 6 chars]");
+    expect(report.steps.every((step) => !step.action.includes("hidden"))).toBe(true);
+    expect(JSON.stringify(report)).not.toContain("hidden");
+  });
+
+  it("does not synthesize typed secrets across removed or replaced text", async () => {
+    const emptyMarkerSecrets = ["[", "#", "X", "qsynth9"];
+    const deps = scriptedStates({
+      [buildUrl]: Array.from({ length: 5 }, () => state({ path: "/qXsynth9" })),
+      [referenceUrl]: Array.from({ length: 5 }, () => state({ path: "/qXsynth9" })),
+    });
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: emptyMarkerSecrets.map((text) => ({
+          action: "type" as const,
+          selector: "#q",
+          text,
+        })),
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+    expect(report.steps[0].build.path).toBe("/");
+    expect(report.steps[0].reference.path).toBe("/");
+    expect(JSON.stringify(report)).not.toContain("qsynth9");
+
+    const hashMarkerSecrets = ["[", "x", "a###b"];
+    const hashDeps = scriptedStates({
+      [buildUrl]: Array.from({ length: 4 }, () => state({ path: "/axb" })),
+      [referenceUrl]: Array.from({ length: 4 }, () => state({ path: "/axb" })),
+    });
+    const hashReport = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: hashMarkerSecrets.map((text) => ({
+          action: "type" as const,
+          selector: "#q",
+          text,
+        })),
+      },
+      hashDeps,
+    );
+    if ("error" in hashReport) throw new Error(hashReport.error);
+    expect(hashReport.steps[0].build.path).toBe("/###");
+    expect(JSON.stringify(hashReport)).not.toContain("a###b");
+  });
+
   it("marks no-op scroll steps unknown instead of same", async () => {
     const deps = scriptedStates({
       [buildUrl]: [state({ scrollY: 0 }), state({ scrollY: 0 })],

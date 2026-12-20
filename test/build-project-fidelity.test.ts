@@ -712,3 +712,114 @@ describe("rehost script src URL hardening", () => {
     }
   });
 });
+
+describe("pinned head style links after inlining (Q5)", () => {
+  it("pins inline <style> before kept local stylesheet links so the cascade cannot invert", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-q5-pinned-local-"));
+    try {
+      writeFileSync(join(dir, "local.css"), ".c-0 p { color: rgb(4, 5, 6); }\n");
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head><title>x</title>
+<style>.c-0 p { color: rgb(1, 2, 3); }</style>
+<link rel="stylesheet" href="local.css">
+<link rel="stylesheet" href="missing.css">
+</head><body><section class="c-0"><p>x</p></section></body></html>`,
+      );
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({ html: join(dir, "index.html"), target, out });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings.some((w) => w.includes("preserve cascade order") && w.includes("local.css"))).toBe(true);
+        const headPath =
+          target === "next"
+            ? join(out, "app", "layout.tsx")
+            : target === "vite"
+              ? join(out, "index.html")
+              : join(out, "src", "pages", "index.astro");
+        const head = readFileSync(headPath, "utf8");
+        const styleAt = head.indexOf("rgb(1, 2, 3)");
+        const localAt = head.indexOf("local.css");
+        const missingAt = head.indexOf("missing.css");
+        expect(styleAt).toBeGreaterThan(-1);
+        expect(localAt).toBeGreaterThan(styleAt);
+        expect(missingAt).toBeGreaterThan(localAt);
+        const cssPath = target === "next" ? join(out, "app", "globals.css") : join(out, "src", "styles", "site.css");
+        if (existsSync(cssPath)) {
+          const css = readFileSync(cssPath, "utf8");
+          expect(css).not.toContain("rgb(1, 2, 3)");
+          expect(css).not.toContain("rgb(4, 5, 6)");
+        }
+        const assetRoot = target === "vite" ? out : join(out, "public");
+        expect(existsSync(join(assetRoot, "local.css"))).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("query/hash tails in nested CSS imports and assets (Q7)", () => {
+  it("uses the path portion for nested import directories, containment and asset lookup while preserving runtime tails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-q7-tails-"));
+    try {
+      mkdirSync(join(dir, "sub", "nested"), { recursive: true });
+      mkdirSync(join(dir, "images"));
+      writeFileSync(
+        join(dir, "sub", "theme.css"),
+        `@import "nested/child.css?x=../foo#h";\n.c-0 .theme { background: url("../images/bg.png?next=../x#frag"); }\n`,
+      );
+      writeFileSync(
+        join(dir, "sub", "nested", "child.css"),
+        `@import "../shared.css?y=/z";\n.c-0 .child { background: url("../../images/child.png?v=1#c"); }\n`,
+      );
+      writeFileSync(join(dir, "sub", "shared.css"), ".c-0 .shared { color: rgb(7, 7, 8); }\n");
+      writeFileSync(join(dir, "images", "bg.png"), Buffer.from([1, 2, 3]));
+      writeFileSync(join(dir, "images", "child.png"), Buffer.from([4, 5, 6]));
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head><title>x</title><link rel="stylesheet" href="sub/theme.css?x=/foo#h"></head><body><section class="c-0"><p class="theme child shared">x</p></section></body></html>`,
+      );
+      const out = join(dir, "out");
+      const res = await buildProject({ html: join(dir, "index.html"), target: "next", out });
+      if ("error" in res) throw new Error(res.error);
+      expect(res.warnings.some((w) => w.includes("asset not found"))).toBe(false);
+      const css = readFileSync(join(out, "app", "globals.css"), "utf8");
+      expect(css).toContain(".c-0 .shared { color: rgb(7, 7, 8); }");
+      expect(css).toContain(".c-0 .child");
+      expect(css).toContain(".c-0 .theme");
+      expect(css).toContain("/images/bg.png?next=../x#frag");
+      expect(css).toContain("/images/child.png?v=1#c");
+      expect(css.indexOf(".c-0 .shared")).toBeLessThan(css.indexOf(".c-0 .child"));
+      expect(css.indexOf(".c-0 .child")).toBeLessThan(css.indexOf(".c-0 .theme"));
+      expect(existsSync(join(out, "public", "images", "bg.png"))).toBe(true);
+      expect(existsSync(join(out, "public", "images", "child.png"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not treat .. or / inside a query/hash tail as a path escape", async () => {
+    expect(collectTextAssetRefs('.x { background: url("images/a.png?next=../b"); }', false)).toEqual({
+      refs: ["images/a.png?next=../b"],
+      rejected: [],
+    });
+    expect(collectTextAssetRefs('const cover = "images/a.png?v=1/x";', true)).toEqual({
+      refs: ["images/a.png?v=1/x"],
+      rejected: [],
+    });
+    const src = mkdtempSync(join(tmpdir(), "awwwards-bp-q7-tail-src-"));
+    const out = mkdtempSync(join(tmpdir(), "awwwards-bp-q7-tail-out-"));
+    try {
+      mkdirSync(join(src, "images"));
+      writeFileSync(join(src, "images", "a.png"), Buffer.from([1, 2, 3]));
+      const copied = await copyAssets(`<img src="images/a.png?next=../b#x">`, src, out);
+      expect(copied.missing).toEqual([]);
+      expect(copied.copied).toEqual(["images/a.png?next=../b#x"]);
+      expect(existsSync(join(out, "images", "a.png"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+});

@@ -533,6 +533,34 @@ describe("review round: body fallback + head order + asset riders", () => {
     expect(css).toBeGreaterThan(boot);
     expect(ext).toBeGreaterThan(css);
   });
+
+  it("S5: parses head style/script raw end tags with attributes in every target", () => {
+    const html = `<!doctype html><html><head><title>x</title><style>.c-0 p { color: rgb(1, 2, 3); }</style x><link rel="stylesheet" href="https://cdn.test/remote.css"><script>window.__boot = 1;</script foo></head><body><section class="c-0"><p>x</p></section></body></html>`;
+    const split = splitBuild(html);
+    expect(split.headTags.map((t) => t.kind)).toEqual(["styleBlock", "style", "inline"]);
+    const next = byPath(emitNext(split, "unused", "x").files)["app/layout.tsx"] ?? "";
+    const astro = byPath(emitAstro(split, "unused", "x").files)["src/pages/index.astro"] ?? "";
+    const vite = byPath(emitVite(split, "unused", "x").files)["index.html"] ?? "";
+    for (const out of [next, astro, vite]) {
+      expect(out).toContain("color: rgb(1, 2, 3)");
+      expect(out).toContain("https://cdn.test/remote.css");
+      expect(out.indexOf("color: rgb(1, 2, 3)")).toBeLessThan(out.indexOf("https://cdn.test/remote.css"));
+    }
+    expect(next).toContain("window.__boot = 1;");
+    const viteMain = byPath(emitVite(split, "unused", "x").files)["src/main.js"] ?? "";
+    expect(viteMain).toContain("window.__boot = 1;");
+    expect(next).not.toContain("</style x>");
+    expect(next).not.toContain("</script foo>");
+  });
+
+  it("S5: Astro is:inline rewrite parses tags instead of rewriting script text in attrs or foreign content", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><div data-x='<script>keep</script>'>x</div><svg><script>window.__svg = 1;</script></svg><script>window.__ok = 1;</script></section></body></html>`;
+    const astro = byPath(astroByName(html))["src/components/Section01.astro"] ?? "";
+    expect(astro).toContain(`data-x='<script>keep</script>'`);
+    expect(astro).not.toContain("data-x='<script is:inline");
+    expect(astro).toContain("<svg><script>window.__svg = 1;</script></svg>");
+    expect(astro).toContain('<script is:inline>window.__ok = 1;</script>');
+  });
 });
 
 describe("parseBuildArgs", () => {
