@@ -103,15 +103,23 @@ describe("captureScrollCensus motionEvidence wiring", () => {
       waitForTimeout: async () => {},
       evaluate: async (fn: unknown) => {
         const src = String(fn);
+        if (src.includes("delete g.__aww_rec_states")) {
+          calls.push("recorder-cleanup");
+          return undefined;
+        }
         if (src.includes("getAnimations")) {
           calls.push("census");
           return currentScan;
         }
-        if (src.includes("documentElement")) return 5000;
-        if (src.includes("behavior: \"instant\"")) {
+        if (src.includes("const step = 450")) {
           calls.push("prescroll");
           return { scrollRoot: null, scrollHeight: 5000, clientHeight: 1000 };
         }
+        if (src.includes("removeMarkers") && src.includes("MAX_SIBLING_STEPS")) {
+          calls.push("evidence-root");
+          return 5000; // invalid root => evidence capture fails partially
+        }
+        if (src.includes("documentElement")) return 5000;
         calls.push("eval");
         return undefined;
       },
@@ -147,5 +155,10 @@ describe("captureScrollCensus motionEvidence wiring", () => {
       .filter((i) => i >= 0);
     expect(initIndices.length).toBeGreaterThanOrEqual(2);
     expect(Math.max(...initIndices)).toBeLessThan(harness.calls.indexOf("goto"));
+    const evidenceIndex = harness.calls.indexOf("evidence-root");
+    const prescrollIndex = harness.calls.indexOf("prescroll");
+    expect(evidenceIndex).toBeGreaterThanOrEqual(0);
+    expect(prescrollIndex).toBeGreaterThan(evidenceIndex);
+    expect(harness.calls).toContain("recorder-cleanup");
   });
 });

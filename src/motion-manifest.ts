@@ -953,10 +953,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
   let manifestEvidence: MotionEvidenceGraph | undefined;
   if (census.evidence !== undefined && census.evidence !== null) {
     try {
-      const evidenceRecord = asRecord(census.evidence);
-      const evidence = evidenceRecord
-        ? (census.evidence as MotionEvidenceGraph)
-        : normalizeMotionEvidence(census.evidence).graph;
+      const evidence = normalizeMotionEvidence(census.evidence).graph;
       manifestEvidence = evidence;
       const evidenceTriggersRaw = Array.isArray(evidence.triggers) ? evidence.triggers : [];
       const evidenceTracksRaw = Array.isArray(evidence.tracks) ? evidence.tracks : [];
@@ -1148,10 +1145,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           const existingEase = matches.find((m) => m.ease !== null)?.ease ?? null;
           const finalEase = candEase ?? existingEase;
           const existingKeyframes = matches.find((m) => Array.isArray(m.keyframes))?.keyframes;
-          const finalKeyframes =
-            keyframes.length > 0 ? keyframes : track ? [] : existingKeyframes;
+          const finalKeyframes = keyframes.length > 0 ? keyframes : existingKeyframes;
           const existingProps = matches.find((m) => Array.isArray(m.props))?.props;
-          const finalProps = props.length > 0 ? props : track ? [] : existingProps;
+          const finalProps = props.length > 0 ? props : existingProps;
 
           base.start = finalStart;
           base.end = finalEnd;
@@ -1170,7 +1166,14 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
             base.scrollMode = "document";
             delete base.scrollRoot;
           }
-          if (track) base.channels = channels;
+          if (
+            track &&
+            (channels.length > 0 ||
+              !Array.isArray(base.channels) ||
+              base.channels.length === 0)
+          ) {
+            base.channels = channels;
+          }
           if (candMechanism) base.mechanism = candMechanism;
           if (candTimelineId) base.timelineId = manifestLabel(candTimelineId, MAX_OBSERVED_VALUE_CHARS);
           if (candTimelinePos !== null) base.timelinePositionMs = candTimelinePos;
@@ -1291,14 +1294,14 @@ export function scaffoldMotionManifest(input: unknown): MotionManifestScaffold |
 
     let censusRaw = root?.scrollCensus;
     const censusRecord = asRecord(censusRaw);
-    if (
-      censusRecord &&
-      root &&
-      root.evidence !== undefined &&
-      root.evidence !== null &&
-      censusRecord.evidence === undefined
-    ) {
-      censusRaw = { ...censusRecord, evidence: root.evidence };
+    if (root && root.evidence !== undefined && root.evidence !== null) {
+      if (censusRecord) {
+        if (censusRecord.evidence === undefined) {
+          censusRaw = { ...censusRecord, evidence: root.evidence };
+        }
+      } else {
+        censusRaw = { anims: [], gsapTriggers: [], evidence: root.evidence };
+      }
     }
     const parsed = normalizeScrollCensus(censusRaw);
     if ("error" in parsed) return { error: parsed.error };

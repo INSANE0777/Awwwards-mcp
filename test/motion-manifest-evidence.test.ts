@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildMotionManifest, normalizeScrollCensus, scaffoldMotionManifest } from "../src/motion-manifest.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
+import { MOTION_EVIDENCE_LIMITS } from "../src/motion-evidence.js";
 import { scrollRaw } from "./fixtures/motion-graph-fixture.js";
 
 const split = {
@@ -88,6 +89,8 @@ it("normalizes malformed evidence leniently and never throws in manifest build",
   if ("error" in parsed) throw new Error(parsed.error);
   expect(parsed.census.evidence).toBeDefined();
   expect(parsed.warnings.length).toBeGreaterThan(0);
+  expect(parsed.census.evidence!.version).toBe(1);
+  expect(parsed.census.evidence!.tracks[0]!.provenance).toBe("observed-time-series");
   const bad = buildMotionManifest(split, {
     anims: [],
     gsapTriggers: [],
@@ -96,6 +99,141 @@ it("normalizes malformed evidence leniently and never throws in manifest build",
     evidence: { version: 1, triggers: [null, { selector: 5 }], tracks: "bad" } as any,
   });
   expect(bad.evidence).toBeTruthy();
+  expect(bad.evidence!.version).toBe(1);
+});
+
+it("normalizes direct hand-built evidence, redacts secrets, clamps invalid fields and copies it", () => {
+  const secretSelector =
+    "https://user:pw@example.com/" + "a".repeat(400) + "?token=TOPSECRET";
+  const secretStyle = 'url("https://user:pw@example.com/' + "b".repeat(300) + '.png?token=TOPSECRET")';
+  const handBuiltEvidence: any = {
+    version: 99,
+    scenes: [],
+    triggers: [{
+      id: "trg-1",
+      sceneId: "scene-1",
+      selector: secretSelector,
+      trackIds: ["trk-1"],
+      mechanism: "bogus-mechanism",
+      kind: "bogus-kind",
+      range: {
+        startPx: 20, endPx: 10, scrollMode: "document", pin: true, pinSpacingPx: null,
+        scrub: true, snap: null,
+      },
+      timing: {
+        durationMs: 100, delayMs: null, staggerMs: null, iterations: null, direction: null, fill: null,
+        easing: { raw: "ease-out", normalized: null, source: "unknown", fitError: null },
+      },
+      provenance: "bogus-provenance",
+      confidence: 9,
+      gaps: ["not-a-gap"],
+    }],
+    tracks: [{
+      id: "trk-1",
+      selector: secretSelector,
+      channels: [{
+        property: "opacity",
+        provenance: "bogus-provenance",
+        confidence: 9,
+        gaps: ["not-a-gap"],
+        keyframes: [{ offset: 5, value: secretStyle }],
+      }],
+      timing: {
+        durationMs: 100, delayMs: null, staggerMs: null, iterations: null, direction: null, fill: null,
+        easing: { raw: null, normalized: null, source: "unknown", fitError: null },
+      },
+      provenance: "bogus-provenance",
+      confidence: 9,
+      gaps: ["not-a-gap"],
+    }],
+    timelines: [],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: ["not-a-gap"],
+    limitations: ["see https://user:pw@example.com/l?token=TOPSECRET " + "x".repeat(400)],
+  };
+  const handBuiltCensus = {
+    anims: [],
+    gsapTriggers: [],
+    scrubCurves: [],
+    observedTracks: [],
+    evidence: handBuiltEvidence,
+  };
+  const manifest = buildMotionManifest(split, handBuiltCensus as any);
+  expect(manifest.evidence).toBeTruthy();
+  expect(manifest.evidence).not.toBe(handBuiltEvidence);
+  expect(manifest.evidence!.triggers[0]).not.toBe(handBuiltEvidence.triggers[0]);
+  // Caller input is not mutated.
+  expect(handBuiltEvidence.tracks[0].channels[0].keyframes[0].offset).toBe(5);
+
+  const serialized = JSON.stringify(manifest);
+  expect(serialized).not.toMatch(/TOPSECRET|user:pw@|token=/);
+  expect(manifest.evidence!.version).toBe(1);
+  const trigger = manifest.evidence!.triggers[0]!;
+  const track = manifest.evidence!.tracks[0]!;
+  const channel = track.channels[0]!;
+  const keyframe = channel.keyframes[0]!;
+  const validProvenance = new Set([
+    "runtime-api", "cdp", "gsap-registry", "observed-time-series", "visual-inference",
+  ]);
+  expect(validProvenance.has(trigger.provenance)).toBe(true);
+  expect(trigger.provenance).toBe("observed-time-series");
+  expect(validProvenance.has(track.provenance)).toBe(true);
+  expect(track.provenance).toBe("observed-time-series");
+  expect(trigger.confidence).toBeLessThanOrEqual(1);
+  expect(track.confidence).toBeLessThanOrEqual(1);
+  expect(channel.confidence).toBeLessThanOrEqual(1);
+  expect(keyframe.offset).toBeGreaterThanOrEqual(0);
+  expect(keyframe.offset).toBeLessThanOrEqual(1);
+  expect(String(keyframe.value).length).toBeLessThanOrEqual(MOTION_EVIDENCE_LIMITS.maxValueChars);
+  expect(trigger.selector.length).toBeGreaterThan(0);
+  expect(trigger.selector.length).toBeLessThanOrEqual(MOTION_EVIDENCE_LIMITS.maxSelectorChars);
+  expect(track.selector.length).toBeLessThanOrEqual(MOTION_EVIDENCE_LIMITS.maxSelectorChars);
+  expect(trigger.mechanism).toBe("unknown");
+  expect(trigger.kind).toBe("animation");
+  expect(trigger.gaps).toEqual([]);
+  expect(track.gaps).toEqual([]);
+  expect(manifest.evidence!.limitations.every((l) => l.length <= MOTION_EVIDENCE_LIMITS.maxFreeTextChars)).toBe(true);
+});
+
+it("retains observed keyframes/props when a CDP-only evidence trigger has empty projected channels", () => {
+  const selector = "#hero .title";
+  const graph = buildMotionEvidenceGraph({
+    cdp: [{
+      id: "cdp-1", kind: "started", type: "CSSTransition", name: "opacity",
+      playState: "running", currentTimeMs: 10, durationMs: 250, easing: "ease-out",
+      targetSelector: selector,
+    }],
+  }).graph;
+  expect(graph.tracks[0]!.channels).toEqual([]);
+  const parsed = normalizeScrollCensus({
+    anims: [],
+    gsapTriggers: [],
+    scrubCurves: [],
+    observed: {
+      tracks: [{
+        selector, tag: "h1", props: ["opacity", "transform"], startPx: 0, endPx: 900,
+        scrub: true, pin: false, source: "observed",
+        keyframes: [
+          { progress: 0, styles: { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 40)" } },
+          { progress: 1, styles: { opacity: "1", transform: "matrix(1, 0, 0, 1, 0, 0)" } },
+        ],
+      }],
+    },
+    evidence: graph,
+  });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const trigger = manifest.sections[0]!.triggers.find((t) => t.selector === selector)!;
+  expect(trigger).toBeTruthy();
+  expect(trigger.props).toEqual(["opacity", "transform"]);
+  expect(trigger.keyframes).toEqual([
+    { progress: 0, styles: { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 40)" } },
+    { progress: 1, styles: { opacity: "1", transform: "matrix(1, 0, 0, 1, 0, 0)" } },
+  ]);
 });
 
 it("scaffolds evidence from root or scrollCensus and attaches variants", () => {
@@ -110,6 +248,7 @@ it("scaffolds evidence from root or scrollCensus and attaches variants", () => {
   for (const input of [
     { bands, scrollCensus: { anims: [], gsapTriggers: [], scrubCurves: [], evidence: graph } },
     { bands, scrollCensus: { anims: [], gsapTriggers: [], scrubCurves: [] }, evidence: graph },
+    { bands, evidence: graph },
   ]) {
     const result = scaffoldMotionManifest(input);
     if ("error" in result) throw new Error(result.error);
@@ -118,4 +257,7 @@ it("scaffolds evidence from root or scrollCensus and attaches variants", () => {
     expect(result.manifest.sections[0]!.triggers).toHaveLength(1);
     expect(result.warnings.join(" ")).not.toContain("no anims or gsapTriggers");
   }
+  // Neither census nor root evidence keeps the legacy error contract.
+  const missing = scaffoldMotionManifest({ bands });
+  expect("error" in missing).toBe(true);
 });
