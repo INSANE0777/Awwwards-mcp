@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  alignedSweepToScrollRaw,
   compareFilmstripFrames,
   compareMotionEvidence,
+  compareMotionEvidenceDetailed,
+  INTERACTION_SNAPSHOT_SNIPPET,
+  sanitizeAlignedSweep,
   verifyMotionFidelity,
+  withStepTimeout,
 } from "../src/motion-fidelity.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
 import type { MotionEvidenceGraph } from "../src/motion-evidence.js";
@@ -161,6 +166,208 @@ describe("compareMotionEvidence edge cases", () => {
     );
   });
 
+  it("differs on settled values, zero-scores missing interactions, and compares timing/easing", () => {
+    const makeInteraction = (
+      id: string,
+      triggerSelector: string,
+      action: "hover" | "click",
+      opacity: string,
+      interactionTiming = timing(),
+    ): MotionEvidenceGraph["interactions"][number] => ({
+      id,
+      triggerSelector,
+      action,
+      targetSelector: triggerSelector,
+      states: [
+        { name: "rest", styles: { opacity: "1" }, attrs: {}, timestampMs: 0 },
+        { name: "settled", styles: { opacity }, attrs: {}, timestampMs: 10 },
+      ],
+      channels: [],
+      timing: interactionTiming,
+      reverse: false,
+      provenance: "observed-time-series",
+      confidence: 0.8,
+      gaps: [],
+    });
+
+    const valueRef = emptyGraph();
+    valueRef.interactions = [makeInteraction("i1", "#btn", "hover", "0.5")];
+    const valueBuild = structuredClone(valueRef);
+    valueBuild.interactions[0]!.states[1]!.styles.opacity = "0.9";
+    const valueDiff = compareMotionEvidence(valueRef, valueBuild);
+    expect(valueDiff.metrics.interactions.stateScore).not.toBeNull();
+    expect(valueDiff.metrics.interactions.stateScore!).toBeLessThan(1);
+    expect(valueDiff.deltas.some((d) => d.kind === "interaction-state")).toBe(true);
+
+    const missingRef = emptyGraph();
+    missingRef.interactions = [
+      makeInteraction("i1", "#a", "hover", "0.5"),
+      makeInteraction("i2", "#b", "click", "0.5"),
+    ];
+    const missingBuild = structuredClone(missingRef);
+    missingBuild.interactions = [missingBuild.interactions[0]!];
+    const missingDiff = compareMotionEvidence(missingRef, missingBuild);
+    expect(missingDiff.metrics.interactions.stateScore).toBeCloseTo(0.5, 5);
+    expect(missingDiff.deltas.some((d) => d.kind === "interaction-state")).toBe(true);
+
+    const timingRef = emptyGraph();
+    timingRef.interactions = [makeInteraction("i1", "#btn", "hover", "0.5")];
+    const timingBuild = structuredClone(timingRef);
+    timingBuild.interactions[0]!.timing = timing({
+      durationMs: 500,
+      easing: { raw: "linear", normalized: "linear", source: "exact", fitError: 0 },
+    });
+    timingBuild.interactions[0]!.states[1]!.styles.opacity = "0.5";
+    const timingDiff = compareMotionEvidence(timingRef, timingBuild);
+    expect(timingDiff.metrics.timing.durationMs).toBe(200);
+    expect(timingDiff.metrics.timing.easingRms).toBeGreaterThan(0);
+    expect(timingDiff.deltas.map((d) => d.kind)).toEqual(
+      expect.arrayContaining(["duration", "easing"]),
+    );
+  });
+
+  it("keeps signed velocity correlation for opposite-direction motion", () => {
+    const ref = emptyGraph();
+    ref.tracks = [track("#opposite")];
+    ref.tracks[0]!.channels[0]!.keyframes = [
+      { offset: 0, value: 0 },
+      { offset: 1, value: 1 },
+    ];
+    const build = structuredClone(ref);
+    build.tracks[0]!.channels[0]!.keyframes = [
+      { offset: 0, value: 1 },
+      { offset: 1, value: 0 },
+    ];
+    const diff = compareMotionEvidence(ref, build);
+    expect(diff.metrics.trajectory.velocityCorrelation).not.toBeNull();
+    expect(diff.metrics.trajectory.velocityCorrelation!).toBeCloseTo(-1, 5);
+    expect(diff.metrics.trajectory.velocityCorrelation!).toBeGreaterThanOrEqual(-1);
+  });
+
+  it("keeps every metric and delta finite for extreme finite inputs", () => {
+    const ref = emptyGraph();
+    ref.tracks = [
+      track("#extreme", {
+        timing: timing({ durationMs: 1e308 }),
+        channels: [
+          {
+            property: "opacity",
+            keyframes: [
+              { offset: 0, value: 0 },
+              { offset: 1, value: 1e308 },
+            ],
+            provenance: "observed-time-series",
+            confidence: 0.8,
+            gaps: [],
+          },
+        ],
+      }),
+    ];
+    ref.triggers = [
+      trigger("#extreme", {
+        timing: timing({ durationMs: 1e308 }),
+        range: {
+          startPx: 0,
+          endPx: 1e308,
+          scrollMode: "document",
+          pin: true,
+          pinSpacingPx: null,
+          scrub: true,
+          snap: null,
+        },
+      }),
+    ];
+    const build = structuredClone(ref);
+    build.tracks[0]!.channels[0]!.keyframes = [
+      { offset: 0, value: 0 },
+      { offset: 1, value: -1e308 },
+    ];
+    build.tracks[0]!.timing = timing({ durationMs: -1e308 });
+    build.triggers[0]!.timing = timing({ durationMs: -1e308 });
+    build.triggers[0]!.range = {
+      ...build.triggers[0]!.range!,
+      startPx: 1e308,
+      endPx: -1e308,
+    };
+    const diff = compareMotionEvidence(ref, build);
+    const assertFinite = (value: unknown): void => {
+      if (typeof value === "number") {
+        expect(Number.isFinite(value)).toBe(true);
+      } else if (Array.isArray(value)) {
+        for (const item of value) assertFinite(item);
+      } else if (value && typeof value === "object") {
+        for (const item of Object.values(value as Record<string, unknown>)) {
+          assertFinite(item);
+        }
+      }
+    };
+    assertFinite(diff.metrics);
+    assertFinite(diff.deltas);
+    expect(diff.metrics.trajectory.rms).not.toBeNull();
+    expect(Number.isFinite(diff.metrics.trajectory.rms!)).toBe(true);
+    expect(Number.isFinite(diff.metrics.timing.durationMs!)).toBe(true);
+    expect(Number.isFinite(diff.metrics.triggerRange.maxPx!)).toBe(true);
+    expect(diff.metrics.trajectory.score).toBeGreaterThanOrEqual(0);
+    expect(diff.metrics.trajectory.score).toBeLessThanOrEqual(1);
+  });
+
+  it("exposes uncapped delta counts for truncation limitation wiring", () => {
+    const ref = emptyGraph();
+    ref.tracks = Array.from({ length: 30 }, (_, i) => track(`#cap-${i}`));
+    const detailed = compareMotionEvidenceDetailed(ref, emptyGraph());
+    expect(detailed.rawDeltaCount).toBeGreaterThan(25);
+    expect(detailed.deltaTruncated).toBe(true);
+    expect(detailed.deltas).toHaveLength(25);
+    expect(detailed.allDeltas.length).toBeGreaterThan(25);
+  });
+
+  it("flags aligned sweep truncation and propagates budget-truncated into the graph", () => {
+    const rawTrack = (selector: string, channelCount: number) => ({
+      selector,
+      tag: "div",
+      kind: "scrub",
+      startPx: 0,
+      endPx: 100,
+      pin: false,
+      pinSpacingPx: null,
+      snap: null,
+      scrollMode: "document",
+      channels: Array.from({ length: channelCount }, (_, i) => ({
+        property: `prop-${i}`,
+        samples: [
+          { y: 0, value: "0" },
+          { y: 100, value: "1" },
+        ],
+      })),
+      mechanism: "unknown",
+      provenance: "observed-time-series",
+      confidence: 0.7,
+      gaps: [],
+    });
+    const raw = {
+      maxScrollPx: 100,
+      fractions: [0, 1],
+      scrollYs: [0, 100],
+      tracks: [
+        rawTrack("#channels", 17),
+        ...Array.from({ length: 60 }, (_, i) => rawTrack(`#track-${i}`, 1)),
+      ],
+      truncated: false,
+      limitations: [],
+    };
+    const sweep = sanitizeAlignedSweep(raw);
+    expect(sweep.truncated).toBe(true);
+    expect(sweep.tracks).toHaveLength(60);
+    expect(sweep.tracks[0]!.channels).toHaveLength(16);
+    expect(sweep.limitations.join(" ")).toMatch(/channels capped at 16/);
+    expect(sweep.limitations.join(" ")).toMatch(/tracks capped at 60/);
+    const scroll = alignedSweepToScrollRaw(sweep);
+    expect(scroll.truncated).toBe(true);
+    const graph = buildMotionEvidenceGraph({ scroll }).graph;
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+  });
+
   it("scores interaction state overlap and reverse recall", () => {
     const ref = emptyGraph();
     ref.interactions = [
@@ -277,6 +484,97 @@ it("compareFilmstripFrames returns nulls for empty input and caps frames", () =>
   const capped = compareFilmstripFrames(frames, frames, { maxFrames: 4 });
   expect(capped.frameSimilarity).toBeCloseTo(1, 5);
   expect(capped.componentDeltaPx).toBe(0);
+});
+
+describe("withStepTimeout", () => {
+  it("rejects hung steps, honors abort, and resolves fast work", async () => {
+    await expect(
+      withStepTimeout(new Promise(() => {}), 20, undefined, "hung step"),
+    ).rejects.toThrow(/timed out/);
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      withStepTimeout(new Promise(() => {}), 1000, ac.signal, "aborted step"),
+    ).rejects.toThrow(/cancel/i);
+    await expect(withStepTimeout(Promise.resolve(7), 100, undefined, "fast step")).resolves.toBe(7);
+  });
+});
+
+describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
+  it("scrubs URLs/CSS/secrets before capping styles and attrs", () => {
+    const g = globalThis as any;
+    const saved = {
+      document: g.document,
+      getComputedStyle: g.getComputedStyle,
+      __name: g.__name,
+    };
+    const secretStyle =
+      'url("https://user:s3cr3t@host.test/bg.png?token=abc123#frag") 0 0 no-repeat ' +
+      "A".repeat(220) +
+      " Bearer TOKEN_SECRET apiKey=API_SECRET";
+    const longAttr =
+      "cls-" +
+      "B".repeat(220) +
+      " https://user:s3cr3t@host.test/a?token=abc123#frag Bearer TOKEN_SECRET apiKey=API_SECRET";
+    const styles: Record<string, string> = {
+      "background-image": secretStyle,
+      "box-shadow": "0 0 1px data:image/png;base64,AAAA1234",
+      color: "rgb(1, 2, 3)",
+      opacity: "0.5",
+    };
+    const attrs: Record<string, string> = { class: longAttr, "aria-expanded": "true" };
+    try {
+      g.__name =
+        typeof g.__name === "function"
+          ? g.__name
+          : (target: any) => target;
+      g.document = {
+        querySelector: (selector: string) =>
+          selector === "html>body>button"
+            ? {
+                getAttribute: (name: string) => (name in attrs ? attrs[name] : null),
+              }
+            : null,
+      };
+      g.getComputedStyle = () => ({
+        getPropertyValue: (prop: string) => styles[prop] ?? "",
+      });
+      const snap = (INTERACTION_SNAPSHOT_SNIPPET as any)({
+        selector: "html>body>button",
+      }) as {
+        styles: Record<string, string>;
+        attrs: Record<string, string>;
+      };
+      expect(snap).toBeTruthy();
+      const blob = JSON.stringify(snap);
+      for (const secret of [
+        "s3cr3t",
+        "abc123",
+        "frag",
+        "TOKEN_SECRET",
+        "API_SECRET",
+        "AAAA1234",
+        "user:",
+      ]) {
+        expect(blob).not.toContain(secret);
+      }
+      for (const value of Object.values(snap.styles)) {
+        expect(value.length).toBeLessThanOrEqual(160);
+      }
+      expect(snap.attrs.class!.length).toBeLessThanOrEqual(160);
+      expect(snap.attrs["aria-expanded"]).toBe("true");
+      expect(snap.styles["background-image"]).toContain("url(");
+      expect(snap.styles["background-image"]).toContain("host.test/bg.png");
+      expect(snap.styles["box-shadow"]).toContain("data:image/png");
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
 });
 
 describe("verifyMotionFidelity validation and failure handling", () => {

@@ -4,7 +4,7 @@
 // viewport/scroll/time checkpoints, compares the resulting evidence graphs and
 // bounded filmstrip frames, and degrades every failure to an inconclusive
 // result instead of throwing. Playwright stays a lazily-imported dependency.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { CAPTURE_INSTALL_HINT } from "./capture.js";
 import { diffRgbaYiq } from "./fidelity.js";
 import {
@@ -108,9 +108,37 @@ const MAX_LIMITATIONS = MOTION_EVIDENCE_LIMITS.maxLimitations;
 const MAX_SELECTOR_CHARS = MOTION_EVIDENCE_LIMITS.maxSelectorChars;
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, Number.isFinite(n) ? n : 0));
+const clampSigned01 = (n: number): number => {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-1, Math.min(1, n));
+};
+const MAX_NORMALIZED_ERROR = 1e6;
+const clampFinite = (n: number, min: number, max: number): number => {
+  if (Number.isNaN(n)) return 0;
+  if (n === Infinity) return max;
+  if (n === -Infinity) return min;
+  return Math.min(max, Math.max(min, n));
+};
+// Finite abs difference: overflow to Infinity is clamped to a finite cap so
+// public metrics/scores stay finite for extreme-but-finite inputs.
+const boundedDiff = (a: number, b: number, cap = MAX_NORMALIZED_ERROR): number => {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  const diff = a - b;
+  if (!Number.isFinite(diff)) return cap;
+  const abs = Math.abs(diff);
+  return abs > cap ? cap : abs;
+};
+const safeSubtract = (a: number, b: number): number => {
+  const diff = a - b;
+  if (Number.isFinite(diff)) return diff;
+  if (a === b) return 0;
+  return a > b ? Number.MAX_VALUE : -Number.MAX_VALUE;
+};
 const roundTo = (n: number, digits = 4): number => {
   const f = 10 ** digits;
-  const out = Math.round((Number.isFinite(n) ? n : 0) * f) / f;
+  const finite = Number.isFinite(n) ? n : 0;
+  if (Math.abs(finite) > 1e15) return Object.is(finite, -0) ? 0 : finite;
+  const out = Math.round(finite * f) / f;
   return Object.is(out, -0) ? 0 : out;
 };
 const clampInt = (value: unknown, min: number, max: number, fallback: number): number => {
@@ -125,8 +153,24 @@ const obj = (value: unknown): Record<string, any> | null =>
     ? (value as Record<string, any>)
     : null;
 const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-const mean = (values: number[]): number | null =>
-  values.length === 0 ? null : values.reduce((sum, v) => sum + v, 0) / values.length;
+const mean = (values: number[]): number | null => {
+  let count = 0;
+  let avg = 0;
+  for (const value of values) {
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    count++;
+    avg += (value - avg) / count;
+  }
+  return count > 0 && Number.isFinite(avg) ? avg : null;
+};
+const maxFinite = (values: number[]): number | null => {
+  let max: number | null = null;
+  for (const value of values) {
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    if (max === null || value > max) max = value;
+  }
+  return max;
+};
 
 const emptyMetrics = (): MotionFidelityMetrics => ({
   triggerRange: { meanPx: null, maxPx: null, score: null },
@@ -180,7 +224,15 @@ const normalizeDeltaValue = (value: unknown): string | number | null => {
 
 const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-function finalizeDeltas(raw: RawDelta[], maxDeltas?: unknown): MotionFidelityDelta[] {
+interface FinalizedDeltas {
+  deltas: MotionFidelityDelta[];
+  allDeltas: MotionFidelityDelta[];
+  cap: number;
+  total: number;
+  truncated: boolean;
+}
+
+function finalizeDeltasDetailed(raw: RawDelta[], maxDeltas?: unknown): FinalizedDeltas {
   const cap = clampInt(maxDeltas, 1, MAX_DELTAS, MAX_DELTAS);
   const clean: MotionFidelityDelta[] = [];
   for (const delta of raw) {
@@ -206,7 +258,13 @@ function finalizeDeltas(raw: RawDelta[], maxDeltas?: unknown): MotionFidelityDel
     if (build !== 0) return build;
     return cmpStr(a.detail, b.detail);
   });
-  return clean.slice(0, cap);
+  return {
+    deltas: clean.slice(0, cap),
+    allDeltas: clean,
+    cap,
+    total: clean.length,
+    truncated: clean.length > cap,
+  };
 }
 
 // ---- channel resampling + trajectory --------------------------------------
@@ -257,7 +315,8 @@ function sampleNumericCurve(keyframes: CurveKeyframe[], t: number): number {
       const span = b.offset - a.offset;
       if (span <= 1e-12) return at(b);
       const u = (t - a.offset) / span;
-      return at(a) + (at(b) - at(a)) * u;
+      // Weighted sum avoids overflow when values are opposite extreme finite numbers.
+      return at(a) * (1 - u) + at(b) * u;
     }
   }
   return at(last);
@@ -280,14 +339,24 @@ function sampleNearestCurve(keyframes: CurveKeyframe[], t: number): string {
 
 function velocityCorrelation(a: number[], b: number[]): number | null {
   if (a.length < 3 || b.length < 3) return null;
-  const va: number[] = [];
-  const vb: number[] = [];
+  const rawA: number[] = [];
+  const rawB: number[] = [];
   const n = Math.min(a.length, b.length);
   for (let i = 1; i < n; i++) {
-    va.push(a[i]! - a[i - 1]!);
-    vb.push(b[i]! - b[i - 1]!);
+    rawA.push(safeSubtract(a[i]!, a[i - 1]!));
+    rawB.push(safeSubtract(b[i]!, b[i - 1]!));
   }
-  if (va.length < 2) return null;
+  if (rawA.length < 2) return null;
+  let maxMag = 0;
+  for (let i = 0; i < rawA.length; i++) {
+    const ma = Math.abs(rawA[i]!);
+    const mb = Math.abs(rawB[i]!);
+    if (Number.isFinite(ma) && ma > maxMag) maxMag = ma;
+    if (Number.isFinite(mb) && mb > maxMag) maxMag = mb;
+  }
+  const scale = maxMag > 0 && Number.isFinite(maxMag) ? maxMag : 1;
+  const va = rawA.map((v) => (Number.isFinite(v) ? v / scale : v > 0 ? 1 : -1));
+  const vb = rawB.map((v) => (Number.isFinite(v) ? v / scale : v > 0 ? 1 : -1));
   const eps = 1e-9;
   const constant = (arr: number[]): boolean => {
     const first = arr[0]!;
@@ -298,8 +367,14 @@ function velocityCorrelation(a: number[], b: number[]): number | null {
   if (ca && cb) {
     const a0 = va[0]!;
     const b0 = vb[0]!;
+    const zeroA = Math.abs(a0) <= eps;
+    const zeroB = Math.abs(b0) <= eps;
+    if (zeroA && zeroB) return 1;
+    if (zeroA || zeroB) return 0;
+    const sameSign = Math.sign(a0) === Math.sign(b0);
     const tol = Math.max(eps, 1e-6 * Math.max(1, Math.abs(a0), Math.abs(b0)));
-    return Math.abs(a0 - b0) <= tol ? 1 : 0;
+    if (Math.abs(Math.abs(a0) - Math.abs(b0)) <= tol) return sameSign ? 1 : -1;
+    return 0;
   }
   if (ca || cb) return 0;
   let nonzero = 0;
@@ -320,7 +395,8 @@ function velocityCorrelation(a: number[], b: number[]): number | null {
     varB += db * db;
   }
   if (varA <= eps || varB <= eps) return 0;
-  return clamp01(cov / Math.sqrt(varA * varB));
+  const corr = cov / Math.sqrt(varA * varB);
+  return Number.isFinite(corr) ? clampSigned01(corr) : 0;
 }
 
 interface TrajectoryDelta {
@@ -362,24 +438,33 @@ function compareChannelTrajectory(
   const refMax = Math.max(...refValues);
   const buildMin = Math.min(...buildValues);
   const buildMax = Math.max(...buildValues);
-  const refSpan = refMax - refMin;
-  const scale = refSpan > 1e-12 ? refSpan : 1;
+  const rawRefSpan = refMax - refMin;
+  const scale = Number.isFinite(rawRefSpan) && rawRefSpan > 1e-12 ? rawRefSpan : 1;
   let sqSum = 0;
   let maxAbs = 0;
   for (let i = 0; i < offsets.length; i++) {
-    const diff = (refValues[i]! - buildValues[i]!) / scale;
+    const r = refValues[i]! / scale;
+    const b = buildValues[i]! / scale;
+    const diff = clampFinite(
+      Number.isFinite(r) && Number.isFinite(b) ? r - b : r > b ? Infinity : -Infinity,
+      -MAX_NORMALIZED_ERROR,
+      MAX_NORMALIZED_ERROR,
+    );
     sqSum += diff * diff;
-    if (Math.abs(diff) > maxAbs) maxAbs = Math.abs(diff);
+    const abs = Math.abs(diff);
+    if (abs > maxAbs) maxAbs = abs;
   }
   let rms = Math.sqrt(sqSum / offsets.length);
+  if (!Number.isFinite(rms)) rms = MAX_NORMALIZED_ERROR;
   if (rms < 1e-9) rms = 0;
+  if (!Number.isFinite(maxAbs)) maxAbs = MAX_NORMALIZED_ERROR;
   if (maxAbs < 1e-9) maxAbs = 0;
   return {
     rms,
     max: maxAbs,
     velocityCorrelation: velocityCorrelation(refValues, buildValues),
-    refSpan,
-    buildSpan: buildMax - buildMin,
+    refSpan: boundedDiff(refMax, refMin),
+    buildSpan: boundedDiff(buildMax, buildMin),
   };
 }
 
@@ -407,9 +492,10 @@ const easingRms = (refSpec: string, buildSpec: string): number | null => {
   if (n === 0) return null;
   for (let i = 0; i < n; i++) {
     const diff = a[i]! - b[i]!;
-    sum += diff * diff;
+    if (Number.isFinite(diff)) sum += diff * diff;
   }
-  return Math.sqrt(sum / n);
+  const out = Math.sqrt(sum / n);
+  return Number.isFinite(out) ? out : null;
 };
 
 function compareTiming(
@@ -425,7 +511,7 @@ function compareTiming(
   const refDuration = finiteOrNull(refRec?.durationMs);
   const buildDuration = finiteOrNull(buildRec?.durationMs);
   if (refDuration !== null && buildDuration !== null) {
-    const diff = Math.abs(refDuration - buildDuration);
+    const diff = boundedDiff(refDuration, buildDuration, 1e6);
     durationErrors.push(diff);
     if (diff > 0.5) {
       rawDeltas.push({
@@ -508,7 +594,7 @@ function compareStagger(
   const refMs = finiteOrNull(obj(obj(refItem)?.timing)?.staggerMs);
   const buildMs = finiteOrNull(obj(obj(buildItem)?.timing)?.staggerMs);
   if (refMs !== null && buildMs !== null) {
-    const diff = Math.abs(refMs - buildMs);
+    const diff = boundedDiff(refMs, buildMs, 1e6);
     if (diff > 0.5) {
       rawDeltas.push({
         kind: "stagger",
@@ -599,43 +685,46 @@ const interactionKey = (interaction: any): string =>
     typeof interaction?.pseudo === "string" ? interaction.pseudo : "",
   ].join("|");
 
-function interactionChangeSet(interaction: any): Set<string> {
+const normalizeTokenValue = (value: unknown): string => {
+  const text = String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  return text.length > 160 ? text.slice(0, 160) : text;
+};
+
+// Value-level state signature: includes every state's style/attr values (so
+// settled values such as opacity 0.5 vs 0.9 differ) plus channel summaries.
+function interactionStateTokens(interaction: any): Set<string> {
   const set = new Set<string>();
   const states = listOf(interaction?.states)
     .map(obj)
     .filter((s): s is Record<string, any> => s !== null);
-  if (states.length > 0) {
-    const base = states[0]!;
-    const baseStyles = obj(base.styles) ?? {};
-    const baseAttrs = obj(base.attrs) ?? {};
-    for (let i = 1; i < states.length; i++) {
-      const state = states[i]!;
-      const name =
-        typeof state.name === "string" && state.name.trim()
-          ? state.name.trim()
-          : `state-${i}`;
-      set.add(`state:${name}`);
-      const styles = obj(state.styles) ?? {};
-      const styleKeys = new Set([...Object.keys(baseStyles), ...Object.keys(styles)]);
-      for (const key of styleKeys) {
-        if (String(styles[key] ?? "") !== String(baseStyles[key] ?? "")) {
-          set.add(`style:${key}`);
-        }
-      }
-      const attrs = obj(state.attrs) ?? {};
-      const attrKeys = new Set([...Object.keys(baseAttrs), ...Object.keys(attrs)]);
-      for (const key of attrKeys) {
-        if (String(attrs[key] ?? "") !== String(baseAttrs[key] ?? "")) {
-          set.add(`attr:${key}`);
-        }
-      }
+  for (let i = 0; i < states.length; i++) {
+    const state = states[i]!;
+    const name =
+      typeof state.name === "string" && state.name.trim()
+        ? state.name.trim()
+        : `state-${i}`;
+    set.add(`state:${name}`);
+    const styles = obj(state.styles) ?? {};
+    for (const key of Object.keys(styles).sort()) {
+      set.add(`style:${name}:${key}=${normalizeTokenValue(styles[key])}`);
+    }
+    const attrs = obj(state.attrs) ?? {};
+    for (const key of Object.keys(attrs).sort()) {
+      set.add(`attr:${name}:${key}=${normalizeTokenValue(attrs[key])}`);
     }
   }
   for (const rawChannel of listOf(interaction?.channels)) {
     const channel = obj(rawChannel);
-    if (channel && typeof channel.property === "string" && channel.property.trim()) {
-      set.add(`channel:${channel.property}`);
+    if (!channel || typeof channel.property !== "string" || !channel.property.trim()) {
+      continue;
     }
+    const kfs = channelKeyframes(channel);
+    const last = kfs.length > 0 ? kfs[kfs.length - 1]! : null;
+    const tail = last ? `${last.offset}:${normalizeTokenValue(last.value)}` : "";
+    set.add(`channel:${channel.property}:${kfs.length}:${tail}`);
   }
   return set;
 }
@@ -653,7 +742,7 @@ function compareMotionEvidenceInner(
   refInput: MotionEvidenceGraph,
   buildInput: MotionEvidenceGraph,
   opts?: { maxDeltas?: number },
-): { metrics: MotionFidelityMetrics; deltas: MotionFidelityDelta[] } {
+): MotionEvidenceComparisonDetail {
   const rawDeltas: RawDelta[] = [];
   const metrics = emptyMetrics();
 
@@ -817,8 +906,7 @@ function compareMotionEvidenceInner(
   }
 
   metrics.trajectory.rms = mean(trajectoryRmsValues);
-  metrics.trajectory.max =
-    trajectoryMaxValues.length === 0 ? null : Math.max(...trajectoryMaxValues);
+  metrics.trajectory.max = maxFinite(trajectoryMaxValues);
   metrics.trajectory.velocityCorrelation = mean(velocityValues);
   metrics.trajectory.score =
     metrics.trajectory.rms === null ? null : clamp01(1 - Math.min(1, metrics.trajectory.rms));
@@ -851,7 +939,10 @@ function compareMotionEvidenceInner(
     if (!ra || !rb || ra.start === null || ra.end === null || rb.start === null || rb.end === null) {
       return 0;
     }
-    return Math.abs(ra.start - rb.start) + Math.abs(ra.end - rb.end);
+    return (
+      boundedDiff(ra.start, rb.start, 1e6) +
+      boundedDiff(ra.end, rb.end, 1e6)
+    );
   };
   const usedBuildTriggers = new Set<number>();
   const matchedTriggers: Array<{ ref: Record<string, any>; build: Record<string, any>; selector: string }> = [];
@@ -924,10 +1015,10 @@ function compareMotionEvidenceInner(
       buildRange.start !== null &&
       buildRange.end !== null
     ) {
-      const startDiff = Math.abs(refRange.start - buildRange.start);
-      const endDiff = Math.abs(refRange.end - buildRange.end);
+      const startDiff = boundedDiff(refRange.start, buildRange.start, 1e6);
+      const endDiff = boundedDiff(refRange.end, buildRange.end, 1e6);
       rangeErrors.push(startDiff, endDiff);
-      refRangeSpans.push(Math.abs(refRange.end - refRange.start));
+      refRangeSpans.push(boundedDiff(refRange.end, refRange.start, 1e6));
       if (startDiff > 0.5 || endDiff > 0.5) {
         rawDeltas.push({
           kind: "trigger-range",
@@ -1013,7 +1104,7 @@ function compareMotionEvidenceInner(
   }
 
   metrics.triggerRange.meanPx = mean(rangeErrors);
-  metrics.triggerRange.maxPx = rangeErrors.length === 0 ? null : Math.max(...rangeErrors);
+  metrics.triggerRange.maxPx = maxFinite(rangeErrors);
   if (metrics.triggerRange.meanPx === null) {
     metrics.triggerRange.score = null;
   } else {
@@ -1024,16 +1115,6 @@ function compareMotionEvidenceInner(
   }
   metrics.placement.pinMatches = pinComparable ? pinAllMatch : null;
   metrics.placement.snapMatches = snapComparable ? snapAllMatch : null;
-
-  metrics.timing.durationMs = mean(durationErrors);
-  metrics.timing.easingRms = mean(easingErrors);
-  if (metrics.timing.durationMs !== null || metrics.timing.easingRms !== null) {
-    const durationPart =
-      metrics.timing.durationMs === null ? 0 : Math.min(1, metrics.timing.durationMs / 1000);
-    metrics.timing.score = clamp01(
-      1 - Math.min(1, durationPart + (metrics.timing.easingRms ?? 0)),
-    );
-  }
 
   // Interactions.
   const refInteractions = listOf(obj(refInput)?.interactions)
@@ -1077,14 +1158,16 @@ function compareMotionEvidenceInner(
         build: null,
         detail: `interaction missing from build: ${refInteraction.action} on ${selector ?? "(trigger)"} -> ${safeLabel(refInteraction.targetSelector) ?? "(target)"}`,
       });
+      // A missing reference interaction contributes a zero match to stateScore.
+      stateScores.push(0);
       if (refInteraction.reverse === true) refReverseTotal++;
       continue;
     }
     usedBuildInteractions.add(matchIndex);
     const buildInteraction = buildInteractions[matchIndex]!;
     const selector = safeLabel(refInteraction.triggerSelector);
-    const refSet = interactionChangeSet(refInteraction);
-    const buildSet = interactionChangeSet(buildInteraction);
+    const refSet = interactionStateTokens(refInteraction);
+    const buildSet = interactionStateTokens(buildInteraction);
     const jaccard = setJaccard(refSet, buildSet);
     stateScores.push(jaccard);
     if (jaccard < 0.999) {
@@ -1094,9 +1177,17 @@ function compareMotionEvidenceInner(
         severity: clamp01(1 - jaccard),
         reference: refSet.size,
         build: buildSet.size,
-        detail: `interaction state props differ (Jaccard ${roundTo(jaccard, 4)})`,
+        detail: `interaction state values differ (Jaccard ${roundTo(jaccard, 4)})`,
       });
     }
+    compareTiming(
+      refInteraction.timing,
+      buildInteraction.timing,
+      selector,
+      durationErrors,
+      easingErrors,
+      rawDeltas,
+    );
     if (refInteraction.reverse === true) {
       refReverseTotal++;
       if (buildInteraction.reverse === true) {
@@ -1127,13 +1218,60 @@ function compareMotionEvidenceInner(
     });
   }
   if (refInteractions.length > 0) {
-    metrics.interactions.stateScore = stateScores.length === 0 ? 0 : mean(stateScores);
+    metrics.interactions.stateScore = mean(stateScores) ?? 0;
   }
   if (refReverseTotal > 0) {
     metrics.interactions.reverseRecall = clamp01(buildReverseMatched / refReverseTotal);
   }
 
-  return { metrics, deltas: finalizeDeltas(rawDeltas, opts?.maxDeltas) };
+  // Timing aggregates run after interactions so interaction timing/easing feed them.
+  metrics.timing.durationMs = mean(durationErrors);
+  metrics.timing.easingRms = mean(easingErrors);
+  if (metrics.timing.durationMs !== null || metrics.timing.easingRms !== null) {
+    const durationPart =
+      metrics.timing.durationMs === null ? 0 : Math.min(1, metrics.timing.durationMs / 1000);
+    metrics.timing.score = clamp01(
+      1 - Math.min(1, durationPart + (metrics.timing.easingRms ?? 0)),
+    );
+  }
+
+  const finalized = finalizeDeltasDetailed(rawDeltas, opts?.maxDeltas);
+  return {
+    metrics,
+    deltas: finalized.deltas,
+    allDeltas: finalized.allDeltas,
+    deltaCap: finalized.cap,
+    rawDeltaCount: finalized.total,
+    deltaTruncated: finalized.truncated,
+  };
+}
+
+export interface MotionEvidenceComparisonDetail {
+  metrics: MotionFidelityMetrics;
+  deltas: MotionFidelityDelta[];
+  allDeltas: MotionFidelityDelta[];
+  deltaCap: number;
+  rawDeltaCount: number;
+  deltaTruncated: boolean;
+}
+
+export function compareMotionEvidenceDetailed(
+  ref: MotionEvidenceGraph,
+  build: MotionEvidenceGraph,
+  opts?: { maxDeltas?: number },
+): MotionEvidenceComparisonDetail {
+  try {
+    return compareMotionEvidenceInner(ref, build, opts);
+  } catch {
+    return {
+      metrics: emptyMetrics(),
+      deltas: [],
+      allDeltas: [],
+      deltaCap: clampInt(opts?.maxDeltas, 1, MAX_DELTAS, MAX_DELTAS),
+      rawDeltaCount: 0,
+      deltaTruncated: false,
+    };
+  }
 }
 
 export function compareMotionEvidence(
@@ -1141,11 +1279,8 @@ export function compareMotionEvidence(
   build: MotionEvidenceGraph,
   opts?: { maxDeltas?: number },
 ): { metrics: MotionFidelityMetrics; deltas: MotionFidelityDelta[] } {
-  try {
-    return compareMotionEvidenceInner(ref, build, opts);
-  } catch {
-    return { metrics: emptyMetrics(), deltas: [] };
-  }
+  const detailed = compareMotionEvidenceDetailed(ref, build, opts);
+  return { metrics: detailed.metrics, deltas: detailed.deltas };
 }
 
 // ---- filmstrip comparison --------------------------------------------------
@@ -1165,7 +1300,8 @@ function resampleSignature(signature: unknown, length: number): number[] {
     const lo = Math.floor(pos);
     const hi = Math.min(raw.length - 1, lo + 1);
     const frac = pos - lo;
-    out.push(raw[lo]! + (raw[hi]! - raw[lo]!) * frac);
+    const value = raw[lo]! * (1 - frac) + raw[hi]! * frac;
+    out.push(Number.isFinite(value) ? value : 0);
   }
   return out;
 }
@@ -1234,9 +1370,12 @@ export function compareFilmstripFrames(
         );
         const a = resampleSignature(refSig, length);
         const b = resampleSignature(buildSig, length);
-        let absSum = 0;
-        for (let i = 0; i < length; i++) absSum += Math.abs(a[i]! - b[i]!);
-        const meanAbsDiff = length === 0 ? 0 : absSum / length;
+        let meanAbsDiff = 0;
+        for (let i = 0; i < length; i++) {
+          const diff = Math.abs(a[i]! - b[i]!);
+          const bounded = Number.isFinite(diff) ? Math.min(diff, MAX_NORMALIZED_ERROR) : MAX_NORMALIZED_ERROR;
+          meanAbsDiff += (bounded - meanAbsDiff) / (i + 1);
+        }
         similarities.push(clamp01(1 - Math.min(1, Math.max(0, meanAbsDiff))));
       }
       const refRects = listOf(pair.ref.rects)
@@ -1253,10 +1392,10 @@ export function compareFilmstripFrames(
         const buildRect = buildBySelector.get(refRect.selector);
         if (!buildRect) continue;
         const delta = Math.max(
-          Math.abs((finiteOrNull(refRect.x) ?? 0) - (finiteOrNull(buildRect.x) ?? 0)),
-          Math.abs((finiteOrNull(refRect.y) ?? 0) - (finiteOrNull(buildRect.y) ?? 0)),
-          Math.abs((finiteOrNull(refRect.width) ?? 0) - (finiteOrNull(buildRect.width) ?? 0)),
-          Math.abs((finiteOrNull(refRect.height) ?? 0) - (finiteOrNull(buildRect.height) ?? 0)),
+          boundedDiff(finiteOrNull(refRect.x) ?? 0, finiteOrNull(buildRect.x) ?? 0),
+          boundedDiff(finiteOrNull(refRect.y) ?? 0, finiteOrNull(buildRect.y) ?? 0),
+          boundedDiff(finiteOrNull(refRect.width) ?? 0, finiteOrNull(buildRect.width) ?? 0),
+          boundedDiff(finiteOrNull(refRect.height) ?? 0, finiteOrNull(buildRect.height) ?? 0),
         );
         rectDeltas.push(delta);
       }
@@ -1286,6 +1425,9 @@ const MOTION_FIDELITY_LIMITS = {
   maxTracks: 60,
   pixelThreshold: 0.1,
   maxErrorChars: 500,
+  stepEvaluateTimeoutMs: 10_000,
+  sweepEvaluateTimeoutMs: 15_000,
+  screenshotTimeoutMs: 10_000,
 } as const;
 
 const SCROLL_FRACTIONS = Array.from({ length: 12 }, (_, i) => i / 11);
@@ -1320,6 +1462,7 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
   settleMs?: number;
   maxElements?: number;
   maxTracks?: number;
+  nativeKey?: string;
 }): Promise<AlignedSweepRaw> {
   const g = globalThis as any;
   const empty = (): AlignedSweepRaw => ({
@@ -1333,6 +1476,31 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
   try {
     const doc = g.document;
     if (!doc) return empty();
+    const native =
+      arg && typeof arg.nativeKey === "string" && arg.nativeKey && g[arg.nativeKey]
+        ? g[arg.nativeKey]
+        : null;
+    const setT =
+      native && typeof native.setTimeout === "function" ? native.setTimeout : g.setTimeout;
+    const clearT =
+      native && typeof native.clearTimeout === "function" ? native.clearTimeout : g.clearTimeout;
+    const raf =
+      native && typeof native.requestAnimationFrame === "function"
+        ? native.requestAnimationFrame
+        : g.requestAnimationFrame;
+    const callSet = function (fn: () => void, ms: number): any {
+      try {
+        return setT ? setT.call(g, fn, ms) : g.setTimeout(fn, ms);
+      } catch {
+        return g.setTimeout(fn, ms);
+      }
+    };
+    const callClear = function (id: any): void {
+      try {
+        if (clearT) clearT.call(g, id);
+        else g.clearTimeout(id);
+      } catch {}
+    };
     const scrollEl = doc.scrollingElement || doc.documentElement || doc.body;
     const maxScrollPx = Math.max(
       0,
@@ -1423,15 +1591,25 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
           resolve();
         };
         try {
-          const timer = g.setTimeout(finish, 250);
-          g.requestAnimationFrame(function () {
-            g.requestAnimationFrame(function () {
+          const timer = callSet(finish, 250);
+          if (typeof raf === "function") {
+            raf.call(g, function () {
               try {
-                g.clearTimeout(timer);
-              } catch {}
-              finish();
+                raf.call(g, function () {
+                  callClear(timer);
+                  finish();
+                });
+              } catch {
+                callClear(timer);
+                finish();
+              }
             });
-          });
+          } else {
+            callSet(function () {
+              callClear(timer);
+              finish();
+            }, 16);
+          }
         } catch {
           finish();
         }
@@ -1444,17 +1622,28 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
           return;
         }
         try {
-          g.setTimeout(resolve, ms);
+          callSet(resolve, ms);
         } catch {
           resolve();
         }
       });
     };
+    let truncated = false;
+    const limitations: string[] = [];
+    const addLim = function (message: string): void {
+      if (limitations.indexOf(message) === -1 && limitations.length < 10) {
+        limitations.push(message);
+      }
+    };
     const maxElements = Math.max(1, Math.min(1500, Number(arg && arg.maxElements) || 500));
     const all = doc.querySelectorAll ? doc.querySelectorAll("*") : [];
     const candidates: Array<{ el: any; selector: string; tag: string }> = [];
     const total = Math.min(Number(all.length) || 0, 4000);
-    for (let i = 0; i < total && candidates.length < maxElements; i++) {
+    if (Number(all && all.length) > 4000) {
+      truncated = true;
+      addLim("aligned scroll element scan capped at 4000");
+    }
+    for (let i = 0; i < total; i++) {
       let el: any = null;
       try {
         el = all[i];
@@ -1466,13 +1655,27 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       if (!tag || skip[tag] === 1) continue;
       const selector = selPath(el);
       if (!selector) continue;
+      if (candidates.length >= maxElements) {
+        truncated = true;
+        addLim("aligned scroll candidate scan capped at " + maxElements);
+        break;
+      }
       candidates.push({ el: el, selector: selector, tag: tag });
     }
     if (candidates.length === 0) {
-      return { ...empty(), maxScrollPx: maxScrollPx };
+      return {
+        ...empty(),
+        maxScrollPx: maxScrollPx,
+        truncated: truncated,
+        limitations: limitations,
+      };
     }
     const rawFractions =
       arg && Array.isArray(arg.fractions) ? arg.fractions : [];
+    if (rawFractions.length > 12) {
+      truncated = true;
+      addLim("aligned scroll fractions capped at 12");
+    }
     const fractions = (rawFractions.length > 0 ? rawFractions.slice(0, 12) : [0])
       .map(function (f: any) {
         const n = Number(f);
@@ -1524,7 +1727,6 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
     }
     const maxTracks = Math.max(1, Math.min(60, Number(arg && arg.maxTracks) || 60));
     const tracks: AlignedSweepRaw["tracks"] = [];
-    let truncated = false;
     for (let c = 0; c < candidates.length; c++) {
       const changed: Array<{ p: number; values: string[] }> = [];
       for (let p = 0; p < props.length; p++) {
@@ -1543,7 +1745,12 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       if (changed.length === 0) continue;
       if (tracks.length >= maxTracks) {
         truncated = true;
+        addLim("aligned scroll tracks capped at " + maxTracks);
         break;
+      }
+      if (changed.length > 16) {
+        truncated = true;
+        addLim("aligned scroll channels capped at 16");
       }
       let firstChange = positions.length;
       let lastChange = -1;
@@ -1602,8 +1809,6 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
         gaps: [],
       });
     }
-    const limitations: string[] = [];
-    if (truncated) limitations.push("aligned scroll tracks capped at " + maxTracks);
     return {
       maxScrollPx: maxScrollPx,
       fractions: fractions,
@@ -1619,6 +1824,7 @@ const ALIGNED_SWEEP_SNIPPET = async function (arg: {
 
 const CHECKPOINT_SNIPPET = async function (arg: {
   fraction?: number;
+  nativeKey?: string;
 }): Promise<{
   scrollY: number;
   rects: Array<{ selector: string; x: number; y: number; width: number; height: number }>;
@@ -1626,6 +1832,31 @@ const CHECKPOINT_SNIPPET = async function (arg: {
   const g = globalThis as any;
   try {
     const doc = g.document;
+    const native =
+      arg && typeof arg.nativeKey === "string" && arg.nativeKey && g[arg.nativeKey]
+        ? g[arg.nativeKey]
+        : null;
+    const setT =
+      native && typeof native.setTimeout === "function" ? native.setTimeout : g.setTimeout;
+    const clearT =
+      native && typeof native.clearTimeout === "function" ? native.clearTimeout : g.clearTimeout;
+    const raf =
+      native && typeof native.requestAnimationFrame === "function"
+        ? native.requestAnimationFrame
+        : g.requestAnimationFrame;
+    const callSet = function (fn: () => void, ms: number): any {
+      try {
+        return setT ? setT.call(g, fn, ms) : g.setTimeout(fn, ms);
+      } catch {
+        return g.setTimeout(fn, ms);
+      }
+    };
+    const callClear = function (id: any): void {
+      try {
+        if (clearT) clearT.call(g, id);
+        else g.clearTimeout(id);
+      } catch {}
+    };
     const scrollEl = doc.scrollingElement || doc.documentElement || doc.body;
     const maxScroll = Math.max(
       0,
@@ -1644,15 +1875,25 @@ const CHECKPOINT_SNIPPET = async function (arg: {
         resolve();
       };
       try {
-        const timer = g.setTimeout(finish, 250);
-        g.requestAnimationFrame(function () {
-          g.requestAnimationFrame(function () {
+        const timer = callSet(finish, 250);
+        if (typeof raf === "function") {
+          raf.call(g, function () {
             try {
-              g.clearTimeout(timer);
-            } catch {}
-            finish();
+              raf.call(g, function () {
+                callClear(timer);
+                finish();
+              });
+            } catch {
+              callClear(timer);
+              finish();
+            }
           });
-        });
+        } else {
+          callSet(function () {
+            callClear(timer);
+            finish();
+          }, 16);
+        }
       } catch {
         finish();
       }
@@ -1765,12 +2006,16 @@ const CHECKPOINT_SNIPPET = async function (arg: {
 
 const INTERACTIVE_DISCOVERY_SNIPPET = function (arg: {
   maxCandidates?: number;
-}): Array<{ selector: string; tag: string; action: string }> {
+}): {
+  candidates: Array<{ selector: string; tag: string; action: string }>;
+  truncated: boolean;
+} {
   const g = globalThis as any;
   const out: Array<{ selector: string; tag: string; action: string }> = [];
+  let truncated = false;
   try {
     const doc = g.document;
-    if (!doc) return out;
+    if (!doc) return { candidates: out, truncated: truncated };
     const max = Math.max(1, Math.min(6, Number(arg && arg.maxCandidates) || 6));
     const nthSuffix = function (el: any): string {
       try {
@@ -1820,13 +2065,13 @@ const INTERACTIVE_DISCOVERY_SNIPPET = function (arg: {
     let nodes: any = [];
     try {
       nodes = doc.querySelectorAll(
-        "button, a[href], input, select, textarea, summary, [role='button'], [aria-expanded], [data-state]",
+        "button, a[href], input, select, textarea, summary, details, [role='button'], [aria-expanded], [data-state]",
       );
     } catch {
-      return out;
+      return { candidates: out, truncated: truncated };
     }
     const total = Math.min(Number(nodes && nodes.length) || 0, 200);
-    for (let i = 0; i < total && out.length < max; i++) {
+    for (let i = 0; i < total; i++) {
       let el: any = null;
       try {
         el = nodes[i];
@@ -1844,20 +2089,101 @@ const INTERACTIVE_DISCOVERY_SNIPPET = function (arg: {
       const tag = String(el.tagName || "").toLowerCase();
       const selector = selPath(el);
       if (!tag || !selector) continue;
-      const action =
-        tag === "input" || tag === "select" || tag === "textarea"
-          ? "focus-visible"
-          : "hover";
+      if (out.length >= max) {
+        truncated = true;
+        break;
+      }
+      let role = "";
+      let hasExpanded = false;
+      try {
+        role = String(el.getAttribute && el.getAttribute("role") || "").toLowerCase();
+        hasExpanded = Boolean(el.hasAttribute && el.hasAttribute("aria-expanded"));
+      } catch {
+        role = "";
+        hasExpanded = false;
+      }
+      const isForm = tag === "input" || tag === "select" || tag === "textarea";
+      const isClick =
+        tag === "button" ||
+        tag === "a" ||
+        tag === "summary" ||
+        tag === "details" ||
+        role === "button" ||
+        hasExpanded;
+      const action = isForm ? "focus-visible" : isClick ? "click" : "hover";
       out.push({ selector: selector, tag: tag, action: action });
     }
   } catch {}
-  return out;
+  return { candidates: out, truncated: truncated };
 };
 
-const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
+export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
   selector?: string;
 }): { styles: Record<string, string>; attrs: Record<string, string> } | null {
   const g = globalThis as any;
+  const scrubUrlToken = function (raw: string): string {
+    let text = String(raw || "").trim();
+    if (/^data:/i.test(text)) {
+      const m = /^data:([^;,#?\s]*)/i.exec(text);
+      const mime = m && m[1] ? m[1].trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "").slice(0, 120) : "";
+      return mime ? "data:" + mime : "data:";
+    }
+    if (/^(blob|filesystem|view-source):/i.test(text)) {
+      const colon = text.indexOf(":");
+      const scheme = colon > 0 ? text.slice(0, colon).toLowerCase() : text.toLowerCase();
+      const rest = colon > 0 ? text.slice(colon + 1) : "";
+      if (/^(?:blob|filesystem|view-source|data):/i.test(rest.trim())) {
+        return scheme + ":" + scrubUrlToken(rest.trim());
+      }
+      const httpIdx = rest.search(/https?:\/\//i);
+      const inner = httpIdx >= 0 ? rest.slice(httpIdx) : rest;
+      return scheme + ":" + inner.replace(/\/\/[^/\s?#]*@/g, "//").replace(/[?#][\s\S]*$/, "");
+    }
+    let out = text.replace(/\/\/[^/\s?#]*@/g, "//");
+    out = out.replace(/[?#][\s\S]*$/, "");
+    return out;
+  };
+  const scrubValue = function (value: any): string {
+    let text = String(value == null ? "" : value);
+    text = text.replace(/data:[^\s"'<>)]*/gi, function (m: string): string {
+      return scrubUrlToken(m);
+    });
+    text = text.replace(/url\(\s*(['"]?)([^)]*?)\1\s*\)/gi, function (
+      _m: string,
+      _q: string,
+      inner: string,
+    ): string {
+      return "url(" + scrubUrlToken(inner) + ")";
+    });
+    text = text.replace(/(?:https?|blob|filesystem|view-source):[^\s"'<>)]*/gi, function (
+      m: string,
+    ): string {
+      return scrubUrlToken(m);
+    });
+    text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
+      return scrubUrlToken(m);
+    });
+    text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, function (
+      _m: string,
+      prefix: string,
+    ): string {
+      return prefix + " [redacted]";
+    });
+    text = text.replace(
+      /\b(api[_-]?key|token|secret|password|passwd|authorization|private[_-]?key|secret[_-]?key|access[_-]?token)\b(\s*[:=]\s*)("?)[^\s"'&;]{3,}/gi,
+      function (_m: string, key: string, sep: string, quote: string): string {
+        return key + sep + quote + "[redacted]";
+      },
+    );
+    text = text.replace(
+      /(^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s"'<>)]*[?#][^\s"'<>)]*/g,
+      function (_m: string, lead: string): string {
+        return lead + "[redacted]";
+      },
+    );
+    text = text.replace(/\s+/g, " ").trim();
+    return text.length > 160 ? text.slice(0, 160) : text;
+  };
   try {
     const doc = g.document;
     const selector = arg && typeof arg.selector === "string" ? arg.selector : "";
@@ -1874,6 +2200,7 @@ const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
       "transform",
       "color",
       "background-color",
+      "background-image",
       "background-position",
       "background-size",
       "filter",
@@ -1899,7 +2226,9 @@ const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
         } catch {
           value = "";
         }
-        if (value) styles[props[i]] = value;
+        if (!value) continue;
+        const cleaned = scrubValue(value);
+        if (cleaned) styles[props[i]] = cleaned;
       }
     } catch {}
     const attrs: Record<string, string> = {};
@@ -1921,7 +2250,8 @@ const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
         value = null;
       }
       if (value !== null && value !== undefined && String(value) !== "") {
-        attrs[name] = String(value).slice(0, 120);
+        const cleaned = scrubValue(value);
+        if (cleaned) attrs[name] = cleaned;
       }
     }
     return { styles: styles, attrs: attrs };
@@ -1990,6 +2320,44 @@ function frameComparatorSource(): string {
 
 const messageOf = (err: unknown): string =>
   err instanceof Error ? err.message.replace(/\s+/g, " ").trim() : String(err);
+
+export function withStepTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanups: Array<() => void> = [];
+    const finish = (cb: () => void): void => {
+      if (settled) return;
+      settled = true;
+      for (const cleanup of cleanups) cleanup();
+      cb();
+    };
+    if (signal?.aborted) {
+      finish(() => reject(new Error("motion fidelity verification cancelled")));
+      return;
+    }
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(`${label} timed out after ${ms}ms`)));
+    }, ms);
+    timer.unref?.();
+    cleanups.push(() => clearTimeout(timer));
+    if (signal) {
+      const onAbort = () => {
+        finish(() => reject(new Error("motion fidelity verification cancelled")));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      cleanups.push(() => signal.removeEventListener("abort", onAbort));
+    }
+    Promise.resolve(promise).then(
+      (value) => finish(() => resolve(value)),
+      (err) => finish(() => reject(err)),
+    );
+  });
+}
 
 const settle = async (page: any, ms: number, signal?: AbortSignal): Promise<void> => {
   if (ms <= 0 || signal?.aborted) return;
@@ -2068,31 +2436,66 @@ function sanitizeRects(value: unknown): FilmstripFrame["rects"] {
   return out;
 }
 
-function sanitizeCandidates(
-  value: unknown,
-): Array<{ selector: string; tag: string; action: "hover" | "focus-visible" }> {
-  const out: Array<{ selector: string; tag: string; action: "hover" | "focus-visible" }> = [];
-  for (const raw of listOf(value)) {
-    const rec = obj(raw);
-    if (!rec || typeof rec.selector !== "string" || !rec.selector) continue;
-    const action = rec.action === "focus-visible" ? "focus-visible" : "hover";
-    out.push({
-      selector: rec.selector,
-      tag: typeof rec.tag === "string" ? rec.tag : "",
-      action,
-    });
-    if (out.length >= MOTION_FIDELITY_LIMITS.maxInteractionCandidates) break;
-  }
-  return out;
+interface ProbeCandidate {
+  selector: string;
+  tag: string;
+  action: "hover" | "focus-visible" | "click";
 }
 
-function sanitizeSweep(raw: unknown): AlignedSweepRaw {
+function sanitizeInteractionDiscovery(value: unknown): {
+  candidates: ProbeCandidate[];
+  truncated: boolean;
+} {
+  const rec = obj(value);
+  const rawCandidates = Array.isArray(value) ? value : listOf(rec?.candidates);
+  let truncated = rec?.truncated === true;
+  const out: ProbeCandidate[] = [];
+  for (const raw of rawCandidates) {
+    const item = obj(raw);
+    if (!item || typeof item.selector !== "string" || !item.selector) continue;
+    const action: ProbeCandidate["action"] =
+      item.action === "focus-visible"
+        ? "focus-visible"
+        : item.action === "click"
+          ? "click"
+          : "hover";
+    if (out.length >= MOTION_FIDELITY_LIMITS.maxInteractionCandidates) {
+      truncated = true;
+      continue;
+    }
+    out.push({
+      selector: item.selector,
+      tag: typeof item.tag === "string" ? item.tag : "",
+      action,
+    });
+  }
+  return { candidates: out, truncated };
+}
+
+export function sanitizeAlignedSweep(raw: unknown): AlignedSweepRaw {
   const rec = obj(raw);
-  const fractions = listOf(rec?.fractions)
+  let truncated = rec?.truncated === true;
+  const limitations: string[] = [];
+  const addLim = (message: string): void => {
+    const clean = sanitizeMotionFidelityReason(message);
+    if (!clean || limitations.includes(clean) || limitations.length >= 10) return;
+    limitations.push(clean);
+  };
+  const rawFractions = listOf(rec?.fractions);
+  if (rawFractions.length > 12) {
+    truncated = true;
+    addLim("aligned scroll fractions capped at 12");
+  }
+  const fractions = rawFractions
     .map((f) => finiteOrNull(f))
     .filter((f): f is number => f !== null)
     .slice(0, 12);
-  const scrollYs = listOf(rec?.scrollYs)
+  const rawScrollYs = listOf(rec?.scrollYs);
+  if (rawScrollYs.length > 12) {
+    truncated = true;
+    addLim("aligned scroll positions capped at 12");
+  }
+  const scrollYs = rawScrollYs
     .map((y) => finiteOrNull(y) ?? 0)
     .slice(0, 12);
   const rawTracks = listOf(rec?.tracks);
@@ -2104,8 +2507,18 @@ function sanitizeSweep(raw: unknown): AlignedSweepRaw {
     for (const rawChannel of listOf(track.channels)) {
       const channel = obj(rawChannel);
       if (!channel || typeof channel.property !== "string" || !channel.property) continue;
+      if (channels.length >= 16) {
+        truncated = true;
+        addLim("aligned scroll channels capped at 16");
+        break;
+      }
+      const rawSamples = listOf(channel.samples);
+      if (rawSamples.length > 12) {
+        truncated = true;
+        addLim("aligned scroll channel samples capped at 12");
+      }
       const samples: Array<{ y: number; value: string }> = [];
-      for (const rawSample of listOf(channel.samples)) {
+      for (const rawSample of rawSamples) {
         const sample = obj(rawSample);
         if (!sample) continue;
         const y = finiteOrNull(sample.y);
@@ -2114,12 +2527,17 @@ function sanitizeSweep(raw: unknown): AlignedSweepRaw {
           y,
           value: typeof sample.value === "string" ? sample.value : String(sample.value ?? ""),
         });
+        if (samples.length >= 12) break;
       }
       if (samples.length === 0) continue;
       channels.push({ property: channel.property, samples });
-      if (channels.length >= 16) break;
     }
     if (channels.length === 0) continue;
+    if (tracks.length >= MOTION_FIDELITY_LIMITS.maxTracks) {
+      truncated = true;
+      addLim(`aligned scroll tracks capped at ${MOTION_FIDELITY_LIMITS.maxTracks}`);
+      break;
+    }
     tracks.push({
       selector: track.selector,
       tag: typeof track.tag === "string" ? track.tag : "",
@@ -2136,23 +2554,24 @@ function sanitizeSweep(raw: unknown): AlignedSweepRaw {
       confidence: finiteOrNull(track.confidence) ?? 0.7,
       gaps: [],
     });
-    if (tracks.length >= MOTION_FIDELITY_LIMITS.maxTracks) break;
+  }
+  for (const rawLimitation of listOf(rec?.limitations)) {
+    if (typeof rawLimitation === "string") addLim(rawLimitation);
+  }
+  if (truncated && limitations.length === 0) {
+    addLim("aligned scroll evidence was truncated");
   }
   return {
     maxScrollPx: finiteOrNull(rec?.maxScrollPx) ?? 0,
     fractions,
     scrollYs,
     tracks,
-    truncated: rec?.truncated === true,
-    limitations: listOf(rec?.limitations)
-      .filter((x): x is string => typeof x === "string")
-      .map((x) => sanitizeMotionFidelityReason(x))
-      .filter(Boolean)
-      .slice(0, 10),
+    truncated,
+    limitations,
   };
 }
 
-function sweepToScrollRaw(sweep: AlignedSweepRaw): ScrollEvidenceRaw {
+export function alignedSweepToScrollRaw(sweep: AlignedSweepRaw): ScrollEvidenceRaw {
   const limitations = sweep.truncated
     ? Array.from(new Set([...sweep.limitations, "aligned scroll evidence was truncated"]))
     : sweep.limitations.slice();
@@ -2166,12 +2585,6 @@ function sweepToScrollRaw(sweep: AlignedSweepRaw): ScrollEvidenceRaw {
   };
 }
 
-interface ProbeCandidate {
-  selector: string;
-  tag: string;
-  action: "hover" | "focus-visible";
-}
-
 const stylesEqual = (a: Record<string, string>, b: Record<string, string>): boolean => {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
   for (const key of keys) {
@@ -2180,6 +2593,7 @@ const stylesEqual = (a: Record<string, string>, b: Record<string, string>): bool
   return true;
 };
 
+// Host-side defense in depth: re-redact (before cap) and bound keys/entries.
 function interactionSnapshot(value: unknown): {
   styles: Record<string, string>;
   attrs: Record<string, string>;
@@ -2188,79 +2602,136 @@ function interactionSnapshot(value: unknown): {
   if (!rec) return null;
   const styles: Record<string, string> = {};
   const attrs: Record<string, string> = {};
-  for (const [key, raw] of Object.entries(obj(rec.styles) ?? {})) {
-    if (typeof raw === "string") styles[key] = raw;
+  for (const [key, raw] of Object.entries(obj(rec.styles) ?? {}).slice(0, 32)) {
+    if (typeof raw !== "string") continue;
+    const safeKey = key.trim().slice(0, 64);
+    if (!safeKey) continue;
+    const clean = redactMotionText(raw, 160);
+    if (clean) styles[safeKey] = clean;
   }
-  for (const [key, raw] of Object.entries(obj(rec.attrs) ?? {})) {
-    if (typeof raw === "string") attrs[key] = raw;
+  for (const [key, raw] of Object.entries(obj(rec.attrs) ?? {}).slice(0, 16)) {
+    if (typeof raw !== "string") continue;
+    const safeKey = key.trim().slice(0, 64);
+    if (!safeKey) continue;
+    const clean = redactMotionText(raw, 160);
+    if (clean) attrs[safeKey] = clean;
   }
   return { styles, attrs };
 }
+
+const INTERACTION_STEP_TIMEOUT_MS = 10_000;
 
 async function probeInteractions(
   page: any,
   candidates: ProbeCandidate[],
   signal: AbortSignal,
   stopped: () => boolean,
-): Promise<{ interactions: MotionInteraction[]; steps: number }> {
+): Promise<{ interactions: MotionInteraction[]; steps: number; skipped: number }> {
   const interactions: MotionInteraction[] = [];
   let steps = 0;
+  let skipped = 0;
+  const step = <T>(promise: Promise<T>, label: string): Promise<T> =>
+    withStepTimeout(promise, INTERACTION_STEP_TIMEOUT_MS, signal, label);
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i]!;
     if (stopped() || signal.aborted) break;
     const selector = redactMotionLabel(candidate.selector, MAX_SELECTOR_CHARS);
     if (!selector) continue;
     try {
-      const restRaw = await page.evaluate(INTERACTION_SNAPSHOT_SNIPPET, { selector: candidate.selector });
+      const restRaw = await step(
+        page.evaluate(INTERACTION_SNAPSHOT_SNIPPET, { selector: candidate.selector }),
+        "interaction snapshot",
+      );
       const rest = interactionSnapshot(restRaw);
-      if (!rest) continue;
+      if (!rest) {
+        skipped++;
+        continue;
+      }
       let locator: any = null;
       try {
         locator = page.locator(candidate.selector).first();
-        const count = typeof locator.count === "function" ? await locator.count() : 0;
-        if (!count) continue;
+        const count =
+          typeof locator.count === "function"
+            ? await step(Promise.resolve(locator.count()), "interaction count")
+            : 0;
+        if (!count) {
+          skipped++;
+          continue;
+        }
       } catch {
+        skipped++;
         continue;
       }
       if (stopped() || signal.aborted) break;
       steps++;
       if (candidate.action === "focus-visible") {
-        await locator.focus({ timeout: 1500 });
+        await step(Promise.resolve(locator.focus({ timeout: 1500 })), "interaction action");
+      } else if (candidate.action === "click") {
+        await step(Promise.resolve(locator.click({ timeout: 1500 })), "interaction action");
       } else {
-        await locator.hover({ timeout: 1500 });
+        await step(Promise.resolve(locator.hover({ timeout: 1500 })), "interaction action");
       }
       await settle(page, MOTION_FIDELITY_LIMITS.interactionSettleMs, signal);
       if (stopped() || signal.aborted) break;
       const acting = interactionSnapshot(
-        await page.evaluate(INTERACTION_SNAPSHOT_SNIPPET, { selector: candidate.selector }),
+        await step(
+          page.evaluate(INTERACTION_SNAPSHOT_SNIPPET, { selector: candidate.selector }),
+          "interaction snapshot",
+        ),
       );
-      if (!acting) continue;
+      if (!acting) {
+        skipped++;
+        continue;
+      }
       let left: { styles: Record<string, string>; attrs: Record<string, string> } | null = null;
       try {
         if (candidate.action === "focus-visible") {
-          await page.evaluate(function (sel: string) {
-            const doc = (globalThis as any).document;
-            const el = doc && doc.querySelector ? doc.querySelector(sel) : null;
-            if (el && typeof el.blur === "function") el.blur();
-          }, candidate.selector);
+          await step(
+            page.evaluate(function (sel: string) {
+              const doc = (globalThis as any).document;
+              const el = doc && doc.querySelector ? doc.querySelector(sel) : null;
+              if (el && typeof el.blur === "function") el.blur();
+            }, candidate.selector),
+            "interaction reverse action",
+          );
+        } else if (candidate.action === "click") {
+          const reverseLocator = page.locator(candidate.selector).first();
+          await step(
+            Promise.resolve(reverseLocator.click({ timeout: 1500 })),
+            "interaction reverse action",
+          );
         } else if (typeof page.mouse?.move === "function") {
-          await page.mouse.move(0, 0);
+          await step(
+            Promise.resolve(page.mouse.move(0, 0)),
+            "interaction reverse action",
+          );
         }
-      } catch {}
+      } catch {
+        if (stopped() || signal.aborted) break;
+      }
       await settle(page, MOTION_FIDELITY_LIMITS.interactionSettleMs, signal);
       if (stopped() || signal.aborted) break;
       left = interactionSnapshot(
-        await page.evaluate(INTERACTION_SNAPSHOT_SNIPPET, { selector: candidate.selector }),
+        await step(
+          page.evaluate(INTERACTION_SNAPSHOT_SNIPPET, { selector: candidate.selector }),
+          "interaction snapshot",
+        ),
       );
       const reverse = Boolean(
         left &&
           stylesEqual(rest.styles, left.styles) &&
           stylesEqual(rest.attrs, left.attrs),
       );
+      const actingName =
+        candidate.action === "click"
+          ? "click"
+          : candidate.action === "focus-visible"
+            ? "focus"
+            : "hover";
       const states: MotionInteraction["states"] = [
         { name: "rest", styles: rest.styles, attrs: rest.attrs, timestampMs: 0 },
         {
-          name: candidate.action === "focus-visible" ? "focus" : "hover",
+          name: actingName,
           styles: acting.styles,
           attrs: acting.attrs,
           timestampMs: MOTION_FIDELITY_LIMITS.interactionSettleMs,
@@ -2296,10 +2767,12 @@ async function probeInteractions(
         gaps: [],
       });
     } catch {
+      if (stopped() || signal.aborted) break;
+      skipped++;
       /* unreachable interaction candidate is skipped, never fatal */
     }
   }
-  return { interactions, steps };
+  return { interactions, steps, skipped };
 }
 
 export async function verifyMotionFidelity(
@@ -2460,6 +2933,37 @@ export async function verifyMotionFidelity(
           page.setDefaultTimeout(15_000);
         }
         await installSnippetShims(page);
+        const nativeKey = "__mfid_native_" + randomUUID().replace(/-/g, "");
+        try {
+          await withStepTimeout(
+            Promise.resolve(
+              page.addInitScript(function (key: string) {
+                const g = globalThis as any;
+                try {
+                  const snapshot = {
+                    setTimeout: typeof g.setTimeout === "function" ? g.setTimeout : null,
+                    clearTimeout: typeof g.clearTimeout === "function" ? g.clearTimeout : null,
+                    requestAnimationFrame:
+                      typeof g.requestAnimationFrame === "function"
+                        ? g.requestAnimationFrame
+                        : null,
+                  };
+                  Object.defineProperty(g, key, {
+                    value: snapshot,
+                    writable: false,
+                    configurable: false,
+                    enumerable: false,
+                  });
+                } catch {}
+              }, nativeKey),
+            ),
+            MOTION_FIDELITY_LIMITS.stepEvaluateTimeoutMs,
+            stopController.signal,
+            "native timer snapshot",
+          );
+        } catch {
+          /* native snapshot is best-effort; snippets fall back to page globals */
+        }
         let recorder: any = null;
         try {
           recorder = await installMotionRecorder(page, { cdp: true });
@@ -2482,7 +2986,12 @@ export async function verifyMotionFidelity(
         let runtime: any = null;
         if (recorder) {
           try {
-            runtime = await recorder.read();
+            runtime = await withStepTimeout(
+              Promise.resolve(recorder.read()),
+              MOTION_FIDELITY_LIMITS.stepEvaluateTimeoutMs,
+              stopController.signal,
+              "motion recorder read",
+            );
           } catch {
             runtime = null;
           }
@@ -2490,18 +2999,27 @@ export async function verifyMotionFidelity(
         if (stopped()) throw abortError();
         let sweepRaw: unknown;
         try {
-          sweepRaw = await page.evaluate(ALIGNED_SWEEP_SNIPPET, {
-            fractions: SCROLL_FRACTIONS,
-            settleMs: 60,
-            maxElements: MOTION_FIDELITY_LIMITS.maxElements,
-            maxTracks: MOTION_FIDELITY_LIMITS.maxTracks,
-          });
+          sweepRaw = await withStepTimeout(
+            Promise.resolve(
+              page.evaluate(ALIGNED_SWEEP_SNIPPET, {
+                fractions: SCROLL_FRACTIONS,
+                settleMs: 60,
+                maxElements: MOTION_FIDELITY_LIMITS.maxElements,
+                maxTracks: MOTION_FIDELITY_LIMITS.maxTracks,
+                nativeKey,
+              }),
+            ),
+            MOTION_FIDELITY_LIMITS.sweepEvaluateTimeoutMs,
+            stopController.signal,
+            "aligned scroll sweep",
+          );
         } catch (err) {
           if (stopped()) throw abortError();
           throw new Error(`aligned scroll sweep failed on the ${side} page: ${messageOf(err)}`);
         }
         if (stopped()) throw abortError();
-        const sweep = sanitizeSweep(sweepRaw);
+        const sweep = sanitizeAlignedSweep(sweepRaw);
+        const captureLimitations: string[] = sweep.limitations.slice();
         const frames: FilmstripFrame[] = [];
         const shots: Array<Buffer | null> = [];
         if (includePixels) {
@@ -2509,14 +3027,26 @@ export async function verifyMotionFidelity(
             if (stopped()) throw abortError();
             let checkpoint: any = null;
             try {
-              checkpoint = await page.evaluate(CHECKPOINT_SNIPPET, { fraction });
+              checkpoint = await withStepTimeout(
+                Promise.resolve(
+                  page.evaluate(CHECKPOINT_SNIPPET, { fraction, nativeKey }),
+                ),
+                MOTION_FIDELITY_LIMITS.stepEvaluateTimeoutMs,
+                stopController.signal,
+                "viewport checkpoint",
+              );
             } catch {
               checkpoint = null;
             }
             if (stopped()) throw abortError();
             let shot: Buffer | null = null;
             try {
-              const rawShot = await page.screenshot({ fullPage: false });
+              const rawShot = await withStepTimeout(
+                Promise.resolve(page.screenshot({ fullPage: false })),
+                MOTION_FIDELITY_LIMITS.screenshotTimeoutMs,
+                stopController.signal,
+                "viewport screenshot",
+              );
               shot = Buffer.isBuffer(rawShot) ? rawShot : Buffer.from(rawShot || []);
               if (shot.length === 0) shot = null;
             } catch {
@@ -2542,12 +3072,25 @@ export async function verifyMotionFidelity(
           candidates = sharedCandidates;
         } else {
           try {
-            candidates = sanitizeCandidates(
-              await page.evaluate(INTERACTIVE_DISCOVERY_SNIPPET, {
-                maxCandidates: MOTION_FIDELITY_LIMITS.maxInteractionCandidates,
-              }),
+            const discoveryRaw = await withStepTimeout(
+              Promise.resolve(
+                page.evaluate(INTERACTIVE_DISCOVERY_SNIPPET, {
+                  maxCandidates: MOTION_FIDELITY_LIMITS.maxInteractionCandidates,
+                }),
+              ),
+              MOTION_FIDELITY_LIMITS.stepEvaluateTimeoutMs,
+              stopController.signal,
+              "interaction discovery",
             );
+            const discovery = sanitizeInteractionDiscovery(discoveryRaw);
+            candidates = discovery.candidates;
+            if (discovery.truncated) {
+              captureLimitations.push(
+                `Aligned interaction candidates capped at ${MOTION_FIDELITY_LIMITS.maxInteractionCandidates}.`,
+              );
+            }
           } catch {
+            if (stopped()) throw abortError();
             candidates = [];
           }
         }
@@ -2562,10 +3105,15 @@ export async function verifyMotionFidelity(
           );
           interactions = probe.interactions;
           interactionSteps = probe.steps;
+          if (probe.skipped > 0) {
+            captureLimitations.push(
+              `Aligned interactions: ${probe.skipped} candidate(s) were unreachable or skipped.`,
+            );
+          }
         }
         if (stopped()) throw abortError();
         const graph = buildMotionEvidenceGraph({
-          scroll: sweepToScrollRaw(sweep),
+          scroll: alignedSweepToScrollRaw(sweep),
           ...(runtime ? { runtime } : {}),
           interactions,
         }).graph;
@@ -2576,7 +3124,7 @@ export async function verifyMotionFidelity(
           candidates,
           interactionSteps,
           sweep,
-          limitations: sweep.limitations.slice(),
+          limitations: captureLimitations,
         };
       };
 
@@ -2636,11 +3184,18 @@ export async function verifyMotionFidelity(
               }
               if (stopped()) return inconclusive(stopReason());
               try {
-                const rawCompare = await comparatorPage.evaluate(compareFn, {
-                  reference: `data:image/png;base64,${refShot.toString("base64")}`,
-                  build: `data:image/png;base64,${buildShot.toString("base64")}`,
-                  threshold: MOTION_FIDELITY_LIMITS.pixelThreshold,
-                });
+                const rawCompare = await withStepTimeout(
+                  Promise.resolve(
+                    comparatorPage.evaluate(compareFn, {
+                      reference: `data:image/png;base64,${refShot.toString("base64")}`,
+                      build: `data:image/png;base64,${buildShot.toString("base64")}`,
+                      threshold: MOTION_FIDELITY_LIMITS.pixelThreshold,
+                    }),
+                  ),
+                  MOTION_FIDELITY_LIMITS.stepEvaluateTimeoutMs,
+                  stopController.signal,
+                  "filmstrip comparison",
+                );
                 const rec = obj(rawCompare);
                 if (rec && typeof rec.error === "string") {
                   visualLimitations.push(
@@ -2683,7 +3238,10 @@ export async function verifyMotionFidelity(
       const filmstrip = compareFilmstripFrames(refFrames, buildFrames, {
         maxFrames: FILMSTRIP_FRACTIONS.length,
       });
-      const comparison = compareMotionEvidence(refCapture.graph, buildCapture.graph);
+      const comparison = compareMotionEvidenceDetailed(
+        refCapture.graph,
+        buildCapture.graph,
+      );
       const changedPixelFraction = mean(pixelDiffs);
       const visualPresent =
         includePixels &&
@@ -2702,7 +3260,7 @@ export async function verifyMotionFidelity(
           : null,
       };
 
-      const rawDeltas: RawDelta[] = comparison.deltas.map((delta) => ({ ...delta }));
+      const rawDeltas: RawDelta[] = comparison.allDeltas.map((delta) => ({ ...delta }));
       if (metrics.visual) {
         const sim = metrics.visual.frameSimilarity;
         const changed = metrics.visual.changedPixelFraction;
@@ -2737,7 +3295,8 @@ export async function verifyMotionFidelity(
           });
         }
       }
-      const deltas = finalizeDeltas(rawDeltas);
+      const finalizedDeltas = finalizeDeltasDetailed(rawDeltas);
+      const deltas = finalizedDeltas.deltas;
 
       const limitations: string[] = [
         "Motion fidelity evidence only: metrics and deltas never change verify_build's legacy overall score or verdict.",
@@ -2757,9 +3316,9 @@ export async function verifyMotionFidelity(
       if (refCapture.graph.tracks.length === 0 && buildCapture.graph.tracks.length === 0) {
         limitations.push("No scroll/runtime motion tracks were observed on either page.");
       }
-      if (comparison.deltas.length >= MAX_DELTAS && rawDeltas.length > MAX_DELTAS) {
+      if (finalizedDeltas.truncated) {
         limitations.push(
-          `Deltas were capped at the ${MAX_DELTAS} worst entries.`,
+          `Deltas were capped at the ${finalizedDeltas.cap} worst of ${finalizedDeltas.total} entries.`,
         );
       }
       for (const item of [

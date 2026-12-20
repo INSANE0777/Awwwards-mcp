@@ -1150,13 +1150,14 @@ function normalizeMotionFidelityResult(raw: unknown): MotionFidelityResult {
         throw new Error("bad delta value");
       };
       if (typeof delta.detail !== "string") throw new Error("bad delta detail");
+      const selectorText =
+        typeof delta.selector === "string"
+          ? redactEvidenceText(delta.selector).slice(0, 200) || null
+          : null;
       deltas.push({
         kind: delta.kind as MotionFidelityResult["deltas"][number]["kind"],
-        selector:
-          typeof delta.selector === "string"
-            ? redactEvidenceText(delta.selector) || null
-            : null,
-        severity: delta.severity,
+        selector: selectorText,
+        severity: Math.min(1, Math.max(0, delta.severity)),
         reference: valueOf(delta.reference),
         build: valueOf(delta.build),
         detail: redactEvidenceText(delta.detail).slice(0, 300),
@@ -1164,29 +1165,28 @@ function normalizeMotionFidelityResult(raw: unknown): MotionFidelityResult {
     }
 
     const alignedRaw = objectOf(rec.aligned);
-    if (
-      typeof alignedRaw.scrollSamples !== "number" ||
-      !Number.isFinite(alignedRaw.scrollSamples) ||
-      alignedRaw.scrollSamples < 0 ||
-      typeof alignedRaw.timeSamples !== "number" ||
-      !Number.isFinite(alignedRaw.timeSamples) ||
-      alignedRaw.timeSamples < 0 ||
-      typeof alignedRaw.interactionSteps !== "number" ||
-      !Number.isFinite(alignedRaw.interactionSteps) ||
-      alignedRaw.interactionSteps < 0 ||
-      typeof alignedRaw.viewport !== "string"
-    ) {
+    if (typeof alignedRaw.viewport !== "string") return bad();
+    let alignedCounts: { scrollSamples: number; timeSamples: number; interactionSteps: number };
+    try {
+      alignedCounts = {
+        scrollSamples: nonNegativeInt(alignedRaw.scrollSamples),
+        timeSamples: nonNegativeInt(alignedRaw.timeSamples),
+        interactionSteps: nonNegativeInt(alignedRaw.interactionSteps),
+      };
+    } catch {
       return bad();
     }
+    const viewport = sanitizeEvidenceReason(alignedRaw.viewport, 120) || "unknown";
     if (
       !Array.isArray(rec.limitations) ||
       rec.limitations.some((item: unknown) => typeof item !== "string")
     ) {
       return bad();
     }
-    const limitations = (rec.limitations as string[]).map((item) =>
-      sanitizeEvidenceReason(item, 300),
-    );
+    const limitations = (rec.limitations as string[])
+      .map((item) => sanitizeEvidenceReason(item, 300))
+      .filter(Boolean)
+      .slice(0, 30);
     let error: string | undefined;
     if (rec.error !== undefined) {
       if (typeof rec.error !== "string") return bad();
@@ -1198,10 +1198,8 @@ function normalizeMotionFidelityResult(raw: unknown): MotionFidelityResult {
       metrics,
       deltas,
       aligned: {
-        scrollSamples: alignedRaw.scrollSamples,
-        timeSamples: alignedRaw.timeSamples,
-        interactionSteps: alignedRaw.interactionSteps,
-        viewport: alignedRaw.viewport,
+        ...alignedCounts,
+        viewport,
       },
       limitations,
       ...(error ? { error } : {}),

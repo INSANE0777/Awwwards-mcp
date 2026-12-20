@@ -1552,6 +1552,82 @@ describe("verifyBuild orchestrator", () => {
       }
     });
 
+    it("bounds injected motionFidelity fields, clamps severity and truncates counts", async () => {
+      const longCredential = (path: string) =>
+        `https://user:s3cr3t@host.test/${path}?token=abc123#frag${"x".repeat(400)}`;
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: longCredential("selector"),
+            severity: 9,
+            reference: longCredential("reference"),
+            build: longCredential("build"),
+            detail: `detail ${longCredential("detail")} ${"d".repeat(400)}`,
+          },
+          {
+            kind: "trigger-range",
+            selector: "#short",
+            severity: -3,
+            reference: "0..1",
+            build: "0..2",
+            detail: "short detail",
+          },
+        ],
+        aligned: {
+          scrollSamples: 3.7,
+          timeSamples: 2.2,
+          interactionSteps: 1.9,
+          viewport: longCredential("viewport"),
+        },
+        limitations: Array.from({ length: 40 }, (_, i) =>
+          i % 2 === 0 ? `limitation ${i} ${longCredential("lim")}` : "",
+        ),
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const mf = report.motionFidelity!;
+      expect(mf.deltas).toHaveLength(2);
+      expect(mf.deltas.map((d) => d.severity)).toEqual([1, 0]);
+      for (const delta of mf.deltas) {
+        if (delta.selector !== null) expect(delta.selector.length).toBeLessThanOrEqual(200);
+        if (typeof delta.reference === "string") {
+          expect(delta.reference.length).toBeLessThanOrEqual(160);
+        }
+        if (typeof delta.build === "string") {
+          expect(delta.build.length).toBeLessThanOrEqual(160);
+        }
+        expect(delta.detail.length).toBeLessThanOrEqual(300);
+      }
+      expect(mf.aligned).toMatchObject({
+        scrollSamples: 3,
+        timeSamples: 2,
+        interactionSteps: 1,
+      });
+      expect(Number.isInteger(mf.aligned.scrollSamples)).toBe(true);
+      expect(Number.isInteger(mf.aligned.timeSamples)).toBe(true);
+      expect(Number.isInteger(mf.aligned.interactionSteps)).toBe(true);
+      expect(mf.aligned.viewport.length).toBeLessThanOrEqual(120);
+      expect(mf.limitations.length).toBeLessThanOrEqual(30);
+      expect(mf.limitations.length).toBeGreaterThan(0);
+      for (const limitation of mf.limitations) {
+        expect(limitation.length).toBeGreaterThan(0);
+        expect(limitation.length).toBeLessThanOrEqual(300);
+      }
+      const serialized = JSON.stringify(report);
+      for (const secret of ["s3cr3t", "abc123", "frag", "user:"]) {
+        expect(serialized).not.toContain(secret);
+      }
+    });
+
     it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {
       const base = await verifyBuild({ ...common, ...offlineEvidence });
       expect("error" in base).toBe(false);
