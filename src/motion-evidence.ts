@@ -82,6 +82,14 @@ const SAFE_CSS_KEY_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
 const SAFE_CHANNEL_PROPERTY_RE =
   /^(?:--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*|transform\.[A-Za-z][A-Za-z0-9]*)$/;
 const SAFE_ATTR_KEY_RE = /^[A-Za-z][A-Za-z0-9_.:-]*$/;
+const FILE_LIKE_RE = /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/;
+
+const MAX_WARNINGS = MOTION_EVIDENCE_LIMITS.maxLimitations;
+const MAX_INTERACTION_STATES = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
+const MAX_TIMELINE_LABELS = MOTION_EVIDENCE_LIMITS.maxScenes;
+const MAX_SNAP_POINTS = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
+const MAX_STATE_KEYS = MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack;
+const MAX_VARIANTS = MOTION_EVIDENCE_LIMITS.maxTimelines;
 
 const PROVENANCE_SET = new Set<MotionProvenance>([
   "runtime-api",
@@ -177,14 +185,24 @@ function toText(value: unknown): string {
   return "";
 }
 
-function scrubMotionToken(token: string): string {
+function isPathLikePrefix(prefix: string, token: string): boolean {
+  return (
+    prefix.includes("/") ||
+    token.startsWith("./") ||
+    token.startsWith("../") ||
+    FILE_LIKE_RE.test(prefix)
+  );
+}
+
+function scrubRelativeToken(token: string): string {
+  if (/^["'`(]*data:/i.test(token)) return token;
   let out = token;
   const query = out.indexOf("?");
   if (query !== -1) out = out.slice(0, query);
   let hashAt = out.indexOf("#");
   while (hashAt !== -1) {
     const prefix = out.slice(0, hashAt);
-    if (prefix.includes("/") || out.startsWith("./") || out.startsWith("../")) {
+    if (hashAt > 0 && isPathLikePrefix(prefix, out)) {
       out = prefix;
       break;
     }
@@ -193,12 +211,20 @@ function scrubMotionToken(token: string): string {
   return out;
 }
 
-export function redactMotionText(value: unknown, max?: number): string {
-  const text = redactUrlsInText(toText(value)).replace(/\S+/g, scrubMotionToken);
-  return text.trim().slice(0, safeLimit(max, MOTION_EVIDENCE_LIMITS.maxFreeTextChars));
+function redactTextInternal(value: unknown, max: number, onCut?: () => void): string {
+  const text = redactUrlsInText(toText(value))
+    .replace(/[^\s"'(),;]+/g, scrubRelativeToken)
+    .trim();
+  if (text.length <= max) return text;
+  onCut?.();
+  return text.slice(0, max);
 }
 
-export function redactMotionLabel(value: unknown, max?: number): string {
+function redactLabelInternal(
+  value: unknown,
+  max: number,
+  onCut?: (dropped: boolean) => void,
+): string {
   if (typeof value !== "string") return "";
   let cleaned = redactUrlsInText(value).trim().replace(/\?[\s\S]*$/, "");
   let hashAt = cleaned.indexOf("#");
@@ -213,25 +239,46 @@ export function redactMotionLabel(value: unknown, max?: number): string {
     }
     hashAt = cleaned.indexOf("#", hashAt + 1);
   }
-  const limit = safeLimit(max, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (cleaned.length <= limit) return cleaned;
-  return cleaned.includes(">") ? "" : cleaned.slice(0, limit);
+  if (cleaned.length <= max) return cleaned;
+  if (cleaned.includes(">")) {
+    onCut?.(true);
+    return "";
+  }
+  onCut?.(false);
+  return cleaned.slice(0, max);
 }
 
-export function redactMotionStyle(value: unknown, max?: number): string {
+function redactStyleInternal(value: unknown, max: number, onCut?: () => void): string {
   let text: string;
   if (typeof value === "string") text = value;
   else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
   else return "";
   let out = redactCssUrls(text);
-  if (
-    /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(out)
-  ) {
-    out = out
-      .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
-      .replace(/[?#][\s\S]*$/, "");
-  }
-  return out.slice(0, safeLimit(max, MOTION_EVIDENCE_LIMITS.maxValueChars));
+  out = out.replace(/[^\s"'(),;]+/g, scrubRelativeToken);
+  if (out.length <= max) return out;
+  onCut?.();
+  return out.slice(0, max);
+}
+
+export function redactMotionText(value: unknown, max?: number): string {
+  return redactTextInternal(
+    value,
+    safeLimit(max, MOTION_EVIDENCE_LIMITS.maxFreeTextChars),
+  );
+}
+
+export function redactMotionLabel(value: unknown, max?: number): string {
+  return redactLabelInternal(
+    value,
+    safeLimit(max, MOTION_EVIDENCE_LIMITS.maxSelectorChars),
+  );
+}
+
+export function redactMotionStyle(value: unknown, max?: number): string {
+  return redactStyleInternal(
+    value,
+    safeLimit(max, MOTION_EVIDENCE_LIMITS.maxValueChars),
+  );
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -256,34 +303,81 @@ const clamp01 = (value: unknown, fallback = 0): number => {
   return Math.min(1, Math.max(0, n));
 };
 
-const shortLabel = (value: unknown, max = MOTION_EVIDENCE_LIMITS.maxLabelChars): string =>
-  typeof value === "string" ? redactMotionLabel(value, max) : "";
-
-function structuralLabelDropped(value: unknown, max: number): boolean {
-  return (
-    typeof value === "string" &&
-    value.length > max &&
-    value.includes(">") &&
-    redactMotionLabel(value, max) === ""
-  );
-}
-
 interface NormCtx {
-  warnings: string[];
+  addWarning(message: string): void;
   markTruncated(message: string): void;
 }
 
-function normalizeGaps(raw: unknown, ctxLabel: string, warnings: string[]): MotionGapCode[] {
+function redactLabelField(value: unknown, max: number, what: string, ctx: NormCtx): string {
+  return redactLabelInternal(value, max, (dropped) => {
+    ctx.markTruncated(
+      dropped
+        ? `${what} exceeded ${max} chars and was dropped`
+        : `${what} exceeded ${max} chars and was truncated`,
+    );
+  });
+}
+
+function redactTextField(value: unknown, max: number, what: string, ctx: NormCtx): string {
+  return redactTextInternal(value, max, () => {
+    ctx.markTruncated(`${what} exceeded ${max} chars and was truncated`);
+  });
+}
+
+function redactStyleField(value: unknown, max: number, what: string, ctx: NormCtx): string {
+  return redactStyleInternal(value, max, () => {
+    ctx.markTruncated(`${what} exceeded ${max} chars and was truncated`);
+  });
+}
+
+function requiredLabelField(
+  value: unknown,
+  max: number,
+  what: string,
+  ctx: NormCtx,
+): string {
+  if (typeof value !== "string") {
+    if (value !== undefined && value !== null && value !== "") {
+      ctx.addWarning(`motion evidence ${what} invalid; ignored`);
+    }
+    return "";
+  }
+  return redactLabelField(value, max, what, ctx);
+}
+
+function optionalLabelField(
+  value: unknown,
+  max: number,
+  what: string,
+  ctx: NormCtx,
+): string {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string") {
+    ctx.addWarning(`motion evidence ${what} invalid; ignored`);
+    return "";
+  }
+  return redactLabelField(value, max, what, ctx);
+}
+
+function booleanField(
+  value: unknown,
+  fallback: boolean,
+  what: string,
+  ctx: NormCtx,
+): boolean {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "boolean") return value;
+  ctx.addWarning(`motion evidence ${what} invalid; using ${fallback}`);
+  return fallback;
+}
+
+function normalizeGaps(raw: unknown, ctx: NormCtx): MotionGapCode[] {
   if (!Array.isArray(raw)) return [];
   const out: MotionGapCode[] = [];
   const seen = new Set<MotionGapCode>();
-  let warned = false;
   for (const item of raw) {
     if (typeof item !== "string" || !GAP_SET.has(item as MotionGapCode)) {
-      if (!warned) {
-        warnings.push(`${ctxLabel}: ignored invalid gap code`);
-        warned = true;
-      }
+      ctx.addWarning("motion evidence gaps: ignored invalid gap code");
       continue;
     }
     const code = item as MotionGapCode;
@@ -297,22 +391,21 @@ function normalizeGaps(raw: unknown, ctxLabel: string, warnings: string[]): Moti
 
 function normalizeProvenance(
   raw: unknown,
-  ctxLabel: string,
-  warnings: string[],
+  ctx: NormCtx,
   fallback: MotionProvenance = "observed-time-series",
 ): MotionProvenance {
   if (typeof raw === "string" && PROVENANCE_SET.has(raw as MotionProvenance)) {
     return raw as MotionProvenance;
   }
-  warnings.push(`${ctxLabel}: invalid provenance; using ${fallback}`);
+  ctx.addWarning(`motion evidence provenance invalid; using ${fallback}`);
   return fallback;
 }
 
-function normalizeMechanism(raw: unknown, ctxLabel: string, warnings: string[]): MotionMechanism {
+function normalizeMechanism(raw: unknown, ctx: NormCtx): MotionMechanism {
   if (typeof raw === "string" && MECHANISM_SET.has(raw as MotionMechanism)) {
     return raw as MotionMechanism;
   }
-  warnings.push(`${ctxLabel}: invalid mechanism; using unknown`);
+  ctx.addWarning("motion evidence mechanism invalid; using unknown");
   return "unknown";
 }
 
@@ -320,27 +413,36 @@ function emptyEasing(): MotionEasingEvidence {
   return { raw: null, normalized: null, source: "unknown", fitError: null };
 }
 
-function normalizeEasing(raw: unknown, ctxLabel: string, warnings: string[]): MotionEasingEvidence {
+function normalizeEasing(raw: unknown, ctx: NormCtx): MotionEasingEvidence {
   if (!isObject(raw)) return emptyEasing();
   const sourceRaw = raw.source;
   let source: MotionEasingEvidence["source"] = "unknown";
   if (typeof sourceRaw === "string" && EASING_SOURCE_SET.has(sourceRaw as MotionEasingEvidence["source"])) {
     source = sourceRaw as MotionEasingEvidence["source"];
   } else if (sourceRaw !== undefined && sourceRaw !== null && sourceRaw !== "") {
-    warnings.push(`${ctxLabel}: invalid easing source; using unknown`);
+    ctx.addWarning("motion evidence easing source invalid; using unknown");
   }
-  const rawText =
-    typeof raw.raw === "string"
-      ? redactMotionStyle(raw.raw, MOTION_EVIDENCE_LIMITS.maxValueChars)
-      : null;
-  const normalizedText =
-    typeof raw.normalized === "string"
-      ? redactMotionStyle(raw.normalized, MOTION_EVIDENCE_LIMITS.maxValueChars)
-      : null;
+  let rawValue: string | null = null;
+  if (typeof raw.raw === "string") {
+    rawValue = redactStyleField(raw.raw, MOTION_EVIDENCE_LIMITS.maxValueChars, "easing value", ctx);
+  } else if (raw.raw !== undefined && raw.raw !== null) {
+    ctx.addWarning("motion evidence easing raw invalid; using null");
+  }
+  let normalizedValue: string | null = null;
+  if (typeof raw.normalized === "string") {
+    normalizedValue = redactStyleField(
+      raw.normalized,
+      MOTION_EVIDENCE_LIMITS.maxValueChars,
+      "easing value",
+      ctx,
+    );
+  } else if (raw.normalized !== undefined && raw.normalized !== null) {
+    ctx.addWarning("motion evidence easing normalized invalid; using null");
+  }
   const fitError = finiteNumber(raw.fitError);
   return {
-    raw: rawText && rawText.trim() ? rawText : null,
-    normalized: normalizedText && normalizedText.trim() ? normalizedText : null,
+    raw: rawValue && rawValue.trim() ? rawValue : null,
+    normalized: normalizedValue && normalizedValue.trim() ? normalizedValue : null,
     source,
     fitError: fitError === null ? null : Math.max(0, fitError),
   };
@@ -358,11 +460,21 @@ function emptyTiming(): MotionTiming {
   };
 }
 
-function normalizeTiming(raw: unknown, ctxLabel: string, warnings: string[]): MotionTiming {
+function normalizeTiming(raw: unknown, ctx: NormCtx): MotionTiming {
   if (!isObject(raw)) return emptyTiming();
   const iterations = finiteNumber(raw.iterations);
-  const direction = shortLabel(raw.direction);
-  const fill = shortLabel(raw.fill);
+  const direction = optionalLabelField(
+    raw.direction,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "timing direction",
+    ctx,
+  );
+  const fill = optionalLabelField(
+    raw.fill,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "timing fill",
+    ctx,
+  );
   return {
     durationMs: nonNegNumber(raw.durationMs),
     delayMs: nonNegNumber(raw.delayMs),
@@ -370,46 +482,80 @@ function normalizeTiming(raw: unknown, ctxLabel: string, warnings: string[]): Mo
     iterations: iterations === null ? null : Math.max(0, iterations),
     direction: direction || null,
     fill: fill || null,
-    easing: normalizeEasing(raw.easing, `${ctxLabel}.easing`, warnings),
+    easing: normalizeEasing(raw.easing, ctx),
   };
 }
 
-function normalizeSnap(raw: unknown): MotionSnap | null {
+function normalizeSnap(raw: unknown, ctx: NormCtx): MotionSnap | null {
   if (!isObject(raw)) return null;
   const points: number[] = [];
+  let capped = false;
   if (Array.isArray(raw.points)) {
     for (const point of raw.points) {
+      if (points.length >= MAX_SNAP_POINTS) {
+        capped = true;
+        break;
+      }
       const n = finiteNumber(point);
       if (n !== null) points.push(n);
     }
   }
-  const direction = shortLabel(raw.direction);
-  return { points, direction: direction || null, delayMs: nonNegNumber(raw.delayMs) };
+  if (capped) ctx.markTruncated(`snap points capped at ${MAX_SNAP_POINTS}`);
+  const direction = optionalLabelField(
+    raw.direction,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "snap direction",
+    ctx,
+  );
+  let delayMs: number | null = null;
+  if (raw.delayMs !== undefined && raw.delayMs !== null) {
+    const delay = finiteNumber(raw.delayMs);
+    if (delay === null) {
+      ctx.addWarning("motion evidence snap delayMs invalid; using null");
+    } else {
+      delayMs = Math.max(0, delay);
+    }
+  }
+  if (points.length === 0 && !direction && delayMs === null) return null;
+  return { points, direction: direction || null, delayMs };
 }
 
-function normalizeRange(raw: unknown): MotionScrollRange | null {
+function normalizeRange(raw: unknown, ctx: NormCtx): MotionScrollRange | null {
   if (!isObject(raw)) return null;
-  const scrollMode: MotionScrollRange["scrollMode"] = raw.scrollMode === "element" ? "element" : "document";
+  let scrollMode: MotionScrollRange["scrollMode"] = "document";
+  if (raw.scrollMode === "element") scrollMode = "element";
+  else if (raw.scrollMode === "document") scrollMode = "document";
+  else if (
+    raw.scrollMode !== undefined &&
+    raw.scrollMode !== null &&
+    raw.scrollMode !== ""
+  ) {
+    ctx.addWarning("motion evidence range scrollMode invalid; using document");
+  }
   const scrollRoot =
     scrollMode === "element" && typeof raw.scrollRoot === "string"
-      ? redactMotionLabel(raw.scrollRoot, MOTION_EVIDENCE_LIMITS.maxSelectorChars)
+      ? redactLabelField(
+          raw.scrollRoot,
+          MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+          "scrollRoot",
+          ctx,
+        )
       : "";
   return {
     startPx: nonNegNumber(raw.startPx),
     endPx: nonNegNumber(raw.endPx),
     scrollMode,
     ...(scrollRoot ? { scrollRoot } : {}),
-    pin: raw.pin === true,
+    pin: booleanField(raw.pin, false, "range pin", ctx),
     pinSpacingPx: nonNegNumber(raw.pinSpacingPx),
-    scrub: raw.scrub === true,
-    snap: normalizeSnap(raw.snap),
+    scrub: booleanField(raw.scrub, false, "range scrub", ctx),
+    snap: normalizeSnap(raw.snap, ctx),
   };
 }
 
 function normalizeKeyframes(
   raw: unknown,
   ctx: NormCtx,
-  ctxLabel: string,
 ): { keyframes: MotionCurveKeyframe[]; truncated: boolean } {
   if (!Array.isArray(raw)) return { keyframes: [], truncated: false };
   const list: MotionCurveKeyframe[] = [];
@@ -422,7 +568,12 @@ function normalizeKeyframes(
       if (!Number.isFinite(item.value)) continue;
       value = item.value;
     } else if (typeof item.value === "string") {
-      value = redactMotionStyle(item.value, MOTION_EVIDENCE_LIMITS.maxValueChars);
+      value = redactStyleField(
+        item.value,
+        MOTION_EVIDENCE_LIMITS.maxValueChars,
+        "keyframe value",
+        ctx,
+      );
     } else {
       continue;
     }
@@ -431,7 +582,12 @@ function normalizeKeyframes(
       value,
     };
     if (typeof item.easing === "string") {
-      const easing = redactMotionStyle(item.easing, MOTION_EVIDENCE_LIMITS.maxValueChars);
+      const easing = redactStyleField(
+        item.easing,
+        MOTION_EVIDENCE_LIMITS.maxValueChars,
+        "easing value",
+        ctx,
+      );
       if (easing) keyframe.easing = easing;
     }
     list.push(keyframe);
@@ -447,7 +603,7 @@ function normalizeKeyframes(
   }
   const limit = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
   if (deduped.length > limit) {
-    ctx.markTruncated(`${ctxLabel}: keyframes capped at ${limit}`);
+    ctx.markTruncated(`keyframes capped at ${limit}`);
     return { keyframes: deduped.slice(0, limit), truncated: true };
   }
   return { keyframes: deduped, truncated: false };
@@ -456,18 +612,24 @@ function normalizeKeyframes(
 function normalizeChannel(
   raw: Record<string, unknown>,
   ctx: NormCtx,
-  ctxLabel: string,
 ): MotionPropertyChannel | null {
   if (typeof raw.property !== "string") return null;
-  const property = raw.property.trim();
+  let property = raw.property.trim();
   if (!property || !SAFE_CHANNEL_PROPERTY_RE.test(property)) return null;
-  const keyframes = normalizeKeyframes(raw.keyframes, ctx, ctxLabel);
-  const gaps = normalizeGaps(raw.gaps, `${ctxLabel}.gaps`, ctx.warnings);
+  if (property.length > MOTION_EVIDENCE_LIMITS.maxLabelChars) {
+    property = property.slice(0, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+    ctx.markTruncated(
+      `channel property exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was truncated`,
+    );
+    if (!property || !SAFE_CHANNEL_PROPERTY_RE.test(property)) return null;
+  }
+  const keyframes = normalizeKeyframes(raw.keyframes, ctx);
+  const gaps = normalizeGaps(raw.gaps, ctx);
   if (keyframes.truncated && !gaps.includes("budget-truncated")) gaps.push("budget-truncated");
   return {
     property,
     keyframes: keyframes.keyframes,
-    provenance: normalizeProvenance(raw.provenance, `${ctxLabel}.provenance`, ctx.warnings),
+    provenance: normalizeProvenance(raw.provenance, ctx),
     confidence: clamp01(raw.confidence),
     gaps,
   };
@@ -476,7 +638,6 @@ function normalizeChannel(
 function normalizeChannels(
   raw: unknown,
   ctx: NormCtx,
-  ctxLabel: string,
   rowGaps: MotionGapCode[],
 ): MotionPropertyChannel[] {
   if (!Array.isArray(raw)) return [];
@@ -490,11 +651,11 @@ function normalizeChannels(
     }
     const item = raw[i];
     if (!isObject(item)) continue;
-    const channel = normalizeChannel(item, ctx, `${ctxLabel}.channels[${out.length}]`);
+    const channel = normalizeChannel(item, ctx);
     if (channel) out.push(channel);
   }
   if (capped) {
-    ctx.markTruncated(`${ctxLabel}: channels capped at ${limit}`);
+    ctx.markTruncated(`channels capped at ${limit}`);
     if (!rowGaps.includes("budget-truncated")) rowGaps.push("budget-truncated");
   }
   return out;
@@ -503,7 +664,7 @@ function normalizeChannels(
 function normalizeStringList(
   raw: unknown,
   maxItems: number,
-  ctxLabel: string,
+  what: string,
   ctx: NormCtx,
 ): string[] {
   if (!Array.isArray(raw)) return [];
@@ -516,10 +677,10 @@ function normalizeStringList(
     }
     const item = raw[i];
     if (typeof item !== "string") continue;
-    const redacted = redactMotionLabel(item, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+    const redacted = redactLabelField(item, MOTION_EVIDENCE_LIMITS.maxLabelChars, what, ctx);
     if (redacted) out.push(redacted);
   }
-  if (capped) ctx.markTruncated(`${ctxLabel} capped at ${maxItems}`);
+  if (capped) ctx.markTruncated(`${what} capped at ${maxItems}`);
   return out;
 }
 
@@ -533,15 +694,26 @@ function normalizeCollection<T>(
   if (!Array.isArray(raw)) return [];
   const out: T[] = [];
   let capped = false;
-  for (let i = 0; i < raw.length; i++) {
+  let length = 0;
+  try {
+    length = raw.length;
+  } catch {
+    ctx.markTruncated("dropped a motion evidence collection that threw during normalization");
+    return out;
+  }
+  for (let i = 0; i < length; i++) {
     if (out.length >= limit) {
       capped = true;
       break;
     }
-    const row = raw[i];
-    if (!isObject(row)) continue;
-    const item = normalizeRow(row, out.length);
-    if (item !== null) out.push(item);
+    try {
+      const row = raw[i];
+      if (!isObject(row)) continue;
+      const item = normalizeRow(row, out.length);
+      if (item !== null) out.push(item);
+    } catch {
+      ctx.markTruncated("dropped a motion evidence row that threw during normalization");
+    }
   }
   if (capped) ctx.markTruncated(`${name} capped at ${limit}`);
   return out;
@@ -549,52 +721,72 @@ function normalizeCollection<T>(
 
 function normalizeScene(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionScene | null {
-  const label = `scenes[${index}]`;
-  const id = redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars);
-  const sceneLabel = redactMotionLabel(raw.label, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+  const id = requiredLabelField(
+    raw.id,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "scene id",
+    ctx,
+  );
+  const sceneLabel = redactLabelField(
+    raw.label,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "scene label",
+    ctx,
+  );
+  const startPx = nonNegNumber(raw.startPx);
+  const endPx = nonNegNumber(raw.endPx);
+  const startMs = nonNegNumber(raw.startMs);
+  const endMs = nonNegNumber(raw.endMs);
   const hasSceneData =
     Boolean(id) ||
     Boolean(sceneLabel) ||
-    finiteNumber(raw.startPx) !== null ||
-    finiteNumber(raw.endPx) !== null ||
-    finiteNumber(raw.startMs) !== null ||
-    finiteNumber(raw.endMs) !== null ||
+    startPx !== null ||
+    endPx !== null ||
+    startMs !== null ||
+    endMs !== null ||
     (Array.isArray(raw.triggerIds) && raw.triggerIds.length > 0) ||
     (Array.isArray(raw.trackIds) && raw.trackIds.length > 0);
   if (!hasSceneData) return null;
   return {
     id,
     label: sceneLabel,
-    startPx: nonNegNumber(raw.startPx),
-    endPx: nonNegNumber(raw.endPx),
-    startMs: nonNegNumber(raw.startMs),
-    endMs: nonNegNumber(raw.endMs),
+    startPx,
+    endPx,
+    startMs,
+    endMs,
     triggerIds: normalizeStringList(
       raw.triggerIds,
       MOTION_EVIDENCE_LIMITS.maxTriggers,
-      `${label}.triggerIds`,
+      "scene triggerIds",
       ctx,
     ),
     trackIds: normalizeStringList(
       raw.trackIds,
       MOTION_EVIDENCE_LIMITS.maxTracks,
-      `${label}.trackIds`,
+      "scene trackIds",
       ctx,
     ),
-    routeTransition: raw.routeTransition === true,
+    routeTransition: booleanField(
+      raw.routeTransition,
+      false,
+      "scene routeTransition",
+      ctx,
+    ),
   };
 }
 
 function normalizeTimeline(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionTimelineGroup | null {
-  const label = `timelines[${index}]`;
-  const id = redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+  const id = requiredLabelField(
+    raw.id,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "timeline id",
+    ctx,
+  );
   const hasTimelineData =
     Boolean(id) ||
     "triggerIds" in raw ||
@@ -602,17 +794,25 @@ function normalizeTimeline(
     "staggerMs" in raw ||
     "labels" in raw;
   if (!hasTimelineData) return null;
-  if (!id && structuralLabelDropped(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars)) {
-    ctx.markTruncated(`${label}: id exceeded length limit and was dropped`);
-  }
   let labels: string[] | undefined;
   if (Array.isArray(raw.labels)) {
     const out: string[] = [];
+    let capped = false;
     for (const item of raw.labels) {
+      if (out.length >= MAX_TIMELINE_LABELS) {
+        capped = true;
+        break;
+      }
       if (typeof item !== "string") continue;
-      const cleaned = redactMotionLabel(item, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+      const cleaned = redactLabelField(
+        item,
+        MOTION_EVIDENCE_LIMITS.maxLabelChars,
+        "timeline label",
+        ctx,
+      );
       if (cleaned) out.push(cleaned);
     }
+    if (capped) ctx.markTruncated(`timeline labels capped at ${MAX_TIMELINE_LABELS}`);
     if (out.length > 0) labels = out;
   }
   return {
@@ -620,7 +820,7 @@ function normalizeTimeline(
     triggerIds: normalizeStringList(
       raw.triggerIds,
       MOTION_EVIDENCE_LIMITS.maxTriggers,
-      `${label}.triggerIds`,
+      "timeline triggerIds",
       ctx,
     ),
     positionMs: nonNegNumber(raw.positionMs),
@@ -631,32 +831,40 @@ function normalizeTimeline(
 
 function normalizeTrack(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionTrackEvidence | null {
-  const label = `tracks[${index}]`;
-  const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (!selector) {
-    if (structuralLabelDropped(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars)) {
-      ctx.markTruncated(`${label}: selector exceeded length limit and was dropped`);
-    }
-    return null;
-  }
-  const gaps = normalizeGaps(raw.gaps, `${label}.gaps`, ctx.warnings);
-  const channels = normalizeChannels(raw.channels, ctx, label, gaps);
-  const staggerGroup = shortLabel(raw.staggerGroup);
-  const timelineId = shortLabel(raw.timelineId);
+  const selector = redactLabelField(
+    raw.selector,
+    MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+    "selector",
+    ctx,
+  );
+  if (!selector) return null;
+  const gaps = normalizeGaps(raw.gaps, ctx);
+  const channels = normalizeChannels(raw.channels, ctx, gaps);
+  const staggerGroup = optionalLabelField(
+    raw.staggerGroup,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "staggerGroup",
+    ctx,
+  );
+  const timelineId = optionalLabelField(
+    raw.timelineId,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "timeline id reference",
+    ctx,
+  );
   const staggerIndex = finiteNumber(raw.staggerIndex);
   return {
-    id: redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+    id: requiredLabelField(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars, "track id", ctx),
     selector,
     channels,
-    timing: normalizeTiming(raw.timing, `${label}.timing`, ctx.warnings),
+    timing: normalizeTiming(raw.timing, ctx),
     ...(staggerGroup ? { staggerGroup } : {}),
     ...(staggerIndex !== null ? { staggerIndex } : {}),
     ...(timelineId ? { timelineId } : {}),
     timelinePositionMs: nonNegNumber(raw.timelinePositionMs),
-    provenance: normalizeProvenance(raw.provenance, `${label}.provenance`, ctx.warnings),
+    provenance: normalizeProvenance(raw.provenance, ctx),
     confidence: clamp01(raw.confidence),
     gaps,
   };
@@ -664,117 +872,208 @@ function normalizeTrack(
 
 function normalizeTrigger(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionTriggerEvidence | null {
-  const label = `triggers[${index}]`;
-  const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (!selector) {
-    if (structuralLabelDropped(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars)) {
-      ctx.markTruncated(`${label}: selector exceeded length limit and was dropped`);
-    }
-    return null;
-  }
-  const gaps = normalizeGaps(raw.gaps, `${label}.gaps`, ctx.warnings);
+  const selector = redactLabelField(
+    raw.selector,
+    MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+    "selector",
+    ctx,
+  );
+  if (!selector) return null;
+  const gaps = normalizeGaps(raw.gaps, ctx);
   const kindRaw = raw.kind;
   let kind: MotionTriggerEvidence["kind"] = "animation";
   if (typeof kindRaw === "string" && TRIGGER_KIND_SET.has(kindRaw as MotionTriggerEvidence["kind"])) {
     kind = kindRaw as MotionTriggerEvidence["kind"];
   } else {
-    ctx.warnings.push(`${label}: invalid trigger kind; using animation`);
+    ctx.addWarning("motion evidence trigger kind invalid; using animation");
   }
-  const staggerGroup = shortLabel(raw.staggerGroup);
-  const timelineId = shortLabel(raw.timelineId);
+  const staggerGroup = optionalLabelField(
+    raw.staggerGroup,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "staggerGroup",
+    ctx,
+  );
+  const timelineId = optionalLabelField(
+    raw.timelineId,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "timeline id reference",
+    ctx,
+  );
   return {
-    id: redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars),
-    sceneId: redactMotionLabel(raw.sceneId, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+    id: requiredLabelField(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars, "trigger id", ctx),
+    sceneId: requiredLabelField(
+      raw.sceneId,
+      MOTION_EVIDENCE_LIMITS.maxLabelChars,
+      "scene id reference",
+      ctx,
+    ),
     selector,
     trackIds: normalizeStringList(
       raw.trackIds,
       MOTION_EVIDENCE_LIMITS.maxTracks,
-      `${label}.trackIds`,
+      "trigger trackIds",
       ctx,
     ),
-    mechanism: normalizeMechanism(raw.mechanism, `${label}.mechanism`, ctx.warnings),
+    mechanism: normalizeMechanism(raw.mechanism, ctx),
     kind,
-    range: normalizeRange(raw.range),
-    timing: normalizeTiming(raw.timing, `${label}.timing`, ctx.warnings),
+    range: normalizeRange(raw.range, ctx),
+    timing: normalizeTiming(raw.timing, ctx),
     ...(staggerGroup ? { staggerGroup } : {}),
     ...(timelineId ? { timelineId } : {}),
     timelinePositionMs: nonNegNumber(raw.timelinePositionMs),
-    provenance: normalizeProvenance(raw.provenance, `${label}.provenance`, ctx.warnings),
+    provenance: normalizeProvenance(raw.provenance, ctx),
     confidence: clamp01(raw.confidence),
     gaps,
   };
 }
 
-function normalizeStyleRecord(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!isObject(raw)) return out;
-  for (const key of Object.keys(raw)) {
+function normalizeStyleRecord(
+  raw: unknown,
+  ctx: NormCtx,
+): { record: Record<string, string>; capped: boolean } {
+  const record: Record<string, string> = {};
+  if (!isObject(raw)) return { record, capped: false };
+  let capped = false;
+  let count = 0;
+  for (const originalKey of Object.keys(raw)) {
+    if (count >= MAX_STATE_KEYS) {
+      ctx.markTruncated(`interaction state styles capped at ${MAX_STATE_KEYS} keys`);
+      capped = true;
+      break;
+    }
+    let key = originalKey;
+    if (key.length > MOTION_EVIDENCE_LIMITS.maxLabelChars) {
+      key = key.slice(0, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+      ctx.markTruncated(
+        `style key exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was truncated`,
+      );
+      capped = true;
+    }
     if (!SAFE_CSS_KEY_RE.test(key)) continue;
-    const value = raw[key];
+    if (Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const value = raw[originalKey];
     if (typeof value !== "string" && typeof value !== "number") continue;
     if (typeof value === "number" && !Number.isFinite(value)) continue;
-    out[key] = redactMotionStyle(value, MOTION_EVIDENCE_LIMITS.maxValueChars);
+    record[key] = redactStyleField(
+      value,
+      MOTION_EVIDENCE_LIMITS.maxValueChars,
+      "style value",
+      ctx,
+    );
+    count++;
   }
-  return out;
+  return { record, capped };
 }
 
-function normalizeAttrRecord(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!isObject(raw)) return out;
-  for (const key of Object.keys(raw)) {
+function normalizeAttrRecord(
+  raw: unknown,
+  ctx: NormCtx,
+): { record: Record<string, string>; capped: boolean } {
+  const record: Record<string, string> = {};
+  if (!isObject(raw)) return { record, capped: false };
+  let capped = false;
+  let count = 0;
+  for (const originalKey of Object.keys(raw)) {
+    if (count >= MAX_STATE_KEYS) {
+      ctx.markTruncated(`interaction state attrs capped at ${MAX_STATE_KEYS} keys`);
+      capped = true;
+      break;
+    }
+    let key = originalKey;
+    if (key.length > MOTION_EVIDENCE_LIMITS.maxLabelChars) {
+      key = key.slice(0, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+      ctx.markTruncated(
+        `attribute key exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was truncated`,
+      );
+      capped = true;
+    }
     if (!SAFE_ATTR_KEY_RE.test(key)) continue;
-    const value = raw[key];
+    if (Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const value = raw[originalKey];
     if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
       continue;
     }
-    out[key] = redactMotionText(value, MOTION_EVIDENCE_LIMITS.maxValueChars);
+    record[key] = redactTextField(
+      value,
+      MOTION_EVIDENCE_LIMITS.maxValueChars,
+      "attribute value",
+      ctx,
+    );
+    count++;
   }
-  return out;
+  return { record, capped };
 }
 
-function normalizeInteractionState(raw: Record<string, unknown>): MotionInteractionState | null {
-  const name = redactMotionLabel(raw.name, MOTION_EVIDENCE_LIMITS.maxLabelChars);
+function normalizeInteractionState(
+  raw: Record<string, unknown>,
+  ctx: NormCtx,
+): { state: MotionInteractionState; capped: boolean } | null {
+  const name = requiredLabelField(
+    raw.name,
+    MOTION_EVIDENCE_LIMITS.maxLabelChars,
+    "interaction state name",
+    ctx,
+  );
   if (!name) return null;
+  const timestamp = finiteNumber(raw.timestampMs);
+  let timestampMs = 0;
+  if (timestamp === null || timestamp < 0) {
+    ctx.addWarning("motion evidence interaction state timestampMs missing or invalid; using 0");
+  } else {
+    timestampMs = timestamp;
+  }
+  const stylesResult = normalizeStyleRecord(raw.styles, ctx);
+  const attrsResult = normalizeAttrRecord(raw.attrs, ctx);
   return {
-    name,
-    styles: normalizeStyleRecord(raw.styles),
-    attrs: normalizeAttrRecord(raw.attrs),
-    timestampMs: nonNegNumber(raw.timestampMs) ?? 0,
+    state: {
+      name,
+      styles: stylesResult.record,
+      attrs: attrsResult.record,
+      timestampMs,
+    },
+    capped: stylesResult.capped || attrsResult.capped,
   };
 }
 
 function normalizeInteraction(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionInteraction | null {
-  const label = `interactions[${index}]`;
-  const triggerSelector = redactMotionLabel(raw.triggerSelector, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (!triggerSelector) {
-    if (structuralLabelDropped(raw.triggerSelector, MOTION_EVIDENCE_LIMITS.maxSelectorChars)) {
-      ctx.markTruncated(`${label}: triggerSelector exceeded length limit and was dropped`);
-    }
-    return null;
-  }
-  const targetSelector = redactMotionLabel(raw.targetSelector, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (!targetSelector && structuralLabelDropped(raw.targetSelector, MOTION_EVIDENCE_LIMITS.maxSelectorChars)) {
-    ctx.markTruncated(`${label}: targetSelector exceeded length limit and was dropped`);
-  }
+  const triggerSelector = redactLabelField(
+    raw.triggerSelector,
+    MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+    "interaction triggerSelector",
+    ctx,
+  );
+  if (!triggerSelector) return null;
+  const targetSelector = redactLabelField(
+    raw.targetSelector,
+    MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+    "interaction targetSelector",
+    ctx,
+  );
   const actionRaw = raw.action;
   let action: MotionInteraction["action"] = "hover";
   if (typeof actionRaw === "string" && INTERACTION_ACTION_SET.has(actionRaw as MotionInteraction["action"])) {
     action = actionRaw as MotionInteraction["action"];
   } else {
-    ctx.warnings.push(`${label}: invalid action; using hover`);
+    ctx.addWarning("motion evidence interaction action invalid; using hover");
   }
-  const pseudo =
-    raw.pseudo === "::before" || raw.pseudo === "::after" ? (raw.pseudo as "::before" | "::after") : undefined;
+  let pseudo: "::before" | "::after" | undefined;
+  if (raw.pseudo === "::before" || raw.pseudo === "::after") {
+    pseudo = raw.pseudo;
+  } else if (
+    raw.pseudo !== undefined &&
+    raw.pseudo !== null &&
+    raw.pseudo !== ""
+  ) {
+    ctx.addWarning("motion evidence pseudo invalid; ignored");
+  }
   let mechanism: MotionMechanism | undefined;
   if (raw.mechanism !== undefined && raw.mechanism !== null && raw.mechanism !== "") {
-    mechanism = normalizeMechanism(raw.mechanism, `${label}.mechanism`, ctx.warnings);
+    mechanism = normalizeMechanism(raw.mechanism, ctx);
   }
   let synthesizedWith: MotionInteraction["synthesizedWith"];
   if (
@@ -787,20 +1086,30 @@ function normalizeInteraction(
     raw.synthesizedWith !== null &&
     raw.synthesizedWith !== ""
   ) {
-    ctx.warnings.push(`${label}: ignored invalid synthesizedWith`);
+    ctx.addWarning("motion evidence synthesizedWith invalid; ignored");
   }
-  const gaps = normalizeGaps(raw.gaps, `${label}.gaps`, ctx.warnings);
-  const channels = normalizeChannels(raw.channels, ctx, label, gaps);
+  const gaps = normalizeGaps(raw.gaps, ctx);
+  const channels = normalizeChannels(raw.channels, ctx, gaps);
+  let nestedCapped = false;
   const states: MotionInteractionState[] = [];
   if (Array.isArray(raw.states)) {
     for (const item of raw.states) {
+      if (states.length >= MAX_INTERACTION_STATES) {
+        ctx.markTruncated(`interaction states capped at ${MAX_INTERACTION_STATES}`);
+        nestedCapped = true;
+        break;
+      }
       if (!isObject(item)) continue;
-      const state = normalizeInteractionState(item);
-      if (state) states.push(state);
+      const result = normalizeInteractionState(item, ctx);
+      if (result) {
+        states.push(result.state);
+        if (result.capped) nestedCapped = true;
+      }
     }
   }
+  if (nestedCapped && !gaps.includes("budget-truncated")) gaps.push("budget-truncated");
   return {
-    id: redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+    id: requiredLabelField(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars, "interaction id", ctx),
     triggerSelector,
     action,
     targetSelector,
@@ -808,10 +1117,10 @@ function normalizeInteraction(
     ...(mechanism ? { mechanism } : {}),
     states,
     channels,
-    timing: normalizeTiming(raw.timing, `${label}.timing`, ctx.warnings),
-    reverse: raw.reverse === true,
+    timing: normalizeTiming(raw.timing, ctx),
+    reverse: booleanField(raw.reverse, false, "interaction reverse", ctx),
     ...(synthesizedWith ? { synthesizedWith } : {}),
-    provenance: normalizeProvenance(raw.provenance, `${label}.provenance`, ctx.warnings),
+    provenance: normalizeProvenance(raw.provenance, ctx),
     confidence: clamp01(raw.confidence),
     gaps,
   };
@@ -819,25 +1128,23 @@ function normalizeInteraction(
 
 function normalizeTextAnimation(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionTextAnimation | null {
-  const label = `textAnimations[${index}]`;
-  const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (!selector) {
-    if (structuralLabelDropped(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars)) {
-      ctx.markTruncated(`${label}: selector exceeded length limit and was dropped`);
-    }
-    return null;
-  }
+  const selector = redactLabelField(
+    raw.selector,
+    MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+    "selector",
+    ctx,
+  );
+  if (!selector) return null;
   const kindRaw = raw.kind;
   let kind: MotionTextAnimation["kind"] = "substitution";
   if (typeof kindRaw === "string" && TEXT_KIND_SET.has(kindRaw as MotionTextAnimation["kind"])) {
     kind = kindRaw as MotionTextAnimation["kind"];
   } else {
-    ctx.warnings.push(`${label}: invalid text animation kind; using substitution`);
+    ctx.addWarning("motion evidence text animation kind invalid; using substitution");
   }
-  const gaps = normalizeGaps(raw.gaps, `${label}.gaps`, ctx.warnings);
+  const gaps = normalizeGaps(raw.gaps, ctx);
   const samples: { offset: number; text: string }[] = [];
   const maxSamples = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
   let capped = false;
@@ -853,25 +1160,35 @@ function normalizeTextAnimation(
       if (typeof item.text !== "string") continue;
       samples.push({
         offset: Math.min(1, Math.max(0, offset)),
-        text: redactMotionText(item.text, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+        text: redactTextField(
+          item.text,
+          MOTION_EVIDENCE_LIMITS.maxLabelChars,
+          "text sample",
+          ctx,
+        ),
       });
     }
   }
   if (capped) {
-    ctx.markTruncated(`${label}: samples capped at ${maxSamples}`);
+    ctx.markTruncated(`text samples capped at ${maxSamples}`);
     if (!gaps.includes("budget-truncated")) gaps.push("budget-truncated");
   }
   const finalText =
     typeof raw.finalText === "string"
-      ? redactMotionText(raw.finalText, MOTION_EVIDENCE_LIMITS.maxLabelChars)
+      ? redactTextField(
+          raw.finalText,
+          MOTION_EVIDENCE_LIMITS.maxLabelChars,
+          "final text",
+          ctx,
+        )
       : undefined;
   return {
-    id: redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+    id: requiredLabelField(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars, "text animation id", ctx),
     selector,
     kind,
     samples,
     ...(finalText !== undefined ? { finalText } : {}),
-    provenance: normalizeProvenance(raw.provenance, `${label}.provenance`, ctx.warnings),
+    provenance: normalizeProvenance(raw.provenance, ctx),
     confidence: clamp01(raw.confidence),
     gaps,
   };
@@ -879,35 +1196,51 @@ function normalizeTextAnimation(
 
 function normalizeVisualTrack(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionVisualTrack | null {
-  const label = `visualTracks[${index}]`;
-  const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
-  if (!selector) {
-    if (structuralLabelDropped(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars)) {
-      ctx.markTruncated(`${label}: selector exceeded length limit and was dropped`);
-    }
-    return null;
-  }
+  const selector = redactLabelField(
+    raw.selector,
+    MOTION_EVIDENCE_LIMITS.maxSelectorChars,
+    "selector",
+    ctx,
+  );
+  if (!selector) return null;
   const rendererRaw = raw.renderer;
   let renderer: MotionVisualTrack["renderer"] = "unknown";
   if (typeof rendererRaw === "string" && RENDERER_SET.has(rendererRaw as MotionVisualTrack["renderer"])) {
     renderer = rendererRaw as MotionVisualTrack["renderer"];
   } else {
-    ctx.warnings.push(`${label}: invalid renderer; using unknown`);
+    ctx.addWarning("motion evidence renderer invalid; using unknown");
   }
   if (raw.provenance !== "visual-inference") {
-    ctx.warnings.push(`${label}: invalid provenance; using visual-inference`);
+    ctx.addWarning("motion evidence provenance invalid; using visual-inference");
   }
-  const gaps = normalizeGaps(raw.gaps, `${label}.gaps`, ctx.warnings);
-  const roiRaw = isObject(raw.roi) ? raw.roi : {};
-  const roi = {
-    x: finiteNumber(roiRaw.x) ?? 0,
-    y: finiteNumber(roiRaw.y) ?? 0,
-    width: Math.max(0, finiteNumber(roiRaw.width) ?? 0),
-    height: Math.max(0, finiteNumber(roiRaw.height) ?? 0),
-  };
+  if (raw.opaque !== undefined && raw.opaque !== null && raw.opaque !== true) {
+    ctx.addWarning("motion evidence visual track opaque invalid; using true");
+  }
+  const gaps = normalizeGaps(raw.gaps, ctx);
+  const roiRaw = isObject(raw.roi) ? raw.roi : null;
+  let roiValid = roiRaw !== null;
+  let roiX = 0;
+  let roiY = 0;
+  let roiWidth = 0;
+  let roiHeight = 0;
+  if (roiRaw) {
+    const x = finiteNumber(roiRaw.x);
+    const y = finiteNumber(roiRaw.y);
+    const width = finiteNumber(roiRaw.width);
+    const height = finiteNumber(roiRaw.height);
+    if (x === null || y === null || width === null || height === null || width < 0 || height < 0) {
+      roiValid = false;
+    }
+    roiX = x ?? 0;
+    roiY = y ?? 0;
+    roiWidth = width === null ? 0 : Math.max(0, width);
+    roiHeight = height === null ? 0 : Math.max(0, height);
+  }
+  if (!roiValid) {
+    ctx.addWarning("motion evidence visual track ROI missing or invalid; using default bounds");
+  }
   const frames: { atMs: number; shotHash: string; meanDelta: number }[] = [];
   const maxFrames = MOTION_EVIDENCE_LIMITS.maxVisualFrames;
   let capped = false;
@@ -919,26 +1252,39 @@ function normalizeVisualTrack(
       }
       if (!isObject(item)) continue;
       const atMs = nonNegNumber(item.atMs);
-      if (atMs === null) continue;
+      if (atMs === null) {
+        ctx.addWarning("motion evidence visual frame atMs missing or invalid; frame dropped");
+        continue;
+      }
       const shotHash =
         typeof item.shotHash === "string"
-          ? redactMotionLabel(item.shotHash, MOTION_EVIDENCE_LIMITS.maxValueChars)
+          ? redactLabelField(
+              item.shotHash,
+              MOTION_EVIDENCE_LIMITS.maxValueChars,
+              "shotHash",
+              ctx,
+            )
           : "";
       const meanDeltaRaw = finiteNumber(item.meanDelta);
-      const meanDelta = meanDeltaRaw === null ? 0 : Math.max(0, meanDeltaRaw);
+      let meanDelta = 0;
+      if (meanDeltaRaw === null || meanDeltaRaw < 0) {
+        ctx.addWarning("motion evidence visual frame meanDelta missing or invalid; using 0");
+      } else {
+        meanDelta = meanDeltaRaw;
+      }
       frames.push({ atMs, shotHash, meanDelta });
     }
   }
   if (capped) {
-    ctx.markTruncated(`${label}: frames capped at ${maxFrames}`);
+    ctx.markTruncated(`visual frames capped at ${maxFrames}`);
     if (!gaps.includes("budget-truncated")) gaps.push("budget-truncated");
   }
   return {
-    id: redactMotionLabel(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+    id: requiredLabelField(raw.id, MOTION_EVIDENCE_LIMITS.maxLabelChars, "visual track id", ctx),
     selector,
     renderer,
     opaque: true,
-    roi,
+    roi: { x: roiX, y: roiY, width: roiWidth, height: roiHeight },
     frames,
     provenance: "visual-inference",
     confidence: clamp01(raw.confidence),
@@ -948,14 +1294,12 @@ function normalizeVisualTrack(
 
 function normalizeVariant(
   raw: Record<string, unknown>,
-  index: number,
   ctx: NormCtx,
 ): MotionVariant | null {
-  const label = `variants[${index}]`;
   const kind =
     raw.kind === "viewport" || raw.kind === "reducedMotion" ? raw.kind : null;
   if (!kind) {
-    ctx.warnings.push(`${label}: invalid variant kind; dropped`);
+    ctx.addWarning("motion evidence variant kind invalid; row dropped");
     return null;
   }
   const motionRaw = raw.motion;
@@ -963,16 +1307,21 @@ function normalizeVariant(
   if (typeof motionRaw === "string" && VARIANT_MOTION_SET.has(motionRaw as MotionVariant["motion"])) {
     motion = motionRaw as MotionVariant["motion"];
   } else {
-    ctx.warnings.push(`${label}: invalid motion; using unknown`);
+    ctx.addWarning("motion evidence variant motion invalid; using unknown");
   }
   return {
     kind,
-    value: redactMotionLabel(raw.value, MOTION_EVIDENCE_LIMITS.maxLabelChars),
+    value: optionalLabelField(
+      raw.value,
+      MOTION_EVIDENCE_LIMITS.maxLabelChars,
+      "variant value",
+      ctx,
+    ),
     motion,
     trackCount: nonNegativeCount(raw.trackCount),
     triggerCount: nonNegativeCount(raw.triggerCount),
     interactionCount: nonNegativeCount(raw.interactionCount),
-    gaps: normalizeGaps(raw.gaps, `${label}.gaps`, ctx.warnings),
+    gaps: normalizeGaps(raw.gaps, ctx),
   };
 }
 
@@ -1150,6 +1499,7 @@ export function normalizeMotionEvidence(raw: unknown): { graph: MotionEvidenceGr
 
 function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGraph; warnings: string[] } {
   const warnings: string[] = [];
+  const warningSet = new Set<string>();
   const source: Record<string, unknown> = isObject(raw) ? raw : {};
 
   const gaps: MotionGapCode[] = [];
@@ -1162,6 +1512,12 @@ function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGrap
   };
   const limitations: string[] = [];
   let truncated = false;
+  const addWarning = (message: string): void => {
+    const clean = redactMotionText(message, MOTION_EVIDENCE_LIMITS.maxFreeTextChars);
+    if (!clean || warningSet.has(clean) || warnings.length >= MAX_WARNINGS) return;
+    warningSet.add(clean);
+    warnings.push(clean);
+  };
   const addLimitation = (message: string): void => {
     const clean = redactMotionText(message, MOTION_EVIDENCE_LIMITS.maxFreeTextChars);
     if (clean && !limitations.includes(clean)) limitations.push(clean);
@@ -1171,26 +1527,33 @@ function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGrap
     addGap("budget-truncated");
     const clean = redactMotionText(message, MOTION_EVIDENCE_LIMITS.maxFreeTextChars);
     if (clean && !limitations.includes(clean)) limitations.push(clean);
-    if (clean) warnings.push(clean);
+    addWarning(clean);
   };
-  const ctx: NormCtx = { warnings, markTruncated };
+  const ctx: NormCtx = { addWarning, markTruncated };
 
   if (!isObject(raw)) {
-    warnings.push("motion evidence input is not an object; using empty graph");
+    addWarning("motion evidence input is not an object; using empty graph");
   } else if (source.version !== MOTION_EVIDENCE_VERSION) {
     const versionText = redactMotionLabel(source.version, 20) || "unknown";
-    warnings.push(
+    addWarning(
       `motion evidence version ${versionText} is unsupported; using version ${MOTION_EVIDENCE_VERSION}`,
     );
   }
 
-  for (const code of normalizeGaps(source.gaps, "graph.gaps", warnings)) addGap(code);
+  for (const code of normalizeGaps(source.gaps, ctx)) addGap(code);
 
   const maxLimitations = MOTION_EVIDENCE_LIMITS.maxLimitations;
   const rawLimitations = Array.isArray(source.limitations) ? source.limitations : [];
   for (let i = 0; i < rawLimitations.length && i < maxLimitations; i++) {
     const item = rawLimitations[i];
-    if (typeof item === "string") addLimitation(item);
+    if (typeof item !== "string") continue;
+    const clean = redactTextField(
+      item,
+      MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
+      "limitation",
+      ctx,
+    );
+    if (clean) addLimitation(clean);
   }
   if (rawLimitations.length > maxLimitations) {
     markTruncated(`limitations capped at ${maxLimitations}`);
@@ -1204,58 +1567,57 @@ function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGrap
     MOTION_EVIDENCE_LIMITS.maxScenes,
     "scenes",
     ctx,
-    (row, index) => normalizeScene(row, index, ctx),
+    (row) => normalizeScene(row, ctx),
   );
   const triggers = normalizeCollection(
     source.triggers,
     MOTION_EVIDENCE_LIMITS.maxTriggers,
     "triggers",
     ctx,
-    (row, index) => normalizeTrigger(row, index, ctx),
+    (row) => normalizeTrigger(row, ctx),
   );
   const tracks = normalizeCollection(
     source.tracks,
     MOTION_EVIDENCE_LIMITS.maxTracks,
     "tracks",
     ctx,
-    (row, index) => normalizeTrack(row, index, ctx),
+    (row) => normalizeTrack(row, ctx),
   );
   const timelines = normalizeCollection(
     source.timelines,
     MOTION_EVIDENCE_LIMITS.maxTimelines,
     "timelines",
     ctx,
-    (row, index) => normalizeTimeline(row, index, ctx),
+    (row) => normalizeTimeline(row, ctx),
   );
   const interactions = normalizeCollection(
     source.interactions,
     MOTION_EVIDENCE_LIMITS.maxInteractions,
     "interactions",
     ctx,
-    (row, index) => normalizeInteraction(row, index, ctx),
+    (row) => normalizeInteraction(row, ctx),
   );
   const textAnimations = normalizeCollection(
     source.textAnimations,
     MOTION_EVIDENCE_LIMITS.maxTextAnimations,
     "textAnimations",
     ctx,
-    (row, index) => normalizeTextAnimation(row, index, ctx),
+    (row) => normalizeTextAnimation(row, ctx),
   );
   const visualTracks = normalizeCollection(
     source.visualTracks,
     MOTION_EVIDENCE_LIMITS.maxVisualTracks,
     "visualTracks",
     ctx,
-    (row, index) => normalizeVisualTrack(row, index, ctx),
+    (row) => normalizeVisualTrack(row, ctx),
   );
-  const variants: MotionVariant[] = [];
-  if (Array.isArray(source.variants)) {
-    for (const row of source.variants) {
-      if (!isObject(row)) continue;
-      const variant = normalizeVariant(row, variants.length, ctx);
-      if (variant) variants.push(variant);
-    }
-  }
+  const variants = normalizeCollection(
+    source.variants,
+    MAX_VARIANTS,
+    "variants",
+    ctx,
+    (row) => normalizeVariant(row, ctx),
+  );
 
   if (truncated) addGap("budget-truncated");
   let finalLimitations = limitations;
@@ -1266,7 +1628,7 @@ function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGrap
       `motion evidence limitations capped at ${maxLimitations}; additional entries omitted`,
       MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
     );
-    if (capMessage) warnings.push(capMessage);
+    if (capMessage) addWarning(capMessage);
     finalLimitations = finalLimitations.slice(0, Math.max(0, maxLimitations - 1));
     if (capMessage && maxLimitations > 0 && !finalLimitations.includes(capMessage)) {
       finalLimitations.push(capMessage);
@@ -1303,7 +1665,7 @@ function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGrap
         graph.limitations.push(payloadMessage);
       }
     }
-    if (payloadMessage) warnings.push(payloadMessage);
+    if (payloadMessage) addWarning(payloadMessage);
     trimGraphPayload(graph, maxPayload);
   }
 

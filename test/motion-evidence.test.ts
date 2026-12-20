@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { MOTION_EVIDENCE_LIMITS, normalizeMotionEvidence, redactMotionStyle } from "../src/motion-evidence.js";
+import {
+  MOTION_EVIDENCE_LIMITS,
+  normalizeMotionEvidence,
+  redactMotionLabel,
+  redactMotionStyle,
+  redactMotionText,
+} from "../src/motion-evidence.js";
+
+const L = MOTION_EVIDENCE_LIMITS;
 
 describe("motion evidence normalization", () => {
   it("redacts URLs and secrets before clipping and drops unsafe CSS keys", () => {
@@ -34,5 +42,507 @@ describe("motion evidence normalization", () => {
     expect(graph.version).toBe(1);
     expect(graph.tracks[0]!.confidence).toBeLessThanOrEqual(1);
     expect(graph.tracks[0]!.channels[0]!.keyframes[0]!.offset).toBe(1);
+  });
+});
+
+describe("motion evidence redaction", () => {
+  it("scrubs relative query and file-like hash tails from styles while preserving colors and url fragments", () => {
+    expect(redactMotionStyle("background: image.png?secret")).toBe("background: image.png");
+    expect(redactMotionStyle('image-set("rel.png#secret" 1x)')).toBe('image-set("rel.png" 1x)');
+    expect(redactMotionStyle("background: /img/a.png?token=secret#frag 1x")).toBe(
+      "background: /img/a.png 1x",
+    );
+    expect(redactMotionStyle("color: #ff00aa; background: url(#grad)")).toBe(
+      "color: #ff00aa; background: url(#grad)",
+    );
+    expect(redactMotionStyle('background: url("data:image/png;base64,SECRET?token=x#f")')).toBe(
+      'background: url("data:image/png")',
+    );
+  });
+
+  it("redacts protocol-relative, data:, blob: and view-source: URLs", () => {
+    const proto = redactMotionStyle('background: url("//user:pass@cdn.example.com/a.png?token=abc#frag")');
+    expect(proto).not.toMatch(/pass|token|frag|user/);
+    expect(proto).toContain("//cdn.example.com/a.png");
+
+    for (const input of [
+      'background: url("data:image/svg+xml;base64,TOPSECRET?token=abc")',
+      'background: url("blob:https://user:pass@example.com/a.png?token=TOPSECRET")',
+      'background: url("view-source:https://user:pass@example.com/a.png?token=TOPSECRET")',
+    ]) {
+      const out = redactMotionStyle(input);
+      expect(out, input).not.toMatch(/TOPSECRET|token|pass|user/);
+    }
+    expect(redactMotionText("see //user:pass@host/a?token=SECRET now")).not.toMatch(/pass|SECRET/);
+    expect(redactMotionText("see data:text/plain,TOPSECRET now")).not.toMatch(/TOPSECRET/);
+    expect(redactMotionText("see blob:https://user:pass@host/a?token=TOPSECRET now")).not.toMatch(
+      /TOPSECRET|pass|user/,
+    );
+  });
+
+  it("redacts full strings before clipping at a boundary that would split userinfo", () => {
+    const user = "u".repeat(80);
+    const pass = "p".repeat(80);
+    const text = redactMotionText(`pre https://${user}:${pass}@example.com/a.png?token=SECRET post`, 64);
+    expect(text).not.toMatch(/uuuuuuuuuu|pppppppppp|SECRET|@/);
+    const style = redactMotionStyle(`url("https://${user}:${pass}@example.com/a.png?token=SECRET")`, 40);
+    expect(style).not.toMatch(/uuuuuuuuuu|pppppppppp|SECRET|@/);
+    const label = redactMotionLabel(`https://${user}:${pass}@example.com/a.png?token=SECRET#frag`, 48);
+    expect(label).not.toMatch(/uuuuuuuuuu|pppppppppp|SECRET|@/);
+  });
+
+  it("redacts labels and text while preserving #id and stripping relative tails", () => {
+    expect(redactMotionLabel("#hero")).toBe("#hero");
+    expect(redactMotionLabel("html>body>div#hero?token=SECRET")).toBe("html>body>div#hero");
+    expect(redactMotionLabel("a/b#frag")).toBe("a/b");
+    expect(redactMotionLabel("a/b?x=1#frag")).toBe("a/b");
+    expect(redactMotionLabel("x".repeat(220))).toBe("x".repeat(L.maxSelectorChars));
+    const structural = Array.from({ length: 40 }, (_, i) => `div:nth-of-type(${i + 1})`).join(">");
+    expect(structural.length).toBeGreaterThan(L.maxSelectorChars);
+    expect(redactMotionLabel(structural)).toBe("");
+
+    const text = redactMotionText(
+      "see /a.png?token=SECRET and rel.png#frag #ok https://user:pass@x.test/a?q=1#f",
+    );
+    expect(text).not.toMatch(/SECRET|pass|token=1|#frag/);
+    expect(text).toContain("#ok");
+    expect(redactMotionText("x".repeat(400)).length).toBe(L.maxFreeTextChars);
+  });
+
+  it("redacts relative tails in easing, style, text and attribute value paths", () => {
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{
+        selector: "#a",
+        provenance: "runtime-api",
+        timing: {
+          easing: {
+            raw: "ease-out?token=SECRET",
+            normalized: "linear /a/b.png?token=SECRET",
+            source: "exact",
+            fitError: 0,
+          },
+        },
+        channels: [{
+          property: "opacity",
+          provenance: "runtime-api",
+          keyframes: [{
+            offset: 0,
+            value: "url(/img.png?token=SECRET)",
+            easing: "ease-out?token=SECRET",
+          }],
+        }],
+      }],
+      textAnimations: [{
+        selector: "#txt",
+        kind: "substitution",
+        provenance: "observed-time-series",
+        samples: [
+          { offset: 0, text: "image.png?token=SECRET" },
+          { offset: 1, text: 'image-set("rel.png#secret" 1x)' },
+        ],
+        finalText: "https://user:pass@example.com/a?token=SECRET",
+      }],
+      interactions: [{
+        triggerSelector: "#i",
+        targetSelector: "#i",
+        action: "hover",
+        provenance: "runtime-api",
+        states: [{
+          name: "rest",
+          styles: {
+            backgroundImage: 'image-set("rel.png#secret" 1x)',
+            color: "#fff",
+          },
+          attrs: { title: "image.png?token=SECRET" },
+          timestampMs: 0,
+        }],
+      }],
+    });
+    expect(JSON.stringify(graph)).not.toMatch(/SECRET|secret/);
+    expect(graph.tracks[0]!.timing.easing.raw).toBe("ease-out");
+    expect(graph.tracks[0]!.timing.easing.normalized).toBe("linear /a/b.png");
+    expect(graph.tracks[0]!.channels[0]!.keyframes[0]!.value).toBe("url(/img.png)");
+    expect(graph.tracks[0]!.channels[0]!.keyframes[0]!.easing).toBe("ease-out");
+    expect(graph.textAnimations[0]!.samples[0]!.text).toBe("image.png");
+    expect(graph.textAnimations[0]!.samples[1]!.text).toBe('image-set("rel.png" 1x)');
+    expect(graph.textAnimations[0]!.finalText).toBe("https://example.com/a");
+    expect(graph.interactions[0]!.states[0]!.styles.backgroundImage).toBe('image-set("rel.png" 1x)');
+    expect(graph.interactions[0]!.states[0]!.styles.color).toBe("#fff");
+    expect(graph.interactions[0]!.states[0]!.attrs.title).toBe("image.png");
+  });
+
+  it("redacts URLs and relative tails in limitations", () => {
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      limitations: [
+        "see https://user:pass@example.com/a?token=SECRET and /img.png?token=SECRET at rel.png#frag",
+        `overlong ${"x".repeat(400)}`,
+      ],
+    });
+    expect(JSON.stringify(graph.limitations)).not.toMatch(/pass|SECRET|token=|\?/);
+    expect(JSON.stringify(graph.limitations)).not.toContain("rel.png#frag");
+    expect(graph.limitations.some((l) => l.includes("https://example.com/a"))).toBe(true);
+    expect(graph.limitations.every((l) => l.length <= L.maxFreeTextChars)).toBe(true);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+  });
+
+  it("drops unsafe CSS and prototype keys from styles and attrs", () => {
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      interactions: [{
+        triggerSelector: "#a",
+        targetSelector: "#b",
+        action: "hover",
+        provenance: "runtime-api",
+        states: [{
+          name: "rest",
+          styles: {
+            opacity: "0",
+            "bad key": "1",
+            "color; background: url(x)": "red",
+            ["__proto__"]: "x",
+            "--ok": "2",
+          },
+          attrs: {
+            "aria-expanded": "false",
+            ["__proto__"]: "x",
+            "bad key": "1",
+            "data-state": "closed",
+          },
+          timestampMs: 0,
+        }],
+      }],
+    });
+    const state = graph.interactions[0]!.states[0]!;
+    expect(state.styles).toEqual({ opacity: "0", "--ok": "2" });
+    expect(state.attrs).toEqual({ "aria-expanded": "false", "data-state": "closed" });
+  });
+});
+
+describe("motion evidence bounds and defaults", () => {
+  it("sorts and dedupes keyframes by offset with the last duplicate winning", () => {
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{
+        selector: "#a",
+        provenance: "runtime-api",
+        channels: [{
+          property: "opacity",
+          provenance: "runtime-api",
+          keyframes: [
+            { offset: 0.8, value: "0.8" },
+            { offset: 0.2, value: "0.2a" },
+            { offset: 0.2, value: "0.2b" },
+            { offset: -1, value: "-1" },
+            { offset: 2, value: "2" },
+          ],
+        }],
+      }],
+    });
+    const keyframes = graph.tracks[0]!.channels[0]!.keyframes;
+    expect(keyframes.map((k) => k.offset)).toEqual([0, 0.2, 0.8, 1]);
+    expect(keyframes.find((k) => k.offset === 0.2)!.value).toBe("0.2b");
+    expect(keyframes[0]!.value).toBe("-1");
+    expect(keyframes[3]!.value).toBe("2");
+  });
+
+  it("marks truncation when selectors and structural scene/timeline labels are clipped or dropped", () => {
+    const longSelector = "x".repeat(250);
+    const clipped = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{ selector: longSelector, channels: [], provenance: "observed-time-series" }],
+    });
+    expect(clipped.graph.tracks[0]!.selector).toHaveLength(L.maxSelectorChars);
+    expect(clipped.graph.truncated).toBe(true);
+    expect(clipped.graph.gaps).toContain("budget-truncated");
+    expect(clipped.graph.limitations.length).toBeGreaterThan(0);
+
+    const structural = Array.from({ length: 80 }, (_, i) => `div:nth-of-type(${i + 1})`).join(">");
+    const dropped = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{ selector: structural, channels: [], provenance: "observed-time-series" }],
+    });
+    expect(dropped.graph.tracks).toHaveLength(0);
+    expect(dropped.graph.truncated).toBe(true);
+    expect(dropped.graph.gaps).toContain("budget-truncated");
+
+    const structuralLabel = "section>" + "label".repeat(30);
+    expect(structuralLabel.length).toBeGreaterThan(L.maxLabelChars);
+    const scenes = normalizeMotionEvidence({
+      version: 1,
+      scenes: [
+        { id: "s1", label: structuralLabel },
+        { id: "s2", label: "L".repeat(150) },
+      ],
+    });
+    expect(scenes.graph.scenes[0]!.label).toBe("");
+    expect(scenes.graph.scenes[1]!.label).toHaveLength(L.maxLabelChars);
+    expect(scenes.graph.truncated).toBe(true);
+    expect(scenes.graph.gaps).toContain("budget-truncated");
+
+    const timelines = normalizeMotionEvidence({
+      version: 1,
+      timelines: [{ id: "tl1", triggerIds: [], labels: [structuralLabel, "L".repeat(150)] }],
+    });
+    expect(timelines.graph.timelines[0]!.labels).toEqual(["L".repeat(L.maxLabelChars)]);
+    expect(timelines.graph.truncated).toBe(true);
+    expect(timelines.graph.gaps).toContain("budget-truncated");
+
+    const variants = normalizeMotionEvidence({
+      version: 1,
+      variants: [{
+        kind: "viewport",
+        value: "v".repeat(200),
+        motion: "same",
+        trackCount: 0,
+        triggerCount: 0,
+        interactionCount: 0,
+      }],
+    });
+    expect(variants.graph.variants[0]!.value).toHaveLength(L.maxLabelChars);
+    expect(variants.graph.truncated).toBe(true);
+    expect(variants.graph.gaps).toContain("budget-truncated");
+  });
+
+  it("caps channels, keyframes, frames, samples, and limitations with budget-truncated", () => {
+    const channelCount = L.maxChannelsPerTrack + 2;
+    const kfCount = L.maxKeyframesPerChannel + 3;
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{
+        selector: "#a",
+        provenance: "observed-time-series",
+        channels: Array.from({ length: channelCount }, () => ({
+          property: "opacity",
+          provenance: "observed-time-series",
+          keyframes: Array.from({ length: kfCount }, (_, k) => ({
+            offset: k / kfCount,
+            value: String(k),
+          })),
+        })),
+      }],
+      textAnimations: [{
+        selector: "#t",
+        kind: "counter",
+        provenance: "observed-time-series",
+        samples: Array.from({ length: 30 }, (_, i) => ({ offset: i / 30, text: String(i) })),
+      }],
+      visualTracks: [{
+        selector: "canvas",
+        renderer: "canvas-2d",
+        provenance: "visual-inference",
+        frames: Array.from({ length: 30 }, (_, i) => ({ atMs: i, shotHash: "h", meanDelta: 1 })),
+      }],
+      limitations: Array.from({ length: 35 }, (_, i) => `limitation ${i}`),
+    });
+    expect(graph.tracks[0]!.channels).toHaveLength(L.maxChannelsPerTrack);
+    expect(graph.tracks[0]!.channels[0]!.keyframes).toHaveLength(L.maxKeyframesPerChannel);
+    expect(graph.tracks[0]!.gaps).toContain("budget-truncated");
+    expect(graph.tracks[0]!.channels[0]!.gaps).toContain("budget-truncated");
+    expect(graph.textAnimations[0]!.samples).toHaveLength(24);
+    expect(graph.visualTracks[0]!.frames).toHaveLength(L.maxVisualFrames);
+    expect(graph.limitations).toHaveLength(L.maxLimitations);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+  });
+
+  it("caps top-level collections", () => {
+    const graph = normalizeMotionEvidence({
+      version: 1,
+      scenes: Array.from({ length: L.maxScenes + 2 }, (_, i) => ({ id: `s${i}` })),
+      triggers: Array.from({ length: L.maxTriggers + 2 }, (_, i) => ({ selector: `#t${i}` })),
+      tracks: Array.from({ length: L.maxTracks + 2 }, (_, i) => ({ selector: `#x${i}` })),
+      timelines: Array.from({ length: L.maxTimelines + 2 }, (_, i) => ({ id: `tl${i}` })),
+      interactions: Array.from({ length: L.maxInteractions + 2 }, (_, i) => ({
+        triggerSelector: `#i${i}`,
+        action: "hover",
+      })),
+      textAnimations: Array.from({ length: L.maxTextAnimations + 2 }, (_, i) => ({
+        selector: `#ta${i}`,
+      })),
+      visualTracks: Array.from({ length: L.maxVisualTracks + 2 }, (_, i) => ({
+        selector: `canvas${i}`,
+      })),
+      variants: Array.from({ length: 45 }, (_, i) => ({
+        kind: "viewport",
+        value: `v${i}`,
+        motion: "same",
+        trackCount: 0,
+        triggerCount: 0,
+        interactionCount: 0,
+      })),
+    }).graph;
+    expect(graph.scenes).toHaveLength(L.maxScenes);
+    expect(graph.triggers).toHaveLength(L.maxTriggers);
+    expect(graph.tracks).toHaveLength(L.maxTracks);
+    expect(graph.timelines).toHaveLength(L.maxTimelines);
+    expect(graph.interactions).toHaveLength(L.maxInteractions);
+    expect(graph.textAnimations).toHaveLength(L.maxTextAnimations);
+    expect(graph.visualTracks).toHaveLength(L.maxVisualTracks);
+    expect(graph.variants).toHaveLength(L.maxTimelines);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+  });
+
+  it("caps nested labels, states, state maps, snap points and channel property lengths", () => {
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      timelines: [{
+        id: "tl",
+        triggerIds: [],
+        labels: Array.from({ length: 45 }, (_, i) => `label ${i}`),
+      }],
+      triggers: [{
+        selector: "#t",
+        range: {
+          scrollMode: "document",
+          snap: { points: Array.from({ length: 40 }, (_, i) => i / 40) },
+        },
+        provenance: "runtime-api",
+      }],
+      tracks: [{
+        selector: "#x",
+        provenance: "observed-time-series",
+        channels: [{
+          property: "a".repeat(300),
+          keyframes: [{ offset: 0, value: "1" }],
+          provenance: "runtime-api",
+        }],
+      }],
+      interactions: [{
+        triggerSelector: "#i",
+        action: "hover",
+        provenance: "runtime-api",
+        states: Array.from({ length: 30 }, (_, k) => ({
+          name: `state-${k}`,
+          styles: Object.fromEntries(
+            Array.from({ length: 20 }, (_, j) => [`--p${k}-${j}`, "1"]),
+          ),
+          attrs: Object.fromEntries(
+            Array.from({ length: 20 }, (_, j) => [`data-k${k}-${j}`, "1"]),
+          ),
+          timestampMs: 0,
+        })),
+      }],
+    });
+    expect(graph.timelines[0]!.labels).toHaveLength(40);
+    expect(graph.triggers[0]!.range!.snap!.points).toHaveLength(24);
+    expect(graph.tracks[0]!.channels[0]!.property).toHaveLength(L.maxLabelChars);
+    expect(graph.interactions[0]!.states).toHaveLength(24);
+    expect(Object.keys(graph.interactions[0]!.states[0]!.styles)).toHaveLength(16);
+    expect(Object.keys(graph.interactions[0]!.states[0]!.attrs)).toHaveLength(16);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+  });
+
+  it("caps serialized payload and marks truncation", () => {
+    const channels = Array.from({ length: L.maxChannelsPerTrack }, () => ({
+      property: "opacity",
+      provenance: "runtime-api",
+      confidence: 0.9,
+      keyframes: Array.from({ length: L.maxKeyframesPerChannel }, (_, k) => ({
+        offset: k / (L.maxKeyframesPerChannel - 1),
+        value: "x".repeat(L.maxValueChars),
+      })),
+    }));
+    const tracks = Array.from({ length: L.maxTracks }, (_, i) => ({
+      selector: `html>body>div:nth-of-type(${i + 1})`,
+      channels,
+      provenance: "runtime-api",
+      confidence: 0.9,
+    }));
+    const { graph } = normalizeMotionEvidence({ version: 1, tracks });
+    expect(JSON.stringify(graph).length).toBeLessThanOrEqual(L.maxPayloadChars);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+    expect(graph.limitations.length).toBeGreaterThan(0);
+  });
+
+  it("dedupes and bounds warnings and emits collection cap warnings once", () => {
+    const badTracks = Array.from({ length: 3000 }, (_, i) => ({
+      selector: `#t${i}`,
+      provenance: "bad",
+    }));
+    const { graph, warnings } = normalizeMotionEvidence({ version: 1, tracks: badTracks });
+    expect(warnings.length).toBeLessThanOrEqual(L.maxLimitations);
+    expect(new Set(warnings).size).toBe(warnings.length);
+    expect(warnings.filter((w) => /provenance/i.test(w))).toHaveLength(1);
+    expect(warnings.filter((w) => /tracks capped at/i.test(w))).toHaveLength(1);
+    expect(graph.limitations.filter((l) => /tracks capped at/i.test(l))).toHaveLength(1);
+  });
+
+  it("keeps snap null when unusable and warns on invalid or defaulted fields", () => {
+    const { graph, warnings } = normalizeMotionEvidence({
+      version: 1,
+      triggers: [{
+        selector: "#t",
+        mechanism: "gsap-scrolltrigger",
+        provenance: "runtime-api",
+        range: { scrollMode: "bogus", pin: "yes", scrub: 1, snap: {} },
+      }],
+      scenes: [{ id: "s", label: "scene", routeTransition: "yes" }],
+      interactions: [{
+        triggerSelector: "#i",
+        targetSelector: "#i",
+        action: "hover",
+        pseudo: "::marker",
+        reverse: "yes",
+        provenance: "runtime-api",
+        states: [{ name: "rest", styles: { opacity: "1" }, attrs: {} }],
+      }],
+      visualTracks: [{
+        selector: "canvas",
+        renderer: "canvas-2d",
+        provenance: "visual-inference",
+        frames: [{ atMs: 0, shotHash: "h" }],
+      }],
+    });
+    const trigger = graph.triggers[0]!;
+    expect(trigger.range!.scrollMode).toBe("document");
+    expect(trigger.range!.pin).toBe(false);
+    expect(trigger.range!.scrub).toBe(false);
+    expect(trigger.range!.snap).toBeNull();
+    expect(graph.scenes[0]!.routeTransition).toBe(false);
+    expect(graph.interactions[0]!.pseudo).toBeUndefined();
+    expect(graph.interactions[0]!.reverse).toBe(false);
+    expect(graph.interactions[0]!.states[0]!.timestampMs).toBe(0);
+    expect(graph.visualTracks[0]!.roi).toEqual({ x: 0, y: 0, width: 0, height: 0 });
+    expect(graph.visualTracks[0]!.frames[0]!.meanDelta).toBe(0);
+    expect(warnings.some((w) => /scrollMode/i.test(w))).toBe(true);
+    expect(warnings.some((w) => /pin/i.test(w))).toBe(true);
+    expect(warnings.some((w) => /pseudo/i.test(w))).toBe(true);
+    expect(warnings.some((w) => /timestampMs/i.test(w))).toBe(true);
+    expect(warnings.some((w) => /ROI/i.test(w))).toBe(true);
+    expect(warnings.some((w) => /meanDelta/i.test(w))).toBe(true);
+  });
+
+  it("isolates throwing rows and preserves valid rows", () => {
+    const throwingRow: Record<string, unknown> = {};
+    Object.defineProperty(throwingRow, "selector", {
+      get() {
+        throw new Error("boom");
+      },
+    });
+    const proxyRow = new Proxy({}, {
+      get() {
+        throw new Error("proxy");
+      },
+    });
+    const { graph, warnings } = normalizeMotionEvidence({
+      version: 1,
+      tracks: [
+        throwingRow,
+        { selector: "#ok", channels: [], provenance: "observed-time-series" },
+        proxyRow,
+        { selector: "#ok2", channels: [], provenance: "observed-time-series" },
+      ],
+    });
+    expect(graph.tracks.map((track) => track.selector)).toEqual(["#ok", "#ok2"]);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+    expect(graph.limitations.length).toBeGreaterThan(0);
+    expect(warnings.length).toBeGreaterThan(0);
   });
 });
