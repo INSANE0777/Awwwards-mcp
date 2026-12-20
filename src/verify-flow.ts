@@ -1,18 +1,23 @@
 // Step-aligned interaction verification (design §4.3): run the same scroll /
-// click / wait steps on a build and a reference page, then compare compact
-// hashed states after each step. Two fresh launches, never attach, no
-// screenshots. "same" is only claimed when both sides are complete and
-// untruncated; any missing or truncated evidence is "unknown".
+// click / wait / hover / focus / type steps on a build and a reference page,
+// then compare compact hashed states after each step. Two fresh launches,
+// never attach, no screenshots. "same" is only claimed when both sides are
+// complete and untruncated; any missing or truncated evidence is "unknown".
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { coverageFrom, type EvidenceCoverage } from "./coverage.js";
+import { redactUrlsInText } from "./public-net.js";
 import type { WaitStrategy } from "./structure.js";
 import { resolveViewport } from "./viewport.js";
 
 export const MAX_STEPS = 6;
 export const MAX_SKELETON_ELEMENTS = 800;
 export const MAX_TEXT_CHARS = 50_000;
-/** Post-action settle so scroll/click effects land before the next capture. */
+export const MAX_SELECTOR_CHARS = 300;
+export const MAX_TYPE_CHARS = 1000;
+export const MAX_SCROLL_ROOT_SCAN = 3000;
+export const MAX_SCROLL_ROOT_LABEL = 120;
+/** Post-action settle so scroll/click/hover/focus/type effects land before the next capture. */
 export const SETTLE_MS = 150;
 
 // Empty/over-long selectors and out-of-range steps are rejected here, at the
@@ -24,18 +29,31 @@ const flowActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("click").describe("Click the element matching a CSS selector"),
-    selector: z.string().min(1).max(300).describe("CSS selector to click on both pages"),
+    selector: z.string().min(1).max(MAX_SELECTOR_CHARS).describe("CSS selector to click on both pages"),
   }),
   z.object({
     action: z.literal("wait").describe("Wait for a fixed number of milliseconds"),
     ms: z.number().int().min(0).max(10_000).describe("Wait time in milliseconds (0-10000)"),
+  }),
+  z.object({
+    action: z.literal("hover").describe("Move the pointer over the element matching a CSS selector (Playwright actionability, never forced)"),
+    selector: z.string().min(1).max(MAX_SELECTOR_CHARS).describe("CSS selector to hover on both pages"),
+  }),
+  z.object({
+    action: z.literal("focus").describe("Focus the element matching a CSS selector (Playwright locator focus)"),
+    selector: z.string().min(1).max(MAX_SELECTOR_CHARS).describe("CSS selector to focus on both pages"),
+  }),
+  z.object({
+    action: z.literal("type").describe("Fill the editable element matching a CSS selector with text (Playwright locator.fill replaces the value; can target password fields)"),
+    selector: z.string().min(1).max(MAX_SELECTOR_CHARS).describe("CSS selector of the editable field to fill on both pages"),
+    text: z.string().min(1).max(MAX_TYPE_CHARS).describe("Text to fill (1-1000 chars); replaces the field's existing value and may enter text into password or other sensitive fields"),
   }),
 ]);
 
 export const verifyFlowArgsSchema = z.object({
   buildUrl: z.url().describe("URL of the build to exercise (http(s), local dev server or deployed)"),
   referenceUrl: z.url().describe("URL of the reference page to compare against"),
-  steps: z.array(flowActionSchema).min(1).max(MAX_STEPS).describe("1-6 actions run on both pages in order; each scroll/click is followed by a 150 ms settle"),
+  steps: z.array(flowActionSchema).min(1).max(MAX_STEPS).describe("1-6 actions run on both pages in order (scroll/click/wait/hover/focus/type); each scroll/click/hover/focus/type is followed by a 150 ms settle; type fills inputs via Playwright locator.fill (replaces the value) and can target password fields"),
   viewport: z.enum(["desktop", "mobile"]).optional().describe("desktop = 1440x900; mobile = 390x844 iPhone-class; both run in fresh headless launches"),
   waitStrategy: z.enum(["load", "networkidle"]).optional().describe("'load' (default) waits for load plus a 3 s settle; 'networkidle' waits for network quiet"),
 });
@@ -46,6 +64,10 @@ export type VerifyFlowArgs = z.infer<typeof verifyFlowArgsSchema>;
 export interface FlowState {
   path: string;
   scrollY: number;
+  /** Scroller scrollY was read from; absent only for legacy injected state readers. */
+  scrollMode?: "document" | "element";
+  /** tag#id.class label of the detected inner scroller when scrollMode is "element". */
+  scrollRoot?: string;
   skeletonHash: string;
   textHash: string;
   elementCount: number;
@@ -53,6 +75,13 @@ export interface FlowState {
   textTruncated: boolean;
   complete: boolean;
   error?: string;
+}
+
+export interface FlowScrollInfo {
+  scrollMode: "document" | "element";
+  scrollRoot?: string;
+  /** True when the bounded scroll-root DOM scan hit its node cap. */
+  detectionTruncated: boolean;
 }
 
 export interface FlowStep {
@@ -69,6 +98,11 @@ export interface FlowReport {
   referenceUrl: string;
   steps: FlowStep[];
   evidenceCoverage: EvidenceCoverage;
+  /** Per-side detected scroll root used by scroll actions and scrollY reads. */
+  scroll?: {
+    build: FlowScrollInfo;
+    reference: FlowScrollInfo;
+  };
 }
 
 export interface FlowRawState {
@@ -77,6 +111,8 @@ export interface FlowRawState {
   skeleton: string[];
   elementCount: number;
   text: string;
+  scrollMode?: "document" | "element";
+  scrollRoot?: string;
 }
 
 export interface OpenedFlowPage {
@@ -93,8 +129,12 @@ export interface VerifyFlowDeps {
   openFn?: (url: string, opts: FlowOpenOptions) => Promise<OpenedFlowPage>;
   stateFn?: (page: any) => Promise<FlowState>;
   clickFn?: (page: any, selector: string) => Promise<void>;
+  hoverFn?: (page: any, selector: string) => Promise<void>;
+  focusFn?: (page: any, selector: string) => Promise<void>;
+  typeFn?: (page: any, selector: string, text: string) => Promise<void>;
   scrollFn?: (page: any, y: number) => Promise<void>;
   waitFn?: (page: any, ms: number) => Promise<void>;
+  scrollRootFn?: (page: any) => Promise<FlowScrollInfo>;
 }
 
 const INSTALL_HINT =
@@ -137,10 +177,17 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
   const elementCount = Number.isFinite(raw.elementCount)
     ? Math.max(0, Math.trunc(raw.elementCount))
     : skeleton.length;
+  const scrollMode: "document" | "element" = raw.scrollMode === "element" ? "element" : "document";
+  const scrollRoot =
+    scrollMode === "element" && typeof raw.scrollRoot === "string" && raw.scrollRoot.trim()
+      ? redactUrlsInText(raw.scrollRoot.trim()).slice(0, MAX_SCROLL_ROOT_LABEL)
+      : undefined;
 
   return {
     path: typeof raw.path === "string" ? raw.path : "",
     scrollY: Number.isFinite(raw.scrollY) ? raw.scrollY : 0,
+    scrollMode,
+    ...(scrollRoot ? { scrollRoot } : {}),
     skeletonHash: skeletonHash(skeleton.slice(0, MAX_SKELETON_ELEMENTS)),
     textHash: textHash(text),
     elementCount,
@@ -151,13 +198,207 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
   };
 }
 
-// Runs IN THE PAGE via page.evaluate(READ_STATE_SNIPPET, MAX_SKELETON_ELEMENTS).
-// Plain function expression (no arrow — page.evaluate re-serializes the source)
-// with zero outer references; browser globals go through globalThis because the
-// Node tsconfig has no DOM lib. Body-scoped: head metadata must not count as
-// visible structure, and the node cap arrives as an argument from stateFromRaw.
-const READ_STATE_SNIPPET = function (limit: number): FlowRawState {
+// Runs IN THE PAGE via page.evaluate(SCROLL_ROOT_SNIPPET, { scanLimit }). Mirrors
+// page-probe/structure's inner-scroller heuristic: when the document itself
+// does not scroll, pick the largest visible overflow-y:auto|scroll element whose
+// content overflows. Bounded to scanLimit scanned elements and flags truncation.
+// Plain function expression, zero outer references (page.evaluate re-serializes).
+export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
+  mode: "document" | "element";
+  scrollRoot?: string;
+  truncated: boolean;
+} {
   const g = globalThis as any;
+  const doc = g.document;
+  const de = doc && doc.documentElement ? doc.documentElement : null;
+  const body = doc && doc.body ? doc.body : null;
+  const vw = Number(g.innerWidth || (de && de.clientWidth) || 0);
+  const vh = Number(g.innerHeight || (de && de.clientHeight) || 0);
+  const scanLimit = Math.max(0, Math.floor(Number(arg && arg.scanLimit) || 0));
+  let truncated = false;
+  let scroller: any = null;
+  let bestArea = 0;
+  try {
+    const bodyHeight = body ? Number(body.scrollHeight || 0) : 0;
+    const docHeight = Math.max(
+      Number(de && de.scrollHeight) || 0,
+      bodyHeight,
+      vh,
+    );
+    if (!(docHeight > vh + 100)) {
+      const all = doc.querySelectorAll("*");
+      const total = Number(all && all.length) || 0;
+      if (total > scanLimit) truncated = true;
+      for (let i = 0; i < total && i < scanLimit; i++) {
+        const el = all[i];
+        if (!el || el === body || el === de) continue;
+        let sh = 0;
+        let ch = 0;
+        try {
+          sh = Number(el.scrollHeight) || 0;
+          ch = Number(el.clientHeight) || 0;
+        } catch {
+          continue;
+        }
+        if (!(sh > ch + 100)) continue;
+        let s: any = null;
+        try {
+          s = g.getComputedStyle(el);
+        } catch {
+          continue;
+        }
+        if (!s) continue;
+        const oy = String(s.overflowY);
+        if (oy !== "auto" && oy !== "scroll") continue;
+        if (String(s.display) === "none" || String(s.visibility) === "hidden") continue;
+        let r: any = null;
+        try {
+          r = el.getBoundingClientRect();
+        } catch {
+          continue;
+        }
+        const w = Number(r && r.width) || 0;
+        const h = Number(r && r.height) || 0;
+        if (w <= 0 || h <= 0) continue;
+        const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
+        const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
+        const visibleW = Math.max(0, Math.min(left + w, vw) - Math.max(left, 0));
+        const visibleH = Math.max(0, Math.min(top + h, vh) - Math.max(top, 0));
+        if (visibleW <= 0 || visibleH <= 0) continue;
+        const area = visibleW * visibleH;
+        if (area > bestArea) {
+          bestArea = area;
+          scroller = el;
+        }
+      }
+    }
+  } catch {}
+  const marker = "data-__verify_flow_scrollroot";
+  try {
+    const stale = doc.querySelectorAll("[" + marker + "]");
+    for (let i = 0; i < stale.length && i < 5; i++) {
+      try {
+        stale[i].removeAttribute(marker);
+      } catch {}
+    }
+  } catch {}
+  if (scroller) {
+    try {
+      scroller.setAttribute(marker, "1");
+    } catch {}
+    let label = String(scroller.tagName || "").toLowerCase() || "element";
+    if (scroller.id) label += "#" + String(scroller.id).slice(0, 60);
+    try {
+      const cl = scroller.classList;
+      if (cl && cl.length) label += "." + String(cl[0]).slice(0, 60);
+    } catch {}
+    return {
+      mode: "element",
+      scrollRoot: label.slice(0, 120),
+      truncated,
+    };
+  }
+  return { mode: "document", truncated };
+};
+
+// Runs IN THE PAGE via page.evaluate(SCROLL_TO_SNIPPET, { y, mode }). Scrolls
+// the marked inner scroller (mode "element") or window; pins scroll-behavior so
+// smooth-scroll pages land before the settle. Plain function expression.
+export const SCROLL_TO_SNIPPET = function (arg: { y: number; mode?: string }): number {
+  const g = globalThis as any;
+  const doc = g.document;
+  const y = Math.max(0, Number(arg && arg.y) || 0);
+  let scroller: any = null;
+  if (arg && arg.mode === "element") {
+    try {
+      scroller = doc ? doc.querySelector("[data-__verify_flow_scrollroot]") : null;
+    } catch {}
+  }
+  if (scroller) {
+    let style: any = null;
+    let prevBehavior = "";
+    let prevPriority = "";
+    try {
+      style = scroller.style;
+      if (
+        style &&
+        typeof style.getPropertyValue === "function" &&
+        typeof style.setProperty === "function"
+      ) {
+        prevBehavior = String(style.getPropertyValue("scroll-behavior") || "");
+        prevPriority =
+          typeof style.getPropertyPriority === "function"
+            ? String(style.getPropertyPriority("scroll-behavior") || "")
+            : "";
+        style.setProperty("scroll-behavior", "auto", "important");
+      }
+    } catch {
+      style = null;
+    }
+    try {
+      if (typeof scroller.scrollTo === "function") {
+        try {
+          scroller.scrollTo({ left: 0, top: y, behavior: "instant" });
+        } catch {
+          try {
+            scroller.scrollTo(0, y);
+          } catch {
+            scroller.scrollTop = y;
+          }
+        }
+      } else {
+        scroller.scrollTop = y;
+      }
+    } catch {}
+    try {
+      if (style && typeof style.setProperty === "function") {
+        if (prevBehavior) style.setProperty("scroll-behavior", prevBehavior, prevPriority);
+        else if (typeof style.removeProperty === "function") {
+          style.removeProperty("scroll-behavior");
+        }
+      }
+    } catch {}
+    try {
+      const top = Number(scroller.scrollTop);
+      return Number.isFinite(top) ? top : y;
+    } catch {
+      return y;
+    }
+  }
+  try {
+    const win = g.window || g;
+    if (win && typeof win.scrollTo === "function") {
+      try {
+        win.scrollTo({ left: 0, top: y, behavior: "instant" });
+      } catch {
+        try {
+          win.scrollTo(0, y);
+        } catch {}
+      }
+    }
+  } catch {}
+  try {
+    return Number(g.window && g.window.scrollY) || Number(g.scrollY) || 0;
+  } catch {
+    return 0;
+  }
+};
+
+// Runs IN THE PAGE via page.evaluate(READ_STATE_SNIPPET, MAX_SKELETON_ELEMENTS)
+// for document scrolling, or ({ limit, mode: "element" }) when an inner
+// scroller was detected. Plain function expression (no arrow — page.evaluate
+// re-serializes the source) with zero outer references; browser globals go
+// through globalThis because the Node tsconfig has no DOM lib. Body-scoped:
+// head metadata must not count as visible structure, and the node cap arrives
+// as an argument from stateFromRaw.
+const READ_STATE_SNIPPET = function (
+  arg: number | { limit: number; mode?: string },
+): FlowRawState {
+  const g = globalThis as any;
+  const limit = typeof arg === "number"
+    ? arg
+    : Math.max(0, Math.floor(Number(arg && arg.limit) || 0));
+  const mode = arg && typeof arg === "object" ? String((arg as any).mode || "") : "";
   const doc = g.document;
   const body = doc ? doc.body : null;
   const nodes = body ? body.querySelectorAll("*") : [];
@@ -169,19 +410,70 @@ const READ_STATE_SNIPPET = function (limit: number): FlowRawState {
     const cls = element.classList.length > 0 ? "." + element.classList[0] : "";
     skeleton.push(element.tagName.toLowerCase() + id + cls);
   }
+  let scrollY = Number(g.window && g.window.scrollY) || 0;
+  let scrollMode: "document" | "element" = "document";
+  if (mode === "element") {
+    let scroller: any = null;
+    try {
+      scroller = doc ? doc.querySelector("[data-__verify_flow_scrollroot]") : null;
+    } catch {}
+    if (scroller) {
+      scrollMode = "element";
+      const top = Number(scroller.scrollTop);
+      if (Number.isFinite(top)) scrollY = top;
+    }
+  }
   return {
     path: g.location.pathname + g.location.search,
-    scrollY: g.window.scrollY,
+    scrollY,
+    scrollMode,
     skeleton,
     elementCount: nodes.length,
     text: body ? body.innerText : "",
   };
 };
 
+/** Detect the page scroller (window or largest visible inner scroller), bounded to MAX_SCROLL_ROOT_SCAN nodes. */
+export async function detectScrollRoot(page: any): Promise<FlowScrollInfo> {
+  try {
+    const raw = (await page.evaluate(SCROLL_ROOT_SNIPPET, {
+      scanLimit: MAX_SCROLL_ROOT_SCAN,
+    })) as { mode?: string; scrollRoot?: string; truncated?: boolean } | null;
+    if (
+      raw &&
+      raw.mode === "element" &&
+      typeof raw.scrollRoot === "string" &&
+      raw.scrollRoot.trim()
+    ) {
+      return {
+        scrollMode: "element",
+        scrollRoot: redactUrlsInText(raw.scrollRoot.trim()).slice(0, MAX_SCROLL_ROOT_LABEL),
+        detectionTruncated: raw.truncated === true,
+      };
+    }
+    return { scrollMode: "document", detectionTruncated: !!(raw && raw.truncated === true) };
+  } catch {
+    return { scrollMode: "document", detectionTruncated: false };
+  }
+}
+
 /** Default state reader: one evaluate, bounded to the body's first MAX_SKELETON_ELEMENTS nodes. */
-export async function readPageState(page: any): Promise<FlowState> {
-  const raw = (await page.evaluate(READ_STATE_SNIPPET, MAX_SKELETON_ELEMENTS)) as FlowRawState;
-  return stateFromRaw(raw);
+export async function readPageState(
+  page: any,
+  scrollInfo?: FlowScrollInfo,
+): Promise<FlowState> {
+  const elementMode = scrollInfo?.scrollMode === "element";
+  const raw = (await page.evaluate(
+    READ_STATE_SNIPPET,
+    elementMode
+      ? { limit: MAX_SKELETON_ELEMENTS, mode: "element" }
+      : MAX_SKELETON_ELEMENTS,
+  )) as FlowRawState;
+  const state = stateFromRaw(raw);
+  if (elementMode && state.scrollMode === "element" && scrollInfo?.scrollRoot && !state.scrollRoot) {
+    state.scrollRoot = scrollInfo.scrollRoot;
+  }
+  return state;
 }
 
 async function openWithPlaywright(
@@ -215,7 +507,7 @@ async function openWithPlaywright(
 }
 
 const message = (err: unknown): string =>
-  (err instanceof Error ? err.message : String(err)).slice(0, 500);
+  redactUrlsInText(err instanceof Error ? err.message : String(err)).slice(0, 500);
 
 function errorState(error: string): FlowState {
   return {
@@ -238,6 +530,9 @@ function withError(state: FlowState, error: string): FlowState {
 function actionLabel(step: FlowAction): string {
   if (step.action === "scroll") return `scroll y=${step.y}`;
   if (step.action === "click") return `click ${step.selector}`;
+  if (step.action === "hover") return `hover ${step.selector}`;
+  if (step.action === "focus") return `focus ${step.selector}`;
+  if (step.action === "type") return `type ${step.selector} ${JSON.stringify(step.text)}`;
   return `wait ${step.ms}ms`;
 }
 
@@ -258,8 +553,11 @@ function compareStates(
 
   const buildDelta = build.scrollY - buildBaseline.scrollY;
   const referenceDelta = reference.scrollY - referenceBaseline.scrollY;
+  const buildMode = build.scrollMode ?? "document";
+  const referenceMode = reference.scrollMode ?? "document";
   const changed: Array<[string, boolean]> = [
     ["path", build.path !== reference.path],
+    ["scrollMode", buildMode !== referenceMode],
     ["scrollDelta", buildDelta !== referenceDelta],
     ["skeleton", build.skeletonHash !== reference.skeletonHash],
     ["text", build.textHash !== reference.textHash],
@@ -279,24 +577,72 @@ function compareStates(
   return { status: differences.length > 0 ? "changed" : "same", differences };
 }
 
+// Locator actions use the first match so repeated selectors match click's
+// first-match behaviour; hover omits force so Playwright actionability applies.
+function locatorFor(page: any, selector: string): any {
+  const locator = page.locator(selector);
+  return locator && typeof locator.first === "function" ? locator.first() : locator;
+}
+
 export async function verifyFlow(
   args: VerifyFlowArgs,
   deps: VerifyFlowDeps = {},
 ): Promise<FlowReport | { error: string }> {
+  const scrollInfoByPage = new Map<any, FlowScrollInfo>();
   const open = deps.openFn ?? openWithPlaywright;
-  const readState = deps.stateFn ?? readPageState;
+  const readState =
+    deps.stateFn ??
+    ((page: any) => readPageState(page, scrollInfoByPage.get(page)));
   const click = deps.clickFn ?? ((page: any, selector: string) => page.click(selector));
+  const hover =
+    deps.hoverFn ??
+    ((page: any, selector: string) => locatorFor(page, selector).hover());
+  const focus =
+    deps.focusFn ??
+    ((page: any, selector: string) => locatorFor(page, selector).focus());
+  const type =
+    deps.typeFn ??
+    ((page: any, selector: string, text: string) =>
+      locatorFor(page, selector).fill(text));
   const scroll =
     deps.scrollFn ??
     ((page: any, y: number) =>
-      page.evaluate(function (pos: number) {
-        (globalThis as any).window.scrollTo(0, pos);
-      }, y));
+      page.evaluate(SCROLL_TO_SNIPPET, {
+        y,
+        mode: scrollInfoByPage.get(page)?.scrollMode === "element" ? "element" : "document",
+      }));
   const wait = deps.waitFn ?? ((page: any, ms: number) => page.waitForTimeout(ms));
+  const detectScroll = deps.scrollRootFn ?? detectScrollRoot;
 
   const opts: FlowOpenOptions = {
     viewport: args.viewport,
     waitStrategy: args.waitStrategy,
+  };
+
+  const detectFor = async (page: any): Promise<FlowScrollInfo> => {
+    let info: FlowScrollInfo;
+    try {
+      const raw = await detectScroll(page);
+      const mode =
+        raw &&
+        raw.scrollMode === "element" &&
+        typeof raw.scrollRoot === "string" &&
+        raw.scrollRoot.trim()
+          ? "element"
+          : "document";
+      const root = mode === "element"
+        ? redactUrlsInText(String(raw.scrollRoot).trim()).slice(0, MAX_SCROLL_ROOT_LABEL)
+        : undefined;
+      info = {
+        scrollMode: mode,
+        ...(root ? { scrollRoot: root } : {}),
+        detectionTruncated: !!(raw && raw.detectionTruncated === true),
+      };
+    } catch {
+      info = { scrollMode: "document", detectionTruncated: false };
+    }
+    scrollInfoByPage.set(page, info);
+    return info;
   };
 
   const capture = async (page: any): Promise<FlowState> => {
@@ -314,6 +660,15 @@ export async function verifyFlow(
         await wait(page, SETTLE_MS);
       } else if (step.action === "click") {
         await click(page, step.selector);
+        await wait(page, SETTLE_MS);
+      } else if (step.action === "hover") {
+        await hover(page, step.selector);
+        await wait(page, SETTLE_MS);
+      } else if (step.action === "focus") {
+        await focus(page, step.selector);
+        await wait(page, SETTLE_MS);
+      } else if (step.action === "type") {
+        await type(page, step.selector, step.text);
         await wait(page, SETTLE_MS);
       } else {
         await wait(page, step.ms);
@@ -340,6 +695,11 @@ export async function verifyFlow(
   }
 
   try {
+    // Detect each page's scroller before the baseline so capture and scroll
+    // actions agree on where scrollY comes from.
+    const buildScroll = await detectFor(buildOpened.page);
+    const referenceScroll = await detectFor(referenceOpened.page);
+
     // Step 0 is each side's baseline; deltas are measured from it. A baseline
     // capture failure is not silently absorbed into an empty baseline.
     const baselineErrors: string[] = [];
@@ -380,6 +740,21 @@ export async function verifyFlow(
         step.reference.textTruncated,
     );
     const limitations = [...baselineErrors];
+    if (buildScroll.detectionTruncated) {
+      limitations.push(
+        `build scroll-root detection was truncated at ${MAX_SCROLL_ROOT_SCAN} elements; an inner scroller may have been missed`,
+      );
+    }
+    if (referenceScroll.detectionTruncated) {
+      limitations.push(
+        `reference scroll-root detection was truncated at ${MAX_SCROLL_ROOT_SCAN} elements; an inner scroller may have been missed`,
+      );
+    }
+    if (args.steps.some((step) => step.action === "type")) {
+      limitations.push(
+        "type actions fill (replace) field values via Playwright locator.fill and may enter text into password or other sensitive fields",
+      );
+    }
     if (truncated) {
       limitations.push(
         `some states were truncated (skeleton >${MAX_SKELETON_ELEMENTS} elements or text >${MAX_TEXT_CHARS} chars); equality cannot be proven`,
@@ -390,6 +765,7 @@ export async function verifyFlow(
       buildUrl: args.buildUrl,
       referenceUrl: args.referenceUrl,
       steps,
+      scroll: { build: buildScroll, reference: referenceScroll },
       // collected = steps with decisive same/changed evidence.
       evidenceCoverage: coverageFrom({
         collected: steps.length - unknown,

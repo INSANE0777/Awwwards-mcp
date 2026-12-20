@@ -8,6 +8,7 @@ import { createServer } from "../src/server-instance.js";
 import { compactVerifyReport } from "../src/server/types.js";
 import { verifyBuildOutputSchema } from "../src/verify-contracts.js";
 import type { BandDiagnostic, VerifyReport } from "../src/verify-build.js";
+import type { FidelityResult } from "../src/fidelity.js";
 
 const dirs: string[] = [];
 const tmpDir = () => {
@@ -146,6 +147,49 @@ describe("verify_build output contract", () => {
     expect("domDiff" in (compact.structuredContent as any)).toBe(false);
     expect(verifyBuildOutputSchema.safeParse(compact.structuredContent).success).toBe(true);
     await expect(validate(serverFor(h), compact)).resolves.toBeUndefined();
+  });
+
+  it("validates an optional fidelity block on both schema branches", async () => {
+    const fidelity: FidelityResult = {
+      status: "comparable",
+      metrics: {
+        blockMatch: 0.9,
+        text: 1,
+        position: 0.95,
+        overlap: 0.92,
+        size: 1,
+        color: 1,
+        style: 0.8,
+      },
+      counts: {
+        referenceBlocks: 2,
+        buildBlocks: 2,
+        matched: 2,
+        refOnly: 0,
+        buildOnly: 0,
+        truncated: false,
+      },
+      deltas: [],
+      pixel: null,
+      limitations: ["DOM+visual evidence only"],
+    };
+    const report: VerifyReport = { ...fullReport(), fidelity };
+    const h = handlersFor(report);
+
+    const full = await h.verify_build({
+      buildUrl: report.buildUrl,
+      referenceUrl: report.referenceUrl,
+    });
+    expect((full.structuredContent as any).fidelity).toEqual(fidelity);
+    expect(verifyBuildOutputSchema.safeParse(full.structuredContent).success).toBe(true);
+    await expect(validate(serverFor(h), full)).resolves.toBeUndefined();
+
+    // The compact branch schema accepts fidelity when the handler carries it
+    // whole (same pattern as scene3d); compactVerifyReport wiring lives in the
+    // handler layer.
+    expect(
+      verifyBuildOutputSchema.safeParse({ ...compactVerifyReport(report), fidelity }).success,
+    ).toBe(true);
   });
 
   it("keeps errors as isError with no structured success payload", async () => {

@@ -47,19 +47,19 @@ describe("S1 conditional CSS: <style media>", () => {
 
   it("Vite rebuild output carries the conditional rule after its base rule", () => {
     const files = byPath(emitVite(splitBuild(rebuild), "unused", "x").files);
-    const css = files["src/styles/section-1.css"] ?? "";
+    const css = files["src/styles/site.css"] ?? "";
     expect(css).toContain(MEDIA_HERO);
     expect(css).toContain(LATE_TAIL);
     const main = files["src/main.js"] ?? "";
-    expect(main).toContain('import "./styles/section-1.css";');
+    expect(main).toContain('import "./styles/site.css";');
   });
 
   it("Astro rebuild output carries the conditional rule and imports its stylesheet", () => {
     const files = byPath(emitAstro(splitBuild(rebuild), "unused", "x").files);
-    const css = files["src/styles/section-1.css"] ?? "";
+    const css = files["src/styles/site.css"] ?? "";
     expect(css).toContain(MEDIA_HERO);
     expect(css).toContain(LATE_TAIL);
-    expect(files["src/pages/index.astro"] ?? "").toContain('import "../styles/section-1.css";');
+    expect(files["src/pages/index.astro"] ?? "").toContain('import "../styles/site.css";');
   });
 
   it("Next rebuild output carries the conditional rule in globals.css in source order", () => {
@@ -138,6 +138,43 @@ describe("S1 conditional CSS: <style media>", () => {
     expect(conditional).toBeGreaterThanOrEqual(0);
     expect(unconditional).toBeGreaterThan(conditional);
     expect(styles.siteCss).not.toContain(":root");
+  });
+
+  it("keeps enclosing @media/@supports/@layer wrappers on conditioned :root rules in source order", () => {
+    const styles = splitStyles(
+      `<style>
+        :root { --ink: rgb(1, 2, 3); }
+        @media (min-width: 700px) { :root { --ink: rgb(9, 8, 7); } }
+        @supports (display: grid) { :root { --sup: rgb(7, 8, 9); } }
+        @layer base { :root { --layer: rgb(5, 6, 7); } }
+        @media (min-width: 700px) { @supports (display: grid) { :root { --both: rgb(2, 3, 4); } } }
+      </style>`,
+    );
+    expect(styles.tokensCss).toContain("@media (min-width: 700px) { :root { --ink: rgb(9, 8, 7); } }");
+    expect(styles.tokensCss).toContain("@supports (display: grid) { :root { --sup: rgb(7, 8, 9); } }");
+    expect(styles.tokensCss).toContain("@layer base { :root { --layer: rgb(5, 6, 7); } }");
+    expect(styles.tokensCss).toContain(
+      "@media (min-width: 700px) { @supports (display: grid) { :root { --both: rgb(2, 3, 4); } } }",
+    );
+    const positions = order(styles.tokensCss, [
+      ":root { --ink: rgb(1, 2, 3); }",
+      "@media (min-width: 700px) { :root { --ink: rgb(9, 8, 7); } }",
+      "@supports (display: grid) { :root { --sup: rgb(7, 8, 9); } }",
+      "@layer base { :root { --layer: rgb(5, 6, 7); } }",
+    ]);
+    expect(positions.every((p, i) => p >= 0 && (i === 0 || p > (positions[i - 1] ?? -1)))).toBe(true);
+    expect(styles.siteCss).not.toContain(":root");
+    // Conditional-before-unconditional source order stays intact.
+    const ordered = splitStyles(
+      '<style>@supports (display: grid) { :root { --x: rgb(1, 2, 3); } } :root { --x: rgb(4, 5, 6); }</style>',
+    );
+    expect(ordered.tokensCss.indexOf("@supports")).toBeLessThan(ordered.tokensCss.indexOf(":root { --x: rgb(4, 5, 6); }"));
+    // A leading @layer order statement travels with extracted layered tokens.
+    const layered = splitStyles(
+      "<style>@layer theme, base; @layer base { :root { --x: rgb(1, 2, 3); } } @layer theme { :root { --x: rgb(4, 5, 6); } }</style>",
+    );
+    expect(layered.tokensCss.startsWith("@layer theme, base;")).toBe(true);
+    expect(layered.tokensCss.indexOf("@layer base {")).toBeLessThan(layered.tokensCss.indexOf("@layer theme {"));
   });
 
   it("does not rebucket pre-existing @media rules from plain <style> blocks", () => {

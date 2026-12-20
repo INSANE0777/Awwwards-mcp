@@ -104,5 +104,73 @@ if (!browser && REQUIRED) {
         }
       });
     }
+
+    it("cascade-rebuild fixture: conflicts across former bucket boundaries keep source order", { timeout: 60_000 }, async () => {
+      const sourcePath = join(FIXTURES, "cascade-rebuild.html");
+      const source = readFileSync(sourcePath, "utf8");
+      const generated = await builtViteHtml(sourcePath);
+      for (const width of [500, 800]) {
+        const page = await browser!.newPage({ viewport: { width, height: 800 } });
+        try {
+          await load(page, source);
+          const reference = await page.evaluate(() => {
+            const lead = document.querySelector("#lead");
+            const plain = document.querySelector("#plain");
+            if (!lead || !plain) throw new Error("fixture elements missing");
+            return { lead: getComputedStyle(lead).color, plain: getComputedStyle(plain).color };
+          });
+          await load(page, generated);
+          const rebuilt = await page.evaluate(() => {
+            const lead = document.querySelector("#lead");
+            const plain = document.querySelector("#plain");
+            if (!lead || !plain) throw new Error("fixture elements missing");
+            return { lead: getComputedStyle(lead).color, plain: getComputedStyle(plain).color };
+          });
+          expect(rebuilt).toEqual(reference);
+          expect(rebuilt.lead).toBe(width >= 700 ? "rgb(10, 11, 12)" : "rgb(9, 8, 7)");
+          expect(rebuilt.plain).toBe(width >= 700 ? "rgb(10, 11, 12)" : "rgb(4, 5, 6)");
+        } finally {
+          await page.close();
+        }
+      }
+    });
+
+    it("root-conditions-rebuild fixture: @media/@supports/@layer :root cascade parity", { timeout: 60_000 }, async () => {
+      const sourcePath = join(FIXTURES, "root-conditions-rebuild.html");
+      const source = readFileSync(sourcePath, "utf8");
+      const generated = await builtViteHtml(sourcePath);
+      expect(generated).toContain("@media (min-width: 700px) { :root { --ink: rgb(9, 8, 7); } }");
+      expect(generated).toContain("@supports (display: grid) { :root { --sup: rgb(7, 8, 9); } }");
+      expect(generated).toContain("@layer base { :root { --layer: rgb(5, 6, 7); --layer-only: rgb(4, 5, 6); } }");
+      const state = (page: Page) =>
+        page.evaluate(() => {
+          const root = getComputedStyle(document.documentElement);
+          const lead = document.querySelector(".lead");
+          if (!lead) throw new Error("fixture element missing");
+          return {
+            ink: root.getPropertyValue("--ink").trim(),
+            sup: root.getPropertyValue("--sup").trim(),
+            layer: root.getPropertyValue("--layer").trim(),
+            layerOnly: root.getPropertyValue("--layer-only").trim(),
+            color: getComputedStyle(lead).color,
+          };
+        });
+      for (const width of [500, 800]) {
+        const page = await browser!.newPage({ viewport: { width, height: 800 } });
+        try {
+          await load(page, source);
+          const reference = await state(page);
+          await load(page, generated);
+          const rebuilt = await state(page);
+          expect(rebuilt).toEqual(reference);
+          expect(rebuilt.ink).toBe(width >= 700 ? "rgb(9, 8, 7)" : "rgb(1, 2, 3)");
+          expect(rebuilt.sup).toBe("rgb(7, 8, 9)");
+          expect(rebuilt.layer).toBe("rgb(1, 2, 3)");
+          expect(rebuilt.layerOnly).toBe("rgb(4, 5, 6)");
+        } finally {
+          await page.close();
+        }
+      }
+    });
   });
 }

@@ -133,6 +133,21 @@ describe("audit metadata", () => {
         field: "ms",
         words: ["Wait time"],
       },
+      hover: {
+        action: "Move the pointer over the element matching a CSS selector (Playwright actionability, never forced)",
+        field: "selector",
+        words: ["CSS selector"],
+      },
+      focus: {
+        action: "Focus the element matching a CSS selector (Playwright locator focus)",
+        field: "selector",
+        words: ["CSS selector"],
+      },
+      type: {
+        action: "Fill the editable element matching a CSS selector with text (Playwright locator.fill replaces the value; can target password fields)",
+        field: "text",
+        words: ["replaces"],
+      },
     };
     for (const [kind, { action, field, words }] of Object.entries(expected)) {
       const branch = branches.find((candidate) => candidate.properties.action?.const === kind);
@@ -162,6 +177,14 @@ describe("audit metadata", () => {
   it("describes analyze_bundle.url", () => {
     const description: string = schemaFor("analyze_bundle").properties.url?.description ?? "";
     expect(description).toContain("script chunks");
+  });
+
+  it("advertises the opt-in fidelity gate and build_project motion options", () => {
+    const fidelity: string = schemaFor("verify_build").properties.fidelity?.description ?? "";
+    expect(fidelity).toContain("evidence");
+    expect(fidelity).toContain("deltas");
+    expect(schemaFor("build_project").properties.motion?.description ?? "").toContain("census");
+    expect(schemaFor("build_project").properties.authored?.description ?? "").toContain("skeletons");
   });
 });
 

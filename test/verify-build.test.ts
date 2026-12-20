@@ -11,8 +11,10 @@ import {
   diffComponentTrees,
   compactScrollCensus,
   compactHoverCensus,
+  fidelityEvidenceLine,
 } from "../src/verify-build.js";
 import type { BandRow, MotionCensusInput, DomDiffResult } from "../src/verify-build.js";
+import type { FidelityResult } from "../src/fidelity.js";
 import type { PageStructure } from "../src/structure.js";
 import type { CensusAcquisition, ScrollCensus } from "../src/census.js";
 import type { HoverCensus } from "../src/hover-census.js";
@@ -952,6 +954,205 @@ describe("verifyBuild orchestrator", () => {
       expect(report.evidence).toHaveLength(7);
       expect(report.evidence[6]).toBe("dom: 0 missing, 0 extra, 0 rectDrift (body) (incomplete)");
       expect(report.domDiff!.incomplete).toBe(true);
+    });
+  });
+
+  describe("fidelity (opt-in)", () => {
+    const fakeFidelity = (): FidelityResult => ({
+      status: "comparable",
+      metrics: {
+        blockMatch: 0.9,
+        text: 1,
+        position: 0.95,
+        overlap: 0.92,
+        size: 1,
+        color: 1,
+        style: 0.8,
+      },
+      counts: {
+        referenceBlocks: 2,
+        buildBlocks: 2,
+        matched: 2,
+        refOnly: 0,
+        buildOnly: 0,
+        truncated: false,
+      },
+      deltas: [],
+      pixel: {
+        width: 1440,
+        height: 900,
+        changedPixelFraction: 0.01,
+        meanAbsoluteChannelError: 0.002,
+        threshold: 0.1,
+      },
+      limitations: ["DOM+visual evidence only"],
+    });
+    const common = {
+      buildUrl: "https://build.test",
+      referenceUrl: "https://ref.test",
+      structureFn: async () => refStruct(),
+      scrollFn: async () => scrollCensus(),
+      hoverFn: async () => hoverCensus(),
+    };
+
+    it("default run never calls fidelityFn and never carries the fidelity key", async () => {
+      const fidelityFn = async (): Promise<FidelityResult> => {
+        throw new Error("fidelityFn must not be called without fidelity");
+      };
+      const report = await verifyBuild({ ...common, fidelityFn, ...offlineEvidence });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(Object.keys(report)).not.toContain("fidelity");
+      expect(report.evidence).toHaveLength(6);
+      expect(report.evidence.some((line) => line.startsWith("fidelity:"))).toBe(false);
+    });
+
+    it("runs fidelityFn, appends one evidence line and keeps legacy score/verdict/evidence intact", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+
+      const seen: Array<Record<string, unknown>> = [];
+      const fake = fakeFidelity();
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async (args) => {
+          seen.push({ ...args });
+          return fake;
+        },
+        viewport: "mobile",
+        waitStrategy: "networkidle",
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(seen).toEqual([
+        {
+          referenceUrl: "https://ref.test",
+          buildUrl: "https://build.test",
+          viewport: "mobile",
+          waitStrategy: "networkidle",
+        },
+      ]);
+      expect(report.fidelity).toEqual(fake);
+      expect(report.evidence).toHaveLength(control.evidence.length + 1);
+      expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+      expect(report.evidence.at(-1)).toBe(fidelityEvidenceLine(fake));
+      expect(report.evidence.at(-1)).toContain("fidelity: comparable");
+      expect(report.evidence.at(-1)).toContain("blockMatch=0.90");
+      expect(report.evidence.at(-1)).toContain("changed=0.0100");
+      // Legacy scores/verdict/fingerprints stay structure+motion only.
+      expect(report.overall).toBe(control.overall);
+      expect(report.verdict).toBe(control.verdict);
+      expect(report.bands).toEqual(control.bands);
+      expect(report.motion).toEqual(control.motion);
+    });
+
+    it("degrades fidelity failures to an inconclusive block with redacted URLs", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error("boom at https://secret.test/path?token=abc123#frag");
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(report.overall).toBe(control.overall);
+      expect(report.verdict).toBe(control.verdict);
+      expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+      expect(report.evidence.at(-1)).toMatch(/^fidelity: inconclusive \(/);
+      expect(report.fidelity).toBeDefined();
+      const f = report.fidelity!;
+      expect(f.status).toBe("inconclusive");
+      expect(Object.values(f.metrics).every((v) => v === null)).toBe(true);
+      expect(f.counts).toEqual({
+        referenceBlocks: 0,
+        buildBlocks: 0,
+        matched: 0,
+        refOnly: 0,
+        buildOnly: 0,
+        truncated: false,
+      });
+      expect(f.deltas).toEqual([]);
+      expect(f.pixel).toBeNull();
+      expect(f.error).toContain("boom at https://secret.test/path");
+      expect(f.error).not.toContain("abc123");
+      expect(f.error).not.toContain("frag");
+      expect(report.evidence.at(-1)).not.toContain("abc123");
+    });
+
+    it("keeps an injected inconclusive fidelity result and formats null metrics as n/a", async () => {
+      const inconclusive: FidelityResult = {
+        status: "inconclusive",
+        metrics: {
+          blockMatch: null,
+          text: null,
+          position: null,
+          overlap: null,
+          size: null,
+          color: null,
+          style: null,
+        },
+        counts: {
+          referenceBlocks: 3,
+          buildBlocks: 0,
+          matched: 0,
+          refOnly: 3,
+          buildOnly: 0,
+          truncated: false,
+        },
+        deltas: [],
+        pixel: null,
+        limitations: ["no visible DOM blocks were extracted from the build page"],
+        error: "no visible DOM blocks were extracted from the build page",
+      };
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => inconclusive,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(report.fidelity).toEqual(inconclusive);
+      expect(report.evidence.at(-1)).toBe(
+        "fidelity: inconclusive (no visible DOM blocks were extracted from the build page)",
+      );
+
+      const nulls: FidelityResult = {
+        ...fakeFidelity(),
+        metrics: {
+          blockMatch: 0,
+          text: null,
+          position: null,
+          overlap: null,
+          size: null,
+          color: null,
+          style: null,
+        },
+        counts: {
+          referenceBlocks: 1,
+          buildBlocks: 1,
+          matched: 0,
+          refOnly: 1,
+          buildOnly: 1,
+          truncated: true,
+        },
+        pixel: null,
+      };
+      const line = fidelityEvidenceLine(nulls);
+      expect(line).toContain("blockMatch=0.00");
+      expect(line).toContain("text=n/a");
+      expect(line).toContain("style=n/a");
+      expect(line).toContain("pixel n/a");
+      expect(line).toContain("truncated");
     });
   });
 });

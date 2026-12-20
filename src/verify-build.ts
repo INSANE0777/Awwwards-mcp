@@ -23,6 +23,7 @@ import type {
   VerifySceneFn,
 } from "./scene-verify.js";
 import type { SceneNetworkGuard } from "./scene-capture.js";
+import type { FidelityResult, VerifyFidelityFn } from "./fidelity.js";
 
 export interface MotionCensusInput {
   counts: Record<string, number>;
@@ -85,6 +86,8 @@ export interface VerifyReport {
   domDiff?: DomDiffResult;
   /** Opt-in 3D gate; key absent unless scene3d was requested. */
   scene3d?: Scene3dVerifyResult;
+  /** Opt-in DOM+visual fidelity evidence; key absent unless fidelity was requested. */
+  fidelity?: FidelityResult;
 }
 
 // Fixed order = positional tr tokens ("g3" = 3 gsap-scrolltrigger anims);
@@ -453,6 +456,8 @@ export type VerifyBuildFn = (
     waitStrategy?: WaitStrategy;
     viewport?: ViewportName;
     domDiff?: boolean;
+    /** Opt-in DOM+visual fidelity gate (evidence only). */
+    fidelity?: boolean;
     /** Client cancellation, forwarded to the scene gate. */
     signal?: AbortSignal;
   },
@@ -502,6 +507,35 @@ function sceneErrorResult(reason: string): Scene3dVerifyResult {
 // Scene-enabled verification may not make an unguarded request. When the guard
 // refuses either URL, no page is acquired and this report says so instead of
 // inventing bands or motion; the scene gate carries the same reason.
+// Fidelity failure must never fail the legacy verification: degrade to a
+// well-formed inconclusive result (same shape as fidelity.ts's inconclusive).
+function fidelityErrorResult(reason: string): FidelityResult {
+  return {
+    status: "inconclusive",
+    metrics: {
+      blockMatch: null,
+      text: null,
+      position: null,
+      overlap: null,
+      size: null,
+      color: null,
+      style: null,
+    },
+    counts: {
+      referenceBlocks: 0,
+      buildBlocks: 0,
+      matched: 0,
+      refOnly: 0,
+      buildOnly: 0,
+      truncated: false,
+    },
+    deltas: [],
+    pixel: null,
+    limitations: [reason],
+    error: reason,
+  };
+}
+
 function sceneGuardUnavailableReport(
   args: { buildUrl: string; referenceUrl: string },
   reason: string,
@@ -604,6 +638,30 @@ async function rulesEvidenceLine(
   }
 }
 
+// One evidence line for the opt-in fidelity block; null metrics print as n/a
+// (never a fabricated 1).
+export function fidelityEvidenceLine(f: FidelityResult): string {
+  const clean = (s: string): string =>
+    String(s ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240);
+  if (f.status !== "comparable") {
+    return `fidelity: inconclusive (${clean(f.error ?? f.limitations[0] ?? "no comparable blocks")})`;
+  }
+  const metric = (v: number | null): string => (v === null ? "n/a" : v.toFixed(2));
+  const m = f.metrics;
+  const c = f.counts;
+  const pixel = f.pixel
+    ? `changed=${f.pixel.changedPixelFraction.toFixed(4)} mae=${f.pixel.meanAbsoluteChannelError.toFixed(4)}`
+    : "n/a";
+  return (
+    `fidelity: comparable (matched=${c.matched} ref=${c.referenceBlocks} build=${c.buildBlocks} refOnly=${c.refOnly} buildOnly=${c.buildOnly}; ` +
+    `blockMatch=${metric(m.blockMatch)} text=${metric(m.text)} position=${metric(m.position)} overlap=${metric(m.overlap)} size=${metric(m.size)} color=${metric(m.color)} style=${metric(m.style)}; ` +
+    `pixel ${pixel}${c.truncated ? "; truncated" : ""})`
+  );
+}
+
 export async function verifyBuild(
   args: {
     buildUrl: string;
@@ -612,6 +670,8 @@ export async function verifyBuild(
     viewport?: ViewportName;
     // D2 opt-in: structural body-subtree diff (evidence-only, like perf/rules).
     domDiff?: boolean;
+    // Opt-in DOM+visual fidelity gate (evidence-only, like perf/rules).
+    fidelity?: boolean;
     // Opt-in 3D pixel gate: replays the reference pack's checkpoints on the build.
     scene3d?: Scene3dVerifyOptions;
     // <cache>/scene-captures, injected by the handler when scene3d is requested.
@@ -619,6 +679,7 @@ export async function verifyBuild(
     // Injectable fakes for tests; lazily-imported defaults otherwise.
     structureFn?: VerifyStructureFn;
     sceneFn?: VerifySceneFn;
+    fidelityFn?: VerifyFidelityFn;
     scrollFn?: VerifyScrollFn;
     hoverFn?: VerifyHoverFn;
     componentFn?: VerifyComponentFn;
@@ -862,6 +923,51 @@ export async function verifyBuild(
       }
     }
 
+    // Opt-in DOM+visual fidelity gate: runs after the legacy score/verdict are
+    // final, touches neither, and degrades to an inconclusive block on failure.
+    let fidelity: FidelityResult | undefined;
+    let fidelityLine: string | null = null;
+    if (args.fidelity) {
+      const fidelityFn: VerifyFidelityFn =
+        args.fidelityFn ??
+        ((fidelityArgs) =>
+          import("./fidelity.js").then((m) =>
+            m.verifyFidelity({
+              ...fidelityArgs,
+              ...(args.loader ? { loader: args.loader } : {}),
+            }),
+          ));
+      try {
+        if (args.signal?.aborted) {
+          fidelity = fidelityErrorResult("Verification cancelled by the client.");
+        } else {
+          const result = await fidelityFn({
+            referenceUrl: args.referenceUrl,
+            buildUrl: args.buildUrl,
+            ...(args.viewport ? { viewport: args.viewport } : {}),
+            ...(args.waitStrategy ? { waitStrategy: args.waitStrategy } : {}),
+          });
+          fidelity =
+            result && typeof result === "object" && "status" in result
+              ? result
+              : fidelityErrorResult("fidelity comparison returned no result");
+        }
+      } catch (err) {
+        const raw = (err instanceof Error ? err.message : String(err))
+          .replace(/\s+/g, " ")
+          .trim();
+        let reason = raw.slice(0, 500);
+        try {
+          const { redactUrlsInText } = await import("./public-net.js");
+          reason = redactUrlsInText(reason);
+        } catch {
+          /* keep the bounded reason if the redaction helper cannot be loaded */
+        }
+        fidelity = fidelityErrorResult(reason || "fidelity comparison failed");
+      }
+      fidelityLine = fidelityEvidenceLine(fidelity);
+    }
+
     return {
       buildUrl: args.buildUrl,
       referenceUrl: args.referenceUrl,
@@ -886,10 +992,12 @@ export async function verifyBuild(
         rulesLine,
         ...(domLine ? [domLine] : []),
         ...(captureLine ? [captureLine] : []),
+        ...(fidelityLine ? [fidelityLine] : []),
       ],
-      // Key absent when domDiff is off — pinned by a keys-absence test.
+      // Key absent when domDiff/fidelity are off — pinned by keys-absence tests.
       ...(domDiff ? { domDiff } : {}),
       ...(scene3d ? { scene3d } : {}),
+      ...(fidelity ? { fidelity } : {}),
     };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };

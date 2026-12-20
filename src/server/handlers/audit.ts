@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { VerifyFidelityFn } from "../../fidelity.js";
 import type { Scene3dVerifyOptions, VerifySceneFn } from "../../scene-verify.js";
 import type { WaitStrategy } from "../../structure.js";
 import type { VerifyFlowArgs } from "../../verify-flow.js";
@@ -136,6 +137,7 @@ export async function verify_build(ctx: HandlerContext, args: {
   viewport?: ViewportName;
   domDiff?: boolean;
   scene3d?: Scene3dVerifyOptions;
+  fidelity?: boolean;
   compact?: boolean;
   signal?: AbortSignal;
 }): Promise<ToolResponse> {
@@ -152,6 +154,8 @@ export async function verify_build(ctx: HandlerContext, args: {
         scene3d?: Scene3dVerifyOptions;
         sceneDir?: string;
         sceneFn?: VerifySceneFn;
+        fidelity?: boolean;
+        fidelityFn?: VerifyFidelityFn;
         signal?: AbortSignal;
       }) => import("../../verify-build.js").then((m) => m.verifyBuild(verifyArgs)));
     // scene3d reaches the orchestrator only when requested, so the default
@@ -170,6 +174,12 @@ export async function verify_build(ctx: HandlerContext, args: {
       viewport: args.viewport,
       domDiff: args.domDiff,
       ...sceneArgs,
+      ...(args.fidelity
+        ? {
+            fidelity: true,
+            ...(ctx.deps.verifyFidelityFn ? { fidelityFn: ctx.deps.verifyFidelityFn } : {}),
+          }
+        : {}),
       ...(args.signal ? { signal: args.signal } : {}),
     });
     if ("error" in result) return { content: [text(result.error)], isError: true };

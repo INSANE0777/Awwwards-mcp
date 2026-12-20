@@ -3140,6 +3140,36 @@ describe("build_project handler (v1.12 — first local-write tool)", () => {
     expect(parsed.warnings).toEqual(["asset not found: ./assets/gone.png"]);
   });
 
+  it("forwards optional motion and authored to the build fn", async () => {
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const dir = tmpDir();
+    writeFileSync(join(dir, "site.html"), "<!doctype html><html><body></body></html>");
+    const seen: Array<{ html: string; target: string; out: string; motion?: string; authored?: boolean }> = [];
+    const h = createHandlers({
+      client,
+      cache,
+      buildProjectFn: async (a) => {
+        seen.push(a);
+        return { outDir: "/abs/out", target: "vite", files: ["package.json"], warnings: [] };
+      },
+    });
+    await h.build_project({
+      htmlPath: join(dir, "site.html"),
+      target: "vite",
+      out: "out/site",
+      motion: "census.json",
+      authored: true,
+    });
+    expect(seen).toEqual([{
+      html: join(dir, "site.html"),
+      target: "vite",
+      out: "out/site",
+      motion: "census.json",
+      authored: true,
+    }]);
+  });
+
   it("missing html -> isError before the build fn runs; core {error} -> isError; default core reads a real tmp file", async () => {
     const { client } = fakeClient();
     const cache = new Cache(tmpDir());
@@ -3761,5 +3791,49 @@ describe("audit_url and verify_build compact payloads", () => {
       referenceUrl: "https://r.test/",
     });
     expect(JSON.parse((res.content[0] as any).text)).toEqual(verifyReport());
+  });
+
+  it("forwards fidelity and the injected fidelity fn only when requested; compact keeps the block", async () => {
+    const seen: Array<{ fidelity?: boolean; fidelityFn?: unknown }> = [];
+    const block = {
+      status: "inconclusive" as const,
+      metrics: {
+        blockMatch: null, text: null, position: null, overlap: null,
+        size: null, color: null, style: null,
+      },
+      counts: { referenceBlocks: 0, buildBlocks: 0, matched: 0, refOnly: 0, buildOnly: 0, truncated: false },
+      deltas: [],
+      pixel: null,
+      limitations: ["no blocks"],
+      error: "no blocks",
+    };
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const fn = async () => block;
+    const h = createHandlers({
+      client,
+      cache,
+      verifyBuildFn: async (a: any) => {
+        seen.push(a);
+        return { ...verifyReport(), ...(a.fidelity ? { fidelity: block } : {}) };
+      },
+      verifyFidelityFn: fn,
+    });
+    const off = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+    });
+    expect(JSON.parse((off.content[0] as any).text).fidelity).toBeUndefined();
+    expect(seen[0].fidelity).toBeUndefined();
+    expect(seen[0].fidelityFn).toBeUndefined();
+    const on = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+      fidelity: true,
+      compact: true,
+    });
+    expect(seen[1].fidelity).toBe(true);
+    expect(seen[1].fidelityFn).toBe(fn);
+    expect(JSON.parse((on.content[0] as any).text).fidelity).toEqual(block);
   });
 });

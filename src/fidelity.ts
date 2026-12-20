@@ -1,0 +1,1594 @@
+// Opt-in DOM + visual fidelity evidence for verify_build (inspired by
+// Design2Code: block matching, text similarity, geometry, CIEDE2000 color).
+// Evidence only: there is no grade or verdict here and verify_build's legacy
+// overall/verdict stay structure+motion. Every failure degrades to an
+// inconclusive result instead of throwing; Playwright stays an optional
+// lazily-imported dependency and URLs/errors are redacted before returning.
+import { CAPTURE_INSTALL_HINT } from "./capture.js";
+import { redactUrlsInText } from "./public-net.js";
+import { installSnippetShims, type WaitStrategy } from "./structure.js";
+import { resolveViewport, type ViewportName } from "./viewport.js";
+
+export type FidelityBlockKind = "text" | "media";
+
+export interface FidelityRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FidelityBlock {
+  kind: FidelityBlockKind;
+  tag: string;
+  text?: string;
+  rect: FidelityRect;
+  styles: Record<string, string>;
+}
+
+export interface FidelityMetrics {
+  blockMatch: number | null;
+  text: number | null;
+  position: number | null;
+  overlap: number | null;
+  size: number | null;
+  color: number | null;
+  style: number | null;
+}
+
+export interface FidelityCounts {
+  referenceBlocks: number;
+  buildBlocks: number;
+  matched: number;
+  refOnly: number;
+  buildOnly: number;
+  truncated: boolean;
+}
+
+export interface FidelityDelta {
+  status: "matched" | "reference-only" | "build-only";
+  kind: FidelityBlockKind;
+  label: string;
+  referenceIndex: number | null;
+  buildIndex: number | null;
+  referenceRect: FidelityRect | null;
+  buildRect: FidelityRect | null;
+  /** build - reference per axis, in px (null for unmatched blocks). */
+  rectDelta: FidelityRect | null;
+  textSimilarity: number | null;
+  overlap: number | null;
+  colorDelta: number | null;
+  changedStyles: string[];
+  issues: string[];
+  /** 0..1 worst-aspect sort key; unmatched blocks score 1. */
+  severity: number;
+}
+
+export interface FidelityPixelResult {
+  width: number;
+  height: number;
+  changedPixelFraction: number;
+  meanAbsoluteChannelError: number;
+  threshold: number;
+}
+
+export interface FidelityResult {
+  status: "comparable" | "inconclusive";
+  metrics: FidelityMetrics;
+  counts: FidelityCounts;
+  deltas: FidelityDelta[];
+  pixel: FidelityPixelResult | null;
+  limitations: string[];
+  error?: string;
+}
+
+export interface VerifyFidelityOptions {
+  referenceUrl: string;
+  buildUrl: string;
+  viewport?: ViewportName;
+  waitStrategy?: WaitStrategy;
+  loader?: () => Promise<any>;
+  timeoutMs?: number;
+  maxBlocks?: number;
+  includePixels?: boolean;
+}
+
+export type VerifyFidelityFn = (args: VerifyFidelityOptions) => Promise<FidelityResult>;
+
+export const FIDELITY_LIMITS = {
+  defaultTimeoutMs: 60_000,
+  maxTimeoutMs: 600_000,
+  closeGraceMs: 3_000,
+  defaultMaxBlocks: 400,
+  maxBlocks: 1_000,
+  scanLimit: 20_000,
+  maxTextChars: 160,
+  maxStyleChars: 120,
+  settleMs: 2_000,
+  readyWaitMs: 1_500,
+  gotoTimeoutMs: 45_000,
+  deltaCap: 25,
+  pixelThreshold: 0.1,
+  maxErrorChars: 500,
+} as const;
+
+// Bounded style set extracted per block and compared for the style metric.
+export const FIDELITY_STYLE_PROPS = [
+  "color",
+  "backgroundColor",
+  "fontFamily",
+  "fontSize",
+  "fontWeight",
+  "lineHeight",
+  "letterSpacing",
+  "textAlign",
+  "textTransform",
+  "opacity",
+  "display",
+  "position",
+  "borderRadius",
+  "borderTopWidth",
+  "borderRightWidth",
+  "borderBottomWidth",
+  "borderLeftWidth",
+  "borderTopColor",
+  "borderRightColor",
+  "borderBottomColor",
+  "borderLeftColor",
+  "boxShadow",
+  "marginTop",
+  "marginRight",
+  "marginBottom",
+  "marginLeft",
+  "paddingTop",
+  "paddingRight",
+  "paddingBottom",
+  "paddingLeft",
+] as const;
+
+const LIMITATIONS = {
+  evidenceOnly:
+    "DOM+visual evidence only: fidelity metrics and deltas never change verify_build's legacy overall score or verdict.",
+  blocks:
+    "Blocks are visible text-bearing elements and media elements capped at maxBlocks; text and style values are truncated; hidden and zero-size elements are skipped.",
+  noAntiAlias:
+    "Pixel diff has no anti-alias filter: text and shape anti-aliasing differences count as changed pixels.",
+  fixedViewport:
+    "Viewport screenshots are captured at the fixed viewport's top scroll position; below-fold and scroll-triggered states are not pixel-compared.",
+} as const;
+
+const clamp01 = (n: number): number => Math.min(1, Math.max(0, Number.isFinite(n) ? n : 0));
+
+const finite = (n: unknown): number =>
+  typeof n === "number" && Number.isFinite(n) ? n : 0;
+
+const roundTo = (n: number, digits: number): number => {
+  const f = 10 ** digits;
+  return Math.round((Number.isFinite(n) ? n : 0) * f) / f;
+};
+
+const clampInt = (value: unknown, min: number, max: number, fallback: number): number => {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+};
+
+export function emptyFidelityMetrics(): FidelityMetrics {
+  return { blockMatch: null, text: null, position: null, overlap: null, size: null, color: null, style: null };
+}
+
+const emptyCounts = (): FidelityCounts => ({
+  referenceBlocks: 0,
+  buildBlocks: 0,
+  matched: 0,
+  refOnly: 0,
+  buildOnly: 0,
+  truncated: false,
+});
+
+/** Collapse whitespace, redact embedded URLs and cap length for error text. */
+export function sanitizeFidelityReason(value: unknown): string {
+  const text = String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return redactUrlsInText(text).slice(0, FIDELITY_LIMITS.maxErrorChars);
+}
+
+// ---- text similarity ------------------------------------------------------
+
+export function normalizeFidelityText(value: string): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** Sørensen–Dice coefficient over character bigrams (multiset), 0..1. */
+export function sorensenDice(a: string, b: string): number {
+  const na = normalizeFidelityText(a);
+  const nb = normalizeFidelityText(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const grams = (s: string): Map<string, number> => {
+    const map = new Map<string, number>();
+    if (s.length === 1) {
+      map.set(s, 1);
+      return map;
+    }
+    for (let i = 0; i < s.length - 1; i++) {
+      const gram = s.slice(i, i + 2);
+      map.set(gram, (map.get(gram) ?? 0) + 1);
+    }
+    return map;
+  };
+  const ga = grams(na);
+  const gb = grams(nb);
+  let inter = 0;
+  let totalA = 0;
+  let totalB = 0;
+  for (const [gram, count] of ga) {
+    totalA += count;
+    const other = gb.get(gram);
+    if (other) inter += Math.min(count, other);
+  }
+  for (const count of gb.values()) totalB += count;
+  if (totalA + totalB === 0) return 0;
+  return clamp01((2 * inter) / (totalA + totalB));
+}
+
+// ---- rectangle metrics ----------------------------------------------------
+
+export function rectArea(rect: FidelityRect): number {
+  return Math.max(0, finite(rect?.width)) * Math.max(0, finite(rect?.height));
+}
+
+export function rectCenter(rect: FidelityRect): { x: number; y: number } {
+  return {
+    x: finite(rect?.x) + Math.max(0, finite(rect?.width)) / 2,
+    y: finite(rect?.y) + Math.max(0, finite(rect?.height)) / 2,
+  };
+}
+
+export function rectIoU(a: FidelityRect, b: FidelityRect): number {
+  const ax1 = finite(a?.x);
+  const ay1 = finite(a?.y);
+  const aw = Math.max(0, finite(a?.width));
+  const ah = Math.max(0, finite(a?.height));
+  const bx1 = finite(b?.x);
+  const by1 = finite(b?.y);
+  const bw = Math.max(0, finite(b?.width));
+  const bh = Math.max(0, finite(b?.height));
+  const ix = Math.max(0, Math.min(ax1 + aw, bx1 + bw) - Math.max(ax1, bx1));
+  const iy = Math.max(0, Math.min(ay1 + ah, by1 + bh) - Math.max(ay1, by1));
+  const inter = ix * iy;
+  const union = aw * ah + bw * bh - inter;
+  return union > 0 ? clamp01(inter / union) : 0;
+}
+
+export function rectCenterDistance(a: FidelityRect, b: FidelityRect): number {
+  const ca = rectCenter(a);
+  const cb = rectCenter(b);
+  return Math.hypot(ca.x - cb.x, ca.y - cb.y);
+}
+
+/** min(areaA, areaB) / max(areaA, areaB); 0 when either is empty. */
+export function rectSizeSimilarity(a: FidelityRect, b: FidelityRect): number {
+  const aa = rectArea(a);
+  const ab = rectArea(b);
+  if (aa <= 0 || ab <= 0) return 0;
+  return clamp01(Math.min(aa, ab) / Math.max(aa, ab));
+}
+
+export interface RectMetrics {
+  iou: number;
+  overlap: number;
+  size: number;
+  centerDistancePx: number;
+  centerDistanceNormalized: number;
+  position: number;
+}
+
+export function viewportDiagonal(viewport: { width: number; height: number }): number {
+  const w = Math.max(1, finite(viewport?.width));
+  const h = Math.max(1, finite(viewport?.height));
+  return Math.hypot(w, h);
+}
+
+export function rectMetrics(
+  a: FidelityRect,
+  b: FidelityRect,
+  viewport: { width: number; height: number },
+): RectMetrics {
+  const iou = rectIoU(a, b);
+  const centerDistancePx = rectCenterDistance(a, b);
+  const diagonal = viewportDiagonal(viewport);
+  const centerDistanceNormalized = clamp01(centerDistancePx / diagonal);
+  return {
+    iou,
+    overlap: iou,
+    size: rectSizeSimilarity(a, b),
+    centerDistancePx,
+    centerDistanceNormalized,
+    position: clamp01(1 - centerDistanceNormalized),
+  };
+}
+
+// ---- color: sRGB -> Lab / CIEDE2000 ---------------------------------------
+
+export interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+export interface LabColor {
+  L: number;
+  a: number;
+  b: number;
+}
+
+const NAMED_COLORS: Record<string, string> = {
+  transparent: "rgba(0, 0, 0, 0)",
+  black: "#000000",
+  white: "#ffffff",
+  red: "#ff0000",
+  green: "#008000",
+  blue: "#0000ff",
+  gray: "#808080",
+  grey: "#808080",
+};
+
+export function parseCssColor(value: string): RgbColor | null {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (!raw) return null;
+  const named = NAMED_COLORS[raw];
+  if (named) return parseCssColor(named);
+  const hex = /^#([0-9a-f]+)$/.exec(raw);
+  if (hex) {
+    const digits = hex[1]!;
+    const expand = (c: string): number => parseInt(c + c, 16);
+    if (digits.length === 3 || digits.length === 4) {
+      return {
+        r: expand(digits[0]!),
+        g: expand(digits[1]!),
+        b: expand(digits[2]!),
+        a: digits.length === 4 ? expand(digits[3]!) / 255 : 1,
+      };
+    }
+    if (digits.length === 6 || digits.length === 8) {
+      return {
+        r: parseInt(digits.slice(0, 2), 16),
+        g: parseInt(digits.slice(2, 4), 16),
+        b: parseInt(digits.slice(4, 6), 16),
+        a: digits.length === 8 ? parseInt(digits.slice(6, 8), 16) / 255 : 1,
+      };
+    }
+    return null;
+  }
+  const fn = /^rgba?\(\s*([^)]+)\)$/.exec(raw);
+  if (!fn) return null;
+  const parts = fn[1]!.split(/[\s,/]+/).filter(Boolean);
+  if (parts.length < 3) return null;
+  const channel = (part: string): number | null => {
+    const pct = part.endsWith("%");
+    const n = parseFloat(part);
+    if (!Number.isFinite(n)) return null;
+    const v = pct ? (n / 100) * 255 : n;
+    return Math.min(255, Math.max(0, v));
+  };
+  const r = channel(parts[0]!);
+  const g = channel(parts[1]!);
+  const b = channel(parts[2]!);
+  if (r === null || g === null || b === null) return null;
+  let a = 1;
+  if (parts.length >= 4) {
+    const part = parts[3]!;
+    const n = parseFloat(part);
+    if (!Number.isFinite(n)) return null;
+    a = clamp01(part.endsWith("%") ? n / 100 : n);
+  }
+  return { r, g, b, a };
+}
+
+export function srgbToLab(color: { r: number; g: number; b: number }): LabColor {
+  const linear = (channel: number): number => {
+    const v = Math.min(255, Math.max(0, finite(channel))) / 255;
+    return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  };
+  const r = linear(color.r);
+  const g = linear(color.g);
+  const b = linear(color.b);
+  const x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+  const y = r * 0.2126729 + g * 0.7151522 + b * 0.072175;
+  const z = (r * 0.0193339 + g * 0.119192 + b * 0.9503041) / 1.08883;
+  const f = (t: number): number =>
+    t > 216 / 24389 ? Math.cbrt(t) : (841 / 108) * t + 4 / 29;
+  const fx = f(x);
+  const fy = f(y);
+  const fz = f(z);
+  return { L: 116 * fy - 16, a: 500 * (fx - fy), b: 200 * (fy - fz) };
+}
+
+/** CIEDE2000 color difference (kL = kC = kH = 1). */
+export function ciede2000(lab1: LabColor, lab2: LabColor): number {
+  const rad = (deg: number): number => (deg * Math.PI) / 180;
+  const deg = (r: number): number => (r * 180) / Math.PI;
+  const L1 = finite(lab1?.L);
+  const a1 = finite(lab1?.a);
+  const b1 = finite(lab1?.b);
+  const L2 = finite(lab2?.L);
+  const a2 = finite(lab2?.a);
+  const b2 = finite(lab2?.b);
+  const C1 = Math.hypot(a1, b1);
+  const C2 = Math.hypot(a2, b2);
+  const Cbar = (C1 + C2) / 2;
+  const pow25_7 = Math.pow(25, 7);
+  const G = 0.5 * (1 - Math.sqrt(Math.pow(Cbar, 7) / (Math.pow(Cbar, 7) + pow25_7)));
+  const a1p = (1 + G) * a1;
+  const a2p = (1 + G) * a2;
+  const C1p = Math.hypot(a1p, b1);
+  const C2p = Math.hypot(a2p, b2);
+  const hue = (b: number, a: number, C: number): number =>
+    C === 0 ? 0 : (deg(Math.atan2(b, a)) + 360) % 360;
+  const h1p = hue(b1, a1p, C1p);
+  const h2p = hue(b2, a2p, C2p);
+  const dLp = L2 - L1;
+  const dCp = C2p - C1p;
+  let dhp = 0;
+  if (C1p * C2p !== 0) {
+    let diff = h2p - h1p;
+    if (diff > 180) diff -= 360;
+    else if (diff < -180) diff += 360;
+    dhp = diff;
+  }
+  const dHp = 2 * Math.sqrt(C1p * C2p) * Math.sin(rad(dhp / 2));
+  const Lbarp = (L1 + L2) / 2;
+  const Cbarp = (C1p + C2p) / 2;
+  let hbarp = h1p + h2p;
+  if (C1p * C2p !== 0) {
+    if (Math.abs(h1p - h2p) <= 180) hbarp = (h1p + h2p) / 2;
+    else if (h1p + h2p < 360) hbarp = (h1p + h2p + 360) / 2;
+    else hbarp = (h1p + h2p - 360) / 2;
+  }
+  const T =
+    1 -
+    0.17 * Math.cos(rad(hbarp - 30)) +
+    0.24 * Math.cos(rad(2 * hbarp)) +
+    0.32 * Math.cos(rad(3 * hbarp + 6)) -
+    0.2 * Math.cos(rad(4 * hbarp - 63));
+  const dTheta = 30 * Math.exp(-Math.pow((hbarp - 275) / 25, 2));
+  const Cbarp7 = Math.pow(Cbarp, 7);
+  const RC = 2 * Math.sqrt(Cbarp7 / (Cbarp7 + pow25_7));
+  const SL = 1 + (0.015 * Math.pow(Lbarp - 50, 2)) / Math.sqrt(20 + Math.pow(Lbarp - 50, 2));
+  const SC = 1 + 0.045 * Cbarp;
+  const SH = 1 + 0.015 * Cbarp * T;
+  const RT = -Math.sin(rad(2 * dTheta)) * RC;
+  const dL = dLp / SL;
+  const dC = dCp / SC;
+  const dH = dHp / SH;
+  return Math.sqrt(Math.max(0, dL * dL + dC * dC + dH * dH + RT * dC * dH));
+}
+
+/** CIEDE2000 delta between two CSS colors; null when either is unparsable or transparent. */
+export function colorDelta(referenceColor: string, buildColor: string): number | null {
+  const a = parseCssColor(referenceColor);
+  const b = parseCssColor(buildColor);
+  if (!a || !b || a.a <= 0 || b.a <= 0) return null;
+  return ciede2000(srgbToLab(a), srgbToLab(b));
+}
+
+/** 1 - min(1, CIEDE2000 / 100), or null when color is not comparable. */
+export function colorSimilarity(referenceColor: string, buildColor: string): number | null {
+  const delta = colorDelta(referenceColor, buildColor);
+  return delta === null ? null : clamp01(1 - Math.min(1, delta / 100));
+}
+
+// ---- pixel diff (YIQ-like perceived distance) -----------------------------
+
+export interface FidelityPixelMetrics {
+  changedPixelFraction: number;
+  meanAbsoluteChannelError: number;
+}
+
+/**
+ * Shared by Node tests and serialized into the comparator page by
+ * pixelComparatorSource(). Keep self-contained: no imports, closures or
+ * module constants.
+ */
+export function diffRgbaYiq(
+  reference: ArrayLike<number>,
+  build: ArrayLike<number>,
+  threshold: number,
+): FidelityPixelMetrics {
+  const cut = Math.min(1, Math.max(0, Number.isFinite(threshold) ? threshold : 0));
+  const pixels = Math.min(reference.length, build.length) >> 2;
+  let changed = 0;
+  let absSum = 0;
+  for (let p = 0; p < pixels; p++) {
+    const i = p << 2;
+    const dr = reference[i]! - build[i]!;
+    const dg = reference[i + 1]! - build[i + 1]!;
+    const db = reference[i + 2]! - build[i + 2]!;
+    absSum += Math.abs(dr) + Math.abs(dg) + Math.abs(db);
+    const dy = 0.299 * dr + 0.587 * dg + 0.114 * db;
+    const di = 0.596 * dr - 0.274 * dg - 0.322 * db;
+    const dq = 0.211 * dr - 0.523 * dg + 0.312 * db;
+    const perceived = Math.sqrt(dy * dy + di * di + dq * dq) / 255;
+    if (perceived > cut) changed++;
+  }
+  return {
+    changedPixelFraction: pixels > 0 ? changed / pixels : 0,
+    meanAbsoluteChannelError: pixels > 0 ? absSum / (pixels * 3) / 255 : 0,
+  };
+}
+
+// ---- block matching + aggregation -----------------------------------------
+
+export const FIDELITY_MATCH_THRESHOLD = 0.2;
+
+export interface FidelityBlockMatch {
+  referenceIndex: number;
+  buildIndex: number;
+  score: number;
+  textSimilarity: number | null;
+  overlap: number;
+  position: number;
+  size: number;
+}
+
+/**
+ * Deterministic bounded greedy matching over same-kind pairs. Text pairs use
+ * 0.6 * Sørensen–Dice + 0.4 * geometry; media pairs use geometry alone
+ * (0.5 * IoU + 0.5 * center-position score). No cross-kind matches.
+ */
+export function matchFidelityBlocks(
+  reference: FidelityBlock[],
+  build: FidelityBlock[],
+  viewport: { width: number; height: number },
+): FidelityBlockMatch[] {
+  const candidates: FidelityBlockMatch[] = [];
+  for (let i = 0; i < reference.length; i++) {
+    const r = reference[i]!;
+    for (let j = 0; j < build.length; j++) {
+      const b = build[j]!;
+      if (r.kind !== b.kind) continue;
+      const rm = rectMetrics(r.rect, b.rect, viewport);
+      const geometry = 0.5 * rm.overlap + 0.5 * rm.position;
+      let textSimilarity: number | null = null;
+      let score: number;
+      if (r.kind === "text") {
+        textSimilarity = sorensenDice(r.text ?? "", b.text ?? "");
+        score = 0.6 * textSimilarity + 0.4 * geometry;
+      } else {
+        score = geometry;
+      }
+      if (score < FIDELITY_MATCH_THRESHOLD) continue;
+      candidates.push({
+        referenceIndex: i,
+        buildIndex: j,
+        score,
+        textSimilarity,
+        overlap: rm.overlap,
+        position: rm.position,
+        size: rm.size,
+      });
+    }
+  }
+  candidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const at = a.textSimilarity ?? -1;
+    const bt = b.textSimilarity ?? -1;
+    if (bt !== at) return bt - at;
+    if (b.overlap !== a.overlap) return b.overlap - a.overlap;
+    if (a.referenceIndex !== b.referenceIndex) return a.referenceIndex - b.referenceIndex;
+    return a.buildIndex - b.buildIndex;
+  });
+  const usedRef = new Set<number>();
+  const usedBuild = new Set<number>();
+  const matches: FidelityBlockMatch[] = [];
+  const maxMatches = Math.min(reference.length, build.length);
+  for (const candidate of candidates) {
+    if (usedRef.has(candidate.referenceIndex) || usedBuild.has(candidate.buildIndex)) continue;
+    usedRef.add(candidate.referenceIndex);
+    usedBuild.add(candidate.buildIndex);
+    matches.push({ ...candidate });
+    if (matches.length >= maxMatches) break;
+  }
+  matches.sort((a, b) => a.referenceIndex - b.referenceIndex || a.buildIndex - b.buildIndex);
+  return matches;
+}
+
+const STYLE_COLOR_PROPS = new Set([
+  "color",
+  "backgroundColor",
+  "borderTopColor",
+  "borderRightColor",
+  "borderBottomColor",
+  "borderLeftColor",
+]);
+
+function normalizeStyleValue(prop: string, value: string): string {
+  const v = String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (STYLE_COLOR_PROPS.has(prop)) {
+    const parsed = parseCssColor(v);
+    if (parsed) {
+      const ch = (n: number): number => roundTo(n, 2);
+      return `rgba(${ch(parsed.r)},${ch(parsed.g)},${ch(parsed.b)},${ch(parsed.a)})`;
+    }
+  }
+  return v;
+}
+
+function compareStyles(
+  reference: Record<string, string>,
+  build: Record<string, string>,
+): { compared: number; equal: number; changed: string[] } {
+  let compared = 0;
+  let equal = 0;
+  const changed: string[] = [];
+  for (const prop of FIDELITY_STYLE_PROPS) {
+    const a = reference?.[prop];
+    const b = build?.[prop];
+    if (typeof a !== "string" || typeof b !== "string" || !a || !b) continue;
+    compared++;
+    if (normalizeStyleValue(prop, a) === normalizeStyleValue(prop, b)) equal++;
+    else changed.push(prop);
+  }
+  return { compared, equal, changed };
+}
+
+function blockLabel(block: FidelityBlock): string {
+  const tag = String(block.tag || "node").toLowerCase().slice(0, 24);
+  if (block.kind === "text" && block.text) {
+    const redacted = redactUrlsInText(block.text);
+    const text = redacted.length > 48 ? `${redacted.slice(0, 47)}…` : redacted;
+    return `${tag} "${text}"`;
+  }
+  return tag;
+}
+
+function rectDelta(reference: FidelityRect, build: FidelityRect): FidelityRect {
+  return {
+    x: roundTo(finite(build.x) - finite(reference.x), 2),
+    y: roundTo(finite(build.y) - finite(reference.y), 2),
+    width: roundTo(finite(build.width) - finite(reference.width), 2),
+    height: roundTo(finite(build.height) - finite(reference.height), 2),
+  };
+}
+
+export interface FidelityCompareOptions {
+  reference: FidelityBlock[];
+  build: FidelityBlock[];
+  viewport: { width: number; height: number };
+  truncated?: boolean;
+  maxDeltas?: number;
+}
+
+export interface FidelityComparison {
+  status: "comparable" | "inconclusive";
+  metrics: FidelityMetrics;
+  counts: FidelityCounts;
+  deltas: FidelityDelta[];
+  limitations: string[];
+  error?: string;
+}
+
+export function compareFidelityBlocks(opts: FidelityCompareOptions): FidelityComparison {
+  const reference = Array.isArray(opts?.reference) ? opts.reference : [];
+  const build = Array.isArray(opts?.build) ? opts.build : [];
+  const truncated = opts?.truncated === true;
+  const countsBase = (matched: number): FidelityCounts => ({
+    referenceBlocks: reference.length,
+    buildBlocks: build.length,
+    matched,
+    refOnly: reference.length - matched,
+    buildOnly: build.length - matched,
+    truncated,
+  });
+  if (reference.length === 0 || build.length === 0) {
+    const which =
+      reference.length === 0 && build.length === 0
+        ? "both pages"
+        : reference.length === 0
+          ? "the reference page"
+          : "the build page";
+    const reason = `no visible DOM blocks were extracted from ${which}; fidelity comparison is inconclusive.`;
+    return {
+      status: "inconclusive",
+      metrics: emptyFidelityMetrics(),
+      counts: countsBase(0),
+      deltas: [],
+      limitations: [reason],
+      error: reason,
+    };
+  }
+
+  const viewport = {
+    width: finite(opts.viewport?.width),
+    height: finite(opts.viewport?.height),
+  };
+  const diagonal = viewportDiagonal(viewport);
+  const matches = matchFidelityBlocks(reference, build, viewport);
+  const matchedRef = new Set<number>();
+  const matchedBuild = new Set<number>();
+
+  let matchedArea = 0;
+  let totalArea = 0;
+  for (const block of reference) totalArea += rectArea(block.rect);
+  for (const block of build) totalArea += rectArea(block.rect);
+
+  const textScores: number[] = [];
+  const positionScores: number[] = [];
+  const overlapScores: number[] = [];
+  const sizeScores: number[] = [];
+  const colorScores: number[] = [];
+  let styleCompared = 0;
+  let styleEqual = 0;
+
+  const rawDeltas: FidelityDelta[] = [];
+  for (const match of matches) {
+    matchedRef.add(match.referenceIndex);
+    matchedBuild.add(match.buildIndex);
+    const refBlock = reference[match.referenceIndex]!;
+    const buildBlock = build[match.buildIndex]!;
+    matchedArea += Math.min(rectArea(refBlock.rect), rectArea(buildBlock.rect));
+
+    positionScores.push(match.position);
+    overlapScores.push(match.overlap);
+    sizeScores.push(match.size);
+    if (match.textSimilarity !== null) textScores.push(match.textSimilarity);
+
+    // Color compares text color only: media blocks have no visible text color.
+    const deltaColor =
+      refBlock.kind === "text"
+        ? colorDelta(refBlock.styles?.color ?? "", buildBlock.styles?.color ?? "")
+        : null;
+    if (deltaColor !== null) colorScores.push(clamp01(1 - Math.min(1, deltaColor / 100)));
+    const styleCmp = compareStyles(refBlock.styles ?? {}, buildBlock.styles ?? {});
+    styleCompared += styleCmp.compared;
+    styleEqual += styleCmp.equal;
+
+    const centerPx = rectCenterDistance(refBlock.rect, buildBlock.rect);
+    const centerNorm = clamp01(centerPx / diagonal);
+    const issues: string[] = [];
+    if (match.textSimilarity !== null && match.textSimilarity < 0.999) {
+      issues.push(`text differs (Dice ${roundTo(match.textSimilarity, 2)})`);
+    }
+    if (centerPx > 0.5) issues.push(`position delta ${roundTo(centerPx, 1)}px`);
+    if (match.overlap < 0.99) issues.push(`overlap ${roundTo(match.overlap, 2)}`);
+    if (match.size < 0.99) issues.push(`size ratio ${roundTo(match.size, 2)}`);
+    if (deltaColor !== null && deltaColor >= 0.5) {
+      issues.push(`color delta ${roundTo(deltaColor, 1)} (CIEDE2000)`);
+    }
+    if (styleCmp.changed.length > 0) issues.push(`style changed: ${styleCmp.changed.join(", ")}`);
+    if (issues.length === 0) continue;
+
+    const severityParts: number[] = [];
+    if (match.textSimilarity !== null) severityParts.push(clamp01(1 - match.textSimilarity));
+    severityParts.push(clamp01(1 - match.overlap), centerNorm, clamp01(1 - match.size));
+    if (deltaColor !== null) severityParts.push(clamp01(deltaColor / 100));
+    if (styleCmp.compared > 0) {
+      severityParts.push(clamp01((styleCmp.compared - styleCmp.equal) / styleCmp.compared));
+    }
+    rawDeltas.push({
+      status: "matched",
+      kind: refBlock.kind,
+      label: blockLabel(refBlock),
+      referenceIndex: match.referenceIndex,
+      buildIndex: match.buildIndex,
+      referenceRect: refBlock.rect,
+      buildRect: buildBlock.rect,
+      rectDelta: rectDelta(refBlock.rect, buildBlock.rect),
+      textSimilarity: match.textSimilarity,
+      overlap: match.overlap,
+      colorDelta: deltaColor,
+      changedStyles: styleCmp.changed,
+      issues,
+      severity: clamp01(Math.max(0, ...severityParts)),
+    });
+  }
+
+  for (let i = 0; i < reference.length; i++) {
+    if (matchedRef.has(i)) continue;
+    const block = reference[i]!;
+    rawDeltas.push({
+      status: "reference-only",
+      kind: block.kind,
+      label: blockLabel(block),
+      referenceIndex: i,
+      buildIndex: null,
+      referenceRect: block.rect,
+      buildRect: null,
+      rectDelta: null,
+      textSimilarity: null,
+      overlap: null,
+      colorDelta: null,
+      changedStyles: [],
+      issues: ["missing from build"],
+      severity: 1,
+    });
+  }
+  for (let j = 0; j < build.length; j++) {
+    if (matchedBuild.has(j)) continue;
+    const block = build[j]!;
+    rawDeltas.push({
+      status: "build-only",
+      kind: block.kind,
+      label: blockLabel(block),
+      referenceIndex: null,
+      buildIndex: j,
+      referenceRect: null,
+      buildRect: block.rect,
+      rectDelta: null,
+      textSimilarity: null,
+      overlap: null,
+      colorDelta: null,
+      changedStyles: [],
+      issues: ["extra in build"],
+      severity: 1,
+    });
+  }
+
+  rawDeltas.sort((a, b) => {
+    if (b.severity !== a.severity) return b.severity - a.severity;
+    const ar = a.referenceIndex ?? Number.MAX_SAFE_INTEGER;
+    const br = b.referenceIndex ?? Number.MAX_SAFE_INTEGER;
+    if (ar !== br) return ar - br;
+    const ab = a.buildIndex ?? Number.MAX_SAFE_INTEGER;
+    const bb = b.buildIndex ?? Number.MAX_SAFE_INTEGER;
+    if (ab !== bb) return ab - bb;
+    return a.label.localeCompare(b.label);
+  });
+
+  const cap = clampInt(opts.maxDeltas, 1, FIDELITY_LIMITS.deltaCap, FIDELITY_LIMITS.deltaCap);
+  const deltas = rawDeltas.slice(0, cap);
+
+  const mean = (values: number[]): number | null =>
+    values.length === 0 ? null : values.reduce((sum, v) => sum + v, 0) / values.length;
+
+  const metrics: FidelityMetrics = {
+    blockMatch: totalArea > 0 ? clamp01((2 * matchedArea) / totalArea) : null,
+    text: mean(textScores),
+    position: mean(positionScores),
+    overlap: mean(overlapScores),
+    size: mean(sizeScores),
+    color: mean(colorScores),
+    style: styleCompared > 0 ? clamp01(styleEqual / styleCompared) : null,
+  };
+
+  const limitations: string[] = [];
+  if (truncated) {
+    limitations.push(
+      "Block extraction was truncated (maxBlocks/scan cap or text/style limits); metrics cover only the collected blocks.",
+    );
+  }
+  if (rawDeltas.length > deltas.length) {
+    limitations.push(
+      `Deltas were capped at the ${deltas.length} worst of ${rawDeltas.length} entries.`,
+    );
+  }
+
+  return {
+    status: "comparable",
+    metrics,
+    counts: countsBase(matches.length),
+    deltas,
+    limitations,
+  };
+}
+
+// ---- extraction (page-side snippet + Node-side sanitizer) -----------------
+
+export interface RawBlockExtraction {
+  blocks: Array<{
+    kind: "text" | "media";
+    tag: string;
+    text?: string;
+    rect: { x: number; y: number; width: number; height: number };
+    styles: Record<string, string>;
+  }>;
+  truncated: boolean;
+  textTruncated: boolean;
+  styleTruncated: boolean;
+  scanned: number;
+}
+
+export interface FidelityExtraction {
+  blocks: FidelityBlock[];
+  truncated: boolean;
+  textTruncated: boolean;
+  styleTruncated: boolean;
+  scanned: number;
+}
+
+/**
+ * Runs IN THE PAGE via page.evaluate(EXTRACT_BLOCKS_SNIPPET, {...}).
+ * Self-contained (plain function + globalThis, no outer references); every
+ * per-element probe is try/caught so a hostile page degrades to fewer blocks.
+ */
+export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
+  maxBlocks?: number;
+  maxTextChars?: number;
+  maxStyleChars?: number;
+}): RawBlockExtraction {
+  const g = globalThis as any;
+  const out: RawBlockExtraction = {
+    blocks: [],
+    truncated: false,
+    textTruncated: false,
+    styleTruncated: false,
+    scanned: 0,
+  };
+  try {
+    const doc = g.document;
+    if (!doc || typeof doc.querySelectorAll !== "function") return out;
+    const maxBlocks = Math.min(1000, Math.max(1, Number(arg && arg.maxBlocks) || 400));
+    const maxText = Math.min(400, Math.max(16, Number(arg && arg.maxTextChars) || 160));
+    const maxStyle = Math.min(300, Math.max(16, Number(arg && arg.maxStyleChars) || 120));
+    // Keep in sync with FIDELITY_STYLE_PROPS (pinned by tests).
+    const styleKeys = [
+      "color",
+      "backgroundColor",
+      "fontFamily",
+      "fontSize",
+      "fontWeight",
+      "lineHeight",
+      "letterSpacing",
+      "textAlign",
+      "textTransform",
+      "opacity",
+      "display",
+      "position",
+      "borderRadius",
+      "borderTopWidth",
+      "borderRightWidth",
+      "borderBottomWidth",
+      "borderLeftWidth",
+      "borderTopColor",
+      "borderRightColor",
+      "borderBottomColor",
+      "borderLeftColor",
+      "boxShadow",
+      "marginTop",
+      "marginRight",
+      "marginBottom",
+      "marginLeft",
+      "paddingTop",
+      "paddingRight",
+      "paddingBottom",
+      "paddingLeft",
+    ];
+    const skipTags: Record<string, number> = {
+      script: 1,
+      style: 1,
+      noscript: 1,
+      template: 1,
+      head: 1,
+      meta: 1,
+      link: 1,
+      title: 1,
+    };
+    const mediaTags: Record<string, number> = { img: 1, svg: 1, canvas: 1, video: 1 };
+    const scanLimit = 20000;
+    const scrollX = Number(g.scrollX) || 0;
+    const scrollY = Number(g.scrollY) || 0;
+    const round2 = function (n: number): number {
+      return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+    };
+    const readStyles = function (cs: any): Record<string, string> {
+      const styles: Record<string, string> = {};
+      for (let s = 0; s < styleKeys.length; s++) {
+        const key = styleKeys[s]!;
+        let value = "";
+        try {
+          const raw = cs ? cs[key] : "";
+          value = String(raw == null ? "" : raw).replace(/\s+/g, " ").trim();
+        } catch {
+          value = "";
+        }
+        if (!value) continue;
+        if (value.length > maxStyle) {
+          out.styleTruncated = true;
+          value = value.slice(0, maxStyle);
+        }
+        styles[key] = value;
+      }
+      return styles;
+    };
+
+    const all = doc.querySelectorAll("*");
+    let index = 0;
+    for (; index < all.length && index < scanLimit; index++) {
+      const el = all[index];
+      let tag = "";
+      try {
+        tag = String(el.tagName || "").toLowerCase();
+      } catch {
+        continue;
+      }
+      if (!tag || skipTags[tag] === 1) continue;
+      const isMedia = mediaTags[tag] === 1;
+      let text = "";
+      if (!isMedia) {
+        let parts = "";
+        try {
+          const nodes = el.childNodes || [];
+          for (let k = 0; k < nodes.length; k++) {
+            const node = nodes[k];
+            if (node && node.nodeType === 3) parts += String(node.nodeValue || "") + " ";
+          }
+        } catch {
+          parts = "";
+        }
+        text = parts.replace(/\s+/g, " ").trim();
+        if (!text) continue;
+        try {
+          if (typeof el.closest === "function" && el.closest("svg")) continue;
+        } catch {
+          /* closest unavailable: keep the block */
+        }
+      }
+      let cs: any = null;
+      let rect: any = null;
+      try {
+        cs = g.getComputedStyle(el);
+        if (!cs) continue;
+        const display = String(cs.display || "");
+        const visibility = String(cs.visibility || "");
+        if (display === "none" || visibility === "hidden" || visibility === "collapse") continue;
+        const opacity = parseFloat(String(cs.opacity || "1"));
+        if (Number.isFinite(opacity) && opacity <= 0.01) continue;
+        rect = el.getBoundingClientRect();
+      } catch {
+        continue;
+      }
+      if (!rect || !(rect.width > 0.5 && rect.height > 0.5)) continue;
+      if (out.blocks.length >= maxBlocks) {
+        out.truncated = true;
+        break;
+      }
+      if (text.length > maxText) {
+        out.textTruncated = true;
+        text = text.slice(0, maxText);
+      }
+      const block: RawBlockExtraction["blocks"][number] = {
+        kind: isMedia ? "media" : "text",
+        tag,
+        rect: {
+          x: round2((Number(rect.left) || 0) + scrollX),
+          y: round2((Number(rect.top) || 0) + scrollY),
+          width: round2(Number(rect.width) || 0),
+          height: round2(Number(rect.height) || 0),
+        },
+        styles: readStyles(cs),
+      };
+      if (!isMedia) block.text = text;
+      out.blocks.push(block);
+    }
+    if (index >= scanLimit && all.length > scanLimit) out.truncated = true;
+    out.scanned = Math.min(all.length, scanLimit);
+  } catch {
+    return out;
+  }
+  return out;
+};
+
+/** Runs IN THE PAGE to wait (bounded) for fonts and incomplete images. */
+export const WAIT_READY_SNIPPET = async function (arg: {
+  timeoutMs?: number;
+}): Promise<boolean> {
+  const g = globalThis as any;
+  const doc = g.document;
+  const timeoutMs = Math.min(5000, Math.max(0, Number(arg && arg.timeoutMs) || 1500));
+  const wait = function (ms: number): Promise<boolean> {
+    return new Promise<boolean>(function (resolve) {
+      g.setTimeout(function () {
+        resolve(false);
+      }, ms);
+    });
+  };
+  try {
+    if (doc && doc.fonts && doc.fonts.ready) {
+      await Promise.race([
+        doc.fonts.ready.then(function () {
+          return true;
+        }),
+        wait(timeoutMs),
+      ]);
+    }
+    const images = doc && doc.images ? Array.from(doc.images) : [];
+    const pending = images
+      .filter(function (img: any) {
+        return img && !img.complete;
+      })
+      .slice(0, 100);
+    if (pending.length > 0) {
+      await Promise.race([
+        Promise.all(
+          pending.map(function (img: any) {
+            return new Promise<void>(function (resolve) {
+              let done = false;
+              const finish = function (): void {
+                if (done) return;
+                done = true;
+                resolve();
+              };
+              try {
+                img.addEventListener("load", finish, { once: true });
+                img.addEventListener("error", finish, { once: true });
+              } catch {
+                finish();
+              }
+            });
+          }),
+        ),
+        wait(timeoutMs),
+      ]);
+    }
+  } catch {
+    /* readiness wait is best-effort */
+  }
+  return true;
+};
+
+/** Node-side trust boundary for page-extracted data (bounded + allowlisted). */
+export function sanitizeBlockExtraction(
+  raw: unknown,
+  maxBlocks?: number,
+): FidelityExtraction {
+  const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const list = Array.isArray(source.blocks) ? source.blocks : [];
+  const limit = clampInt(
+    maxBlocks,
+    1,
+    FIDELITY_LIMITS.maxBlocks,
+    FIDELITY_LIMITS.defaultMaxBlocks,
+  );
+  const blocks: FidelityBlock[] = [];
+  let capHit = false;
+  for (const item of list) {
+    if (blocks.length >= limit) {
+      capHit = true;
+      break;
+    }
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const kind = rec.kind === "text" || rec.kind === "media" ? rec.kind : null;
+    if (!kind) continue;
+    const rectRaw = rec.rect && typeof rec.rect === "object" ? (rec.rect as Record<string, unknown>) : null;
+    if (!rectRaw) continue;
+    const x = finite(rectRaw.x);
+    const y = finite(rectRaw.y);
+    const width = finite(rectRaw.width);
+    const height = finite(rectRaw.height);
+    if (!(width > 0 && height > 0)) continue;
+    const tag =
+      typeof rec.tag === "string" && rec.tag.trim()
+        ? rec.tag.trim().toLowerCase().slice(0, 24)
+        : "node";
+    const styles: Record<string, string> = {};
+    if (rec.styles && typeof rec.styles === "object") {
+      const styleSource = rec.styles as Record<string, unknown>;
+      for (const prop of FIDELITY_STYLE_PROPS) {
+        const value = styleSource[prop];
+        if (typeof value !== "string") continue;
+        const trimmed = value.trim().slice(0, FIDELITY_LIMITS.maxStyleChars);
+        if (trimmed) styles[prop] = trimmed;
+      }
+    }
+    const block: FidelityBlock = { kind, tag, rect: { x, y, width, height }, styles };
+    if (kind === "text") {
+      const text =
+        typeof rec.text === "string"
+          ? rec.text.replace(/\s+/g, " ").trim().slice(0, FIDELITY_LIMITS.maxTextChars)
+          : "";
+      if (!text) continue;
+      block.text = text;
+    }
+    blocks.push(block);
+  }
+  return {
+    blocks,
+    truncated: source.truncated === true || capHit,
+    textTruncated: source.textTruncated === true,
+    styleTruncated: source.styleTruncated === true,
+    scanned:
+      typeof source.scanned === "number" && Number.isFinite(source.scanned)
+        ? Math.max(0, Math.floor(source.scanned))
+        : 0,
+  };
+}
+
+// ---- browser comparator ---------------------------------------------------
+
+// Decodes both PNGs with the browser's own canvas on a blank comparator page
+// (never the build page, so page scripts cannot shadow the decoding APIs).
+function pixelComparatorSource(): string {
+  return `async (arg) => {
+    const decode = async (url) => {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error("PNG data URL could not be read");
+      const bitmap = await createImageBitmap(await response.blob());
+      const surface = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = surface.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("2D canvas unavailable for image decoding");
+      ctx.drawImage(bitmap, 0, 0);
+      return {
+        width: bitmap.width,
+        height: bitmap.height,
+        data: ctx.getImageData(0, 0, bitmap.width, bitmap.height).data,
+      };
+    };
+    try {
+      const ref = await decode(arg.reference);
+      const build = await decode(arg.build);
+      if (ref.width !== build.width || ref.height !== build.height) {
+        return {
+          mismatch: {
+            reference: { width: ref.width, height: ref.height },
+            build: { width: build.width, height: build.height },
+          },
+        };
+      }
+      const threshold = Math.max(0, Math.min(1, Number(arg.threshold) || 0));
+      const metrics = (${diffRgbaYiq.toString()})(ref.data, build.data, threshold);
+      return {
+        width: ref.width,
+        height: ref.height,
+        changedPixelFraction: metrics.changedPixelFraction,
+        meanAbsoluteChannelError: metrics.meanAbsoluteChannelError,
+        threshold,
+      };
+    } catch (err) {
+      return { error: String(err && err.message ? err.message : err) };
+    }
+  }`;
+}
+
+function parsePixelResult(
+  raw: unknown,
+  threshold: number,
+): { pixel: FidelityPixelResult | null; limitation: string | null } {
+  if (!raw || typeof raw !== "object") {
+    return { pixel: null, limitation: "Visual pixel comparison returned no data." };
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.mismatch && typeof rec.mismatch === "object") {
+    const mismatch = rec.mismatch as Record<string, any>;
+    const refW = Math.round(Number(mismatch?.reference?.width) || 0);
+    const refH = Math.round(Number(mismatch?.reference?.height) || 0);
+    const buildW = Math.round(Number(mismatch?.build?.width) || 0);
+    const buildH = Math.round(Number(mismatch?.build?.height) || 0);
+    return {
+      pixel: null,
+      limitation: `Visual pixel comparison skipped: screenshot dimensions differ (reference ${refW}x${refH}, build ${buildW}x${buildH}).`,
+    };
+  }
+  if (rec.error) {
+    return {
+      pixel: null,
+      limitation: `Visual pixel comparison unavailable: ${sanitizeFidelityReason(String(rec.error))}.`,
+    };
+  }
+  const width = Math.round(Number(rec.width));
+  const height = Math.round(Number(rec.height));
+  const changedPixelFraction = Number(rec.changedPixelFraction);
+  const meanAbsoluteChannelError = Number(rec.meanAbsoluteChannelError);
+  if (
+    !(width > 0) ||
+    !(height > 0) ||
+    !Number.isFinite(changedPixelFraction) ||
+    !Number.isFinite(meanAbsoluteChannelError)
+  ) {
+    return {
+      pixel: null,
+      limitation: "Visual pixel comparison returned incomplete metrics.",
+    };
+  }
+  return {
+    pixel: {
+      width,
+      height,
+      changedPixelFraction: clamp01(changedPixelFraction),
+      meanAbsoluteChannelError: clamp01(meanAbsoluteChannelError),
+      threshold,
+    },
+    limitation: null,
+  };
+}
+
+const messageOf = (err: unknown): string =>
+  err instanceof Error ? err.message.replace(/\s+/g, " ").trim() : String(err);
+
+const settle = async (page: any, ms: number): Promise<void> => {
+  if (ms <= 0) return;
+  if (typeof page?.waitForTimeout === "function") {
+    await page.waitForTimeout(ms);
+    return;
+  }
+  await new Promise((resolve) => setTimeout(resolve, ms));
+};
+
+function normalizeTimeoutMs(value: unknown): number {
+  const n = Number(value);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.min(FIDELITY_LIMITS.maxTimeoutMs, Math.max(1, Math.round(n)));
+  }
+  return FIDELITY_LIMITS.defaultTimeoutMs;
+}
+
+const closeWithinGrace = async (target: { close(): unknown } | undefined): Promise<void> => {
+  if (!target) return;
+  await Promise.race([
+    Promise.resolve()
+      .then(() => target.close())
+      .catch(() => undefined),
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, FIDELITY_LIMITS.closeGraceMs);
+      timer.unref?.();
+    }),
+  ]);
+};
+
+// ---- orchestrator ---------------------------------------------------------
+
+export async function verifyFidelity(args: VerifyFidelityOptions): Promise<FidelityResult> {
+  const inconclusive = (
+    reason: string,
+    extraLimitations: string[] = [],
+  ): FidelityResult => {
+    const safe = sanitizeFidelityReason(reason) || "fidelity verification failed";
+    return {
+      status: "inconclusive",
+      metrics: emptyFidelityMetrics(),
+      counts: emptyCounts(),
+      deltas: [],
+      pixel: null,
+      limitations: [safe, ...extraLimitations],
+      error: safe,
+    };
+  };
+  if (
+    typeof args?.referenceUrl !== "string" ||
+    !args.referenceUrl.trim() ||
+    typeof args?.buildUrl !== "string" ||
+    !args.buildUrl.trim()
+  ) {
+    return inconclusive("fidelity verification requires referenceUrl and buildUrl.");
+  }
+
+  const budget = normalizeTimeoutMs(args.timeoutMs);
+  const closers: Array<{ close(): unknown }> = [];
+  let disposed = false;
+  let disposedReason = "";
+  const own = <T extends { close?: () => unknown }>(target: T): T => {
+    if (!target || typeof target.close !== "function") return target;
+    if (disposed) {
+      void closeWithinGrace(target as { close(): unknown });
+      return target;
+    }
+    closers.push(target as { close(): unknown });
+    return target;
+  };
+  const closeAll = async (): Promise<void> => {
+    const targets = closers.splice(0).reverse();
+    if (targets.length === 0) return;
+    await Promise.race([
+      Promise.allSettled(
+        targets.map((target) =>
+          Promise.resolve()
+            .then(() => target.close())
+            .catch(() => undefined),
+        ),
+      ),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, FIDELITY_LIMITS.closeGraceMs);
+        timer.unref?.();
+      }),
+    ]);
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let resolveDeadline!: (result: FidelityResult) => void;
+  const deadlineHit = new Promise<FidelityResult>((resolve) => {
+    resolveDeadline = resolve;
+  });
+  timer = setTimeout(() => {
+    disposed = true;
+    disposedReason = `fidelity verification exceeded its ${budget}ms deadline; the run was abandoned and its browser resources were closed.`;
+    resolveDeadline(inconclusive(disposedReason));
+  }, budget);
+  timer.unref?.();
+
+  const stopped = (): boolean => disposed;
+
+  const work = (async (): Promise<FidelityResult> => {
+    try {
+      const loader = args.loader ?? (() => import("playwright" as string));
+      let chromium: any;
+      try {
+        ({ chromium } = await loader());
+      } catch {
+        return inconclusive(CAPTURE_INSTALL_HINT);
+      }
+      if (stopped()) return inconclusive(disposedReason);
+
+      let browser: any;
+      try {
+        browser = own(await chromium.launch());
+      } catch (err) {
+        return inconclusive(
+          `could not launch Chromium for fidelity verification: ${messageOf(err)}`,
+        );
+      }
+      if (stopped()) return inconclusive(disposedReason);
+
+      const profile = resolveViewport(args.viewport);
+      const { width, height, ...contextOpts } = profile;
+      const viewport = { width, height };
+      const waitStrategy: WaitStrategy = args.waitStrategy ?? "load";
+      const maxBlocks = clampInt(
+        args.maxBlocks,
+        1,
+        FIDELITY_LIMITS.maxBlocks,
+        FIDELITY_LIMITS.defaultMaxBlocks,
+      );
+      const includePixels = args.includePixels !== false;
+
+      const capture = async (
+        url: string,
+        side: "reference" | "build",
+      ): Promise<{
+        raw: unknown;
+        shot: any;
+        shotError: string | null;
+      }> => {
+        const context = own(
+          await browser.newContext({
+            viewport,
+            ...contextOpts,
+            serviceWorkers: "block",
+          }),
+        );
+        const page = own(await context.newPage());
+        if (typeof page?.setDefaultTimeout === "function") {
+          page.setDefaultTimeout(15_000);
+        }
+        await installSnippetShims(page);
+        try {
+          await page.goto(url, {
+            waitUntil: waitStrategy,
+            timeout: FIDELITY_LIMITS.gotoTimeoutMs,
+          });
+        } catch (err) {
+          throw new Error(`could not load the ${side} page: ${messageOf(err)}`);
+        }
+        await settle(page, FIDELITY_LIMITS.settleMs);
+        try {
+          await page.evaluate(WAIT_READY_SNIPPET, { timeoutMs: FIDELITY_LIMITS.readyWaitMs });
+        } catch {
+          /* readiness wait is best-effort */
+        }
+        let shot: any = null;
+        let shotError: string | null = null;
+        if (includePixels) {
+          try {
+            shot = await page.screenshot({ fullPage: false });
+          } catch (err) {
+            shotError = sanitizeFidelityReason(messageOf(err));
+          }
+        }
+        let raw: unknown;
+        try {
+          raw = await page.evaluate(EXTRACT_BLOCKS_SNIPPET, {
+            maxBlocks,
+            maxTextChars: FIDELITY_LIMITS.maxTextChars,
+            maxStyleChars: FIDELITY_LIMITS.maxStyleChars,
+          });
+        } catch (err) {
+          throw new Error(
+            `could not extract DOM blocks from the ${side} page: ${messageOf(err)}`,
+          );
+        }
+        return { raw, shot, shotError };
+      };
+
+      const refCapture = await capture(args.referenceUrl, "reference");
+      if (stopped()) return inconclusive(disposedReason);
+      const buildCapture = await capture(args.buildUrl, "build");
+      if (stopped()) return inconclusive(disposedReason);
+
+      const refExt = sanitizeBlockExtraction(refCapture.raw, maxBlocks);
+      const buildExt = sanitizeBlockExtraction(buildCapture.raw, maxBlocks);
+      const truncated =
+        refExt.truncated ||
+        buildExt.truncated ||
+        refExt.textTruncated ||
+        buildExt.textTruncated ||
+        refExt.styleTruncated ||
+        buildExt.styleTruncated;
+      const comparison = compareFidelityBlocks({
+        reference: refExt.blocks,
+        build: buildExt.blocks,
+        viewport,
+        truncated,
+      });
+
+      const limitations = [LIMITATIONS.evidenceOnly, LIMITATIONS.blocks, ...comparison.limitations];
+      if (refExt.textTruncated || buildExt.textTruncated) {
+        limitations.push(
+          `Some block text exceeded ${FIDELITY_LIMITS.maxTextChars} characters and was truncated.`,
+        );
+      }
+      if (refExt.styleTruncated || buildExt.styleTruncated) {
+        limitations.push(
+          `Some style values exceeded ${FIDELITY_LIMITS.maxStyleChars} characters and were truncated.`,
+        );
+      }
+
+      let pixel: FidelityPixelResult | null = null;
+      if (!includePixels) {
+        limitations.push("Visual pixel comparison skipped (includePixels=false).");
+      } else if (!refCapture.shot || !buildCapture.shot) {
+        const detail =
+          refCapture.shotError || buildCapture.shotError || "viewport screenshot unavailable";
+        limitations.push(
+          `Visual pixel comparison skipped: a viewport screenshot could not be captured (${detail}).`,
+        );
+      } else {
+        try {
+          const comparatorContext = own(
+            await browser.newContext({ serviceWorkers: "block" }),
+          );
+          const comparatorPage = own(await comparatorContext.newPage());
+          if (typeof comparatorPage?.setDefaultTimeout === "function") {
+            comparatorPage.setDefaultTimeout(15_000);
+          }
+          await comparatorPage.goto("about:blank", { waitUntil: "load", timeout: 10_000 });
+          if (stopped()) return inconclusive(disposedReason);
+          const compareFn = new Function(`return (${pixelComparatorSource()});`)() as (
+            arg: unknown,
+          ) => unknown;
+          const rawPixel = await comparatorPage.evaluate(compareFn, {
+            reference: `data:image/png;base64,${Buffer.from(refCapture.shot).toString("base64")}`,
+            build: `data:image/png;base64,${Buffer.from(buildCapture.shot).toString("base64")}`,
+            threshold: FIDELITY_LIMITS.pixelThreshold,
+          });
+          if (stopped()) return inconclusive(disposedReason);
+          const parsed = parsePixelResult(rawPixel, FIDELITY_LIMITS.pixelThreshold);
+          if (parsed.pixel) {
+            pixel = parsed.pixel;
+            limitations.push(LIMITATIONS.noAntiAlias, LIMITATIONS.fixedViewport);
+          } else if (parsed.limitation) {
+            limitations.push(parsed.limitation);
+          }
+        } catch (err) {
+          limitations.push(
+            `Visual pixel comparison unavailable: ${sanitizeFidelityReason(messageOf(err))}.`,
+          );
+        }
+      }
+
+      return {
+        status: comparison.status,
+        metrics: comparison.metrics,
+        counts: comparison.counts,
+        deltas: comparison.deltas,
+        pixel,
+        limitations,
+        ...(comparison.error ? { error: comparison.error } : {}),
+      };
+    } catch (err) {
+      return inconclusive(`fidelity verification failed: ${messageOf(err)}`);
+    }
+  })();
+
+  try {
+    return await Promise.race([work, deadlineHit]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    disposed = true;
+    await closeAll();
+  }
+}

@@ -57,6 +57,7 @@ const fullOutputSchema = z.strictObject({
   evidence: z.array(z.string()),
   domDiff: z.unknown().optional(),
   scene3d: z.unknown().optional(),
+  fidelity: z.unknown().optional(),
 });
 
 const compactOutputSchema = z.strictObject({
@@ -65,6 +66,7 @@ const compactOutputSchema = z.strictObject({
   bands: compactBandsSchema,
   motion: compactMotionSchema,
   scene3d: z.unknown().optional(),
+  fidelity: z.unknown().optional(),
 });
 
 export const verifyBuildOutputSchema = z
@@ -78,6 +80,7 @@ export const verifyBuildOutputSchema = z
     evidence: z.array(z.string()).optional(),
     domDiff: z.unknown().optional(),
     scene3d: z.unknown().optional(),
+    fidelity: z.unknown().optional(),
   })
   .superRefine((value, ctx) => {
     const branch = value.buildUrl === undefined ? compactOutputSchema : fullOutputSchema;

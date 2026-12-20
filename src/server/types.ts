@@ -31,6 +31,7 @@ import type { TokenCategory } from "../tokens.js";
 import type { MotionDna, SiteDetails, SiteSummary } from "../types.js";
 import type { AuditCompact, AuditUrlResult } from "../audit-url.js";
 import type { FlowReport, VerifyFlowArgs } from "../verify-flow.js";
+import type { VerifyFidelityFn } from "../fidelity.js";
 import type { VerifyBuildFn, VerifyReport } from "../verify-build.js";
 import type { ViewportName } from "../viewport.js";
 import type {
@@ -355,6 +356,8 @@ export function compactVerifyReport(r: VerifyReport): {
   motion: { score: number; captureStable?: boolean | null };
   /** Opt-in 3D gate survives compaction whole: it is a separate verdict. */
   scene3d?: VerifyReport["scene3d"];
+  /** Opt-in fidelity gate survives compaction whole: evidence, not a verdict. */
+  fidelity?: VerifyReport["fidelity"];
 } {
   const acq = r.motion.acquisition;
   return {
@@ -398,6 +401,7 @@ export function compactVerifyReport(r: VerifyReport): {
         : {}),
     },
     ...(r.scene3d ? { scene3d: r.scene3d } : {}),
+    ...(r.fidelity ? { fidelity: r.fidelity } : {}),
   };
 }
 
@@ -622,7 +626,7 @@ export interface Handlers {
   }): Promise<ToolResponse>;
   analyze_network_capture(args: { path: string; top?: number }): Promise<ToolResponse>;
   verify_flow(args: VerifyFlowArgs): Promise<ToolResponse>;
-  verify_build(args: { buildUrl: string; referenceUrl: string; waitStrategy?: WaitStrategy; viewport?: ViewportName; domDiff?: boolean; scene3d?: Scene3dVerifyOptions; compact?: boolean; signal?: AbortSignal }): Promise<ToolResponse>;
+  verify_build(args: { buildUrl: string; referenceUrl: string; waitStrategy?: WaitStrategy; viewport?: ViewportName; domDiff?: boolean; scene3d?: Scene3dVerifyOptions; fidelity?: boolean; compact?: boolean; signal?: AbortSignal }): Promise<ToolResponse>;
   capture_component(args: {
     url: string;
     selector?: string;
@@ -690,7 +694,7 @@ export interface Handlers {
     scrollCensus: unknown;
     sections?: { label: string; selector?: string }[];
   }): Promise<ToolResponse>;
-  build_project(args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string }): Promise<ToolResponse>;
+  build_project(args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string; motion?: string; authored?: boolean }): Promise<ToolResponse>;
   search_motion(args: {
     lib?: string;
     scrubOnly?: boolean;
@@ -741,6 +745,8 @@ export interface CreateHandlersDeps {
   verifyBuildFn?: VerifyBuildFn;
   // Optional 3D gate peer: verify_build forwards it only when scene3d is set.
   verifySceneFn?: VerifySceneFn;
+  // Optional fidelity gate peer: verify_build forwards it only when fidelity is set.
+  verifyFidelityFn?: VerifyFidelityFn;
   captureComponentFn?: CaptureComponentFn;
   analyzeImagesFn?: AnalyzeImagesFn;
   pose3dFn?: Pose3dFn;

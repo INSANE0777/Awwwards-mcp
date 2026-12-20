@@ -38,11 +38,11 @@ export interface ParsedSections {
 }
 
 export interface SplitStyles {
-  tokensCss: string; // verbatim :root block(s), "" when none
+  tokensCss: string; // :root block(s) in source order, enclosing @media/@supports/@layer wrappers preserved
   headLinks: string[]; // verbatim <link rel=stylesheet> tags (font services ship; content urls never)
-  perSection: Map<string, string>; // className -> rules whose selectors mention it (class-safe match)
-  sharedCss: string; // all other top-level rules, incl. shared @media guards
-  siteCss: string; // every non-:root rule in original source order (rehost cascade-safe home)
+  perSection: Map<string, string>; // className -> rules mentioning it (organizational; not emitted: bucket order can invert cascade)
+  sharedCss: string; // rules not attributed to a section (organizational; not emitted for rebuild targets)
+  siteCss: string; // every non-:root rule in original source order (cascade-safe stylesheet for all shapes)
   hoistedImports: string[]; // @import rules that appeared after a rule and were moved to the top
 }
 
@@ -473,14 +473,59 @@ const ruleSelector = (leaf: string): string => {
   return brace === -1 ? leaf : leaf.slice(0, brace);
 };
 
+// Extracts every :root rule — top-level or nested inside conditional group
+// at-rules — into tokensCss, wrapped with its full enclosing condition chain
+// (innermost preserved) in source order. Conditioned tokens therefore keep
+// their @media/@supports/@layer semantics and cascade order instead of being
+// hoisted out of their condition. Blocks left empty by extraction are dropped;
+// blocks that did not contain :root are returned byte-identical.
+const GROUP_AT_RULE = /^(@(?:media|supports|layer|container|scope|document)\b[^{]*)\{/i;
+const extractRootRules = (
+  css: string,
+  wrappers: string[],
+  tokens: string[],
+): { css: string; changed: boolean } => {
+  const kept: string[] = [];
+  let changed = false;
+  for (const rule of parseRules(css)) {
+    const trimmed = rule.trim();
+    const brace = trimmed.indexOf("{");
+    if (brace !== -1 && trimmed.endsWith("}")) {
+      const selector = trimmed.slice(0, brace).trim();
+      if (selector === ":root") {
+        let wrapped = trimmed;
+        for (let i = wrappers.length - 1; i >= 0; i--) wrapped = `${wrappers[i]} { ${wrapped} }`;
+        tokens.push(wrapped);
+        changed = true;
+        continue;
+      }
+      const at = GROUP_AT_RULE.exec(trimmed);
+      if (at) {
+        const prelude = (at[1] ?? "").trim();
+        const close = trimmed.lastIndexOf("}");
+        const inner = trimmed.slice(at[0].length, close);
+        const sub = extractRootRules(inner, [...wrappers, prelude], tokens);
+        if (sub.changed) {
+          changed = true;
+          if (sub.css.trim() !== "") kept.push(`${prelude} { ${sub.css.trim()} }`);
+          continue;
+        }
+      }
+    }
+    kept.push(rule);
+  }
+  return { css: kept.join("\n"), changed };
+};
+
 export function splitStyles(html: string, classNames: string[] = autoSectionClasses(html)): SplitStyles {
-  const rootRe = /:root\s*\{[^{}]*\}/g;
   const tokens: string[] = [];
   const imports: string[] = [];
   const hoisted: string[] = [];
   const shared: string[] = [];
   const buckets = new Map<string, string[]>();
   const siteRules: string[] = [];
+  const layerStatements: string[] = [];
+  let layerBlocksSeen = false;
 
   const addRule = (wrapped: string, selector: string) => {
     siteRules.push(wrapped);
@@ -498,13 +543,13 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     const open = `<style${m[1] ?? ""}>`;
     const media = styleMediaCondition(open);
     let css = stripCssComments(m[2] ?? "");
-    // All :root rules move to tokens.css in source order; a media-tagged one
-    // keeps its @media wrapper so it cannot override a later unconditional
-    // :root rule by loading out of order.
-    const roots = [...css.matchAll(rootRe)].map((root) => root[0].trim());
-    if (roots.length > 0) {
-      tokens.push(...roots.map((root) => (media !== "" ? `@media ${media} { ${root} }` : root)));
-      css = css.replace(rootRe, "");
+    // Layer order statements that precede every layer block establish the
+    // cascade order for extracted layered :root tokens too.
+    for (const rule of parseRules(css)) {
+      const t = rule.trim();
+      if (layerBlocksSeen || !/^@layer\b/i.test(t)) continue;
+      if (t.includes("{")) layerBlocksSeen = true;
+      else if (!layerStatements.includes(t)) layerStatements.push(t);
     }
     const firstBrace = css.indexOf("{");
     css = css.replace(CSS_IMPORT_AT, (raw: string, offset: number) => {
@@ -512,6 +557,9 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
       imports.push(media !== "" ? appendImportMedia(raw, media) : raw);
       return "";
     });
+    // Every :root rule (including conditioned ones) moves to tokens.css in
+    // source order with its enclosing wrappers preserved.
+    css = extractRootRules(css, media !== "" ? [`@media ${media}`] : [], tokens).css;
     for (const rule of parseRules(css)) {
       const trimmed = rule.trim();
       // Pre-existing conditional at-rules (and anonymous @layer) stay one
@@ -529,8 +577,10 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   }
   const perSection = new Map<string, string>();
   for (const [cls, bucket] of buckets) perSection.set(cls, bucket.join("\n"));
+  const tokenParts =
+    tokens.some((t) => /^@layer\b/i.test(t)) && layerStatements.length > 0 ? [...layerStatements, ...tokens] : tokens;
   return {
-    tokensCss: tokens.join("\n"),
+    tokensCss: tokenParts.join("\n"),
     headLinks,
     perSection,
     sharedCss: [...imports, shared.join("\n")].filter(Boolean).join("\n"),
@@ -678,15 +728,149 @@ export const collectHeadTags = (html: string): HeadTag[] => {
   return tags;
 };
 
-// Local refs in markup (asset-ish tags + url()) in document order. Remote
-// URLs, root-absolute paths and refs containing ".." never enter the list, so
-// copies can never climb out of the output dir.
-const ASSET_REF_RE =
-  /<(?:link|script|img|image|source|video|audio|track|a)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>|url\(\s*["']?([^)"'\s]+)["']?\s*\)/gi;
+// Source-set attribute candidate URLs (`srcset`/`imagesrcset`), with positions
+// so a rewrite can keep descriptors and separators byte-identical. A data URL
+// may contain commas; ordinary URLs end at whitespace or a comma.
+export interface SrcsetUrlRef {
+  url: string;
+  start: number;
+  end: number;
+}
 
-// Social cards are the only meta values that are assets; keys are allowlisted.
-const META_IMAGE_RE =
-  /<meta\b[^>]*\b(?:property|name)\s*=\s*["'](?:og:image(?::url)?|twitter:image(?::src)?)["'][^>]*>/gi;
+const parseSrcsetUrls = (value: string): SrcsetUrlRef[] => {
+  const urls: SrcsetUrlRef[] = [];
+  const n = value.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && /[\s,]/.test(value[i] ?? "")) i += 1;
+    if (i >= n) break;
+    const start = i;
+    const isData = /^data:/i.test(value.slice(i, i + 5));
+    while (i < n && !/\s/.test(value[i] ?? "") && (isData || value[i] !== ",")) i += 1;
+    if (i === start) {
+      i += 1;
+      continue;
+    }
+    const url = value.slice(start, i);
+    urls.push({ url, start, end: i });
+    // Skip the descriptor (resolution/type/etc.) up to the next top-level comma.
+    let depth = 0;
+    let quote = "";
+    while (i < n) {
+      const ch = value[i] ?? "";
+      if (quote !== "") {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = "";
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")" && depth > 0) depth -= 1;
+      else if (ch === "," && depth === 0) {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+  }
+  return urls;
+};
+
+export const rewriteSrcsetUrls = (value: string, rewrite: (url: string) => string): string => {
+  let out = "";
+  let last = 0;
+  for (const candidate of parseSrcsetUrls(value)) {
+    const next = rewrite(candidate.url);
+    if (next === candidate.url) continue;
+    out += value.slice(last, candidate.start) + next;
+    last = candidate.end;
+  }
+  return last === 0 ? value : out + value.slice(last);
+};
+
+// Bare string candidates inside CSS image-set()/-webkit-image-set(). url()
+// candidates are handled by the existing url() scanners; only top-level quoted
+// candidates are returned (type("image/...") descriptors are never paths).
+interface CssImageSetString {
+  start: number;
+  end: number;
+  ref: string;
+}
+
+const cssImageSetStrings = (css: string): CssImageSetString[] => {
+  const out: CssImageSetString[] = [];
+  const re = /(?:-webkit-)?image-set\s*\(/gi;
+  for (let m = re.exec(css); m; m = re.exec(css)) {
+    const open = re.lastIndex;
+    let depth = 1;
+    let quote = "";
+    let i = open;
+    for (; i < css.length; i++) {
+      const ch = css[i] ?? "";
+      if (quote !== "") {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) break;
+    const close = i;
+    const segments: Array<[number, number]> = [];
+    let segStart = open;
+    let nested = 0;
+    let segQuote = "";
+    for (let k = open; k <= close; k++) {
+      const ch = k === close ? "," : (css[k] ?? "");
+      if (segQuote !== "") {
+        if (ch === "\\") k += 1;
+        else if (ch === segQuote) segQuote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") segQuote = ch;
+      else if (ch === "(") nested += 1;
+      else if (ch === ")" && nested > 0) nested -= 1;
+      else if (ch === "," && nested === 0) {
+        segments.push([segStart, k]);
+        segStart = k + 1;
+      }
+    }
+    for (const [s, e] of segments) {
+      let p = s;
+      while (p < e && /\s/.test(css[p] ?? "")) p += 1;
+      const q = css[p];
+      if (q !== '"' && q !== "'") continue;
+      let j = p + 1;
+      let ref = "";
+      while (j < e && css[j] !== q) {
+        if (css[j] === "\\" && j + 1 < e) {
+          ref += (css[j] ?? "") + (css[j + 1] ?? "");
+          j += 2;
+        } else {
+          ref += css[j] ?? "";
+          j += 1;
+        }
+      }
+      if (j >= e) continue;
+      out.push({ start: p + 1, end: j, ref });
+    }
+    re.lastIndex = close + 1;
+  }
+  return out;
+};
+
+// Local refs in markup (asset-ish tags' src/href/srcset/poster + CSS url() and
+// image-set() strings) in document order. Remote URLs, root-absolute paths and
+// refs containing ".." never enter the list, so copies can never climb out.
+const ASSET_TAG_NAMES = new Set(["link", "script", "img", "image", "source", "video", "audio", "track", "a"]);
+const ASSET_TAG_RE = /<(?:link|script|img|image|source|video|audio|track|a|meta)\b/gi;
+const META_IMAGE_KEY = /^(?:og:image(?::url)?|twitter:image(?::src)?)$/i;
 
 const ASSET_EXT =
   /\.(?:css|js|mjs|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|m4a|jpg|jpeg|png|webp|avif|gif|svg|pdf|json)$/i;
@@ -712,10 +896,39 @@ const collectAssetRefs = (html: string): string[] => {
     seen.add(key);
     refs.push(ref);
   };
-  for (const m of html.matchAll(ASSET_REF_RE)) push(m[1] ?? m[2]);
-  // Social-card tags carry their URL in content=, not src/href. Allowlist the
-  // keys so a description mentioning "assets/x.png" is never copied.
-  for (const m of html.matchAll(META_IMAGE_RE)) push(attr(m[0], "content"));
+  const events: Array<{ at: number; order: number; ref: string }> = [];
+  let order = 0;
+  const add = (at: number, ref: string | undefined) => {
+    if (ref) events.push({ at, order: order++, ref });
+  };
+  for (const m of html.matchAll(ASSET_TAG_RE)) {
+    const at = m.index ?? 0;
+    const gt = tagEnd(html, at);
+    if (gt === -1) continue;
+    const tagText = html.slice(at, gt + 1);
+    const tag = /^<([a-zA-Z][^\s/>]*)/.exec(tagText)?.[1]?.toLowerCase() ?? "";
+    const attrs = scanTagAttrs(tagText);
+    if (tag === "meta") {
+      // Social cards are the only meta values that are assets; keys are allowlisted.
+      if (META_IMAGE_KEY.test(attrs.find(([name]) => name === "property" || name === "name")?.[1] ?? "")) {
+        add(at, attrs.find(([name]) => name === "content")?.[1]);
+      }
+      continue;
+    }
+    for (const [name, value] of attrs) {
+      if ((name === "src" || name === "href") && ASSET_TAG_NAMES.has(tag)) add(at, value);
+      else if (name === "srcset" && (tag === "img" || tag === "source")) {
+        for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
+      } else if (name === "poster" && tag === "video") add(at, value);
+      else if (name === "imagesrcset" && tag === "link") {
+        for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
+      }
+    }
+  }
+  for (const m of html.matchAll(CSS_URL_RE)) add(m.index ?? 0, m[1]);
+  for (const s of cssImageSetStrings(html)) add(s.start, s.ref);
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  for (const ev of events) push(ev.ref);
   return refs;
 };
 
@@ -723,7 +936,7 @@ const collectAssetRefs = (html: string): string[] => {
 // a file extension are followed; `..` and extensionless path-like refs are
 // returned as rejected so the caller can surface them instead of 404ing.
 // In JS, a bare `"cover.jpg"` is usually a runtime label, so require a path
-// separator there (css url() refs stay unrestricted).
+// separator there (css url()/image-set() refs stay unrestricted).
 interface TextAssetRefs {
   refs: string[];
   rejected: string[];
@@ -732,20 +945,42 @@ interface TextAssetRefs {
 export const collectTextAssetRefs = (text: string, js: boolean): TextAssetRefs => {
   const refs: string[] = [];
   const rejected: string[] = [];
-  for (const m of text.matchAll(js ? JS_STRING_RE : CSS_URL_RE)) {
-    const ref = m[1];
-    if (!ref || !isLocalRef(ref)) continue;
-    if (/^%23/i.test(ref)) continue; // url(%23id) nested inside a css data URI
-    if (/[<>{}()\s]/.test(ref)) continue; // markup/template fragments are not paths
-    if (js && !ref.includes("/")) continue;
+  const consider = (ref: string | undefined): void => {
+    if (!ref || !isLocalRef(ref)) return;
+    if (/^%23/i.test(ref)) return; // url(%23id) nested inside a css data URI
+    if (/[<>{}()\s]/.test(ref)) return; // markup/template fragments are not paths
+    if (js && !ref.includes("/")) return;
     if (ref.includes("..") || !ASSET_EXT.test(ref)) {
       // css url() is always a dependency; in JS only path-like strings warn,
       // so labels like "Europe/Warsaw" stay silent.
       if (!js || ref.includes("..") || ASSET_ROOT.test(ref)) rejected.push(ref);
-      continue;
+      return;
     }
     refs.push(ref);
+  };
+  if (js) {
+    for (const m of text.matchAll(JS_STRING_RE)) consider(m[1]);
+    // Quoted JS strings that contain spaces may still carry a srcset list or a
+    // CSS image-set()/url() fragment; scan those for path-like asset refs.
+    for (const m of text.matchAll(/"([^"\r\n]*\s[^"\r\n]*)"|'([^'\r\n]*\s[^'\r\n]*)'|`([^`\r\n]*\s[^`\r\n]*)`/g)) {
+      const value = m[1] ?? m[2] ?? m[3] ?? "";
+      if (value.includes("image-set")) {
+        for (const s of cssImageSetStrings(value)) consider(s.ref);
+        for (const u of value.matchAll(CSS_URL_RE)) consider(u[1]);
+      } else if (value.includes("url(")) {
+        for (const u of value.matchAll(CSS_URL_RE)) consider(u[1]);
+      } else {
+        for (const c of parseSrcsetUrls(value)) consider(c.url);
+      }
+    }
+    return { refs, rejected };
   }
+  const events: Array<{ at: number; order: number; ref: string }> = [];
+  let order = 0;
+  for (const m of text.matchAll(CSS_URL_RE)) events.push({ at: m.index ?? 0, order: order++, ref: m[1] ?? "" });
+  for (const s of cssImageSetStrings(text)) events.push({ at: s.start, order: order++, ref: s.ref });
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  for (const ev of events) consider(ev.ref);
   return { refs, rejected };
 };
 
@@ -1474,35 +1709,55 @@ const indent = (text: string, n: number): string =>
     .map((l) => (l ? " ".repeat(n) + l : l))
     .join("\n");
 
-// Resolves a css url() reference against the file's own directory so the
-// extracted stylesheet can live in src/styles/. `..` that would escape the
-// project root is left untouched (copyAssets already warns about it).
+// Resolves a css url() / image-set() string reference against the file's own
+// directory so the extracted stylesheet can live in src/styles/. `..` that
+// would escape the project root is left untouched (copyAssets already warns).
 const CSS_URL_ALL_RE = /url\(\s*(["']?)([^)"']+)\1\s*\)/g;
 
-const rebaseCssUrls = (css: string, fromDir: string, base: string): string =>
-  css.replace(CSS_URL_ALL_RE, (full: string, quote: string, ref: string) => {
-    const clean = ref.trim();
-    if (!isLocalRef(clean) || /[\s()]/.test(clean)) return full;
-    const cut = clean.search(/[?#]/);
-    const path = cut === -1 ? clean : clean.slice(0, cut);
-    const tail = cut === -1 ? "" : clean.slice(cut);
-    if (!ASSET_EXT.test(path)) return full;
-    const parts: string[] = [];
-    for (const part of `${fromDir}/${path}`.split("/")) {
-      if (part === "" || part === ".") continue;
-      if (part === "..") {
-        if (parts.length === 0) return full;
-        parts.pop();
-      } else {
-        parts.push(part);
-      }
+const rebaseRef = (clean: string, fromDir: string, base: string): string | null => {
+  if (!isLocalRef(clean) || /[\s()]/.test(clean)) return null;
+  const cut = clean.search(/[?#]/);
+  const path = cut === -1 ? clean : clean.slice(0, cut);
+  const tail = cut === -1 ? "" : clean.slice(cut);
+  if (!ASSET_EXT.test(path)) return null;
+  const parts: string[] = [];
+  for (const part of `${fromDir}/${path}`.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else {
+      parts.push(part);
     }
-    const resolved = parts.join("/");
-    return resolved === "" ? full : `url(${quote}${base}${resolved}${tail}${quote})`;
-  });
+  }
+  const resolved = parts.join("/");
+  return resolved === "" ? null : `${base}${resolved}${tail}`;
+};
 
-// css ships into src/styles/, so relative url()s re-base to the target root
-// (vite "../../", astro/next "/"); queried and bare forms are both covered.
+const rebaseCssUrls = (css: string, fromDir: string, base: string): string => {
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const m of css.matchAll(CSS_URL_ALL_RE)) {
+    const full = m[0];
+    const quote = m[1] ?? "";
+    const ref = m[2] ?? "";
+    const resolved = rebaseRef(ref.trim(), fromDir, base);
+    if (resolved === null) continue;
+    edits.push({ start: m.index ?? 0, end: (m.index ?? 0) + full.length, text: `url(${quote}${resolved}${quote})` });
+  }
+  for (const s of cssImageSetStrings(css)) {
+    const resolved = rebaseRef(s.ref.trim(), fromDir, base);
+    if (resolved === null) continue;
+    edits.push({ start: s.start, end: s.end, text: resolved });
+  }
+  if (edits.length === 0) return css;
+  edits.sort((a, b) => b.start - a.start);
+  let out = css;
+  for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  return out;
+};
+
+// css ships into src/styles/, so relative url()/image-set() refs re-base to the
+// target root (vite "../../", astro/next "/"); queried and bare forms covered.
 export const cssTo = (css: string, base: string, fromDir = ""): string => {
   const out = rebaseCssUrls(css, fromDir, base);
   return out.endsWith("\n") ? out : out + "\n";
@@ -1633,10 +1888,12 @@ const foldCssText = async (
   return [...head, rest].filter(Boolean).join("\n");
 };
 
-// Native rehost: local stylesheet links become inline <style> at their exact
-// source position, so tokens/site keep one order; the link is then dropped.
-// Remote stylesheets keep their link. CSS urls and @imports are resolved
-// before injection (the file's own directory is the original base).
+// Rebuild + native rehost: local stylesheet links become inline <style> at
+// their exact source position, so tokens/site keep one order; the link is then
+// dropped. A standard non-all media attribute is preserved on the folded style
+// (conditional CSS is never silently made unconditional); an unsupported media
+// value keeps the original link verbatim. Remote stylesheets keep their link.
+// CSS urls/@imports are resolved before injection (file's directory is base).
 const inlineLocalStyles = async (
   html: string,
   srcDir: string,
@@ -1651,8 +1908,15 @@ const inlineLocalStyles = async (
     const tag = m[0];
     if (!/\brel\s*=\s*["']?stylesheet/i.test(tag)) continue;
     if (/\bdisabled\b/i.test(tag)) continue;
-    const media = attr(tag, "media").trim();
-    if (media !== "" && media.toLowerCase() !== "all") continue;
+    const rawMedia = decodeHTMLAttribute(attr(tag, "media")).trim();
+    const media =
+      rawMedia === "" || rawMedia.toLowerCase() === "all"
+        ? ""
+        : STYLE_MEDIA_ATTR.test(rawMedia) && mediaQueryBalanced(rawMedia)
+          ? rawMedia
+          : null;
+    // Unsupported media syntax keeps the link (and its condition) verbatim.
+    if (media === null) continue;
     const href = attr(tag, "href");
     if (!isLocalRef(href)) continue;
     if (href.includes("\\") || href.split(/[?#]/)[0]?.includes("..") === true) {
@@ -1668,8 +1932,9 @@ const inlineLocalStyles = async (
     const source = await readContained(root, abs);
     if (source === null) continue; // copyAssets reports it missing; the link stays
     const css = await foldCssText(source, rel, abs, 0, new Set([abs]), warnings, root);
+    const mediaAttr = media === "" ? "" : ` media="${escapeDocumentAttr(media)}"`;
     parts.push(html.slice(last, m.index));
-    parts.push(`<style data-folded="${rel}">\n${escapeStyleClose(css)}\n</style>`);
+    parts.push(`<style data-folded="${escapeDocumentAttr(rel)}"${mediaAttr}>\n${escapeStyleClose(css)}\n</style>`);
     last = (m.index ?? 0) + tag.length;
     folded.push(href);
     changed = true;
@@ -1942,16 +2207,17 @@ ${authored ? astroMotionScript(i) : ""}`,
   }
 
   const imports: string[] = [];
-  if (split.styles.tokensCss) add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-  if (split.styles.tokensCss) imports.push('import "../styles/tokens.css";');
-  if (split.styles.sharedCss) add("src/styles/shared.css", cssTo(split.styles.sharedCss, cssBase));
-  if (split.styles.sharedCss) imports.push('import "../styles/shared.css";');
-  sections.forEach((s, i) => {
-    const css = split.styles.perSection.get(s.className) ?? "";
-    if (css === "") return;
-    add(`src/styles/section-${i + 1}.css`, cssTo(css, cssBase));
-    imports.push(`import "../styles/section-${i + 1}.css";`);
-  });
+  // Ordered tokens + site stylesheet for every shape: per-section buckets can
+  // invert cascade order against shared/conditional rules, so emitted CSS keeps
+  // one global source-ordered stylesheet (the split fields remain API-visible).
+  if (split.styles.tokensCss) {
+    add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
+    imports.push('import "../styles/tokens.css";');
+  }
+  if (split.styles.siteCss) {
+    add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
+    imports.push('import "../styles/site.css";');
+  }
   // astro resolves <SectionNN /> only via frontmatter imports; without these the
   // build fails with "Section01 is not defined" at static-route render time.
   sections.forEach((_, i) => imports.push(`import ${nn(i)} from "../components/${nn(i)}.astro";`));
@@ -2157,16 +2423,10 @@ ${bodyTags ? `${bodyTags}\n` : ""}<script type="module" src="/src/main.js"></scr
     add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
     imports.push('import "./styles/tokens.css";');
   }
-  if (split.styles.sharedCss) {
-    add("src/styles/shared.css", cssTo(split.styles.sharedCss, cssBase));
-    imports.push('import "./styles/shared.css";');
+  if (split.styles.siteCss) {
+    add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
+    imports.push('import "./styles/site.css";');
   }
-  sections.forEach((s, i) => {
-    const css = split.styles.perSection.get(s.className) ?? "";
-    if (css === "") return;
-    add(`src/styles/section-${i + 1}.css`, cssTo(css, cssBase));
-    imports.push(`import "./styles/section-${i + 1}.css";`);
-  });
   // Plan: no js split for vite — the rebuild inline script (register + REDUCED
   // guard + all timelines) ships whole in the module, loaded deferred so the
   // CDN classic scripts have already run. Generic bodies keep their scripts in
@@ -2225,14 +2485,15 @@ export async function buildProject(args: BuildProjectArgs): Promise<BuildProject
     census = parsed.census;
     censusWarnings.push(...parsed.warnings);
   }
-  // Probe first: only native rehost pages fold local stylesheets (legacy generic
-  // output keeps its link contract). Folding happens before the real split so
-  // :root extraction and site.css order see the stylesheet body in source place.
+  // Probe first: rebuild-shape and native rehost pages fold local stylesheets
+  // (legacy generic output keeps its link contract). Folding happens before the
+  // real split so :root extraction and site.css order see the stylesheet body
+  // in source place.
   let split = splitBuild(html);
   let foldedCss: string[] = [];
   let cssWarnings: string[] = [];
   let assetHtml = html;
-  if (split.rehost) {
+  if (split.rehost || split.sections.detected === "rebuild") {
     const inlined = await inlineLocalStyles(html, dirname(src), srcRoot);
     if (inlined.changed) {
       split = splitBuild(inlined.html);

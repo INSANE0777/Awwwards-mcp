@@ -660,3 +660,77 @@ describe("emitNext: document attributes (M3)", () => {
     expect(junkText).not.toContain("style={{");
   });
 });
+
+describe("htmlToJsx hardening: unquoted/case/handlers/whitespace", () => {
+  it("converts unquoted attribute values into valid JSX strings", () => {
+    expect(htmlToJsx("<div class=hero id=main data-x=1 hidden>x</div>")).toBe(
+      '<div className="hero" id="main" data-x="1" hidden>x</div>',
+    );
+    expect(htmlToJsx("<div style=color:red>x</div>")).toBe('<div style={{ "color": "red" }}>x</div>');
+    expect(htmlToJsx("<div title=a&amp;b>x</div>")).toBe('<div title={"a&b"}>x</div>');
+    expect(transpileErrors(`const a = <div>${htmlToJsx("<div class=hero id=main>x</div>")}</div>;`)).toEqual([]);
+  });
+
+  it("normalizes uppercase and mixed-case attributes and tags", () => {
+    expect(htmlToJsx('<DIV CLASS="hero" ID="main" DATA-X="1">x</DIV>')).toBe(
+      '<div className="hero" id="main" data-x="1">x</div>',
+    );
+    const media = htmlToJsx('<IMG SRCSET="a.png 1x, b.png 2x" POSTER="p.jpg">');
+    expect(media).toContain('srcSet="a.png 1x, b.png 2x"');
+    expect(media).toContain('poster="p.jpg"');
+    const svg = htmlToJsx('<svg VIEWBOX="0 0 1 1" PRESERVEASPECTRATIO="none"></svg>');
+    expect(svg).toContain('viewBox="0 0 1 1"');
+    expect(svg).toContain('preserveAspectRatio="none"');
+  });
+
+  it("drops inline on* handlers from converted markup", () => {
+    expect(htmlToJsx('<button onClick="alert(1)" onMouseOver="x" class="go">Go</button>')).toBe(
+      '<button className="go">Go</button>',
+    );
+  });
+
+  it("preserves whitespace in pre/textarea and white-space:pre text", () => {
+    const pre = htmlToJsx("<pre>  a\n    b</pre>");
+    expect(pre).toBe('<pre>{"  a\\n    b"}</pre>');
+    // HTML's parser drops one leading LF after <pre>; match that.
+    expect(htmlToJsx("<pre>\n  a\n</pre>")).toBe('<pre>{"  a\\n"}</pre>');
+    const area = htmlToJsx("<textarea>a < b\n  c &amp; d</textarea>");
+    expect(area).toBe('<textarea>{"a < b\\n  c & d"}</textarea>');
+    const styled = htmlToJsx('<div style="white-space: pre-wrap">a\n b</div>');
+    expect(styled).toBe('<div style={{ "whiteSpace": "pre-wrap" }}>{"a\\n b"}</div>');
+    expect(transpileErrors(`const a = <div>${pre}${area}${styled}</div>;`, "x.tsx")).toEqual([]);
+  });
+});
+
+describe("emitNext: section JSX hardening", () => {
+  it("drops inline handlers with a warning and keeps pre/textarea whitespace through emit", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><button onclick="window.__pwned=1" CLASS="go">Go</button><pre>  a
+    b</pre><textarea>  t
+  u</textarea></section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('<button className="go">Go</button>');
+    expect(s1).toContain('<pre>{"  a\\n    b"}</pre>');
+    expect(s1).toContain('<textarea>{"  t\\n  u"}</textarea>');
+    expect(s1).not.toContain("onclick");
+    expect(s1).not.toContain("__pwned");
+    expect(emitted.warnings.some((w) => w.includes("dropped inline event handler") && w.includes("onclick"))).toBe(true);
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
+  it("converts srcSet/poster in JSX and rewrites local imagesrcset candidates in Next head links", () => {
+    const rebuild = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><img src="./assets/small.png" srcset="./assets/small.png 1x, ./assets/large.png 2x" alt=""><video poster="./assets/poster.jpg"></video></section></body></html>`;
+    const rf = byPath(nextByName(rebuild));
+    const s1 = rf["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('srcSet="./assets/small.png 1x, ./assets/large.png 2x"');
+    expect(s1).toContain('poster="./assets/poster.jpg"');
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+
+    const rehost = `<!doctype html><html><head><title>x</title><link rel="preload" as="image" href="./assets/hero.jpg" imagesrcset="./assets/hero.jpg 1x, ./assets/hero@2x.jpg 2x, https://cdn.test/hero.jpg 3x" imagesizes="100vw"></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`;
+    const rf2 = byPath(nextByName(rehost));
+    const layout = rf2["app/layout.tsx"] ?? "";
+    expect(layout).toContain('href="/assets/hero.jpg"');
+    expect(layout).toContain('imageSrcSet="/assets/hero.jpg 1x, /assets/hero@2x.jpg 2x, https://cdn.test/hero.jpg 3x"');
+    expect(transpileErrors(layout)).toEqual([]);
+  });
+});

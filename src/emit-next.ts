@@ -12,7 +12,7 @@
 // that dependency behind it. Import cycle with build-project.ts is
 // intentional and call-time-only (house precedent: capture.ts/structure.ts).
 
-import { decodeHTMLAttribute } from "entities/decode";
+import { decodeHTML, decodeHTMLAttribute } from "entities/decode";
 import {
   attributeBlocks,
   authoredScriptWarnings,
@@ -26,6 +26,7 @@ import {
   nn,
   packageName,
   readDocumentAttrs,
+  rewriteSrcsetUrls,
   stripCssComments,
   scriptFile,
   stripExecutableScripts,
@@ -196,6 +197,59 @@ const styleToObject = (css: string): { body: string; custom: boolean } => {
 // JSX, and `a:b` is an unsupported React namespace), so only those carry through
 // a quoted, spread object instead.
 const JSX_PROP_NAME = /^[A-Za-z_$][\w$-]*$/;
+// Canonical camelCase spellings React/JSX expects for SVG + preserved JSX
+// names. HTML attribute names are case-insensitive, so uppercase/mixed capture
+// noise normalizes through this table; unknown mixed-case names lowercase.
+const SVG_CAMEL_ATTRS = [
+  "className",
+  "htmlFor",
+  "viewBox",
+  "preserveAspectRatio",
+  "gradientUnits",
+  "gradientTransform",
+  "spreadMethod",
+  "patternUnits",
+  "patternContentUnits",
+  "patternTransform",
+  "clipPathUnits",
+  "maskUnits",
+  "maskContentUnits",
+  "markerWidth",
+  "markerHeight",
+  "markerUnits",
+  "refX",
+  "refY",
+  "stdDeviation",
+  "baseFrequency",
+  "numOctaves",
+  "tableValues",
+  "kernelMatrix",
+  "filterUnits",
+  "primitiveUnits",
+  "startOffset",
+  "textLength",
+  "lengthAdjust",
+  "pathLength",
+  "attributeName",
+  "attributeType",
+  "repeatCount",
+  "repeatDur",
+  "keyTimes",
+  "keySplines",
+  "calcMode",
+  "requiredFeatures",
+  "requiredExtensions",
+  "systemLanguage",
+  "zoomAndPan",
+  "xlinkHref",
+];
+const SVG_CAMEL_BY_LOWER = new Map(SVG_CAMEL_ATTRS.map((n) => [n.toLowerCase(), n]));
+const canonicalAttrName = (rawName: string): string => {
+  const key = rawName.toLowerCase();
+  const mapped = ATTR_MAP.get(key) ?? NAMESPACED.get(key) ?? SVG_CAMEL_BY_LOWER.get(key);
+  if (mapped) return mapped;
+  return /[A-Z]/.test(rawName) ? key : rawName;
+};
 // A raw attribute is newline-normalized by the HTML parser *before* entities
 // are decoded, so a literal CR/CRLF is LF; only `&#13;`/`&#xD;` yields U+000D.
 const normalizeNewlines = (text: string): string => text.replace(/\r\n?/g, "\n");
@@ -216,123 +270,226 @@ const jsString = (raw: string): string => {
 const spreadAttr = (name: string, raw: string): string =>
   `{...{${JSON.stringify(name)}: ${jsString(raw)}}}`;
 
+interface ParsedAttr {
+  name: string;
+  eq: string; // "" for bare attrs; otherwise whitespace + "=" + whitespace
+  value: string | null; // null for bare attrs; inner text for quoted/unquoted
+  quote: '"' | "'" | ""; // "" marks an unquoted value
+}
+
+// Quote-aware HTML attribute scanner. Handles double/single-quoted values,
+// unquoted values (terminated by whitespace/`>`), and valueless attributes.
+const parseAttrs = (body: string): ParsedAttr[] => {
+  const attrs: ParsedAttr[] = [];
+  let i = 0;
+  const n = body.length;
+  while (i < n) {
+    while (i < n && /[\s/]/.test(body[i] ?? "")) i += 1;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && !/[\s=/>]/.test(body[i] ?? "")) i += 1;
+    const name = body.slice(nameStart, i);
+    if (name === "") {
+      i += 1;
+      continue;
+    }
+    const eqStart = i;
+    let j = i;
+    while (j < n && /\s/.test(body[j] ?? "")) j += 1;
+    if (body[j] !== "=") {
+      attrs.push({ name, eq: "", value: null, quote: "" });
+      i = j;
+      continue;
+    }
+    j += 1;
+    while (j < n && /\s/.test(body[j] ?? "")) j += 1;
+    const eq = body.slice(eqStart, j);
+    let value = "";
+    let quote: '"' | "'" | "" = "";
+    if (body[j] === '"' || body[j] === "'") {
+      quote = body[j] as '"' | "'";
+      j += 1;
+      const vStart = j;
+      while (j < n && body[j] !== quote) j += 1;
+      value = body.slice(vStart, j);
+      if (j < n) j += 1;
+    } else {
+      const vStart = j;
+      while (j < n && !/[\s>]/.test(body[j] ?? "")) j += 1;
+      value = body.slice(vStart, j);
+    }
+    attrs.push({ name, eq, value, quote });
+    i = j;
+  }
+  return attrs;
+};
+
 // One attribute: rename per table; style's value becomes an object literal;
-// className / data-* / aria-* / unknown attrs pass through unchanged.
-const convertAttr = (attr: string): string => {
-  const m = attr.match(/^([^\s=]+)(\s*=\s*)("[^"]*"|'[^']*')$/);
-  if (!m) {
+// className / data-* / aria-* / unknown attrs pass through unchanged. Inline
+// on* handlers never reach React (string handlers are not executable there);
+// they are dropped and reported through the optional warning sink.
+const convertAttr = (a: ParsedAttr, warn?: (message: string) => void): string => {
+  const rawName = a.name;
+  const key = rawName.toLowerCase();
+  if (/^on[a-z]/i.test(rawName)) {
+    warn?.(`jsx: dropped inline event handler ${rawName}`);
+    return "";
+  }
+  if (a.value === null) {
     // Bare HTML crossorigin means "anonymous"; React types it as a string.
-    if (attr.toLowerCase() === "crossorigin") return 'crossOrigin="anonymous"';
-    const name = ATTR_MAP.get(attr.toLowerCase()) ?? attr;
+    if (key === "crossorigin") return 'crossOrigin="anonymous"';
+    const name = canonicalAttrName(rawName);
     return JSX_PROP_NAME.test(name) ? name : spreadAttr(name, "");
   }
-  const key = (m[1] ?? "").toLowerCase();
-  const eq = m[2] ?? "";
-  const value = m[3] ?? "";
   if (NAMESPACED_DROP.test(key)) {
     // xlink:href carries the reference — keep it as JSX's xlinkHref; other
     // namespaced attrs (xmlns:*, xml:*) are inert in React and get dropped.
-    return key === "xlink:href" ? `xlinkHref${eq}${value}` : "";
+    if (key !== "xlink:href") return "";
+    if (a.quote === "") return `xlinkHref={${JSON.stringify(normalizeNewlines(a.value))}}`;
+    return `xlinkHref${a.eq}${a.quote}${a.value}${a.quote}`;
   }
   if (key === "style") {
-    const style = styleToObject(value.slice(1, -1));
+    const style = styleToObject(a.value);
     // Nothing parseable left: an empty style object is noise, so drop the attr.
     if (style.body === "") return "";
     return `style={{ ${style.body} }${style.custom ? " as React.CSSProperties" : ""}}`;
   }
-  const name = ATTR_MAP.get(key) ?? NAMESPACED.get(key) ?? m[1];
-  const original = value.slice(1, -1);
+  const name = canonicalAttrName(rawName);
+  const original = a.value;
   const raw = normalizeNewlines(original);
   if (!JSX_PROP_NAME.test(name)) return spreadAttr(name, raw);
+  const decoded = raw.includes("&") ? decodeHTMLAttribute(raw) : raw;
+  if (a.quote === "") {
+    // Unquoted HTML values need a JSX literal/expression; prefer a quoted
+    // literal when the value is unchanged and safe, else hand React the
+    // browser-decoded JS string.
+    return decoded === original && !/["<]/.test(decoded)
+      ? `${name}${a.eq}"${decoded}"`
+      : `${name}={${JSON.stringify(decoded)}}`;
+  }
   // JSX string literals decode entities with JSX rules, not HTML attribute
   // rules (`&#128;` becomes U+0080, not `€`). When the browser decoder (or the
   // parser's newline normalization) changes the text, hand React the decoded
   // plain JS string (once — JSX is bypassed); otherwise keep the bare literal
   // shape. `style` has its own decoder above.
-  const decoded = raw.includes("&") ? decodeHTMLAttribute(raw) : raw;
-  return decoded === original ? `${name}${eq}${value}` : `${name}={${JSON.stringify(decoded)}}`;
+  return decoded === original
+    ? `${name}${a.eq}${a.quote}${original}${a.quote}`
+    : `${name}={${JSON.stringify(decoded)}}`;
 };
 
-// Escapes JSX-expression braces in TEXT spans only — tag spans (open, close,
-// self-closed) pass through byte-identically so attribute values keep verbatim
-// braces. Quote-less tag scanning mirrors the kit's own tag regex limit.
-const escapeJsxBraces = (html: string): string => {
-  let out = "";
-  let start = 0;
-  for (let i = 0; i < html.length; i++) {
-    if (html[i] !== "<") continue;
-    out += html.slice(start, i).replace(/\{/g, "&#123;").replace(/\}/g, "&#125;");
-    const end = html.indexOf(">", i);
-    if (end === -1) return out + html.slice(i);
-    out += html.slice(i, end + 1);
-    start = end + 1;
-    i = end;
-  }
-  return out + html.slice(start);
-};
+const hasPreservedWhitespace = (attrs: ParsedAttr[]): boolean =>
+  attrs.some((a) => {
+    const key = a.name.toLowerCase();
+    if (key === "xml:space") return (a.value ?? "").trim().toLowerCase() === "preserve";
+    if (key !== "style" || a.value === null) return false;
+    return /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i.test(decodeAttr(a.value));
+  });
 
 /**
- * Pure + deterministic: generator HTML → JSX text (kit jsx.mjs port).
+ * Pure + deterministic: generator HTML → JSX text (kit jsx.mjs port). Optional
+ * `warn` receives one message per dropped inline on* handler.
  */
-export function htmlToJsx(html: string): string {
+export function htmlToJsx(html: string, warn?: (message: string) => void): string {
   // comments first so their contents can never look like markup
   const noComments = String(html ?? "").replace(/<!--[\s\S]*?-->/g, "");
-  const braced = escapeJsxBraces(noComments);
-  // Rewrite attrs + tag names on open AND close tags. The scan is quote-aware:
-  // `<div title="a>b">` ends at the real `>`, not inside the value.
   let out = "";
   let i = 0;
-  while (i < braced.length) {
-    const lt = braced.indexOf("<", i);
+  // Elements whose text is whitespace-significant: text spans are emitted as
+  // JS string expressions so emitter indentation can never change the text.
+  const sensitive: string[] = [];
+  const emitText = (text: string): void => {
+    if (text === "") return;
+    if (sensitive.length > 0) {
+      const decoded = decodeHTML(normalizeNewlines(text));
+      if (decoded !== "") out += `{${JSON.stringify(decoded)}}`;
+      return;
+    }
+    out += text.replace(/\{/g, "&#123;").replace(/\}/g, "&#125;");
+  };
+  while (i < noComments.length) {
+    const lt = noComments.indexOf("<", i);
     if (lt === -1) {
-      out += braced.slice(i);
+      emitText(noComments.slice(i));
       break;
     }
-    out += braced.slice(i, lt);
+    emitText(noComments.slice(i, lt));
     let j = lt + 1;
-    const slash = braced[j] === "/";
+    const slash = noComments[j] === "/";
     if (slash) j += 1;
-    if (!/[a-zA-Z]/.test(braced[j] ?? "")) {
+    if (!/[a-zA-Z]/.test(noComments[j] ?? "")) {
       // Not a tag (`<` in text): keep the character and keep scanning.
       out += "<";
       i = lt + 1;
       continue;
     }
     const nameStart = j;
-    while (j < braced.length && !/[\s>/]/.test(braced[j]!)) j += 1;
-    const name = braced.slice(nameStart, j);
+    while (j < noComments.length && !/[\s>/]/.test(noComments[j]!)) j += 1;
+    const name = noComments.slice(nameStart, j);
     // Quote-aware end: `>` closes the tag only outside a quoted value.
     let q = j;
     let quote = "";
-    for (; q < braced.length; q += 1) {
-      const ch = braced[q]!;
+    for (; q < noComments.length; q += 1) {
+      const ch = noComments[q]!;
       if (quote) {
         if (ch === quote) quote = "";
       } else if (ch === '"' || ch === "'") quote = ch;
       else if (ch === ">") break;
     }
-    if (q >= braced.length) {
-      // Unterminated tag: emit the rest untouched.
-      out += braced.slice(lt);
+    if (q >= noComments.length) {
+      // Unterminated tag: emit the rest untouched (text braces escaped).
+      out += noComments.slice(lt).replace(/\{/g, "&#123;").replace(/\}/g, "&#125;");
       break;
     }
-    let body = braced.slice(j, q);
+    const lower = name.toLowerCase();
+    const fixed =
+      SVG_TAG_FIXES.get(lower) ??
+      (name === name.toUpperCase() && name !== name.toLowerCase() ? lower : name);
+    if (slash) {
+      if (!VOID_TAGS.has(lower)) {
+        out += `</${fixed}>`;
+        if (sensitive.length > 0 && sensitive[sensitive.length - 1] === lower) sensitive.pop();
+      }
+      i = q + 1;
+      continue;
+    }
+    let body = noComments.slice(j, q);
     const trimmed = body.replace(/\s+$/, "");
     const selfClosed = trimmed.endsWith("/");
     if (selfClosed) body = trimmed.slice(0, -1);
     // Only the whitespace *between* attributes normalizes; anything inside a
-    // quoted value is data (a browser keeps "one  two" verbatim).
-    const converted = (body.match(/[^\s=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?/g) ?? [])
-      .map(convertAttr)
+    // value is data (a browser keeps "one  two" verbatim).
+    const attrs = parseAttrs(body);
+    const converted = attrs
+      .map((a) => convertAttr(a, warn))
       .filter(Boolean)
       .join(" ");
-    const fixed = SVG_TAG_FIXES.get(name.toLowerCase()) ?? name;
-    if (slash) {
-      out += VOID_TAGS.has(fixed.toLowerCase()) ? "" : `</${fixed}>`;
-    } else {
-      out += `<${fixed}${converted ? " " + converted : ""}${selfClosed || VOID_TAGS.has(fixed.toLowerCase()) ? "/>" : ">"}`;
-    }
+    const voidLike = selfClosed || VOID_TAGS.has(lower);
+    out += `<${fixed}${converted ? " " + converted : ""}${voidLike ? "/>" : ">"}`;
     i = q + 1;
+    if (voidLike) continue;
+    if (lower === "textarea") {
+      // RCDATA: raw text until </textarea>, entities decoded, no nested tags.
+      const closeRe = /<\/textarea\s*>/gi;
+      closeRe.lastIndex = i;
+      const close = closeRe.exec(noComments);
+      if (close) {
+        let raw = normalizeNewlines(noComments.slice(i, close.index));
+        if (raw.startsWith("\n")) raw = raw.slice(1); // HTML parser drops first LF
+        const decoded = decodeHTML(raw);
+        if (decoded !== "") out += `{${JSON.stringify(decoded)}}`;
+        out += "</textarea>";
+        i = close.index + close[0].length;
+      }
+      continue;
+    }
+    if (lower === "pre") {
+      // HTML parser drops one leading LF immediately after <pre>.
+      if (noComments.startsWith("\r\n", i)) i += 2;
+      else if (noComments.startsWith("\n", i)) i += 1;
+      sensitive.push(lower);
+    } else if (hasPreservedWhitespace(attrs)) {
+      sensitive.push(lower);
+    }
   }
   return out;
 }
@@ -363,11 +520,36 @@ const jsxSelfClose = (tag: string): string => tag.replace(/\s*\/?>$/, " />");
 
 // Local public refs (`assets/x`, `./assets/x`) must be root-absolute in the
 // Next layout; remote URLs and already-absolute paths stay untouched.
+const ABSOLUTE_URL = /^(?:https?:|\/\/|\/|#|data:)/i;
+const rewriteLocalUrl = (url: string): string =>
+  url === "" || ABSOLUTE_URL.test(url) ? url : `/${url.replace(/^\.\//, "")}`;
+const rewriteUrlAttr = (
+  full: string,
+  prefix: string,
+  dq: string | undefined,
+  sq: string | undefined,
+  unq: string | undefined,
+  srcset: boolean,
+): string => {
+  const value = dq ?? sq ?? unq ?? "";
+  const next = srcset ? rewriteSrcsetUrls(value, rewriteLocalUrl) : rewriteLocalUrl(value);
+  if (next === value) return full;
+  if (dq !== undefined) return `${prefix}"${next}"`;
+  if (sq !== undefined) return `${prefix}'${next}'`;
+  return `${prefix}"${next}"`;
+};
 const rewriteLocalUrlTag = (tag: string): string =>
-  tag.replace(
-    /(\b(?:src|href)\s*=\s*["'])(?!https?:|\/\/|\/|#|data:)([^"']+)/gi,
-    (_, prefix: string, url: string) => `${prefix}/${url.replace(/^\.\//, "")}`,
-  );
+  tag
+    .replace(
+      /(\b(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+      (full, prefix: string, dq: string | undefined, sq: string | undefined, unq: string | undefined) =>
+        rewriteUrlAttr(full, prefix, dq, sq, unq, false),
+    )
+    .replace(
+      /(\b(?:srcset|imagesrcset)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+      (full, prefix: string, dq: string | undefined, sq: string | undefined, unq: string | undefined) =>
+        rewriteUrlAttr(full, prefix, dq, sq, unq, true),
+    );
 
 const JS_SCRIPT_TYPES = new Set([
   "",
@@ -424,23 +606,32 @@ const styleMediaAttr = (attrs: string): string => {
   return "";
 };
 
-const sectionJsx = (html: string): string => {
+const warnHandlersInAttrs = (attrs: string, warn?: (message: string) => void): void => {
+  for (const m of attrs.matchAll(/(?:^|\s)(on[a-z][\w:-]*)\s*=/gi)) {
+    warn?.(`jsx: dropped inline event handler ${m[1] ?? ""}`);
+  }
+};
+
+const sectionJsx = (html: string, warn?: (message: string) => void): string => {
   const scripts: string[] = [];
   const styles: Array<{ css: string; media: string }> = [];
   const marked = html
-    .replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi, (full, open: string, body: string) => {
+    .replace(/(<script\b([^>]*)>)([\s\S]*?)(<\/script\s*>)/gi, (full, open: string, attrs: string, body: string) => {
+      const openAttrs = attrs ?? "";
       if (scriptSrc(open) !== "") return rewriteLocalUrlTag(full);
       const type = (/\btype\s*=\s*["']([^"']*)["']/i.exec(open)?.[1] ?? "").toLowerCase().trim();
       if (!JS_SCRIPT_TYPES.has(type)) return full;
+      warnHandlersInAttrs(openAttrs, warn);
       scripts.push(body.trim());
       return `@@AW_INLINE_${scripts.length - 1}@@`;
     })
     .replace(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi, (_, attrs: string, body: string) => {
+      warnHandlersInAttrs(attrs, warn);
       const media = styleMediaAttr(attrs);
       styles.push({ css: body, media });
       return `@@AW_STYLE_${styles.length - 1}@@`;
     });
-  let out = htmlToJsx(marked);
+  let out = htmlToJsx(marked, warn);
   scripts.forEach((js, i) => {
     out = out.replace(`@@AW_INLINE_${i}@@`, jsxInlineScript(js));
   });
@@ -471,7 +662,12 @@ const jsxRawScript = (open: string, body: string): string =>
 // links, data scripts, and executable scripts (their pre-paint positions). Local
 // stylesheets were folded before the split; <style> blocks are skipped because
 // their CSS ships through tokens/site.css.
-const rehostHeadLines = (rehost: RehostSplit, name: string, authored: boolean): string[] => {
+const rehostHeadLines = (
+  rehost: RehostSplit,
+  name: string,
+  authored: boolean,
+  warn?: (message: string) => void,
+): string[] => {
   const head = rehost.headHtml.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "");
   const lines: string[] = [];
   let hasTitle = false;
@@ -480,17 +676,17 @@ const rehostHeadLines = (rehost: RehostSplit, name: string, authored: boolean): 
     const tag = m[0];
     if (/^<title/i.test(tag)) {
       hasTitle = true;
-      lines.push(htmlToJsx(escapeTitleTag(tag)));
+      lines.push(htmlToJsx(escapeTitleTag(tag), warn));
       continue;
     }
     if (/^<meta/i.test(tag)) {
       // Next owns charset/viewport; carrying captured copies duplicates them.
       if (/\bcharset\s*=/i.test(tag) || /\bname\s*=\s*["']?viewport/i.test(tag)) continue;
-      lines.push(jsxSelfClose(htmlToJsx(tag)));
+      lines.push(jsxSelfClose(htmlToJsx(tag, warn)));
       continue;
     }
     if (/^<link/i.test(tag)) {
-      lines.push(jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(tag))));
+      lines.push(jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(tag), warn)));
       continue;
     }
     const open = /^<script\b[^>]*>/i.exec(tag)?.[0] ?? "";
@@ -498,11 +694,11 @@ const rehostHeadLines = (rehost: RehostSplit, name: string, authored: boolean): 
     if (JS_SCRIPT_TYPES.has(type)) {
       const entry = rehost.headScripts[scriptIndex];
       scriptIndex += 1;
-      if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptJsx(entry));
+      if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptJsx(entry, warn));
       continue;
     }
     const body = /^<script\b[^>]*>([\s\S]*?)<\/script\s*>$/i.exec(tag)?.[1] ?? "";
-    lines.push(jsxRawScript(htmlToJsx(open), body));
+    lines.push(jsxRawScript(htmlToJsx(open, warn), body));
   }
   if (!hasTitle) lines.unshift(htmlToJsx(`<title>${escapeHtmlText(name)}</title>`));
   return lines;
@@ -511,12 +707,15 @@ const rehostHeadLines = (rehost: RehostSplit, name: string, authored: boolean): 
 // Head scripts render as raw SSR tags in captured order. External head scripts
 // keep their attributes and point at public/scripts; inline head scripts keep
 // nonce/id/type through their captured attribute string.
-const headScriptJsx = (entry: LoaderScript): string => {
+const headScriptJsx = (entry: LoaderScript, warn?: (message: string) => void): string => {
   if (entry.kind === "external") {
     const url = entry.local ? `/scripts/${scriptFile(entry.src)}` : entry.src;
-    return htmlToJsx(rewriteLocalUrlTag(entry.tag.replace(/(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `$1"${url}"`)));
+    return htmlToJsx(
+      rewriteLocalUrlTag(entry.tag.replace(/(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `$1"${url}"`)),
+      warn,
+    );
   }
-  return jsxRawScript(htmlToJsx(`<script${entry.attrs ? ` ${entry.attrs}` : ""}>`), entry.js);
+  return jsxRawScript(htmlToJsx(`<script${entry.attrs ? ` ${entry.attrs}` : ""}>`, warn), entry.js);
 };
 
 // Rehost layout: document head metadata + head scripts in captured order, one
@@ -550,13 +749,16 @@ const crRestoreScript = (target: "document.documentElement" | "document.body", p
 // The document's own opening tags as JSX. htmlToJsx does the class→className /
 // style→object conversion; the attribute allowlist and escaping live in
 // build-project's readDocumentAttrs.
-const documentTags = (split: Split): DocumentTags => {
+const documentTags = (split: Split, warn?: (message: string) => void): DocumentTags => {
   const attrs = readDocumentAttrs(split.html);
   const jsx = (tag: "html" | "body"): string => {
     const pairs = attrs[tag];
     if (tag === "html" && !pairs.some(([name]) => name === "lang")) pairs.unshift(["lang", "en"]);
     if (pairs.length === 0) return `<${tag}>`;
-    return htmlToJsx(`<${tag} ${pairs.map(([name, value]) => `${name}="${escapeDocumentAttr(value)}"`).join(" ")}>`);
+    return htmlToJsx(
+      `<${tag} ${pairs.map(([name, value]) => `${name}="${escapeDocumentAttr(value)}"`).join(" ")}>`,
+      warn,
+    );
   };
   const html = jsx("html");
   const body = jsx("body");
@@ -593,9 +795,9 @@ const rehostBody = (rehost: RehostSplit): string => {
   return rehost.shell.slice(start, end);
 };
 
-const rehostPage = (rehost: RehostSplit): string => {
+const rehostPage = (rehost: RehostSplit, warn?: (message: string) => void): string => {
   const imports = rehost.sections.map((_, i) => `import ${nn(i)} from "../components/${nn(i)}";`).join("\n");
-  const jsx = htmlToJsx(rehostBody(rehost))
+  const jsx = htmlToJsx(rehostBody(rehost), warn)
     .trim()
     .replace(/<(Section\d+)\/>/g, "<$1 />");
   const styleImport = reactStyleImport(jsx);
@@ -611,7 +813,12 @@ ${indent(jsx, 6)}
 `;
 };
 
-const rehostSection = (s: RebuildSection, i: number, authored: boolean): { content: string; warning: string } => {
+const rehostSection = (
+  s: RebuildSection,
+  i: number,
+  authored: boolean,
+  warn?: (message: string) => void,
+): { content: string; warning: string } => {
   const header = `// ${nn(i)} — native rehost section #${s.id || "(id-less)"}; real JSX, no slots.\n`;
   const text = authored ? stripExecutableScripts(s.text) : s.text;
   const innerHtml = authored ? stripExecutableScripts(s.innerHtml) : s.innerHtml;
@@ -622,7 +829,7 @@ const rehostSection = (s: RebuildSection, i: number, authored: boolean): { conte
   let jsx: string | null = null;
   if (!mustache) {
     try {
-      jsx = htmlToJsx(text);
+      jsx = htmlToJsx(text, warn);
     } catch {
       jsx = null;
     }
@@ -639,7 +846,7 @@ const rehostSection = (s: RebuildSection, i: number, authored: boolean): { conte
       warning: "",
     };
   }
-  const open = htmlToJsx(s.startTag).replace(/\s*\/?>$/, "");
+  const open = htmlToJsx(s.startTag, warn).replace(/\s*\/?>$/, "");
   const styleImport = reactStyleImport(open);
   const html = JSON.stringify(innerHtml).replace(/</g, "\\u003c");
   return {
@@ -715,14 +922,21 @@ export default function SiteScripts() {
 };
 
 
-const layoutBodyScripts = (scripts: BodyScript[]): string =>
+const layoutBodyScripts = (scripts: BodyScript[], warn?: (message: string) => void): string =>
   scripts.length
     ? `\n      ${scripts
-        .map((b) => (b.kind === "external" ? rewriteLocalUrlTag(b.tag) : jsxInlineScript(b.js)))
+        .map((b) => (b.kind === "external" ? htmlToJsx(rewriteLocalUrlTag(b.tag), warn) : jsxInlineScript(b.js)))
         .join("\n      ")}`
     : "";
 
-const layout = (name: string, headTags: string[], bodyScripts: BodyScript[], doc: DocumentTags, motion = false): string =>
+const layout = (
+  name: string,
+  headTags: string[],
+  bodyScripts: BodyScript[],
+  doc: DocumentTags,
+  motion = false,
+  warn?: (message: string) => void,
+): string =>
   `${doc.react ? 'import type React from "react";\n' : ""}import type { Metadata } from "next";
 import "./globals.css";${motion ? '\nimport MotionRoot from "../components/MotionRoot";' : ""}
 
@@ -736,22 +950,19 @@ export default function RootLayout({
   return (
     ${doc.html}
       <head>${doc.headScript}${layoutHeadTags(headTags)}</head>
-      ${doc.body}${doc.bodyScript}{children}${layoutBodyScripts(bodyScripts)}${motion ? "\n        <MotionRoot />" : ""}</body>
+      ${doc.body}${doc.bodyScript}{children}${layoutBodyScripts(bodyScripts, warn)}${motion ? "\n        <MotionRoot />" : ""}</body>
     </html>
   );
 }
 `;
 
-// tokens + shared + per-section rules all land in globals.css (the plan's one
-// css home for next); urls re-base to /assets/ because assets copy to public/.
+// Tokens + the global source-ordered stylesheet land in globals.css (the one
+// css home for Next); urls re-base to / because assets copy to public/.
+// Per-section buckets would invert cascade order against shared rules.
 const globalsCss = (split: Split): string => {
   const parts: string[] = [];
   if (split.styles.tokensCss) parts.push(cssTo(split.styles.tokensCss, "/"));
-  if (split.styles.sharedCss) parts.push(cssTo(split.styles.sharedCss, "/"));
-  (split.sections.sections ?? []).forEach((s) => {
-    const css = split.styles.perSection.get(s.className) ?? "";
-    if (css) parts.push(cssTo(css, "/"));
-  });
+  if (split.styles.siteCss) parts.push(cssTo(split.styles.siteCss, "/"));
   return parts.join("\n");
 };
 
@@ -811,14 +1022,22 @@ ${renders}
 `;
 };
 
-const section = (s: RebuildSection, i: number, attributed: Attribution, hasCdns: boolean, raw: boolean, authored: boolean): string => {
+const section = (
+  s: RebuildSection,
+  i: number,
+  attributed: Attribution,
+  hasCdns: boolean,
+  raw: boolean,
+  authored: boolean,
+  warn?: (message: string) => void,
+): string => {
   const blocks = authored ? [] : attributed.perSection.get(s.className) ?? [];
   const header = `// ${nn(i)} — exact rebuild of root .${s.className || "(classless)"}; markup verbatim, no slots.\n`;
   if (raw) {
     // Generic rehost: React owns only the root shell; the captured subtree is
     // one opaque SSR HTML string, so parse-time scripts/styles run in place and
     // their DOM mutations cannot trip hydration.
-    const open = htmlToJsx(s.startTag).replace(/\s*\/?>$/, "");
+    const open = htmlToJsx(s.startTag, warn).replace(/\s*\/?>$/, "");
     const styleImport = reactStyleImport(open);
     const html = JSON.stringify(authored ? stripExecutableScripts(s.innerHtml) : s.innerHtml).replace(/</g, "\\u003c");
     return `${header}${styleImport}${styleImport ? "\n" : ""}export default function ${nn(i)}() {
@@ -828,7 +1047,7 @@ const section = (s: RebuildSection, i: number, attributed: Attribution, hasCdns:
 }
 `;
   }
-  const jsx = indentBody(sectionJsx(authored ? stripExecutableScripts(s.text) : s.text));
+  const jsx = indentBody(sectionJsx(authored ? stripExecutableScripts(s.text) : s.text, warn));
   const styleImport = reactStyleImport(jsx);
   if (blocks.length > 0 && hasCdns) {
     // kit samestack nextSection wiring: "use client" + gsap.context + revert
@@ -870,6 +1089,10 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
   void outDir; // kept for Task-3 wiring symmetry; emitters are pure
   const files: ScaffoldFile[] = [];
   const warnings: string[] = [];
+  const jsxWarnings = new Set<string>();
+  const warn = (message: string) => {
+    jsxWarnings.add(message);
+  };
   const add = (path: string, content: string) => files.push({ path, content });
   const manifest = motion?.manifest ?? buildMotionManifest(split);
   const authored = motion?.authored === true;
@@ -888,8 +1111,8 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
       t.kind === "inline"
         ? jsxInlineScript(t.js)
         : t.kind === "style"
-          ? jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(t.tag)))
-          : rewriteLocalUrlTag(t.tag),
+          ? jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(t.tag), warn))
+          : htmlToJsx(rewriteLocalUrlTag(t.tag), warn),
     );
   // Generic: every loose body script (external + inline) stays raw at body end.
   // Section-nested scripts already ship inside the raw section HTML, so they
@@ -958,20 +1181,26 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
     const components = authored
       ? [...(authoredBody.length > 0 ? ["SiteScripts"] : []), ...(motionRoot ? ["MotionRoot"] : [])]
       : ["SiteScripts"];
-    add("app/layout.tsx", rehostLayout(rehostHeadLines(rehost, name, authored), cssImports, components, documentTags(split)));
-    add("app/page.tsx", rehostPage(rehost));
+    add(
+      "app/layout.tsx",
+      rehostLayout(rehostHeadLines(rehost, name, authored, warn), cssImports, components, documentTags(split, warn)),
+    );
+    add("app/page.tsx", rehostPage(rehost, warn));
     rehost.sections.forEach((s, i) => {
-      const section = rehostSection(s, i, authored);
+      const section = rehostSection(s, i, authored, warn);
       if (section.warning) warnings.push(section.warning);
       add(`components/${nn(i)}.tsx`, section.content);
     });
     if (!authored || authoredBody.length > 0) add("components/SiteScripts.tsx", siteScripts(authoredBody));
-    return { files, warnings };
+    return { files, warnings: [...warnings, ...jsxWarnings] };
   }
 
-  add("app/layout.tsx", layout(name, headTags, bodyScripts, documentTags(split), authored && motionRoot));
+  add(
+    "app/layout.tsx",
+    layout(name, headTags, bodyScripts, documentTags(split, warn), authored && motionRoot, warn),
+  );
   add("app/globals.css", globalsCss(split));
   add("app/page.tsx", page(split, attributed, authored));
-  sections.forEach((s, i) => add(`components/${nn(i)}.tsx`, section(s, i, attributed, hasCdns, generic, authored)));
-  return { files, warnings };
+  sections.forEach((s, i) => add(`components/${nn(i)}.tsx`, section(s, i, attributed, hasCdns, generic, authored, warn)));
+  return { files, warnings: [...warnings, ...jsxWarnings] };
 }

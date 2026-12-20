@@ -39,12 +39,14 @@ export function registerCreateDesignBriefV2(ctx: ToolContext): void {
 export function registerBuildProjectV2(ctx: ToolContext): void {
   ctx.tool(
     "build_project",
-    "Convert a single-file exact rebuild (any local .html, e.g. the rebuild flow's full-page-exact.html) into a runnable Vite, Astro or Next.js project: sections become components, CSS splits per section, gsap timelines re-wire in the framework idiom (useEffect + gsap.context on Next), assets carried. Reads a local file and writes the project dir. The output is source, not a servable site: install and build it (npm install && npm run build) and serve the generated output (Vite/Astro dist, Next .next with next start), not the raw scaffold directory. Pairs with verify_build: build -> convert -> verify.",
+    "Convert a single-file exact rebuild (any local .html, e.g. the rebuild flow's full-page-exact.html) into a runnable Vite, Astro or Next.js project: sections become components, CSS is emitted in source order (tokens + site.css, or globals.css on Next) to preserve cascade, gsap timelines re-wire in the framework idiom (useEffect + gsap.context on Next), assets carried (srcset, imagesrcset, poster, CSS image-set included). Conditioned :root rules keep their @media/@supports/@layer wrappers, local rebuild-shape @import and standard local <link media> fold with conditions, Next JSX normalizes unquoted/uppercase attributes, drops inline on* handlers with a warning, and preserves pre/textarea whitespace. Optional motion (analyze_motion census JSON path) and authored=true wire measured motion skeletons instead of legacy page scripts. Reads a local file and writes the project dir. The output is source, not a servable site: install and build it (npm install && npm run build) and serve the generated output (Vite/Astro dist, Next .next with next start), not the raw scaffold directory. Pairs with verify_build: build -> convert -> verify.",
     {
       htmlPath: z.string().describe("Local path to the single-file rebuild html to convert"),
       target: z.enum(["vite", "astro", "next"]).describe("Framework of the generated project"),
       out: z.string().describe("Directory to scaffold the project into (created as needed)"),
       name: z.string().optional().describe("package.json name (default rebuild-site)"),
+      motion: z.string().optional().describe("Optional path to an analyze_motion census JSON file; wires measured motion skeletons/manifest"),
+      authored: z.boolean().optional().describe("Drop legacy page scripts and wire motion skeletons (default false)"),
     },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     (args: any) => asMcpResult(ctx.handlers.build_project(args)),
@@ -67,6 +69,7 @@ export function registerVerifyBuildV2(ctx: ToolContext): void {
       scene3d: scene3dVerifySchema
         .optional()
         .describe("opt-in visual 3D gate: replay a capture pack's checkpoints on the build canvas"),
+      fidelity: z.boolean().default(false).describe("opt-in DOM+visual fidelity evidence gate: visible block matching, text/position/overlap/size/color/style metrics, worst deltas and viewport pixel diff; evidence only, never changes overall/verdict"),
       compact: z
         .boolean()
         .optional()
@@ -89,7 +92,7 @@ export function registerVerifyFlowV2(ctx: ToolContext): void {
     "verify_flow",
     {
       description:
-        "Step-aligned comparison of interaction flows: runs the same 1-6 scroll/click/wait steps on a build and a reference page (two fresh headless launches, desktop or mobile), then compares path, scroll delta, skeleton hash, text hash and element count after each step. A step is same only when both sides are complete and untruncated; truncated or failed states are unknown. No screenshots: hashes are evidence, not visual truth. A click can still trigger client-side mutations. Runs on URLs you are authorized to inspect. Use verify_build for a scored structure/motion comparison; build_project converts a local file into a project and never verifies. Needs the optional Playwright dependency.",
+        "Step-aligned comparison of interaction flows: runs the same 1-6 scroll/click/wait/hover/focus/type steps on a build and a reference page (two fresh headless launches, desktop or mobile), then compares path, scroll mode/delta, skeleton hash, text hash and element count after each step. scroll drives the detected inner scroller (or the window when none). hover uses Playwright actionability without force, focus uses locator focus, and type uses locator.fill (replaces the field value; can enter text into password/sensitive fields); hover/focus/type/scroll/click each settle 150 ms. A step is same only when both sides are complete and untruncated; truncated or failed states are unknown. No screenshots: hashes are evidence, not visual truth. A click or type can still trigger client-side mutations. Runs on URLs you are authorized to inspect. Use verify_build for a scored structure/motion comparison; build_project converts a local file into a project and never verifies. Needs the optional Playwright dependency.",
       inputSchema: verifyFlowArgsSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
