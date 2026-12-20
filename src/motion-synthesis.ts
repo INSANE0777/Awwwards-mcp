@@ -117,15 +117,21 @@ const camelCase = (prop: string): string => prop.replace(/-+([A-Za-z0-9])/g, (_,
 
 const IDENTITY_TRANSFORM: GsapVars = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0 };
 
-// 2D matrix -> rotate * scale * skewX decomposition. Determinant sign picks
-// negative scaleY, so horizontal/vertical flips stay exact.
+// 2D matrix -> GSAP's rotate * skewX * scale decomposition. Determinant sign
+// picks signed scaleY (so flips stay exact). With scale * skewX order,
+// tan(skewX) = (a*c + b*d) / (scaleX * scaleY) = (a*c + b*d) / det; using
+// atan (not atan2) keeps the angle range (-90, 90) and avoids a spurious 180°
+// skew when scaleY is negative and the shear is zero.
 const decompose2d = (a: number, b: number, c: number, d: number, e: number, f: number): GsapVars => {
   const scaleX = Math.hypot(a, b);
   let scaleY: number;
   let skewDeg = 0;
   if (scaleX > 0) {
-    scaleY = (a * d - b * c) / scaleX;
-    skewDeg = (Math.atan2(a * c + b * d, a * a + b * b) * 180) / Math.PI;
+    const det = a * d - b * c;
+    scaleY = det / scaleX;
+    if (det !== 0) {
+      skewDeg = (Math.atan((a * c + b * d) / det) * 180) / Math.PI;
+    }
   } else {
     scaleY = Math.hypot(c, d);
   }

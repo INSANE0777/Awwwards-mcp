@@ -123,15 +123,26 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
   };
   inheritFlags(anims);
   inheritFlags(Array.isArray(observedRoot?.gsapTriggers) ? observedRoot.gsapTriggers : []);
+  const measuredBoundsBySelector = new Map(measured.map((m) => [m.selector, m]));
   const observedEntries = observed.tracks.flatMap((track) => {
-    const scrub = track.scrub || inheritedScrub.has(track.selector);
+    const inherited = inheritedScrub.has(track.selector);
+    const scrub = track.scrub || inherited;
     const pin = track.pin || inheritedPin.has(track.selector);
+    // A collapsed observed range (single change sample) superseding a measured
+    // scrub curve must keep the measured bounds instead of synthesizing a
+    // zero-range/`bottom top` scrub range.
+    const measuredBounds = inherited ? measuredBoundsBySelector.get(track.selector) : undefined;
+    const keepMeasuredBounds =
+      scrub &&
+      track.endPx <= track.startPx &&
+      measuredBounds !== undefined &&
+      measuredBounds.endPx > measuredBounds.startPx;
     // Standalone stub has no captured DOM; scroll on window in every mode.
     const code = synthesizeTimelineCode(
       {
         selector: track.selector,
-        start: track.startPx,
-        end: track.endPx,
+        start: keepMeasuredBounds ? measuredBounds.startPx : track.startPx,
+        end: keepMeasuredBounds ? measuredBounds.endPx : track.endPx,
         scrub,
         pin,
         keyframes: track.keyframes,

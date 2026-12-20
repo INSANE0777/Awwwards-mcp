@@ -473,6 +473,43 @@ describe("buildGsapStub", () => {
       expect(html).toContain('.fromTo(".hero"');
     });
 
+    it("keeps measured scrub-curve bounds when an inherited observed range is collapsed", () => {
+      const html = buildGsapStub(
+        null,
+        census([anim({ selector: ".hero", scrub: true })], {
+          scrubCurves: [
+            {
+              selector: ".hero",
+              startPx: 120,
+              endPx: 1500,
+              progress: 0,
+              steps: [
+                { scrollY: 0, progress: 0, transform: "translateY(40px)" },
+                { scrollY: 1500, progress: 1, transform: "translateY(0px)" },
+              ],
+            },
+          ],
+          observed: observed([
+            track({
+              selector: ".hero",
+              scrub: false,
+              pin: false,
+              startPx: 400,
+              endPx: 400,
+              keyframes: [
+                { progress: 0, styles: { opacity: "0" } },
+                { progress: 1, styles: { opacity: "1" } },
+              ],
+            }),
+          ]),
+        }),
+      );
+      expect(html).toContain("// observed motion: .hero 400->400");
+      expect(html).toContain("start: 120");
+      expect(html).toContain("end: 1500");
+      expect(html).not.toContain("bottom top");
+    });
+
     it("emits exactly one observed timeline when census and observed share a structural selector", () => {
       const selector = "main>section:nth-of-type(2)>div.card:nth-of-type(1)>h1.title";
       const html = buildGsapStub(

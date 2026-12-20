@@ -211,37 +211,44 @@ export function normalizeFidelityText(value: string): string {
   return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** Sørensen–Dice coefficient over character bigrams (multiset), 0..1. */
-export function sorensenDice(a: string, b: string): number {
-  const na = normalizeFidelityText(a);
-  const nb = normalizeFidelityText(b);
-  if (!na || !nb) return 0;
-  if (na === nb) return 1;
-  const grams = (s: string): Map<string, number> => {
-    const map = new Map<string, number>();
-    if (s.length === 1) {
-      map.set(s, 1);
-      return map;
-    }
-    for (let i = 0; i < s.length - 1; i++) {
-      const gram = s.slice(i, i + 2);
-      map.set(gram, (map.get(gram) ?? 0) + 1);
-    }
-    return map;
-  };
-  const ga = grams(na);
-  const gb = grams(nb);
+interface TextHistogram {
+  normalized: string;
+  counts: Map<string, number>;
+  total: number;
+}
+
+const buildTextHistogram = (value: string): TextHistogram => {
+  const normalized = normalizeFidelityText(value);
+  const counts = new Map<string, number>();
+  if (!normalized) return { normalized, counts, total: 0 };
+  if (normalized.length === 1) {
+    counts.set(normalized, 1);
+    return { normalized, counts, total: 1 };
+  }
+  for (let i = 0; i < normalized.length - 1; i++) {
+    const gram = normalized.slice(i, i + 2);
+    counts.set(gram, (counts.get(gram) ?? 0) + 1);
+  }
+  return { normalized, counts, total: normalized.length - 1 };
+};
+
+const diceFromHistograms = (ha: TextHistogram, hb: TextHistogram): number => {
+  if (!ha.normalized || !hb.normalized) return 0;
+  if (ha.normalized === hb.normalized) return 1;
+  const smaller = ha.counts.size <= hb.counts.size ? ha : hb;
+  const larger = smaller === ha ? hb : ha;
   let inter = 0;
-  let totalA = 0;
-  let totalB = 0;
-  for (const [gram, count] of ga) {
-    totalA += count;
-    const other = gb.get(gram);
+  for (const [gram, count] of smaller.counts) {
+    const other = larger.counts.get(gram);
     if (other) inter += Math.min(count, other);
   }
-  for (const count of gb.values()) totalB += count;
-  if (totalA + totalB === 0) return 0;
-  return clamp01((2 * inter) / (totalA + totalB));
+  if (ha.total + hb.total === 0) return 0;
+  return clamp01((2 * inter) / (ha.total + hb.total));
+};
+
+/** Sørensen–Dice coefficient over character bigrams (multiset), 0..1. */
+export function sorensenDice(a: string, b: string): number {
+  return diceFromHistograms(buildTextHistogram(a), buildTextHistogram(b));
 }
 
 // ---- rectangle metrics ----------------------------------------------------
@@ -550,23 +557,72 @@ export interface FidelityBlockMatch {
  * 0.6 * Sørensen–Dice + 0.4 * geometry; media pairs use geometry alone
  * (0.5 * IoU + 0.5 * center-position score). No cross-kind matches.
  */
+interface PreppedFidelityBlock {
+  block: FidelityBlock;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  area: number;
+  cx: number;
+  cy: number;
+  histogram: TextHistogram | null;
+}
+
+const prepFidelityBlock = (block: FidelityBlock): PreppedFidelityBlock => {
+  const x = finite(block.rect?.x);
+  const y = finite(block.rect?.y);
+  const width = Math.max(0, finite(block.rect?.width));
+  const height = Math.max(0, finite(block.rect?.height));
+  return {
+    block,
+    x,
+    y,
+    width,
+    height,
+    area: width * height,
+    cx: x + width / 2,
+    cy: y + height / 2,
+    histogram: block.kind === "text" ? buildTextHistogram(block.text ?? "") : null,
+  };
+};
+
 export function matchFidelityBlocks(
   reference: FidelityBlock[],
   build: FidelityBlock[],
   viewport: { width: number; height: number },
 ): FidelityBlockMatch[] {
   const candidates: FidelityBlockMatch[] = [];
-  for (let i = 0; i < reference.length; i++) {
-    const r = reference[i]!;
-    for (let j = 0; j < build.length; j++) {
-      const b = build[j]!;
+  // Precompute each block's geometry lookup values and normalized bigram
+  // histogram once: the nested pair scan must not rebuild histograms per pair
+  // or stall the event loop on text-heavy pages.
+  const refPrep = reference.map(prepFidelityBlock);
+  const buildPrep = build.map(prepFidelityBlock);
+  const diagonal = viewportDiagonal(viewport);
+  for (let i = 0; i < refPrep.length; i++) {
+    const rp = refPrep[i]!;
+    const r = rp.block;
+    for (let j = 0; j < buildPrep.length; j++) {
+      const bp = buildPrep[j]!;
+      const b = bp.block;
       if (r.kind !== b.kind) continue;
-      const rm = rectMetrics(r.rect, b.rect, viewport);
-      const geometry = 0.5 * rm.overlap + 0.5 * rm.position;
+      const ix = Math.max(0, Math.min(rp.x + rp.width, bp.x + bp.width) - Math.max(rp.x, bp.x));
+      const iy = Math.max(0, Math.min(rp.y + rp.height, bp.y + bp.height) - Math.max(rp.y, bp.y));
+      const inter = ix * iy;
+      const union = rp.area + bp.area - inter;
+      const iou = union > 0 ? clamp01(inter / union) : 0;
+      const centerDistancePx = Math.hypot(rp.cx - bp.cx, rp.cy - bp.cy);
+      const position = clamp01(1 - clamp01(centerDistancePx / diagonal));
+      const size =
+        rp.area <= 0 || bp.area <= 0
+          ? 0
+          : clamp01(Math.min(rp.area, bp.area) / Math.max(rp.area, bp.area));
+      const overlap = iou;
+      const geometry = 0.5 * overlap + 0.5 * position;
       let textSimilarity: number | null = null;
       let score: number;
       if (r.kind === "text") {
-        textSimilarity = sorensenDice(r.text ?? "", b.text ?? "");
+        textSimilarity = diceFromHistograms(rp.histogram!, bp.histogram!);
         score = 0.6 * textSimilarity + 0.4 * geometry;
       } else {
         score = geometry;
@@ -577,9 +633,9 @@ export function matchFidelityBlocks(
         buildIndex: j,
         score,
         textSimilarity,
-        overlap: rm.overlap,
-        position: rm.position,
-        size: rm.size,
+        overlap,
+        position,
+        size,
       });
     }
   }

@@ -789,23 +789,26 @@ describe("observed tracks in motion.manifest.json", () => {
     }
   });
 
-  it("remaps html>body structural selectors into Next.js <main> while keeping web output unchanged", () => {
-    const split = splitBuild(sample4());
+  it("remaps html>body structural selectors and scrollRoot into Next.js <main> rebuilds only", () => {
+    const split = splitBuild(readFileSync(join(FIXTURES, "sample.html"), "utf8"));
+    expect(split.rehost).toBeNull();
     const selector = "html>body>section:nth-of-type(1)>h2";
-    const parsed = normalizeScrollCensus({
-      anims: [],
-      gsapTriggers: [],
-      observed: {
-        tracks: [
-          observedTrack({
-            selector,
-            tag: "h2",
-            props: ["opacity", "transform"],
-            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
-          }),
-        ],
-      },
-    });
+    const scrollRoot = "html>body>div:nth-of-type(1)";
+    const observed = {
+      scrollMode: "element" as const,
+      scrollRoot,
+      tracks: [
+        observedTrack({
+          selector,
+          tag: "h2",
+          props: ["opacity", "transform"],
+          scrollMode: "element" as const,
+          scrollRoot,
+          keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+        }),
+      ],
+    };
+    const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], observed });
     if ("error" in parsed) throw new Error(parsed.error);
     const manifest = buildMotionManifest(split, parsed.census);
     const nextFiles = byPath(emitNext(split, "", "x", { manifest, authored: true }).files);
@@ -814,14 +817,63 @@ describe("observed tracks in motion.manifest.json", () => {
       .map(([, content]) => content)
       .join("\n");
     expect(nextHooks).toContain("html>body>main>section:nth-of-type(1)>h2");
-    expect(nextHooks).not.toContain(`${selector}"`);
+    expect(nextHooks).toContain('document.querySelector("html>body>main>div:nth-of-type(1)")');
+    expect(nextHooks).not.toContain(`"${selector}"`);
     const viteFiles = byPath(emitVite(split, "", "x", { manifest, authored: true }).files);
     const viteAnimations = Object.entries(viteFiles)
       .filter(([path]) => path.startsWith("src/animations/"))
       .map(([, content]) => content)
       .join("\n");
     expect(viteAnimations).toContain(selector);
+    expect(viteAnimations).toContain('document.querySelector("html>body>div:nth-of-type(1)")');
     expect(viteAnimations).not.toContain("html>body>main>section");
+
+    // Native rehost pages render a React fragment without <main>: selectors
+    // and scrollRoot must stay captured as-is.
+    const rehostSplit = splitBuild(sample4());
+    expect(rehostSplit.rehost).not.toBeNull();
+    const rehostParsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], observed });
+    if ("error" in rehostParsed) throw new Error(rehostParsed.error);
+    const rehostManifest = buildMotionManifest(rehostSplit, rehostParsed.census);
+    const rehostFiles = byPath(emitNext(rehostSplit, "", "x", { manifest: rehostManifest, authored: true }).files);
+    const rehostHooks = Object.entries(rehostFiles)
+      .filter(([path]) => path.startsWith("hooks/use") && path.endsWith("Motion.ts"))
+      .map(([, content]) => content)
+      .join("\n");
+    expect(rehostHooks).toContain(selector);
+    expect(rehostHooks).toContain(`document.querySelector("${scrollRoot}")`);
+    expect(rehostHooks).not.toContain("html>body>main>");
+  });
+
+  it("keeps measured scrub bounds when the observed range is collapsed", () => {
+    const split = splitBuild(sample4());
+    const parsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [
+        { selector: "#a .title", scrub: true, pin: false, startPx: 100, endPx: 800, vars: {} },
+      ],
+      observed: {
+        tracks: [
+          observedTrack({
+            scrub: false,
+            pin: false,
+            startPx: 400,
+            endPx: 400,
+            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+          }),
+        ],
+      },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    const trigger = manifest.sections[0]?.triggers[0];
+    expect(trigger).toMatchObject({
+      selector: "#a .title",
+      start: 100,
+      end: 800,
+      scrub: true,
+      motionKind: "scrub",
+    });
   });
 
   it("merge ORs pin/scrub across duplicate matching triggers before splicing them", () => {

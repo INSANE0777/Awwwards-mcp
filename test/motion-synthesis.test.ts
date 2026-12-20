@@ -130,6 +130,19 @@ describe("stylesToGsapVars", () => {
       rotation: 0,
       skewX: 30,
     });
+    // GSAP applies skewX before scale: matrix(2,0,3,3) is scaleX 2, scaleY 3,
+    // skewX 45 (3 * tan(45deg) = 3), not the wrong 56.3099 from scale*skew order.
+    expect(stylesToGsapVars({ transform: "matrix(2, 0, 3, 3, 0, 0)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 2,
+      scaleY: 3,
+      rotation: 0,
+      skewX: 45,
+    });
+    const negativeY = stylesToGsapVars({ transform: "matrix(2, 0, -1.5, -3, 0, 0)" });
+    expect(negativeY.scaleY).toBe(-3);
+    expect(negativeY.skewX).toBeCloseTo(26.5651, 4);
     expect(stylesToGsapVars({ transform: "matrix(1, 0, -0.5773502691896257, 1, 0, 0)" })).toEqual({
       x: 0,
       y: 0,

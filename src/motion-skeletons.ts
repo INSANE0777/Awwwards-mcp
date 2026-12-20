@@ -49,6 +49,17 @@ const remapNextSelector = (selector: string): string => {
 
 // Triggers with >=2 usable keyframes become runnable timelines; everything
 // else stays inert in TRIGGERS with the TODO placeholder.
+const remapNextTrigger = (trigger: MotionTrigger, remap: (selector: string) => string): MotionTrigger => ({
+  ...trigger,
+  selector: remap(trigger.selector),
+  ...(trigger.scrollRoot ? { scrollRoot: remap(trigger.scrollRoot) } : {}),
+});
+
+export interface NextMotionSkeletonOptions {
+  /** True when the emitted Next page wraps sections in <main> (rebuild); rehost pages use a fragment. */
+  wrapInMain?: boolean;
+}
+
 const partitionTriggers = (
   triggers: MotionTrigger[],
   indent: string,
@@ -57,9 +68,7 @@ const partitionTriggers = (
   const code: string[] = [];
   const placeholders: MotionTrigger[] = [];
   for (const trigger of triggers) {
-    const effective = remapSelector
-      ? { ...trigger, selector: remapSelector(trigger.selector) }
-      : trigger;
+    const effective = remapSelector ? remapNextTrigger(trigger, remapSelector) : trigger;
     const generated = synthesizeTimelineCode(effective, indent);
     if (generated) code.push(generated);
     else placeholders.push(effective);
@@ -76,9 +85,12 @@ export function prefersReducedMotion(): boolean {
 }
 `;
 
-const nextSectionHook = (section: SectionMotion): string => {
+const nextSectionHook = (
+  section: SectionMotion,
+  remap: ((selector: string) => string) | undefined,
+): string => {
   const nn = sectionNN(section);
-  const { code: synth, placeholders } = partitionTriggers(section.triggers, "      ", remapNextSelector);
+  const { code: synth, placeholders } = partitionTriggers(section.triggers, "      ", remap);
   const todo = placeholders.length
     ? `      // TODO: author steps — one timeline per ${synth ? "remaining " : ""}TRIGGERS entry (selector + range).
       void TRIGGERS;
@@ -107,7 +119,10 @@ ${synth ? `${synth}\n` : ""}${todo}      ScrollTrigger.refresh();
 `;
 };
 
-const nextPageHook = (manifest: MotionManifest): string => {
+const nextPageHook = (
+  manifest: MotionManifest,
+  remap: ((selector: string) => string) | undefined,
+): string => {
   if (manifest.pageTriggers.length === 0) {
     return `"use client";
 
@@ -123,7 +138,8 @@ export function usePageMotion(): void {
 }
 `;
   }
-  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "      ", remapNextSelector);
+  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "      ", remap);
+  const pageSelectors = remap ? manifest.pageAnimatedSelectors.map(remap) : manifest.pageAnimatedSelectors;
   const todo = placeholders.length
     ? `      // TODO: author steps — one page-level timeline per ${synth ? "remaining " : ""}PAGE_TRIGGERS entry.
       void PAGE_TRIGGERS;
@@ -138,7 +154,7 @@ import { prefersReducedMotion } from "./useSectionMotion";
 
 // Page-level census triggers no section owned (page scrubs); ranges are viewport pixels.
 const PAGE_TRIGGERS = ${triggerListOf(placeholders)} as const;
-const PAGE_SELECTORS = ${jsonLiteral(manifest.pageAnimatedSelectors.map(remapNextSelector))} as const;
+const PAGE_SELECTORS = ${jsonLiteral(pageSelectors)} as const;
 
 export function usePageMotion(): void {
   useEffect(() => {
@@ -173,15 +189,22 @@ ${calls}
 `;
 };
 
-export function nextMotionSkeletons(manifest: MotionManifest): SkeletonFile[] {
+export function nextMotionSkeletons(
+  manifest: MotionManifest,
+  options?: NextMotionSkeletonOptions,
+): SkeletonFile[] {
+  const remap = options?.wrapInMain === false ? undefined : remapNextSelector;
   const files: SkeletonFile[] = [
     { path: "hooks/useSectionMotion.ts", content: nextGuardHook() },
-    { path: "hooks/usePageMotion.ts", content: nextPageHook(manifest) },
+    { path: "hooks/usePageMotion.ts", content: nextPageHook(manifest, remap) },
   ];
   for (const section of manifest.sections) {
     if (section.triggers.length === 0) continue;
     const nn = sectionNN(section);
-    files.push({ path: `hooks/useSection${nn}Motion.ts`, content: nextSectionHook(section) });
+    files.push({
+      path: `hooks/useSection${nn}Motion.ts`,
+      content: nextSectionHook(section, remap),
+    });
   }
   const sections = wired(manifest);
   if (sections.length > 0 || manifest.pageTriggers.length > 0) {

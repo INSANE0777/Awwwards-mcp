@@ -820,11 +820,17 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     if (existing) {
       existing.durationMs ??= matches.find((t) => t.durationMs !== null)?.durationMs ?? null;
       existing.ease ??= matches.find((t) => t.ease !== null)?.ease ?? null;
-      existing.start = track.startPx;
-      existing.end = track.endPx;
       // Observed one-sample captures report scrub:false/pin:false; never erase
-      // pin/scrub the census actually measured on the same trigger.
-      existing.scrub = existing.scrub || matches.some((t) => t.scrub) || track.scrub;
+      // pin/scrub the census actually measured on the same trigger. A collapsed
+      // observed range (start === end) must not overwrite measured scrub bounds
+      // with a zero-length range that synthesis would replace with "bottom top".
+      const effectiveScrub = existing.scrub || matches.some((t) => t.scrub) || track.scrub;
+      const collapsedObserved = track.endPx <= track.startPx;
+      if (!(effectiveScrub && collapsedObserved)) {
+        existing.start = track.startPx;
+        existing.end = track.endPx;
+      }
+      existing.scrub = effectiveScrub;
       existing.pin = existing.pin || matches.some((t) => t.pin) || track.pin;
       existing.keyframes = keyframes;
       existing.props = props;
