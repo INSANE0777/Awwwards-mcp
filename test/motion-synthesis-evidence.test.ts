@@ -550,6 +550,66 @@ it("rejects unbalanced parentheses and brackets in CSS values and selectors", ()
   expect(rendered.warnings.some((warning) => /skipped \d+ unsafe declaration/.test(warning))).toBe(true);
 });
 
+it("adds per-property neutral reduced fallback to standalone CSS-scroll output", () => {
+  const trigger = cssSimple({
+    selector: "#css-partial", ease: "linear", keyframes: undefined,
+    channels: [
+      { property: "opacity", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }] },
+      { property: "transform.x", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 20 }] },
+    ],
+  });
+  expect(chooseScrollSynthesisTarget(trigger)).toBe("css-scroll");
+  const rendered = renderCssScrollAnimation(trigger)!;
+  expect(rendered.css).toContain("animation-timeline: view()");
+  const reduceStart = rendered.css.indexOf("@media (prefers-reduced-motion: reduce)");
+  expect(reduceStart).toBeGreaterThan(-1);
+  const reduceBlock = rendered.css.slice(reduceStart);
+  expect(reduceBlock).toContain("opacity: 1");
+  expect(reduceBlock).toContain("transform: none");
+  expect(reduceBlock).not.toContain("translateX(20px)");
+});
+
+it("keeps stub fallback when evidence has no emitted tracks or only visual-track comments", () => {
+  const triggerOnly = {
+    version: 1, scenes: [], timelines: [], interactions: [], textAnimations: [], visualTracks: [],
+    triggers: [{
+      id: "tr1", sceneId: "s", selector: ".box", trackIds: ["missing"], mechanism: "gsap-scrolltrigger", kind: "scroll-scrub",
+      range: { startPx: 0, endPx: 500, scrollMode: "document", pin: false, pinSpacingPx: null, scrub: true, snap: null },
+      timing: { durationMs: null, delayMs: null, staggerMs: null, iterations: null, direction: null, fill: null, easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 } },
+      provenance: "gsap-registry", confidence: 1, gaps: [],
+    }],
+    tracks: [], variants: [], truncated: false, gaps: [], limitations: [],
+  };
+  const census = {
+    anims: [{ selector: ".box", durationMs: 500, easing: "power1.out", scrub: false, pin: false }],
+    gsapTriggers: [],
+  };
+  const censusStub = buildGsapStub(null, { ...census, evidence: triggerOnly });
+  expect(censusStub).toContain("census anim: .box");
+  expect(censusStub).not.toContain("evidence motion");
+
+  const observedStub = buildGsapStub(null, {
+    anims: [],
+    gsapTriggers: [],
+    observed: {
+      scrollMode: "document", maxScrollPx: 500, steps: 2, candidateCount: 1, changedCount: 1, truncated: false, limitations: [],
+      tracks: [{ selector: ".box", tag: "div", props: ["opacity"], startPx: 0, endPx: 500, scrub: true, pin: false, source: "observed", keyframes: [{ progress: 0, styles: { opacity: "0" } }, { progress: 1, styles: { opacity: "1" } }] }],
+      groups: [],
+    },
+    evidence: triggerOnly,
+  });
+  expect(observedStub).toContain("observed motion: .box");
+
+  const visualOnly = {
+    version: 1, scenes: [], timelines: [], interactions: [], textAnimations: [],
+    visualTracks: [{ id: "vt1", selector: ".box", renderer: "webgl", opaque: true, roi: { x: 0, y: 0, width: 1, height: 1 }, frames: [], provenance: "visual-inference", confidence: 0.5, gaps: [] }],
+    triggers: [], tracks: [], variants: [], truncated: false, gaps: [], limitations: [],
+  };
+  const visualStub = buildGsapStub(null, { ...census, evidence: visualOnly });
+  expect(visualStub).toContain("opaque-renderer: .box (webgl) not recreated");
+  expect(visualStub).toContain("census anim: .box");
+});
+
 it("summarizes capped CSS gap warnings", () => {
   const gaps = Array.from({ length: 40 }, (_, i) => `gap-code-${i}` as any);
   const trigger = cssSimple({ ease: "linear", keyframes: undefined, gaps });

@@ -74,6 +74,7 @@ const buildEvidenceStubData = (
   }
   const rows: EvidenceRow[] = [];
   const seenTrackIds = new Set<string>();
+  const matchedTriggerSelectors = new Set<string>();
   for (const track of Array.isArray(graph.tracks) ? graph.tracks : []) {
     if (!track || typeof track.selector !== "string" || !track.selector.trim()) continue;
     if (typeof track.id === "string" && track.id) {
@@ -84,6 +85,9 @@ const buildEvidenceStubData = (
       (typeof track.id === "string" ? triggerByTrack.get(track.id) : undefined) ??
       graph.triggers.find((candidate) => candidate && candidate.selector === track.selector) ??
       null;
+    if (trigger && typeof trigger.selector === "string" && trigger.selector.trim()) {
+      matchedTriggerSelectors.add(trigger.selector);
+    }
     const range = trigger?.range ?? null;
     const trackTiming = track.timing && typeof track.timing === "object" ? track.timing : null;
     const triggerTiming = trigger?.timing && typeof trigger.timing === "object" ? trigger.timing : null;
@@ -234,11 +238,11 @@ const buildEvidenceStubData = (
   const initialCss = renderInitialStateCss(manifestLike);
   const reducedCss = renderReducedMotionCss(manifestLike);
   const css = [initialCss, reducedCss].filter(Boolean).join("\n\n");
-  const selectors = new Set<string>(rows.map((row) => row.selector));
-  for (const trigger of Array.isArray(graph.triggers) ? graph.triggers : []) {
-    if (trigger && typeof trigger.selector === "string" && trigger.selector.trim()) {
-      selectors.add(trigger.selector);
-    }
+  const hasEvidenceOutput = codeLines.length > 0 || Boolean(css);
+  const selectors = new Set<string>();
+  if (rows.length > 0 && hasEvidenceOutput) {
+    for (const row of rows) selectors.add(row.selector);
+    for (const selector of matchedTriggerSelectors) selectors.add(selector);
   }
   if (codeLines.length === 0 && !css && selectors.size === 0) return null;
   return { codeLines, css, selectors: Array.from(selectors) };

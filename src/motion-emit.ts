@@ -927,8 +927,9 @@ export function renderCssScrollAnimation(
     keyframeBlocks.push(block.join("\n"));
   }
 
-  const finalFrame = frames[frames.length - 1]!;
-  const reducedDecls = finalFrame.declarations.filter(
+  const initialDeclarations = firstFrameDeclarations(trigger).declarations;
+  const finalDeclarations = finalFrameDeclarations(trigger).declarations;
+  const reducedDecls = mergeReducedDeclarations(initialDeclarations, finalDeclarations).filter(
     (decl) => decl.prop !== "animation" && decl.prop !== "transition",
   );
 
