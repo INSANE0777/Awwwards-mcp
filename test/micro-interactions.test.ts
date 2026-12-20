@@ -3,7 +3,7 @@ import { extractInteractionCandidates } from "../src/micro-interactions.js";
 import type { HandlerContext } from "../src/server/context.js";
 import { analyze_hover_census } from "../src/server/handlers/capture.js";
 import type { HoverCensus } from "../src/hover-census.js";
-import type { MotionInteraction } from "../src/motion-evidence.js";
+import { normalizeMotionEvidence, type MotionInteraction } from "../src/motion-evidence.js";
 import { createServer } from "../src/server-instance.js";
 
 it("derives deduped trigger selectors and actions from CSS rules with caps", () => {
@@ -122,6 +122,41 @@ const ctxWith = (deps: HandlerContext["deps"]): HandlerContext =>
 
 const bodyOf = (res: { content: unknown[] }): any =>
   JSON.parse((res.content[0] as { text: string }).text);
+
+describe("reverseTiming normalizer", () => {
+  const base = (extra: Record<string, unknown>) => ({
+    version: 1,
+    interactions: [
+      {
+        id: "ix-1",
+        triggerSelector: ".card",
+        action: "hover",
+        targetSelector: ".card",
+        states: [],
+        channels: [],
+        timing: { durationMs: 300, easing: { raw: "ease-out" } },
+        reverse: true,
+        provenance: "runtime-api",
+        confidence: 0.9,
+        gaps: [],
+        ...extra,
+      },
+    ],
+  });
+
+  it("preserves optional reverseTiming normalized and omits it when absent", () => {
+    const withReverse = normalizeMotionEvidence(
+      base({ reverseTiming: { durationMs: 250, delayMs: 40, easing: { raw: "ease-in", source: "exact" } } }),
+    ).graph.interactions[0];
+    expect(withReverse?.reverseTiming?.durationMs).toBe(250);
+    expect(withReverse?.reverseTiming?.delayMs).toBe(40);
+    expect(withReverse?.reverseTiming?.easing.raw).toBe("ease-in");
+    expect(withReverse?.reverseTiming?.easing.source).toBe("exact");
+
+    const legacy = normalizeMotionEvidence(base({})).graph.interactions[0];
+    expect(legacy?.reverseTiming).toBeUndefined();
+  });
+});
 
 describe("analyze_hover_census interactions wiring", () => {
   it("keeps legacy calls unchanged and never invokes microInteractionsFn", async () => {

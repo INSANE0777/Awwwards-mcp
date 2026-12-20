@@ -54,6 +54,7 @@ export interface MotionInteraction {
   action: "hover" | "focus-visible" | "active" | "press" | "click" | "toggle" | "pointer-path";
   targetSelector: string; pseudo?: "::before" | "::after"; mechanism?: MotionMechanism;
   states: MotionInteractionState[]; channels: MotionPropertyChannel[]; timing: MotionTiming; reverse: boolean;
+  reverseTiming?: MotionTiming;
   synthesizedWith?: "css-transition" | "css-animation" | "waapi" | "gsap";
   provenance: MotionProvenance; confidence: number; gaps: MotionGapCode[];
 }
@@ -1295,6 +1296,11 @@ function normalizeInteraction(
     channels,
     timing: normalizeTiming(raw.timing, ctx),
     reverse: booleanField(raw.reverse, false, "interaction reverse", ctx),
+    ...(isObject(raw.reverseTiming)
+      ? { reverseTiming: normalizeTiming(raw.reverseTiming, ctx) }
+      : raw.reverseTiming !== undefined && raw.reverseTiming !== null
+        ? (ctx.addWarning("motion evidence interaction reverseTiming invalid; ignored"), {})
+        : {}),
     ...(synthesizedWith ? { synthesizedWith } : {}),
     provenance: normalizeProvenance(raw.provenance, ctx),
     confidence: clamp01(raw.confidence),

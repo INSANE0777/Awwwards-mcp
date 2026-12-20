@@ -31,13 +31,17 @@ describe.skipIf(!available)("micro interaction capture (Chromium)", () => {
       const m = document.querySelector(".magnetic"); m.addEventListener("pointermove", (e) => { const r = m.getBoundingClientRect(); m.style.transform = "translate(" + (e.clientX-r.left-40) + "px," + (e.clientY-r.top-40) + "px)"; });
       document.getElementById("vt").addEventListener("click", () => { if (document.startViewTransition) document.startViewTransition(() => { document.body.classList.toggle("alt"); }); });
     </script>`);
-    const out = await captureMicroInteractions(url, { maxCandidates: 12 });
+    const out = await captureMicroInteractions(url, { maxCandidates: 24 });
     const cardHover = out.interactions.find((i) => i.triggerSelector === ".card" && i.action === "hover" && !i.pseudo && i.targetSelector === ".card");
     expect(cardHover).toBeTruthy();
     expect(cardHover!.reverse).toBe(true);
     expect(cardHover!.timing.durationMs).toBe(300);
+    expect(cardHover!.reverseTiming?.durationMs).toBe(300);
+    expect(cardHover!.reverseTiming?.easing.normalized).toBe("ease-out");
     expect(cardHover!.mechanism).toBe("css-transition");
     expect(cardHover!.channels.length).toBeGreaterThan(0);
+    expect(cardHover!.gaps).not.toContain("unmeasured-duration");
+    expect(cardHover!.gaps).not.toContain("unmeasured-easing");
     expect(cardHover!.states.map((s) => s.name)).toEqual(expect.arrayContaining(["rest", "hover", "settled", "leaving", "reverse"]));
     const leaving = cardHover!.states.find((s) => s.name === "leaving")!;
     const reverseState = cardHover!.states.find((s) => s.name === "reverse")!;
@@ -63,7 +67,21 @@ describe.skipIf(!available)("micro interaction capture (Chromium)", () => {
     expect(vtBody).toBeTruthy();
     expect(vtBody!.states.some((s) => s.attrs["class"] === "alt")).toBe(true);
     expect(out.limitations.some((l) => l.includes("view transition document state changed"))).toBe(true);
-    expect(JSON.stringify(out)).not.toMatch(/undefined/);
+    for (const interaction of out.interactions) {
+      expect(typeof interaction.id).toBe("string");
+      expect(typeof interaction.triggerSelector).toBe("string");
+      expect(typeof interaction.reverse).toBe("boolean");
+      expect(Number.isInteger(interaction.confidence * 100)).toBe(true);
+      expect(interaction.timing).toBeTruthy();
+      expect(Array.isArray(interaction.states)).toBe(true);
+      expect(Array.isArray(interaction.channels)).toBe(true);
+      expect(Array.isArray(interaction.gaps)).toBe(true);
+      for (const state of interaction.states) {
+        expect(typeof state.name).toBe("string");
+        expect(typeof state.timestampMs).toBe("number");
+        expect(Number.isFinite(state.timestampMs)).toBe(true);
+      }
+    }
   }, 90_000);
 
   it("hardens ambient/transient capture, channels, descendants, active/press and click hover conflation", async () => {
@@ -154,12 +172,13 @@ describe.skipIf(!available)("micro interaction capture (Chromium)", () => {
     }
 
     const active = out.interactions.find((i) => i.action === "active" && i.triggerSelector.includes("act"));
-    const press = out.interactions.find((i) => i.action === "press" && i.triggerSelector.includes("act"));
     expect(active, JSON.stringify(out.interactions.map((i) => [i.triggerSelector, i.action]))).toBeTruthy();
-    expect(press).toBeTruthy();
-    expect(
-      [...active!.channels, ...press!.channels].some((c) => c.property === "borderColor"),
-    ).toBe(true);
+    expect(out.interactions.some((i) => i.action === "press")).toBe(false);
+    expect(active!.channels.some((c) => c.property === "borderColor")).toBe(true);
+    expect(active!.channels.some((c) => c.property === "borderTopColor")).toBe(false);
+    expect(active!.channels.some((c) => c.property === "borderStyle")).toBe(false);
+    expect(active!.channels.some((c) => c.property === "borderWidth")).toBe(false);
+    expect(color!.channels.map((c) => c.property)).toEqual(["color"]);
 
     const jsPath = out.interactions.find(
       (i) => i.action === "pointer-path" && i.triggerSelector.includes("jspath"),
@@ -247,5 +266,130 @@ describe.skipIf(!available)("micro interaction capture (Chromium)", () => {
     const out = await captureMicroInteractions(url, { viewport: "mobile", actions: ["hover"] });
     expect(out.interactions).toEqual([]);
     expect(out.limitations.some((l) => l.includes("touch-only context"))).toBe(true);
+  }, 90_000);
+
+  it("ignores preexisting GSAP rows and flags GSAP conflicts with CSS", async () => {
+    const url = fixtureFile("gsap.html", `<!doctype html><style>
+      .card{width:60px;height:40px;background:#ccc;transition:transform .2s ease-out}
+      .card:hover{transform:translateY(-5px)}
+      .conflict{width:60px;height:40px;background:#eee;transition:opacity .2s linear}
+      .conflict:hover{opacity:.5}
+    </style><div class="card">Card</div><div class="conflict">Conflict</div>
+    <script>
+      const card = document.querySelector(".card");
+      const conflict = document.querySelector(".conflict");
+      const rows = [{
+        trigger: card,
+        start: 0,
+        end: 1000,
+        vars: { scrub: true },
+        animation: { getChildren: () => [{ targets: () => [card], startTime: () => 0, duration: () => 5, vars: { transform: "translateY(-5px)", ease: "power1.out", duration: 5 } }] },
+      }];
+      window.ScrollTrigger = { getAll: () => rows };
+      conflict.addEventListener("mouseenter", () => {
+        rows.push({
+          trigger: conflict,
+          start: 0,
+          end: 500,
+          vars: { scrub: false },
+          animation: { getChildren: () => [{ targets: () => [conflict], startTime: () => 0, duration: () => 2, vars: { opacity: 1, ease: "power2.out", duration: 2 } }] },
+        });
+      });
+    </script>`);
+    const out = await captureMicroInteractions(url, { actions: ["hover"], maxCandidates: 6 });
+    const card = out.interactions.find(
+      (i) => i.triggerSelector.includes("card") && i.action === "hover",
+    );
+    expect(card, JSON.stringify(out.interactions.map((i) => [i.triggerSelector, i.action, i.mechanism]))).toBeTruthy();
+    expect(card!.mechanism).toBe("css-transition");
+    expect(card!.timing.durationMs).toBe(200);
+    expect(card!.timing.easing.normalized).toBe("ease-out");
+    expect(card!.gaps).toContain("snapshot-dynamic");
+    expect(out.limitations.some((l) => l.includes("preexisting GSAP registry entry ignored"))).toBe(true);
+
+    const conflictInteraction = out.interactions.find(
+      (i) => i.triggerSelector.includes("conflict") && i.action === "hover",
+    );
+    expect(conflictInteraction).toBeTruthy();
+    expect(conflictInteraction!.mechanism).toBe("css-transition");
+    expect(conflictInteraction!.timing.durationMs).toBe(200);
+    expect(conflictInteraction!.gaps).toContain("snapshot-dynamic");
+    expect(out.limitations.some((l) => l.includes("GSAP registry conflicts with CSS/WAAPI"))).toBe(true);
+    expect(out.interactions.some((i) => i.mechanism === "gsap-tween")).toBe(false);
+  }, 90_000);
+
+  it("captures pure JS-rAF click transients returning to rest", async () => {
+    const url = fixtureFile("click-raf.html", `<!doctype html><style>
+      .raf{width:80px;height:36px;background:#ddd}
+    </style><button class="raf">RAF</button>
+    <script>
+      const raf = document.querySelector(".raf");
+      raf.addEventListener("click", () => {
+        const start = performance.now();
+        const step = (now) => {
+          const t = Math.min(1, (now - start) / 300);
+          raf.style.transform = "translateX(" + (Math.sin(Math.PI * t) * 24) + "px)";
+          if (t < 1) requestAnimationFrame(step);
+          else raf.style.transform = "translateX(0px)";
+        };
+        requestAnimationFrame(step);
+      });
+    </script>`);
+    const out = await captureMicroInteractions(url, { actions: ["click"], maxCandidates: 4 });
+    const raf = out.interactions.find(
+      (i) => i.triggerSelector.includes("raf") && i.action === "click",
+    );
+    expect(raf, JSON.stringify({ interactions: out.interactions.map((i) => [i.triggerSelector, i.action, i.mechanism]), limitations: out.limitations })).toBeTruthy();
+    expect(raf!.mechanism).toBe("js-raf");
+    expect(raf!.timing.durationMs).toBeGreaterThan(0);
+    expect(raf!.channels.some((c) => c.property.includes("transform"))).toBe(true);
+    expect(raf!.channels.some((c) => c.keyframes.length >= 3)).toBe(true);
+  }, 90_000);
+
+  it("stores reverse timing separately, emits reverse gaps only for animated reversals, truncates wide states", async () => {
+    const url = fixtureFile("reverse-wide.html", `<!doctype html><style>
+      .inst{width:40px;height:20px;background:#ccc}
+      .inst:hover{transition:transform .2s linear;transform:translateX(8px)}
+      .wide{width:60px;height:20px;color:rgb(0,0,0);background-color:rgb(0,0,0);background-position:0px 0px;background-size:auto;opacity:1;filter:blur(0px);box-shadow:none;letter-spacing:0px;border-radius:0px;border:1px solid rgb(0,0,0);outline:1px solid rgb(0,0,0);clip-path:inset(0px);scale:1;translate:0px;rotate:0deg;fill:rgb(0,0,0);stroke:rgb(0,0,0);text-shadow:none;font-weight:400}
+      .wide:hover{color:rgb(1,2,3);background-color:rgb(4,5,6);background-position:5px 5px;background-size:20px 20px;opacity:.5;filter:blur(1px);box-shadow:0 0 4px rgb(0,0,0);letter-spacing:1px;border-radius:4px;border-color:rgb(10,11,12);outline-color:rgb(7,8,9);clip-path:inset(1px);scale:1.1;translate:2px;rotate:2deg;fill:rgb(1,1,1);stroke:rgb(2,2,2);text-shadow:0 0 1px rgb(0,0,0);font-weight:700}
+    </style><div class="inst">inst</div><div class="wide">wide</div>`);
+    const out = await captureMicroInteractions(url, { actions: ["hover"], maxCandidates: 6 });
+    const inst = out.interactions.find(
+      (i) => i.action === "hover" && i.triggerSelector.includes("inst") && !i.pseudo,
+    );
+    expect(inst, JSON.stringify(out.interactions.map((i) => [i.triggerSelector, i.action]))).toBeTruthy();
+    expect(inst!.timing.durationMs).toBe(200);
+    expect(inst!.timing.easing.normalized).toBe("linear");
+    expect(inst!.gaps).not.toContain("unmeasured-duration");
+    expect(inst!.gaps).not.toContain("unmeasured-easing");
+    expect(inst!.reverseTiming?.durationMs ?? null).toBeNull();
+
+    const wide = out.interactions.find(
+      (i) => i.action === "hover" && i.triggerSelector.includes("wide") && !i.pseudo,
+    );
+    expect(wide, JSON.stringify(out.interactions.map((i) => [i.triggerSelector, i.action]))).toBeTruthy();
+    expect(wide!.gaps).toContain("budget-truncated");
+    expect(out.limitations.some((l) => l.includes("state keys capped at 16"))).toBe(true);
+    for (const state of wide!.states) {
+      expect(Object.keys(state.styles).length).toBeLessThanOrEqual(16);
+    }
+    expect(wide!.channels.some((c) => c.property === "borderTopColor")).toBe(false);
+  }, 90_000);
+
+  it("keeps hover/focus fairness across many buttons and emits press only when requested", async () => {
+    const url = fixtureFile("fairness.html", `<!doctype html><style>
+      .b{width:70px;height:28px;margin:2px;transition:none}
+      .b:hover{color:rgb(255,0,0)}
+      .b:focus-visible{outline:2px solid rgb(0,0,255)}
+    </style>${Array.from({ length: 8 }, (_, i) => `<button class="b">B${i}</button>`).join("")}`);
+    const def = await captureMicroInteractions(url, { maxCandidates: 24 });
+    expect(def.interactions.some((i) => i.action === "hover")).toBe(true);
+    expect(def.interactions.some((i) => i.action === "focus-visible")).toBe(true);
+    expect(def.interactions.some((i) => i.action === "press")).toBe(false);
+
+    const pressOut = await captureMicroInteractions(url, { actions: ["press"], maxCandidates: 8 });
+    expect(pressOut.interactions.some((i) => i.action === "press")).toBe(true);
+    expect(pressOut.interactions.some((i) => i.action === "active")).toBe(false);
+    expect(pressOut.interactions.some((i) => i.action === "click" || i.action === "hover")).toBe(false);
   }, 90_000);
 });

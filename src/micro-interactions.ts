@@ -90,8 +90,6 @@ export const MICRO_WATCH_PROPS = [
   "borderRightColor",
   "borderBottomColor",
   "borderLeftColor",
-  "borderWidth",
-  "borderStyle",
   "clipPath",
   "scale",
   "translate",
@@ -208,6 +206,10 @@ function selectorBalanced(selector: string): boolean {
   let paren = 0;
   for (let i = 0; i < selector.length; i++) {
     const ch = selector.charAt(i);
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
     if (quote) {
       if (ch === "\\") {
         i++;
@@ -650,6 +652,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
   function allows(action: string): boolean {
     return !hasWanted || wanted[action] === true;
   }
+  const pressExplicit = hasWanted && wanted["press"] === true;
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -1119,8 +1122,11 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       if (!hit) continue;
       for (let a = 0; a < hit.actions.length; a++) {
         const action = hit.actions[a];
-        addRuleEntry(hit.triggerSelector, action);
-        if (action === "active") addRuleEntry(hit.triggerSelector, "press");
+        if (action === "active") {
+          addRuleEntry(hit.triggerSelector, pressExplicit ? "press" : "active");
+        } else {
+          addRuleEntry(hit.triggerSelector, action);
+        }
       }
     }
   } catch {}
@@ -1257,14 +1263,14 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
         actions.push(name);
       }
       if (hasPointer) addAction("pointer-path");
-      if (clickable) {
-        addAction("click");
-        addAction("active");
-        addAction("press");
-      }
-      if (toggleCapable) addAction("toggle");
       addAction("hover");
       if (focusable) addAction("focus-visible");
+      if (clickable) addAction("click");
+      if (clickable) {
+        if (pressExplicit) addAction("press");
+        else addAction("active");
+      }
+      if (toggleCapable) addAction("toggle");
       if (actions.length === 0) continue;
       interactiveEls.push(el);
       interactiveActions.push(actions);
@@ -1334,8 +1340,6 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
     "borderRightColor",
     "borderBottomColor",
     "borderLeftColor",
-    "borderWidth",
-    "borderStyle",
     "clipPath",
     "scale",
     "translate",
@@ -1743,8 +1747,6 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     "borderRightColor",
     "borderBottomColor",
     "borderLeftColor",
-    "borderWidth",
-    "borderStyle",
     "clipPath",
     "scale",
     "translate",
@@ -1771,7 +1773,6 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     "color",
     "backgroundColor",
     "borderColor",
-    "borderWidth",
     "filter",
     "boxShadow",
     "borderRadius",
@@ -1987,6 +1988,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       truncated: false,
       stopReason: "",
       caps: caps,
+      marks: {} as Record<string, number>,
     };
     try {
       g.__aww_micro_sampler = state;
@@ -2093,12 +2095,23 @@ export const MICRO_SAMPLER_FINISH_SNIPPET = async function (arg?: {
         if (state.stopReason === "max-duration") {
           if (caps.indexOf("sampler-max-duration") === -1) caps.push("sampler-max-duration");
         }
+        const marks: Record<string, number> = {};
+        try {
+          if (state.marks && typeof state.marks === "object") {
+            for (const key of Object.keys(state.marks)) {
+              if (Object.keys(marks).length >= 8) break;
+              const value = Number(state.marks[key]);
+              if (isFinite(value) && value >= 0) marks[key] = Math.round(value * 100) / 100;
+            }
+          }
+        } catch {}
         payload = {
           samples: Array.isArray(state.samples) ? state.samples : [],
           elapsedMs: Math.max(0, Math.round(perfNow() - Number(state.start || started))),
           truncated: !!state.truncated,
           stopReason: String(state.stopReason || "stable"),
           caps: caps,
+          marks: marks,
           count: Array.isArray(state.samples) ? state.samples.length : 0,
         };
       } catch {
@@ -2138,6 +2151,27 @@ export const MICRO_SAMPLER_FINISH_SNIPPET = async function (arg?: {
     }
     poll();
   });
+};
+
+export const MICRO_SAMPLER_MARK_SNIPPET = function (arg?: {
+  phase?: string;
+}): boolean {
+  const g = globalThis as any;
+  const state = g.__aww_micro_sampler;
+  if (!state || typeof state !== "object") return false;
+  const phase = String(arg && arg.phase ? arg.phase : "").slice(0, 24);
+  if (!phase) return false;
+  try {
+    let now = 0;
+    if (g.performance && typeof g.performance.now === "function") now = Number(g.performance.now());
+    else now = Date.now();
+    const elapsed = Math.max(0, now - Number(state.start || now));
+    if (!state.marks || typeof state.marks !== "object") state.marks = {};
+    state.marks[phase] = Math.round(elapsed * 100) / 100;
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 export const MICRO_CLEANUP_SNIPPET = function (arg?: {
@@ -2188,10 +2222,14 @@ export const MICRO_CLEANUP_SNIPPET = function (arg?: {
   }
 };
 
-export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): any[] {
+export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
+  animations: any[];
+  truncated: boolean;
+} {
   const g = globalThis as any;
   const doc = g.document;
   const out: any[] = [];
+  let truncated = false;
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -2251,8 +2289,25 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): any[] {
     return scrub(parts.join(">"), 200);
   }
   try {
-    const list: any = typeof doc.getAnimations === "function" ? doc.getAnimations() : [];
-    const len = Math.min(typeof list?.length === "number" ? list.length : 0, 400);
+    let list: any = null;
+    try {
+      const root = doc && doc.documentElement ? doc.documentElement : null;
+      if (root && typeof root.getAnimations === "function") {
+        list = root.getAnimations({ subtree: true });
+      }
+    } catch {
+      list = null;
+    }
+    if (!list) {
+      try {
+        if (typeof doc.getAnimations === "function") list = doc.getAnimations();
+      } catch {
+        list = null;
+      }
+    }
+    const total = typeof list?.length === "number" ? list.length : 0;
+    if (total > 400) truncated = true;
+    const len = Math.min(total, 400);
     for (let i = 0; i < len && out.length < 200; i++) {
       try {
         const an = list[i];
@@ -2323,8 +2378,9 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): any[] {
         });
       } catch {}
     }
+    if (total > 200) truncated = true;
   } catch {}
-  return out;
+  return { animations: out, truncated: truncated };
 };
 
 export const MICRO_DOC_STATE_SNIPPET = function (): {
@@ -2442,6 +2498,7 @@ interface SamplerData {
   truncated: boolean;
   stopReason: string;
   caps: string[];
+  marks: Record<string, number>;
 }
 
 interface DiscoveryCandidate {
@@ -2700,12 +2757,25 @@ function sanitizeSampler(raw: unknown): SamplerData {
     truncated: false,
     stopReason: "",
     caps: [],
+    marks: {},
   };
   const record = asRecord(raw);
   if (!record) return out;
   out.elapsedMs = Math.max(0, safeNumber(record.elapsedMs));
   out.truncated = record.truncated === true;
   out.stopReason = safeText(record.stopReason).slice(0, 60);
+  const marksRecord = asRecord(record.marks);
+  if (marksRecord) {
+    let markCount = 0;
+    for (const key of Object.keys(marksRecord)) {
+      if (markCount >= 8) break;
+      if (!/^[a-z][a-z0-9-]*$/i.test(key)) continue;
+      const value = marksRecord[key];
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) continue;
+      out.marks[key] = value;
+      markCount++;
+    }
+  }
   if (Array.isArray(record.caps)) {
     for (let i = 0; i < record.caps.length && out.caps.length < 12; i++) {
       try {
@@ -2767,12 +2837,24 @@ function sanitizeSampler(raw: unknown): SamplerData {
   return out;
 }
 
-function sanitizePreAnimations(raw: unknown): PreAnimation[] {
+function sanitizePreAnimations(raw: unknown): { animations: PreAnimation[]; truncated: boolean } {
   const out: PreAnimation[] = [];
-  if (!Array.isArray(raw)) return out;
-  for (let i = 0; i < raw.length && out.length < 200; i++) {
+  let list: unknown = raw;
+  let truncated = false;
+  const wrapper = asRecord(raw);
+  if (
+    wrapper &&
+    Array.isArray(wrapper.animations) &&
+    typeof wrapper.truncated === "boolean"
+  ) {
+    list = wrapper.animations;
+    truncated = wrapper.truncated === true;
+  }
+  if (!Array.isArray(list)) return { animations: out, truncated };
+  if (list.length > 200) truncated = true;
+  for (let i = 0; i < list.length && out.length < 200; i++) {
     try {
-      const row = asRecord(raw[i]);
+      const row = asRecord(list[i]);
       if (!row) continue;
       const targetPath = redactSelector(safeText(row.targetPath), MAX_SELECTOR);
       if (!targetPath) continue;
@@ -2806,7 +2888,7 @@ function sanitizePreAnimations(raw: unknown): PreAnimation[] {
       });
     } catch {}
   }
-  return out;
+  return { animations: out, truncated };
 }
 
 function sanitizeDocState(raw: unknown): DocState {
@@ -3010,20 +3092,60 @@ function targetMeta(el: SnapElement, pseudo?: "::before" | "::after"): SnapMeta 
   return pseudo ? el.pseudo[pseudo].meta : el.meta;
 }
 
+const BORDER_SIDES = [
+  "borderTopColor",
+  "borderRightColor",
+  "borderBottomColor",
+  "borderLeftColor",
+] as const;
+
+function collapseAliasProps(
+  props: string[],
+  before: Record<string, string>,
+  after: Record<string, string>,
+): string[] {
+  const set = new Set(props);
+  const canMirror = (prop: string, base: string): boolean =>
+    before[prop] !== undefined &&
+    before[base] !== undefined &&
+    after[prop] !== undefined &&
+    after[base] !== undefined &&
+    before[prop] === before[base] &&
+    after[prop] === after[base] &&
+    before[base] !== after[base];
+  if (set.has("color")) {
+    if (set.has("outlineColor") && canMirror("outlineColor", "color")) set.delete("outlineColor");
+    if (set.has("borderColor") && canMirror("borderColor", "color")) set.delete("borderColor");
+  }
+  for (const side of BORDER_SIDES) {
+    if (!set.has(side)) continue;
+    if (canMirror(side, "borderColor") || canMirror(side, "color")) set.delete(side);
+  }
+  const result: string[] = [];
+  const list = WATCH_PROPS_ALL;
+  for (const prop of list) {
+    if (set.has(prop)) result.push(prop);
+  }
+  for (const prop of props) {
+    if (set.has(prop) && result.indexOf(prop) === -1) result.push(prop);
+  }
+  return result;
+}
+
 function changedPropsBetween(
   before: Record<string, string>,
   after: Record<string, string>,
   pseudo: boolean,
 ): string[] {
-  const out: string[] = [];
+  const raw: string[] = [];
   const list = pseudo ? WATCH_PROPS_ALL : MICRO_WATCH_PROPS;
   for (const prop of list) {
     const hasA = Object.prototype.hasOwnProperty.call(before, prop);
     const hasB = Object.prototype.hasOwnProperty.call(after, prop);
     if (!hasA && !hasB) continue;
-    if (before[prop] !== after[prop]) out.push(prop);
+    if (before[prop] !== after[prop]) raw.push(prop);
   }
-  return out;
+  return collapseAliasProps(raw, before, after);
 }
 
 function changedAttrsBetween(
@@ -3041,16 +3163,22 @@ function changedAttrsBetween(
 function pickStateStyles(
   styles: Record<string, string>,
   props: string[],
-): Record<string, string> {
+): { styles: Record<string, string>; truncated: boolean; total: number } {
   const out: Record<string, string> = {};
   let count = 0;
+  let total = 0;
+  let truncated = false;
   for (const prop of props) {
-    if (count >= MAX_STATE_KEYS) break;
     if (!Object.prototype.hasOwnProperty.call(styles, prop)) continue;
+    total++;
+    if (count >= MAX_STATE_KEYS) {
+      truncated = true;
+      continue;
+    }
     out[prop] = redactMotionStyle(styles[prop], MAX_VALUE);
     count++;
   }
-  return out;
+  return { styles: out, truncated, total };
 }
 
 function parseNumeric(value: string | undefined): number | null {
@@ -3461,25 +3589,58 @@ interface GsapMatch {
   durationMs: number | null;
   ease: string | null;
   staggerMs: number | null;
+  props: string[];
+}
+
+function gsapChildKey(
+  row: RawGsapTrigger,
+  child: RawGsapTrigger["children"][number],
+): string {
+  const props = Array.isArray(child.props) ? child.props.slice().sort().join(",") : "";
+  return [
+    row.selector,
+    child.selector,
+    String(child.durationMs ?? ""),
+    child.ease ?? "",
+    String(child.staggerMs ?? ""),
+    String(child.startTimeMs ?? ""),
+    props,
+  ].join("|");
 }
 
 function findGsapMatch(
   rows: RawGsapTrigger[] | undefined,
   el: SnapElement,
   sourceSelector: string,
+  changedProps: string[],
+  preGsap: RawGsapTrigger[],
 ): GsapMatch | null {
   if (!Array.isArray(rows) || rows.length === 0) return null;
+  const preKeys = new Set<string>();
+  for (const preRow of preGsap ?? []) {
+    try {
+      for (const preChild of preRow.children) preKeys.add(gsapChildKey(preRow, preChild));
+    } catch {}
+  }
+  const changedKeys = new Set(changedProps.map(normalizePropKey));
   for (const row of rows) {
     try {
       const rowMatches = selectorMatchesTarget(row.selector, el, sourceSelector);
       let matchedChild: RawGsapTrigger["children"][number] | null = null;
       for (const child of row.children) {
-        if (selectorMatchesTarget(child.selector, el, sourceSelector)) {
+        if (preKeys.has(gsapChildKey(row, child))) continue;
+        const childMatches = selectorMatchesTarget(child.selector, el, sourceSelector);
+        const childProps = Array.isArray(child.props) ? child.props : [];
+        const propsMatch =
+          changedKeys.size === 0 ||
+          childProps.some((p) => changedKeys.has(normalizePropKey(p)));
+        if (!propsMatch) continue;
+        if (childMatches) {
           matchedChild = child;
           break;
         }
+        if (!matchedChild && rowMatches) matchedChild = child;
       }
-      if (!matchedChild && rowMatches && row.children.length > 0) matchedChild = row.children[0]!;
       if (!matchedChild) continue;
       return {
         durationMs:
@@ -3491,10 +3652,27 @@ function findGsapMatch(
           typeof matchedChild.staggerMs === "number" && Number.isFinite(matchedChild.staggerMs)
             ? Math.max(0, matchedChild.staggerMs)
             : null,
+        props: Array.isArray(matchedChild.props) ? matchedChild.props : [],
       };
     } catch {}
   }
   return null;
+}
+
+function preGsapTargetsElement(
+  preGsap: RawGsapTrigger[],
+  el: SnapElement,
+  sourceSelector: string,
+): boolean {
+  for (const row of preGsap ?? []) {
+    try {
+      if (selectorMatchesTarget(row.selector, el, sourceSelector)) return true;
+      for (const child of row.children) {
+        if (selectorMatchesTarget(child.selector, el, sourceSelector)) return true;
+      }
+    } catch {}
+  }
+  return false;
 }
 
 function waapiProps(row: RawWaapiRecord): string[] {
@@ -3822,6 +4000,7 @@ function resolveTargetMotion(args: {
   sourceSelector: string;
   viewTransition: boolean;
   preAnims: PreAnimation[];
+  preGsap: RawGsapTrigger[];
 }): ResolvedMotion {
   const timing = emptyTiming();
   const gaps: MotionGapCode[] = [];
@@ -3857,7 +4036,18 @@ function resolveTargetMotion(args: {
     addGap("snapshot-dynamic");
   }
 
-  const gsap = findGsapMatch(args.runtime?.gsap, args.settledEl, args.sourceSelector);
+  if (preGsapTargetsElement(args.preGsap, args.settledEl, args.sourceSelector)) {
+    limitations.push("preexisting GSAP registry entry ignored");
+    dynamic = true;
+    addGap("snapshot-dynamic");
+  }
+  const gsap = findGsapMatch(
+    args.runtime?.gsap,
+    args.settledEl,
+    args.sourceSelector,
+    args.changedProps,
+    args.preGsap,
+  );
   const waapiRows = findWaapiMatches(
     args.runtime?.waapi,
     args.settledEl,
@@ -3866,8 +4056,14 @@ function resolveTargetMotion(args: {
     args.preAnims,
   );
   const cdpEvent = matchCdpEvent(args.cdpEvents, args.settledEl, args.preAnims);
+  if (gsap && (waapiRows.length > 0 || cssInfo)) {
+    limitations.push("GSAP registry conflicts with CSS/WAAPI evidence; CSS/WAAPI timing preferred");
+    dynamic = true;
+    addGap("snapshot-dynamic");
+  }
+  const gsapAllowed = !!gsap && !(waapiRows.length > 0 || cssInfo);
 
-  if (gsap) {
+  if (gsap && gsapAllowed) {
     timing.durationMs = gsap.durationMs;
     timing.staggerMs = gsap.staggerMs;
     timing.easing = gsap.ease
@@ -4242,12 +4438,15 @@ async function performAction(args: {
     return;
   }
   if (action === "click" || action === "toggle") {
-    await locator.click({ timeout });
-    // Move off the trigger before the settled snapshot so hover-only styles
-    // are not conflated with the click-driven state.
+    await locator.hover({ timeout });
+    // Let hover-only styles settle before the click baseline is marked.
     try {
-      await page.mouse.move(0, 0);
+      await page.waitForTimeout(180);
     } catch {}
+    try {
+      await page.evaluate(MICRO_SAMPLER_MARK_SNIPPET, { phase: "click" });
+    } catch {}
+    await locator.click({ timeout });
     return;
   }
   if (action === "pointer-path") {
@@ -4506,7 +4705,7 @@ async function captureMicroInteractionsInternal(
 }
 
 function emptySampler(): SamplerData {
-  return { samples: [], elapsedMs: 0, truncated: false, stopReason: "", caps: [] };
+  return { samples: [], elapsedMs: 0, truncated: false, stopReason: "", caps: [], marks: {} };
 }
 
 function applySamplerCaps(col: Collector, sampler: SamplerData): void {
@@ -4576,7 +4775,6 @@ async function probeCandidate(args: {
 }): Promise<number> {
   const { page, session, candidate, discovery, interactions, col, timeout, evalTimeout } = args;
   const action = candidate.action;
-  const actionStart = Date.now();
   const triggerSelector = redactSelector(candidate.triggerSelector, MAX_SELECTOR) || "*";
   const pointer: PointerState = { down: false };
   const evalSafe = <T>(promise: Promise<T>, label: string, ms = evalTimeout): Promise<T> =>
@@ -4617,6 +4815,15 @@ async function probeCandidate(args: {
   };
   let pseudoKeys: string[] = [];
   let addedCount = 0;
+  const markSampler = async (phase: string): Promise<void> => {
+    try {
+      await evalSafe(
+        page.evaluate(MICRO_SAMPLER_MARK_SNIPPET, { phase }),
+        "sampler-mark",
+        Math.min(evalTimeout, 500),
+      );
+    } catch {}
+  };
   const pointerRelease = async (): Promise<void> => {
     if (pointer.down) {
       try {
@@ -4685,9 +4892,20 @@ async function probeCandidate(args: {
     let preAnims: PreAnimation[] = [];
     try {
       const rawAnims = await evalSafe(page.evaluate(MICRO_ANIMATION_SNAPSHOT_SNIPPET), "animations");
-      preAnims = sanitizePreAnimations(rawAnims);
+      const preAnimData = sanitizePreAnimations(rawAnims);
+      preAnims = preAnimData.animations;
+      if (preAnimData.truncated) markTruncated(col, "pre-animation snapshot capped at 200");
     } catch {
       preAnims = [];
+    }
+    let preGsap: RawGsapTrigger[] = [];
+    if (session) {
+      try {
+        const preRuntime = await evalSafe(session.read(), "recorder-pre");
+        preGsap = Array.isArray(preRuntime?.gsap) ? preRuntime.gsap : [];
+      } catch {
+        preGsap = [];
+      }
     }
     let preDoc: DocState = { body: {}, html: {} };
     try {
@@ -4723,6 +4941,7 @@ async function probeCandidate(args: {
     };
 
     await startSampler();
+    await markSampler("action");
     try {
       if (session) {
         try {
@@ -4742,6 +4961,7 @@ async function probeCandidate(args: {
         timeout + 1000,
       );
       actionOk = true;
+      await markSampler("actionEnd");
     } catch (err) {
       actionError = err;
     }
@@ -4753,6 +4973,17 @@ async function probeCandidate(args: {
       sampler = await finishSampler();
       applySamplerCaps(col, sampler);
       if (actionOk) {
+        if (action === "click" || action === "toggle") {
+          // Move off the trigger after sampling so hover-only styles are not
+          // conflated with the click-driven settled state.
+          await pointerRelease();
+          const durations = parseCssTimeList(triggerRest.meta.transitionDuration);
+          const maxDuration = durations.length > 0 ? Math.max(...durations) : 0;
+          const hoverWait = maxDuration > 0 ? Math.min(500, maxDuration + 60) : 120;
+          try {
+            await evalSafe(page.waitForTimeout(hoverWait), "hover-settle");
+          } catch {}
+        }
         const settledData = await readSnapshot("settled");
         settledSnap = settledData ? settledData.elements : null;
         if (session) {
@@ -4798,31 +5029,59 @@ async function probeCandidate(args: {
       }
     }
     const targets: TargetChange[] = [];
+    const clickMark =
+      action === "click" || action === "toggle" ? sampler.marks["click"] : undefined;
+    const analysisSamples =
+      clickMark !== undefined
+        ? sampler.samples.filter((frame) => frame.t >= clickMark - 0.5)
+        : sampler.samples;
+    let clickBaseline: SampleFrame | null = null;
+    if (clickMark !== undefined) {
+      for (const frame of sampler.samples) {
+        if (frame.t <= clickMark + 0.5) clickBaseline = frame;
+      }
+    }
     const samplerDivergence = (
       restEl: SnapElement,
       pseudo?: "::before" | "::after",
-    ): { props: string[]; attrs: Record<string, string> } => {
+    ): {
+      props: string[];
+      attrs: Record<string, string>;
+      lastValues: Record<string, string>;
+    } => {
       const restStyles = targetStyles(restEl, pseudo);
+      const baselineStyles =
+        clickBaseline && clickMark !== undefined
+          ? sampleStylesFor(clickBaseline, restEl.key, pseudo) ?? restStyles
+          : restStyles;
+      const baselineAttrs =
+        clickBaseline && clickMark !== undefined && !pseudo
+          ? clickBaseline.els.find((e) => e.key === restEl.key)?.attrs ?? restEl.attrs
+          : restEl.attrs;
       const propSet = new Set<string>();
       const attrDiff: Record<string, string> = {};
+      const lastValues: Record<string, string> = {};
       const list = pseudo ? WATCH_PROPS_ALL : MICRO_WATCH_PROPS;
-      for (const frame of sampler.samples) {
+      for (const frame of analysisSamples) {
         const styles = sampleStylesFor(frame, restEl.key, pseudo);
         if (styles) {
           for (const prop of list) {
-            if (styles[prop] === undefined || restStyles[prop] === undefined) continue;
-            if (styles[prop] !== restStyles[prop]) propSet.add(prop);
+            if (styles[prop] === undefined || baselineStyles[prop] === undefined) continue;
+            if (styles[prop] !== baselineStyles[prop]) {
+              propSet.add(prop);
+              lastValues[prop] = styles[prop]!;
+            }
           }
         }
         if (!pseudo) {
           const frameEl = frame.els.find((e) => e.key === restEl.key);
           if (frameEl) {
-            const diff = changedAttrsBetween(restEl.attrs, frameEl.attrs);
+            const diff = changedAttrsBetween(baselineAttrs, frameEl.attrs);
             for (const key of Object.keys(diff)) attrDiff[key] = diff[key]!;
           }
         }
       }
-      return { props: Array.from(propSet), attrs: attrDiff };
+      return { props: Array.from(propSet), attrs: attrDiff, lastValues };
     };
     const runtimeMatches = (
       el: SnapElement,
@@ -4831,19 +5090,29 @@ async function probeCandidate(args: {
     ): { hasMatch: boolean; props: string[] } => {
       if (!runtime) return { hasMatch: false, props: [] };
       const waapi = findWaapiMatches(runtime.waapi, el, pseudo, changedProps, preAnims);
-      const gsap = findGsapMatch(runtime.gsap, el, candidate.triggerSelector);
+      const gsap = findGsapMatch(
+        runtime.gsap,
+        el,
+        candidate.triggerSelector,
+        changedProps,
+        preGsap,
+      );
       const cdp =
         (action === "click" || action === "toggle") && changedProps.length === 0
           ? null
           : matchCdpEvent(cdpEvents, el, preAnims);
       const props: string[] = [];
-      for (const row of waapi) {
-        for (const p of waapiProps(row)) {
-          const norm = normalizePropKey(p);
-          for (const wp of MICRO_WATCH_PROPS) {
-            if (normalizePropKey(wp) === norm && !props.includes(wp)) props.push(wp);
-          }
+      const addRuntimeProp = (p: string): void => {
+        const norm = normalizePropKey(p);
+        for (const wp of MICRO_WATCH_PROPS) {
+          if (normalizePropKey(wp) === norm && !props.includes(wp)) props.push(wp);
         }
+      };
+      for (const row of waapi) {
+        for (const p of waapiProps(row)) addRuntimeProp(p);
+      }
+      if (gsap) {
+        for (const p of gsap.props) addRuntimeProp(p);
       }
       return { hasMatch: waapi.length > 0 || !!gsap || !!cdp, props };
     };
@@ -4869,21 +5138,35 @@ async function probeCandidate(args: {
         pseudo,
         snapshotProps.filter((p) => !preSet.has(normalizePropKey(p))),
       );
-      const union = new Set<string>(snapshotProps);
+      const clickDiverged =
+        divergence.props.length > 0 || Object.keys(divergence.attrs).length > 0;
       const allowSamplerDivergence =
-        action !== "click" && action !== "toggle" ? true : newCssAnimation || runtimeInfo.hasMatch;
+        action !== "click" && action !== "toggle"
+          ? true
+          : newCssAnimation || runtimeInfo.hasMatch || clickDiverged;
+      const union = new Set<string>(snapshotProps);
       if (allowSamplerDivergence) {
         for (const p of divergence.props) union.add(p);
       }
-      const changedProps = Array.from(union).filter((p) => !preSet.has(normalizePropKey(p)));
-      const changedAttrs = pseudo
-        ? {}
-        : { ...(action === "click" || action === "toggle" ? {} : divergence.attrs), ...snapshotAttrs };
       if (runtimeInfo.hasMatch && runtimeInfo.props.length > 0) {
-        for (const p of runtimeInfo.props) {
-          if (!preSet.has(normalizePropKey(p)) && !changedProps.includes(p)) changedProps.push(p);
+        for (const p of runtimeInfo.props) union.add(p);
+      }
+      const filteredProps = Array.from(union).filter(
+        (p) => !preSet.has(normalizePropKey(p)),
+      );
+      const afterForAlias: Record<string, string> = { ...settledStyles };
+      for (const key of Object.keys(divergence.lastValues)) {
+        if (afterForAlias[key] === restStyles[key]) {
+          afterForAlias[key] = divergence.lastValues[key]!;
         }
       }
+      const changedProps = collapseAliasProps(filteredProps, restStyles, afterForAlias);
+      const changedAttrs = pseudo
+        ? {}
+        : {
+            ...(action === "click" || action === "toggle" ? {} : divergence.attrs),
+            ...snapshotAttrs,
+          };
       if (
         changedProps.length === 0 &&
         Object.keys(changedAttrs).length === 0 &&
@@ -4960,9 +5243,9 @@ async function probeCandidate(args: {
     let finalSnap: SnapElement[] | null = null;
     let reverseSampler: SamplerData = emptySampler();
     let finalDoc: DocState | null = null;
-    const reverseStart = Date.now();
     await startSampler();
     try {
+      await markSampler("reverse");
       await evalSafe(
         reverseAction({
           page,
@@ -5004,15 +5287,25 @@ async function probeCandidate(args: {
     } finally {
       if (samplerStarted) reverseSampler = await finishSampler();
     }
-    const reverseAt = Date.now();
     const reverseSamplingTruncated =
       samplingTruncated || reverseSampler.truncated || reverseSampler.caps.length > 0;
 
-    const actionElapsed = Math.max(0, reverseStart - actionStart);
-    const settledTimestamp = Math.max(1, sampler.elapsedMs || actionElapsed);
-    const midTimestamp = Math.min(settledTimestamp, Math.max(0, Math.round(actionElapsed / 2)));
-    const reverseTimestamp = Math.max(settledTimestamp + 1, reverseAt - actionStart);
-    const reverseStartElapsed = Math.max(settledTimestamp, reverseStart - actionStart);
+    const settledTimestamp = Math.max(1, Math.round(sampler.elapsedMs || 1));
+    const actionEndMark = sampler.marks["actionEnd"] ?? sampler.marks["action"];
+    const midTimestamp = Math.min(
+      settledTimestamp,
+      Math.max(0, Math.round(actionEndMark !== undefined ? actionEndMark : settledTimestamp / 2)),
+    );
+    const reverseElapsed = Math.max(
+      0,
+      Math.round(
+        reverseSampler.elapsedMs ||
+          (reverseSampler.samples.length > 0
+            ? reverseSampler.samples[reverseSampler.samples.length - 1]!.t
+            : 0),
+      ),
+    );
+    const reverseTimestamp = settledTimestamp + 1 + reverseElapsed;
     const maxToAdd = MICRO_LIMITS.maxInteractions - interactions.length;
 
     const candidateTargets: TargetChange[] = [];
@@ -5073,10 +5366,17 @@ async function probeCandidate(args: {
         let provenance: MotionProvenance = "observed-time-series";
         let confidence = 0.8;
         let returned = false;
+        let reverseTiming: MotionTiming | undefined;
         let midStyles: Record<string, string> = {};
         let midAttrs: Record<string, string> = {};
         let restAttrs: Record<string, string> = {};
         let settledAttrs: Record<string, string> = {};
+        let stateKeysTruncated = false;
+        const pickState = (styles: Record<string, string>): Record<string, string> => {
+          const picked = pickStateStyles(styles, target.changedProps);
+          if (picked.truncated) stateKeysTruncated = true;
+          return picked.styles;
+        };
 
         if (target.docState) {
           targetSelector = target.docState.targetSelector;
@@ -5092,10 +5392,7 @@ async function probeCandidate(args: {
           if (reversePerformed && target.docState.finalAttrs !== null) {
             const docFinal = redactAttrRecord(target.docState.finalAttrs);
             returned = attrsEquivalent(docRest, docFinal);
-            const leavingTimestamp = Math.max(
-              settledTimestamp,
-              Math.min(reverseTimestamp - 1, reverseStartElapsed),
-            );
+            const leavingTimestamp = Math.min(reverseTimestamp - 1, settledTimestamp + 1);
             states.push({ name: "leaving", styles: {}, attrs: docSettled, timestampMs: leavingTimestamp });
             states.push({ name: "reverse", styles: {}, attrs: docFinal, timestampMs: reverseTimestamp });
           }
@@ -5112,7 +5409,7 @@ async function probeCandidate(args: {
               triggerSelector;
           }
           const changeInfo = sampleChangeInfo(
-            sampler.samples,
+            analysisSamples,
             target.settledEl.key,
             target.pseudo,
             target.changedProps,
@@ -5130,12 +5427,13 @@ async function probeCandidate(args: {
             ...(target.pseudo ? { pseudo: target.pseudo } : {}),
             changedProps: target.changedProps,
             restStyles,
-            samples: sampler.samples,
+            samples: analysisSamples,
             runtime,
             cdpEvents,
             sourceSelector: candidate.triggerSelector,
             viewTransition: viewTransition && target.isTrigger && !target.pseudo,
             preAnims,
+            preGsap,
           });
           mechanism = resolved.mechanism;
           timing = resolved.timing;
@@ -5150,7 +5448,7 @@ async function probeCandidate(args: {
             targetKey: target.settledEl.key,
             ...(target.pseudo ? { pseudo: target.pseudo } : {}),
             changedProps: target.changedProps,
-            samples: sampler.samples,
+            samples: analysisSamples,
             ...(changeWindow ? { window: changeWindow } : {}),
             waapiRows: resolved.waapiRows,
           });
@@ -5173,15 +5471,19 @@ async function probeCandidate(args: {
             addLimitation(col, "view transition pseudo-element trees are not inspectable");
           }
 
-          const restStateStyles = pickStateStyles(restStyles, target.changedProps);
-          const settledStateStyles = pickStateStyles(settledStyles, target.changedProps);
+          const restStateStyles = pickState(restStyles);
+          const settledStateStyles = pickState(settledStyles);
           const midEl = midSnap
             ? midSnap.find((el) => el.key === target.settledEl.key)
             : undefined;
           midStyles = midEl
-            ? pickStateStyles(targetStyles(midEl, target.pseudo), target.changedProps)
+            ? pickState(targetStyles(midEl, target.pseudo))
             : settledStateStyles;
           midAttrs = redactAttrRecord(midEl ? midEl.attrs : target.settledEl.attrs);
+          if (stateKeysTruncated) {
+            markTruncated(col, `interaction state keys capped at ${MAX_STATE_KEYS}`);
+            addInteractionGap(gaps, "budget-truncated");
+          }
           const unionAttrKeys = new Set([
             ...Object.keys(target.restEl.attrs),
             ...Object.keys(target.settledEl.attrs),
@@ -5224,15 +5526,20 @@ async function probeCandidate(args: {
               (reverseChange.firstChangeMs !== null || settledDiffersRest);
             if (reverseMotion) {
               const restMeta = targetMeta(target.restEl, target.pseudo);
+              const settledMeta = targetMeta(target.settledEl, target.pseudo);
               const reverseCss =
                 cssTransitionTiming(restMeta, target.changedProps) ??
-                cssAnimationTiming(restMeta);
+                cssAnimationTiming(restMeta, settledMeta);
+              const reverseSampledDuration =
+                reverseChange.durationMs !== null && reverseChange.durationMs > 0
+                  ? reverseChange.durationMs
+                  : null;
               let reverseDuration: number | null =
-                reverseCss?.durationMs ?? reverseChange.durationMs ?? null;
+                reverseCss?.durationMs ?? reverseSampledDuration;
               let reverseEasing: MotionEasingEvidence = emptyEasing();
               if (reverseCss?.easingRaw) {
                 reverseEasing = normalizeEasingEvidence(reverseCss.easingRaw, "runtime-api");
-              } else if (reverseChange.durationMs !== null && reverseChange.durationMs > 0) {
+              } else if (reverseSampledDuration !== null) {
                 reverseEasing = fitEasingFromSampleFrames({
                   change: reverseChange,
                   pseudo: target.pseudo,
@@ -5250,8 +5557,26 @@ async function probeCandidate(args: {
                 );
                 reverseDuration = change.durationMs;
               }
-              if (reverseDuration === null) addInteractionGap(gaps, "unmeasured-duration");
-              if (reverseEasing.source === "unknown") addInteractionGap(gaps, "unmeasured-easing");
+              reverseTiming = {
+                durationMs: reverseDuration,
+                delayMs: reverseCss?.delayMs ?? null,
+                staggerMs: null,
+                iterations: reverseCss?.iterations ?? null,
+                direction: reverseCss?.direction ?? null,
+                fill: reverseCss?.fill ?? null,
+                easing: reverseEasing,
+              };
+              const reverseActuallyAnimated =
+                reverseSampledDuration !== null ||
+                (!!reverseCss &&
+                  reverseCss.durationMs > 0 &&
+                  (reverseChange.firstChangeMs !== null || settledDiffersRest));
+              if (reverseActuallyAnimated && reverseDuration === null) {
+                addInteractionGap(gaps, "unmeasured-duration");
+              }
+              if (reverseActuallyAnimated && reverseEasing.source === "unknown") {
+                addInteractionGap(gaps, "unmeasured-easing");
+              }
             }
             let leavingStyles = settledStateStyles;
             let leavingAttrsMap = target.settledEl.attrs;
@@ -5281,13 +5606,13 @@ async function probeCandidate(args: {
                   ? frameEl.pseudo?.[target.pseudo] ?? null
                   : frameEl.styles;
                 if (frameStyles) {
-                  leavingStyles = pickStateStyles(frameStyles, target.changedProps);
+                  leavingStyles = pickState(frameStyles);
                 }
               }
             }
             const leavingTimestamp = Math.max(
               settledTimestamp,
-              Math.min(reverseTimestamp - 1, Math.round(reverseStartElapsed + leavingFrameT)),
+              Math.min(reverseTimestamp - 1, settledTimestamp + Math.round(leavingFrameT)),
             );
             states.push({
               name: "leaving",
@@ -5300,13 +5625,14 @@ async function probeCandidate(args: {
               if (finalEl) {
                 states.push({
                   name: "reverse",
-                  styles: pickStateStyles(
-                    targetStyles(finalEl, target.pseudo),
-                    target.changedProps,
-                  ),
+                  styles: pickState(targetStyles(finalEl, target.pseudo)),
                   attrs: redactAttrRecord(finalEl.attrs),
                   timestampMs: reverseTimestamp,
                 });
+                if (stateKeysTruncated) {
+                  markTruncated(col, `interaction state keys capped at ${MAX_STATE_KEYS}`);
+                  addInteractionGap(gaps, "budget-truncated");
+                }
               }
             }
           }
@@ -5334,6 +5660,7 @@ async function probeCandidate(args: {
             easing: timing.easing ?? emptyEasing(),
           },
           reverse: returned,
+          ...(reverseTiming ? { reverseTiming } : {}),
           provenance,
           confidence,
           gaps,
@@ -5344,7 +5671,9 @@ async function probeCandidate(args: {
             other.targetSelector === targetSelector &&
             (other.pseudo ?? "") === (target.pseudo ?? "") &&
             ((other.action === "click" && action === "toggle") ||
-              (other.action === "toggle" && action === "click")) &&
+              (other.action === "toggle" && action === "click") ||
+              (other.action === "active" && action === "press") ||
+              (other.action === "press" && action === "active")) &&
             interactionsEquivalent(other, interaction),
         );
         if (equivalentClickOrToggle) continue;
