@@ -12,7 +12,6 @@ import type { TokenCategory } from "../../tokens.js";
 import { compactHoverCensus } from "../../verify-build.js";
 import type { HoverCensus } from "../../hover-census.js";
 import type { MicroAction, MicroCaptureOptions } from "../../micro-interactions.js";
-import { redactMotionText } from "../../motion-evidence.js";
 import type { ViewportName } from "../../viewport.js";
 import type { HandlerContext } from "../context.js";
 import { compactComponentPack, errorResponse, text } from "../types.js";
@@ -254,16 +253,13 @@ export async function analyze_hover_census(ctx: HandlerContext, args: {
           interactionTruncated: micro.truncated,
           interactionLimitations: micro.limitations,
         };
-      } catch (err) {
-        const message = redactMotionText(err instanceof Error ? err.message : String(err), 300);
+      } catch {
         payload = {
           ...result,
           interactions: [],
           interactionGaps: ["interaction-unreachable"],
           interactionTruncated: false,
-          interactionLimitations: [
-            ("micro interaction capture failed: " + (message || "unknown error")).slice(0, 300),
-          ],
+          interactionLimitations: ["micro interaction capture failed"],
         };
       }
     }

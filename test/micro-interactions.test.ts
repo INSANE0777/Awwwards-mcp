@@ -33,6 +33,57 @@ describe("extractInteractionCandidates edge handling", () => {
       { triggerSelector: ".btn", actions: ["active"] },
     ]));
   });
+
+  it("unions combined pseudo-classes and keeps attribute-query redaction syntactically complete", () => {
+    const out = extractInteractionCandidates([
+      ".a:hover:focus-visible, .b:active:hover",
+      '[title="x?token=secret"]:hover',
+    ]);
+    expect(out).toEqual(expect.arrayContaining([
+      { triggerSelector: ".a", actions: ["hover", "focus-visible"] },
+      { triggerSelector: ".b", actions: ["active", "hover"] },
+    ]));
+    const secret = out.find((c) => c.triggerSelector.startsWith("[title="));
+    expect(secret?.triggerSelector).toBe('[title="x"]');
+    expect(secret?.actions).toEqual(["hover"]);
+    expect(JSON.stringify(out)).not.toMatch(/token=secret/);
+  });
+
+  it("does not silently ignore rules past 800 entries", () => {
+    const rules = Array.from({ length: 850 }, (_, i) => (i < 820 ? ".a:hover" : `.late${i}:hover`));
+    const out = extractInteractionCandidates(rules);
+    expect(out.some((c) => c.triggerSelector === ".late820")).toBe(true);
+    expect(out.length).toBeLessThanOrEqual(24);
+  });
+});
+
+describe("capture error safety", () => {
+  it("classifies page failures without leaking raw error text", async () => {
+    const fakePage = {
+      addInitScript: async () => {},
+      evaluate: () => new Promise(() => {}),
+      goto: async () => {},
+      waitForTimeout: async () => {},
+      locator: () => ({}),
+      mouse: { move: async () => {}, down: async () => {}, up: async () => {} },
+    };
+    const { captureMicroInteractions } = await import("../src/micro-interactions.js");
+    const out = await captureMicroInteractions("https://example.com/page", {
+      timeoutMs: 90,
+      loader: async () => ({
+        chromium: {
+          launch: async () => ({
+            newPage: async () => fakePage,
+            close: async () => {},
+          }),
+        },
+      }),
+    });
+    expect(out.interactions).toEqual([]);
+    expect(out.gaps).toContain("interaction-unreachable");
+    expect(out.limitations.join(" ")).toContain("timeout");
+    expect(JSON.stringify(out)).not.toMatch(/SECRET|CUSTOMER|data-token/);
+  });
 });
 
 const hoverBody = (): HoverCensus => ({
@@ -156,6 +207,24 @@ describe("analyze_hover_census interactions wiring", () => {
     expect(body.interactionNote).toContain("compact");
   });
 
+  it("classifies a throwing microInteractionsFn without echoing raw error text", async () => {
+    const h = analyze_hover_census(
+      ctxWith({
+        hoverCensusFn: async () => hoverBody(),
+        microInteractionsFn: async () => {
+          throw new Error('locator resolved to <button data-token="SECRET_ATTR_VALUE">CUSTOMER_SECRET_TEXT</button>');
+        },
+      } as any),
+      { url: "https://example.com/page", interactions: true },
+    );
+    const res = await h;
+    const body = bodyOf(res);
+    expect(body.interactions).toEqual([]);
+    expect(body.interactionGaps).toEqual(["interaction-unreachable"]);
+    expect(body.interactionLimitations).toEqual(["micro interaction capture failed"]);
+    expect(JSON.stringify(res)).not.toMatch(/SECRET|CUSTOMER|data-token/);
+  });
+
   it("advertises the interactions option and action enum in the tool schema", () => {
     const savedProfile = process.env.AWWWARDS_MCP_PROFILE;
     delete process.env.AWWWARDS_MCP_PROFILE;
@@ -180,5 +249,9 @@ describe("analyze_hover_census interactions wiring", () => {
       "pointer-path",
     ]);
     expect(schema.required ?? []).not.toContain("actions");
+    const tool = (server as any)._registeredTools.analyze_hover_census;
+    expect(tool.description).toMatch(/not read-only|real Playwright click/);
+    expect(tool.annotations.readOnlyHint).toBe(false);
+    expect(schema.properties.interactions?.description).toContain("real hover/focus/click/toggle");
   });
 });

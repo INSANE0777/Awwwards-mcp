@@ -3,6 +3,7 @@ import {
   redactMotionLabel,
   redactMotionStyle,
   redactMotionText,
+  type MotionCurveKeyframe,
   type MotionEasingEvidence,
   type MotionGapCode,
   type MotionInteraction,
@@ -84,6 +85,13 @@ export const MICRO_WATCH_PROPS = [
   "boxShadow",
   "letterSpacing",
   "borderRadius",
+  "borderColor",
+  "borderTopColor",
+  "borderRightColor",
+  "borderBottomColor",
+  "borderLeftColor",
+  "borderWidth",
+  "borderStyle",
   "clipPath",
   "scale",
   "translate",
@@ -114,6 +122,214 @@ const MAX_FREE_TEXT = MOTION_EVIDENCE_LIMITS.maxFreeTextChars;
 const MAX_LIMITATIONS = MOTION_EVIDENCE_LIMITS.maxLimitations;
 const MAX_KEYFRAMES = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
 const ACTION_TIMEOUT_MS = 2000;
+
+function scrubSelectorAttrValue(value: string): string {
+  let out = value;
+  try {
+    out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
+    const q = out.indexOf("?");
+    if (q !== -1) out = out.slice(0, q);
+  } catch {}
+  return out;
+}
+
+function sanitizeSelectorAttrValues(selector: string): string {
+  let out = "";
+  let i = 0;
+  let bracket = 0;
+  while (i < selector.length) {
+    const ch = selector.charAt(i);
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let inner = "";
+      i++;
+      let closed = false;
+      while (i < selector.length) {
+        const c = selector.charAt(i);
+        if (c === "\\") {
+          inner += c;
+          if (i + 1 < selector.length) inner += selector.charAt(i + 1);
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          i++;
+          break;
+        }
+        inner += c;
+        i++;
+      }
+      out += quote + scrubSelectorAttrValue(inner) + (closed ? quote : "");
+      continue;
+    }
+    if (ch === "[") {
+      bracket++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      if (bracket > 0) bracket--;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (bracket > 0 && ch === "=") {
+      out += ch;
+      i++;
+      while (i < selector.length && selector.charAt(i) === " ") {
+        out += " ";
+        i++;
+      }
+      if (i < selector.length && selector.charAt(i) !== '"' && selector.charAt(i) !== "'") {
+        const start = i;
+        while (
+          i < selector.length &&
+          selector.charAt(i) !== "]" &&
+          selector.charAt(i) !== " " &&
+          selector.charAt(i) !== "\t"
+        ) {
+          i++;
+        }
+        out += scrubSelectorAttrValue(selector.slice(start, i));
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function selectorBalanced(selector: string): boolean {
+  let quote = "";
+  let bracket = 0;
+  let paren = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector.charAt(i);
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") bracket++;
+    else if (ch === "]") {
+      if (bracket <= 0) return false;
+      bracket--;
+    } else if (ch === "(") paren++;
+    else if (ch === ")") {
+      if (paren <= 0) return false;
+      paren--;
+    }
+  }
+  return quote === "" && bracket === 0 && paren === 0;
+}
+
+function safeSliceSelector(selector: string, max: number): string {
+  if (selector.length <= max) return selector;
+  let quote = "";
+  let bracket = 0;
+  let paren = 0;
+  let boundary = -1;
+  for (let i = 0; i < selector.length && i < max; i++) {
+    const ch = selector.charAt(i);
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) bracket--;
+    else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    else if (bracket === 0 && paren === 0 && (ch === " " || ch === ">" || ch === "+" || ch === "~")) {
+      if (i > 0) boundary = i;
+    }
+  }
+  if (boundary > 0) {
+    const cut = selector.slice(0, boundary).trim();
+    if (cut && selectorBalanced(cut)) return cut;
+  }
+  // No top-level combinator: only slice when the prefix is structurally complete.
+  if (quote === "" && bracket === 0 && paren === 0) {
+    let end = max;
+    while (end > 0 && selector.charAt(end - 1) === "\\") end--;
+    const cut = selector.slice(0, end).trim();
+    if (cut && selectorBalanced(cut)) {
+      const last = cut.charAt(cut.length - 1);
+      if (last !== ">" && last !== "+" && last !== "~" && last !== " ") return cut;
+    }
+  }
+  return "";
+}
+
+// Redacts secret-bearing selector values while keeping the selector syntactically
+// complete (attribute quotes/brackets stay closed) before any length cap.
+function redactSelector(value: unknown, max: number = MAX_SELECTOR): string {
+  if (typeof value !== "string") return "";
+  let sanitized = sanitizeSelectorAttrValues(value).trim();
+  if (!sanitized) return "";
+  if (sanitized.length > max) sanitized = safeSliceSelector(sanitized, max);
+  if (!sanitized) return "";
+  const redacted = redactMotionLabel(sanitized, max);
+  if (!redacted) return "";
+  if (!selectorBalanced(redacted)) return "";
+  return redacted;
+}
+
+function normalizePropKey(prop: string): string {
+  return prop.replace(/-/g, "").toLowerCase();
+}
+
+function errorClass(err: unknown): "timeout" | "unreachable" {
+  try {
+    if (err instanceof Error) {
+      if (err.name === "TimeoutError" || err.message.startsWith("timeout:")) return "timeout";
+    }
+  } catch {}
+  return "unreachable";
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  const limit = Math.max(10, Math.floor(ms));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("timeout:" + label));
+    }, limit);
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Pure selector parsing / candidate extraction
@@ -169,7 +385,8 @@ interface TriggerPseudoHit {
   action: MicroAction;
 }
 
-function findTriggerPseudo(part: string): TriggerPseudoHit | null {
+function findTriggerPseudos(part: string): TriggerPseudoHit[] {
+  const hits: TriggerPseudoHit[] = [];
   let quote = "";
   let bracket = 0;
   let paren = 0;
@@ -205,23 +422,34 @@ function findTriggerPseudo(part: string): TriggerPseudoHit | null {
     if (ch !== ":") continue;
     const lower = part.slice(i).toLowerCase();
     if (lower.startsWith(":focus-visible") && isPseudoNameBoundary(part, i + 14)) {
-      return { index: i, length: 14, action: "focus-visible" };
+      hits.push({ index: i, length: 14, action: "focus-visible" });
+      i += 13;
+      continue;
     }
     if (lower.startsWith(":hover") && isPseudoNameBoundary(part, i + 6)) {
-      return { index: i, length: 6, action: "hover" };
+      hits.push({ index: i, length: 6, action: "hover" });
+      i += 5;
+      continue;
     }
     if (lower.startsWith(":focus") && isPseudoNameBoundary(part, i + 6)) {
-      return { index: i, length: 6, action: "focus-visible" };
+      hits.push({ index: i, length: 6, action: "focus-visible" });
+      i += 5;
+      continue;
     }
     if (lower.startsWith(":active") && isPseudoNameBoundary(part, i + 7)) {
-      return { index: i, length: 7, action: "active" };
+      hits.push({ index: i, length: 7, action: "active" });
+      i += 6;
+      continue;
     }
   }
-  return null;
+  return hits;
 }
 
-function triggerFromSelectorPart(part: string): { triggerSelector: string; action: MicroAction } | null {
-  const hit = findTriggerPseudo(part);
+function triggerFromSelectorPart(
+  part: string,
+): { triggerSelector: string; actions: MicroAction[] } | null {
+  const hits = findTriggerPseudos(part);
+  const hit = hits.length > 0 ? hits[0]! : null;
   if (!hit || hit.index <= 0) return null;
   const prefix = part.slice(0, hit.index).trim();
   let suffix = "";
@@ -324,7 +552,11 @@ function triggerFromSelectorPart(part: string): { triggerSelector: string; actio
   if (!trigger) return null;
   const last = trigger.charAt(trigger.length - 1);
   if (last === ">" || last === "+" || last === "~") trigger += " *";
-  return { triggerSelector: trigger, action: hit.action };
+  const actions: MicroAction[] = [];
+  for (const h of hits) {
+    if (actions.indexOf(h.action) === -1) actions.push(h.action);
+  }
+  return { triggerSelector: trigger, actions };
 }
 
 export function extractInteractionCandidates(
@@ -333,15 +565,14 @@ export function extractInteractionCandidates(
   const out: { triggerSelector: string; actions: MicroAction[] }[] = [];
   const byTrigger = new Map<string, { triggerSelector: string; actions: MicroAction[] }>();
   if (!Array.isArray(rules)) return out;
-  const scanLimit = Math.min(rules.length, 800);
-  for (let r = 0; r < scanLimit; r++) {
+  for (let r = 0; r < rules.length; r++) {
     const raw = rules[r];
     if (typeof raw !== "string") continue;
     const parts = splitSelectorList(raw);
     for (const part of parts) {
       const hit = triggerFromSelectorPart(part);
       if (!hit) continue;
-      const triggerSelector = redactMotionLabel(hit.triggerSelector, MAX_SELECTOR);
+      const triggerSelector = redactSelector(hit.triggerSelector, MAX_SELECTOR);
       if (!triggerSelector) continue;
       let entry = byTrigger.get(triggerSelector);
       if (!entry) {
@@ -350,7 +581,9 @@ export function extractInteractionCandidates(
         byTrigger.set(triggerSelector, entry);
         out.push(entry);
       }
-      if (entry.actions.indexOf(hit.action) === -1) entry.actions.push(hit.action);
+      for (const action of hit.actions) {
+        if (entry.actions.indexOf(action) === -1) entry.actions.push(action);
+      }
     }
   }
   return out;
@@ -364,21 +597,25 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
   actions?: string[];
   maxCandidates?: number;
 }): {
-  rules: string[];
   skippedSheets: number;
   candidates: { triggerSelector: string; action: string; index: number }[];
   truncated: boolean;
+  caps: string[];
   viewTransitionSupported: boolean;
 } {
   const g = globalThis as any;
   const doc = g.document;
   const out = {
-    rules: [] as string[],
     skippedSheets: 0,
     candidates: [] as { triggerSelector: string; action: string; index: number }[],
     truncated: false,
+    caps: [] as string[],
     viewTransitionSupported: false,
   };
+  function addCap(name: string): void {
+    out.truncated = true;
+    if (out.caps.indexOf(name) === -1) out.caps.push(name);
+  }
   try {
     out.viewTransitionSupported = !!(doc && typeof doc.startViewTransition === "function");
   } catch {}
@@ -474,9 +711,10 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     if (index >= s.length) return true;
     return !/[a-z0-9_-]/i.test(s.charAt(index));
   }
-  function findPseudo(
+  function findPseudos(
     part: string,
-  ): { index: number; length: number; action: string } | null {
+  ): { index: number; length: number; action: string }[] {
+    const hits: { index: number; length: number; action: string }[] = [];
     let quote = "";
     let bracket = 0;
     let paren = 0;
@@ -512,22 +750,31 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       if (ch !== ":") continue;
       const lower = part.slice(i).toLowerCase();
       if (lower.indexOf(":focus-visible") === 0 && boundary(part, i + 14)) {
-        return { index: i, length: 14, action: "focus-visible" };
+        hits.push({ index: i, length: 14, action: "focus-visible" });
+        i += 13;
+        continue;
       }
       if (lower.indexOf(":hover") === 0 && boundary(part, i + 6)) {
-        return { index: i, length: 6, action: "hover" };
+        hits.push({ index: i, length: 6, action: "hover" });
+        i += 5;
+        continue;
       }
       if (lower.indexOf(":focus") === 0 && boundary(part, i + 6)) {
-        return { index: i, length: 6, action: "focus-visible" };
+        hits.push({ index: i, length: 6, action: "focus-visible" });
+        i += 5;
+        continue;
       }
       if (lower.indexOf(":active") === 0 && boundary(part, i + 7)) {
-        return { index: i, length: 7, action: "active" };
+        hits.push({ index: i, length: 7, action: "active" });
+        i += 6;
+        continue;
       }
     }
-    return null;
+    return hits;
   }
-  function triggerFor(part: string): { triggerSelector: string; action: string } | null {
-    const hit = findPseudo(part);
+  function triggerFor(part: string): { triggerSelector: string; actions: string[] } | null {
+    const hits = findPseudos(part);
+    const hit = hits.length > 0 ? hits[0]! : null;
     if (!hit || hit.index <= 0) return null;
     const prefix = part.slice(0, hit.index).trim();
     let suffix = "";
@@ -631,23 +878,65 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     if (!trig) return null;
     const last = trig.charAt(trig.length - 1);
     if (last === ">" || last === "+" || last === "~") trig += " *";
-    return { triggerSelector: trig, action: hit.action };
+    const actions: string[] = [];
+    for (let h = 0; h < hits.length; h++) {
+      if (actions.indexOf(hits[h].action) === -1) actions.push(hits[h].action);
+    }
+    return { triggerSelector: trig, actions: actions };
+  }
+  function cssEscapeIdent(value: string): string {
+    const str = String(value == null ? "" : value);
+    let out = "";
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      const ch = str.charAt(i);
+      if (code === 0) out += "\\ufffd";
+      else if (
+        (code >= 0x1 && code <= 0x1f) ||
+        code === 0x7f ||
+        (i === 0 && code >= 0x30 && code <= 0x39) ||
+        (i === 1 && code >= 0x30 && code <= 0x39 && str.charCodeAt(0) === 0x2d) ||
+        (i === 0 && code === 0x2d && str.length === 1)
+      ) {
+        out += "\\" + code.toString(16) + " ";
+      } else if (code >= 0x80 || ch === "-" || ch === "_" || /[A-Za-z0-9]/.test(ch)) {
+        out += ch;
+      } else {
+        out += "\\" + ch;
+      }
+    }
+    return out;
   }
 
-  // Bounded CSSOM walk (<=200 sheets, <=800 rules/level, <=400 selector parts).
+  // Bounded CSSOM walk (<=200 sheets, <=800 rules/level, <=12 levels,
+  // <=2000 total rules, <=400 selector parts).
   const rawRules: string[] = [];
-  function collect(ruleList: any): void {
-    let arr: any[] = [];
+  let visitedRules = 0;
+  const MAX_CSS_DEPTH = 12;
+  const MAX_CSS_TOTAL = 2000;
+  function collect(ruleList: any, depth: number): void {
+    if (depth > MAX_CSS_DEPTH) {
+      addCap("cssom-depth");
+      return;
+    }
+    let all: any[] = [];
     try {
-      arr = Array.from(ruleList ?? []).slice(0, 800);
+      all = Array.from(ruleList ?? []);
     } catch {
       return;
     }
+    if (all.length > 800) addCap("cssom-rules-per-level");
+    const arr = all.slice(0, 800);
     for (let i = 0; i < arr.length; i++) {
       if (rawRules.length >= 400) {
-        out.truncated = true;
+        addCap("cssom-selector-parts");
         return;
       }
+      if (visitedRules >= MAX_CSS_TOTAL) {
+        addCap("cssom-total");
+        return;
+      }
+      visitedRules++;
       try {
         const r = arr[i];
         const sel = r && r.selectorText;
@@ -667,18 +956,17 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
                 pl.indexOf(":active") !== -1
               ) {
                 rawRules.push(parts[p]);
-                out.rules.push(scrub(parts[p], 200));
-                if (out.rules.length >= 400) {
-                  out.truncated = true;
+                if (rawRules.length >= 400) {
+                  addCap("cssom-selector-parts");
                   return;
                 }
               }
             }
           }
         }
-        if (r && r.cssRules && r.cssRules.length) collect(r.cssRules);
+        if (r && r.cssRules && r.cssRules.length) collect(r.cssRules, depth + 1);
         if (rawRules.length >= 400) {
-          out.truncated = true;
+          addCap("cssom-selector-parts");
           return;
         }
       } catch {
@@ -688,13 +976,15 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
   }
   let sheets: any[] = [];
   try {
-    sheets = Array.from(doc.styleSheets ?? []).slice(0, 200);
+    const allSheets = Array.from(doc.styleSheets ?? []);
+    if (allSheets.length > 200) addCap("cssom-sheets");
+    sheets = allSheets.slice(0, 200);
   } catch {
     sheets = [];
   }
   for (let s = 0; s < sheets.length; s++) {
     try {
-      collect(sheets[s].cssRules);
+      collect(sheets[s].cssRules, 0);
     } catch {
       out.skippedSheets++;
     }
@@ -779,7 +1069,10 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     return false;
   }
   function addCandidate(el: any, triggerSelector: string, action: string): boolean {
-    if (out.candidates.length >= maxCandidates) return false;
+    if (out.candidates.length >= maxCandidates) {
+      addCap("candidates-" + maxCandidates);
+      return false;
+    }
     if (hasCandidate(el, action)) return false;
     const index = labelElement(el);
     out.candidates.push({
@@ -790,13 +1083,13 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     return true;
   }
   function describeElement(el: any): string {
-    const tag = tagOf(el) || "*";
+    const tag = cssEscapeIdent(tagOf(el) || "*");
     const id = attr(el, "id");
-    if (id) return "#" + scrub(id, 80);
+    if (id) return "#" + cssEscapeIdent(scrub(id, 80));
     const cls = attr(el, "class");
     if (cls) {
       const parts = cls.trim().split(/\s+/);
-      if (parts[0]) return tag + "." + scrub(parts[0], 80);
+      if (parts[0]) return tag + "." + cssEscapeIdent(scrub(parts[0], 80));
     }
     const flags = ["data-motion-pointer", "data-magnetic", "data-ripple", "aria-expanded", "data-state"];
     for (let i = 0; i < flags.length; i++) {
@@ -804,24 +1097,31 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     }
     return tag;
   }
+  function addRuleEntry(triggerSelector: string, action: string): void {
+    if (!allows(action)) return;
+    for (let i = 0; i < ruleEntries.length; i++) {
+      if (ruleEntries[i].triggerSelector === triggerSelector && ruleEntries[i].action === action) {
+        return;
+      }
+    }
+    if (ruleEntries.length >= 120) {
+      addCap("triggers-120");
+      return;
+    }
+    ruleEntries.push({ triggerSelector: triggerSelector, action: action });
+  }
 
   // Rule-derived trigger/action entries (dedupe, deterministic CSSOM order).
   const ruleEntries: { triggerSelector: string; action: string }[] = [];
   try {
-    for (let r = 0; r < rawRules.length && ruleEntries.length < 120; r++) {
+    for (let r = 0; r < rawRules.length; r++) {
       const hit = triggerFor(rawRules[r]);
-      if (!hit || !allows(hit.action)) continue;
-      let dup = false;
-      for (let i = 0; i < ruleEntries.length; i++) {
-        if (
-          ruleEntries[i].triggerSelector === hit.triggerSelector &&
-          ruleEntries[i].action === hit.action
-        ) {
-          dup = true;
-          break;
-        }
+      if (!hit) continue;
+      for (let a = 0; a < hit.actions.length; a++) {
+        const action = hit.actions[a];
+        addRuleEntry(hit.triggerSelector, action);
+        if (action === "active") addRuleEntry(hit.triggerSelector, "press");
       }
-      if (!dup) ruleEntries.push({ triggerSelector: hit.triggerSelector, action: hit.action });
     }
   } catch {}
 
@@ -869,6 +1169,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       if (rulePos[p] < len) moreRules = true;
     }
   }
+  if (scanned >= 160 && moreRules) addCap("rule-scan-160");
 
   // Phase B: interactive element candidates, round-robin across elements.
   const interactiveSelectors = [
@@ -877,7 +1178,8 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     'input:not([type="password"])',
     "select",
     "textarea",
-    "summary",
+    "details > summary",
+    "label[for]",
     '[role="button"]',
     "[aria-expanded]",
     "[data-state]",
@@ -888,7 +1190,14 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
   const interactiveEls: any[] = [];
   const interactiveActions: string[][] = [];
   let interactiveScanned = 0;
-  for (let s = 0; s < interactiveSelectors.length && interactiveEls.length < 32; s++) {
+  let interactiveCapHit = false;
+  let interactiveScanHit = false;
+  let interactiveNodeCapHit = false;
+  for (let s = 0; s < interactiveSelectors.length; s++) {
+    if (interactiveEls.length >= 32) {
+      interactiveCapHit = true;
+      break;
+    }
     let nodes: any = null;
     try {
       nodes = doc.querySelectorAll(interactiveSelectors[s]);
@@ -896,8 +1205,21 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       nodes = null;
     }
     if (!nodes) continue;
-    const len = Math.min(Number(nodes.length) || 0, 80);
-    for (let n = 0; n < len && interactiveScanned < 160 && interactiveEls.length < 32; n++) {
+    const totalNodes = Number(nodes.length) || 0;
+    if (totalNodes > 80) interactiveNodeCapHit = true;
+    const len = Math.min(totalNodes, 80);
+    let stoppedEarly = false;
+    for (let n = 0; n < len; n++) {
+      if (interactiveScanned >= 160) {
+        interactiveScanHit = true;
+        stoppedEarly = true;
+        break;
+      }
+      if (interactiveEls.length >= 32) {
+        interactiveCapHit = true;
+        stoppedEarly = true;
+        break;
+      }
       const el = nodes[n];
       interactiveScanned++;
       if (!el) continue;
@@ -920,6 +1242,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
         tag === "select" ||
         tag === "textarea" ||
         tag === "summary" ||
+        tag === "label" ||
         String(attr(el, "role") || "").toLowerCase() === "button" ||
         attr(el, "aria-expanded") !== null ||
         attr(el, "data-state") !== null;
@@ -934,7 +1257,11 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
         actions.push(name);
       }
       if (hasPointer) addAction("pointer-path");
-      if (clickable) addAction("click");
+      if (clickable) {
+        addAction("click");
+        addAction("active");
+        addAction("press");
+      }
       if (toggleCapable) addAction("toggle");
       addAction("hover");
       if (focusable) addAction("focus-visible");
@@ -942,7 +1269,16 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       interactiveEls.push(el);
       interactiveActions.push(actions);
     }
+    if (stoppedEarly) {
+      if (interactiveEls.length >= 32) interactiveCapHit = true;
+      if (interactiveScanned >= 160) interactiveScanHit = true;
+      break;
+    }
   }
+  if (interactiveEls.length >= 32) interactiveCapHit = true;
+  if (interactiveCapHit) addCap("interactive-elements-32");
+  if (interactiveScanHit) addCap("interactive-scan-160");
+  if (interactiveNodeCapHit) addCap("interactive-selector-80");
   const interactivePos: number[] = [];
   for (let i = 0; i < interactiveEls.length; i++) interactivePos.push(0);
   let moreInteractive = interactiveEls.length > 0;
@@ -971,7 +1307,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     for (let e = 0; e < interactiveEls.length; e++) {
       if (interactivePos[e] < interactiveActions[e].length) hadMore = true;
     }
-    if (hadMore) out.truncated = true;
+    if (hadMore) addCap("candidates-" + maxCandidates);
   }
   return out;
 };
@@ -979,7 +1315,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
 export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
   index: number;
   maxDescendants?: number;
-}): any[] | null {
+}): any {
   const g = globalThis as any;
   const doc = g.document;
   const WATCH = [
@@ -993,6 +1329,13 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
     "boxShadow",
     "letterSpacing",
     "borderRadius",
+    "borderColor",
+    "borderTopColor",
+    "borderRightColor",
+    "borderBottomColor",
+    "borderLeftColor",
+    "borderWidth",
+    "borderStyle",
     "clipPath",
     "scale",
     "translate",
@@ -1058,6 +1401,7 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       transitionDelay: "",
       animationName: "",
       animationDuration: "",
+      animationDelay: "",
       animationTimingFunction: "",
       animationIterationCount: "",
       animationDirection: "",
@@ -1071,6 +1415,7 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       meta.transitionDelay = scrub(cs.transitionDelay || "", 160);
       meta.animationName = scrub(cs.animationName || "", 160);
       meta.animationDuration = scrub(cs.animationDuration || "", 160);
+      meta.animationDelay = scrub(cs.animationDelay || "", 160);
       meta.animationTimingFunction = scrub(cs.animationTimingFunction || "", 160);
       meta.animationIterationCount = scrub(cs.animationIterationCount || "", 160);
       meta.animationDirection = scrub(cs.animationDirection || "", 160);
@@ -1206,17 +1551,40 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
     } catch {}
     return key;
   }
+  function cssEscapeIdent(value: string): string {
+    const str = String(value == null ? "" : value);
+    let out = "";
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      const ch = str.charAt(i);
+      if (code === 0) out += "\\ufffd";
+      else if (
+        (code >= 0x1 && code <= 0x1f) ||
+        code === 0x7f ||
+        (i === 0 && code >= 0x30 && code <= 0x39) ||
+        (i === 1 && code >= 0x30 && code <= 0x39 && str.charCodeAt(0) === 0x2d) ||
+        (i === 0 && code === 0x2d && str.length === 1)
+      ) {
+        out += "\\" + code.toString(16) + " ";
+      } else if (code >= 0x80 || ch === "-" || ch === "_" || /[A-Za-z0-9]/.test(ch)) {
+        out += ch;
+      } else {
+        out += "\\" + ch;
+      }
+    }
+    return out;
+  }
   function selectorFor(el: any, index: number): string {
-    const tag = String(el.tagName || "*").toLowerCase().slice(0, 24) || "*";
+    const tag = cssEscapeIdent(String(el.tagName || "*").toLowerCase().slice(0, 24) || "*");
     let out = tag;
     try {
       const id = el.id ? String(el.id) : "";
-      if (id) out += "#" + scrub(id, 60);
+      if (id) out += "#" + cssEscapeIdent(scrub(id, 60));
       else if (typeof el.getAttribute === "function") {
         const cls = el.getAttribute("class");
         if (cls) {
           const parts = String(cls).trim().split(/\s+/);
-          if (parts[0]) out += "." + scrub(parts[0], 60);
+          if (parts[0]) out += "." + cssEscapeIdent(scrub(parts[0], 60));
         }
       }
     } catch {}
@@ -1241,8 +1609,11 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
   try {
     const trigger = doc.querySelector("[data-__midx='" + Number(arg && arg.index) + "']");
     if (!trigger) return null;
+    const triggerPath = selPath(trigger);
     const elements: any[] = [trigger];
     let nodes: any = null;
+    let descendantsCapped = false;
+    let scanCapped = false;
     try {
       if (typeof trigger.getElementsByTagName === "function") nodes = trigger.getElementsByTagName("*");
       else if (typeof trigger.querySelectorAll === "function") nodes = trigger.querySelectorAll("*");
@@ -1250,7 +1621,12 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       nodes = null;
     }
     if (nodes) {
-      const len = Math.min(Number(nodes.length) || 0, MAX_SCAN);
+      const total = Number(nodes.length) || 0;
+      if (total > maxDesc || total > MAX_SCAN) {
+        if (total > maxDesc) descendantsCapped = true;
+        if (total > MAX_SCAN) scanCapped = true;
+      }
+      const len = Math.min(total, MAX_SCAN);
       for (let n = 0; n < len && elements.length <= maxDesc; n++) {
         try {
           if (nodes[n]) elements.push(nodes[n]);
@@ -1276,11 +1652,22 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
           for (let c = 0; c < count; c++) queue.push(kids[c]);
         } catch {}
       }
+      if (elements.length > maxDesc) descendantsCapped = true;
+      if (head < queue.length || scanned >= MAX_SCAN) scanCapped = true;
     }
     const out: any[] = [];
     for (let i = 0; i < elements.length; i++) {
       try {
         const el = elements[i];
+        const fullPath = selPath(el);
+        let relativePath = "";
+        if (i > 0) {
+          if (triggerPath && fullPath && fullPath.indexOf(triggerPath + ">") === 0) {
+            relativePath = fullPath.slice(triggerPath.length + 1);
+          } else {
+            relativePath = selectorFor(el, i);
+          }
+        }
         let cs: any = null;
         try {
           cs = g.getComputedStyle(el);
@@ -1305,7 +1692,8 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
           key: keyFor(el, i),
           label: selector + "[" + i + "]",
           selector: selector,
-          path: selPath(el),
+          relativePath: relativePath,
+          path: fullPath,
           tag: String(el.tagName || "*").toLowerCase().slice(0, 24) || "*",
           styles: main.styles,
           attrs: readAttrs(el),
@@ -1319,7 +1707,12 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
         });
       } catch {}
     }
-    return out.length > 0 ? out : null;
+    return {
+      elements: out,
+      truncated: descendantsCapped || scanCapped,
+      descendantsCapped: descendantsCapped,
+      scanCapped: scanCapped,
+    };
   } catch {
     return null;
   }
@@ -1345,6 +1738,13 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     "boxShadow",
     "letterSpacing",
     "borderRadius",
+    "borderColor",
+    "borderTopColor",
+    "borderRightColor",
+    "borderBottomColor",
+    "borderLeftColor",
+    "borderWidth",
+    "borderStyle",
     "clipPath",
     "scale",
     "translate",
@@ -1370,6 +1770,8 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     "opacity",
     "color",
     "backgroundColor",
+    "borderColor",
+    "borderWidth",
     "filter",
     "boxShadow",
     "borderRadius",
@@ -1397,6 +1799,15 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       s = String(value == null ? "" : value);
       s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
       s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      s = s.replace(
+        /url\(\s*(['"]?)([^)'\"]*)\1\s*\)/gi,
+        function (_m: string, q: string, inner: string) {
+          let v = String(inner || "").trim();
+          v = v.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
+          v = v.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+          return "url(" + (q || "") + v + (q || "") + ")";
+        },
+      );
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s;
@@ -1433,6 +1844,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     if (!trigger) return false;
     const elements: any[] = [trigger];
     const keys: string[] = [keyFor(trigger, 0)];
+    const caps: string[] = [];
     let nodes: any = null;
     try {
       if (typeof trigger.getElementsByTagName === "function") nodes = trigger.getElementsByTagName("*");
@@ -1441,7 +1853,10 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       nodes = null;
     }
     if (nodes) {
-      const len = Math.min(Number(nodes.length) || 0, 120);
+      const total = Number(nodes.length) || 0;
+      if (total > maxDesc) caps.push("sampler-descendants-" + maxDesc);
+      if (total > 120) caps.push("sampler-scan-120");
+      const len = Math.min(total, 120);
       for (let n = 0; n < len && elements.length <= maxDesc; n++) {
         try {
           const el = nodes[n];
@@ -1471,6 +1886,8 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
           for (let c = 0; c < count; c++) queue.push(kids[c]);
         } catch {}
       }
+      if (elements.length > maxDesc) caps.push("sampler-descendants-" + maxDesc);
+      if (head < queue.length || scanned >= 120) caps.push("sampler-scan-120");
     }
     const pseudoMap: Record<string, boolean> = {};
     try {
@@ -1569,6 +1986,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       maxDurationMs: maxDurationMs,
       truncated: false,
       stopReason: "",
+      caps: caps,
     };
     try {
       g.__aww_micro_sampler = state;
@@ -1663,15 +2081,28 @@ export const MICRO_SAMPLER_FINISH_SNIPPET = async function (arg?: {
       } catch {}
       let payload: any = null;
       try {
+        const caps: string[] = [];
+        try {
+          if (Array.isArray(state.caps)) {
+            for (let i = 0; i < state.caps.length && i < 8; i++) caps.push(String(state.caps[i]));
+          }
+        } catch {}
+        if (Array.isArray(state.samples) && state.samples.length >= Number(state.maxSamples || 90)) {
+          if (caps.indexOf("sampler-max-samples") === -1) caps.push("sampler-max-samples");
+        }
+        if (state.stopReason === "max-duration") {
+          if (caps.indexOf("sampler-max-duration") === -1) caps.push("sampler-max-duration");
+        }
         payload = {
           samples: Array.isArray(state.samples) ? state.samples : [],
           elapsedMs: Math.max(0, Math.round(perfNow() - Number(state.start || started))),
           truncated: !!state.truncated,
           stopReason: String(state.stopReason || "stable"),
+          caps: caps,
           count: Array.isArray(state.samples) ? state.samples.length : 0,
         };
       } catch {
-        payload = { samples: [], elapsedMs: 0, truncated: true, stopReason: "error", count: 0 };
+        payload = { samples: [], elapsedMs: 0, truncated: true, stopReason: "error", caps: [], count: 0 };
       }
       try {
         delete g.__aww_micro_sampler;
@@ -1757,6 +2188,197 @@ export const MICRO_CLEANUP_SNIPPET = function (arg?: {
   }
 };
 
+export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): any[] {
+  const g = globalThis as any;
+  const doc = g.document;
+  const out: any[] = [];
+  function scrub(value: any, max: number): string {
+    let s = "";
+    try {
+      s = String(value == null ? "" : value);
+      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
+      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+    } catch {}
+    if (s.length > max) s = s.slice(0, max);
+    return s;
+  }
+  function nthOfTypeSuffix(node: any): string | null {
+    const tagName = String(node.tagName || "");
+    let index = 1;
+    let hasSibling = false;
+    try {
+      let prev: any = node.previousElementSibling;
+      let steps = 0;
+      while (prev) {
+        if (steps >= 4096) return null;
+        if (String(prev.tagName || "") === tagName) {
+          index++;
+          hasSibling = true;
+        }
+        prev = prev.previousElementSibling;
+        steps++;
+      }
+      if (!hasSibling) {
+        let next: any = node.nextElementSibling;
+        steps = 0;
+        while (next) {
+          if (steps >= 4096) return null;
+          if (String(next.tagName || "") === tagName) {
+            hasSibling = true;
+            break;
+          }
+          next = next.nextElementSibling;
+          steps++;
+        }
+      }
+    } catch {
+      return "";
+    }
+    return hasSibling ? ":nth-of-type(" + index + ")" : "";
+  }
+  function selPath(el: any): string {
+    const parts: string[] = [];
+    let node: any = el;
+    let depth = 0;
+    while (node) {
+      if (depth >= 64) return "";
+      const suffix = nthOfTypeSuffix(node);
+      if (suffix === null) return "";
+      parts.unshift(String(node.tagName || "*").toLowerCase() + suffix);
+      node = node.parentElement;
+      depth++;
+    }
+    return scrub(parts.join(">"), 200);
+  }
+  try {
+    const list: any = typeof doc.getAnimations === "function" ? doc.getAnimations() : [];
+    const len = Math.min(typeof list?.length === "number" ? list.length : 0, 400);
+    for (let i = 0; i < len && out.length < 200; i++) {
+      try {
+        const an = list[i];
+        if (!an) continue;
+        const effect = an.effect || null;
+        const target = effect && effect.target ? effect.target : null;
+        if (!target || target.nodeType !== 1) continue;
+        const targetPath = selPath(target);
+        if (!targetPath) continue;
+        const pseudoElement =
+          effect && typeof effect.pseudoElement === "string" && effect.pseudoElement
+            ? effect.pseudoElement
+            : null;
+        let timing: any = null;
+        try {
+          if (effect && typeof effect.getTiming === "function") timing = effect.getTiming();
+        } catch {}
+        let durationMs: number | null = null;
+        let iterations: number | null = null;
+        try {
+          if (timing && typeof timing.duration === "number" && isFinite(timing.duration)) {
+            durationMs = Math.max(0, timing.duration);
+          }
+          if (timing && typeof timing.iterations === "number" && isFinite(timing.iterations)) {
+            iterations = timing.iterations;
+          }
+        } catch {}
+        const easing =
+          timing && typeof timing.easing === "string" ? scrub(timing.easing, 120) : "";
+        let name = "";
+        try {
+          if (typeof an.animationName === "string" && an.animationName) name = an.animationName;
+          else if (typeof an.id === "string" && an.id) name = an.id;
+        } catch {}
+        const props: string[] = [];
+        try {
+          if (effect && typeof effect.getKeyframes === "function") {
+            const kfs = effect.getKeyframes();
+            if (Array.isArray(kfs)) {
+              for (let k = 0; k < kfs.length && k < 24; k++) {
+                const kf = kfs[k];
+                if (!kf || typeof kf !== "object") continue;
+                const keys = Object.keys(kf);
+                for (let q = 0; q < keys.length && props.length < 24; q++) {
+                  const key = keys[q];
+                  if (
+                    key === "offset" ||
+                    key === "computedOffset" ||
+                    key === "easing" ||
+                    key === "composite"
+                  ) {
+                    continue;
+                  }
+                  if (props.indexOf(key) === -1) props.push(key);
+                }
+              }
+            }
+          }
+        } catch {}
+        out.push({
+          targetPath: targetPath,
+          pseudoElement: pseudoElement,
+          name: scrub(name, 120),
+          durationMs: durationMs,
+          iterations: iterations,
+          easing: easing,
+          props: props,
+        });
+      } catch {}
+    }
+  } catch {}
+  return out;
+};
+
+export const MICRO_DOC_STATE_SNIPPET = function (): {
+  body: Record<string, string>;
+  html: Record<string, string>;
+} {
+  const g = globalThis as any;
+  const doc = g.document;
+  const out: { body: Record<string, string>; html: Record<string, string> } = {
+    body: {},
+    html: {},
+  };
+  const ATTRS = ["class", "data-state", "aria-expanded", "aria-hidden", "style"];
+  function scrub(value: any, max: number): string {
+    let s = "";
+    try {
+      s = String(value == null ? "" : value);
+      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
+      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      s = s.replace(
+        /url\(\s*(['"]?)([^)'\"]*)\1\s*\)/gi,
+        function (_m: string, q: string, inner: string) {
+          let v = String(inner || "").trim();
+          v = v.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
+          v = v.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+          return "url(" + (q || "") + v + (q || "") + ")";
+        },
+      );
+    } catch {}
+    if (s.length > max) s = s.slice(0, max);
+    return s;
+  }
+  function read(el: any): Record<string, string> {
+    const attrs: Record<string, string> = {};
+    if (!el) return attrs;
+    for (let i = 0; i < ATTRS.length; i++) {
+      try {
+        if (typeof el.getAttribute === "function") {
+          const v = el.getAttribute(ATTRS[i]);
+          if (v !== null && v !== undefined && String(v) !== "") {
+            attrs[ATTRS[i]] = scrub(v, 160);
+          }
+        }
+      } catch {}
+    }
+    return attrs;
+  }
+  try {
+    out.body = read(doc.body);
+    out.html = read(doc.documentElement);
+  } catch {}
+  return out;
+};
+
 // ---------------------------------------------------------------------------
 // Node-side types / sanitizers
 // ---------------------------------------------------------------------------
@@ -1768,6 +2390,7 @@ interface SnapMeta {
   transitionDelay: string;
   animationName: string;
   animationDuration: string;
+  animationDelay: string;
   animationTimingFunction: string;
   animationIterationCount: string;
   animationDirection: string;
@@ -1783,6 +2406,7 @@ interface SnapElement {
   key: string;
   label: string;
   selector: string;
+  relativePath: string;
   path: string;
   tag: string;
   styles: Record<string, string>;
@@ -1791,6 +2415,13 @@ interface SnapElement {
   hidden: boolean;
   meta: SnapMeta;
   pseudo: { "::before": SnapStyleTarget; "::after": SnapStyleTarget };
+}
+
+interface SnapshotData {
+  elements: SnapElement[];
+  truncated: boolean;
+  descendantsCapped: boolean;
+  scanCapped: boolean;
 }
 
 interface SampleElement {
@@ -1810,6 +2441,7 @@ interface SamplerData {
   elapsedMs: number;
   truncated: boolean;
   stopReason: string;
+  caps: string[];
 }
 
 interface DiscoveryCandidate {
@@ -1819,11 +2451,26 @@ interface DiscoveryCandidate {
 }
 
 interface DiscoveryData {
-  rules: string[];
   skippedSheets: number;
   candidates: DiscoveryCandidate[];
   truncated: boolean;
+  caps: string[];
   viewTransitionSupported: boolean;
+}
+
+interface PreAnimation {
+  targetPath: string;
+  pseudo: string;
+  name: string;
+  durationMs: number | null;
+  iterations: number | null;
+  easing: string;
+  props: string[];
+}
+
+interface DocState {
+  body: Record<string, string>;
+  html: Record<string, string>;
 }
 
 const SAFE_STYLE_KEY_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
@@ -1888,6 +2535,7 @@ function emptyMeta(): SnapMeta {
     transitionDelay: "",
     animationName: "",
     animationDuration: "",
+    animationDelay: "",
     animationTimingFunction: "",
     animationIterationCount: "",
     animationDirection: "",
@@ -1908,6 +2556,7 @@ function sanitizeMeta(raw: unknown): SnapMeta {
   meta.transitionDelay = redactMotionStyle(safeText(record.transitionDelay), MAX_VALUE);
   meta.animationName = redactMotionStyle(safeText(record.animationName), MAX_VALUE);
   meta.animationDuration = redactMotionStyle(safeText(record.animationDuration), MAX_VALUE);
+  meta.animationDelay = redactMotionStyle(safeText(record.animationDelay), MAX_VALUE);
   meta.animationTimingFunction = redactMotionStyle(
     safeText(record.animationTimingFunction),
     MAX_VALUE,
@@ -1929,19 +2578,37 @@ function sanitizePseudo(raw: unknown): SnapStyleTarget {
   };
 }
 
-function sanitizeSnapshot(raw: unknown, maxDescendants: number): SnapElement[] | null {
-  if (!Array.isArray(raw)) return null;
+function sanitizeSnapshot(raw: unknown, maxDescendants: number): SnapshotData | null {
+  let rawElements: unknown = raw;
+  let rawTruncated = false;
+  let descendantsCapped = false;
+  let scanCapped = false;
+  const wrapper = asRecord(raw);
+  if (
+    wrapper &&
+    Array.isArray(wrapper.elements) &&
+    (typeof wrapper.truncated === "boolean" ||
+      typeof wrapper.descendantsCapped === "boolean" ||
+      typeof wrapper.scanCapped === "boolean")
+  ) {
+    rawElements = wrapper.elements;
+    rawTruncated = wrapper.truncated === true;
+    descendantsCapped = wrapper.descendantsCapped === true;
+    scanCapped = wrapper.scanCapped === true;
+  }
+  if (!Array.isArray(rawElements)) return null;
   const out: SnapElement[] = [];
   const limit = Math.max(1, Math.min(MICRO_LIMITS.maxDescendants, maxDescendants) + 1);
-  for (let i = 0; i < raw.length && out.length < limit; i++) {
+  for (let i = 0; i < rawElements.length && out.length < limit; i++) {
     try {
-      const row = asRecord(raw[i]);
+      const row = asRecord(rawElements[i]);
       if (!row) continue;
       const keyRaw = safeText(row.key).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
       const key = keyRaw || "k" + i;
-      const selector = redactMotionLabel(safeText(row.selector), MAX_LABEL) || "*";
+      const selector = redactSelector(safeText(row.selector), MAX_LABEL) || "*";
       const label = redactMotionLabel(safeText(row.label), MAX_LABEL) || selector;
-      const path = redactMotionLabel(safeText(row.path), MAX_SELECTOR);
+      const relativePath = redactSelector(safeText(row.relativePath), MAX_SELECTOR);
+      const path = redactSelector(safeText(row.path), MAX_SELECTOR);
       const tag = (safeText(row.tag) || "*").toLowerCase().slice(0, 24) || "*";
       const rectRecord = asRecord(row.rect);
       const rect = {
@@ -1955,6 +2622,7 @@ function sanitizeSnapshot(raw: unknown, maxDescendants: number): SnapElement[] |
         key,
         label,
         selector,
+        relativePath,
         path,
         tag,
         styles: redactStyleRecord(row.styles),
@@ -1969,15 +2637,25 @@ function sanitizeSnapshot(raw: unknown, maxDescendants: number): SnapElement[] |
       });
     } catch {}
   }
-  return out.length > 0 ? out : null;
+  if (out.length === 0) return null;
+  if (rawElements.length > limit) descendantsCapped = true;
+  return {
+    elements: out,
+    truncated: rawTruncated || descendantsCapped || scanCapped,
+    descendantsCapped,
+    scanCapped,
+  };
 }
+
+const KNOWN_CAP_RE =
+  /^(?:cssom-sheets|cssom-rules-per-level|cssom-depth|cssom-total|cssom-selector-parts|triggers-120|rule-scan-160|interactive-elements-32|interactive-scan-160|interactive-selector-80|candidates-\d+)$/;
 
 function sanitizeDiscovery(raw: unknown, maxCandidates: number): DiscoveryData {
   const out: DiscoveryData = {
-    rules: [],
     skippedSheets: 0,
     candidates: [],
     truncated: false,
+    caps: [],
     viewTransitionSupported: false,
   };
   const record = asRecord(raw);
@@ -1985,10 +2663,11 @@ function sanitizeDiscovery(raw: unknown, maxCandidates: number): DiscoveryData {
   out.skippedSheets = Math.max(0, Math.floor(safeNumber(record.skippedSheets)));
   out.truncated = record.truncated === true;
   out.viewTransitionSupported = record.viewTransitionSupported === true;
-  if (Array.isArray(record.rules)) {
-    for (let i = 0; i < record.rules.length && out.rules.length < 400; i++) {
+  if (Array.isArray(record.caps)) {
+    for (let i = 0; i < record.caps.length && out.caps.length < 16; i++) {
       try {
-        if (typeof record.rules[i] === "string") out.rules.push(record.rules[i] as string);
+        const cap = safeText(record.caps[i]).slice(0, 60);
+        if (KNOWN_CAP_RE.test(cap) && out.caps.indexOf(cap) === -1) out.caps.push(cap);
       } catch {}
     }
   }
@@ -1999,23 +2678,49 @@ function sanitizeDiscovery(raw: unknown, maxCandidates: number): DiscoveryData {
         if (!row) continue;
         const actionRaw = safeText(row.action);
         if (!ACTION_SET.has(actionRaw as MicroAction)) continue;
-        const triggerSelector = redactMotionLabel(safeText(row.triggerSelector), MAX_SELECTOR);
+        const triggerSelector = redactSelector(safeText(row.triggerSelector), MAX_SELECTOR);
         if (!triggerSelector) continue;
         const index = Math.max(0, Math.min(255, Math.floor(safeNumber(row.index))));
         out.candidates.push({ triggerSelector, action: actionRaw as MicroAction, index });
       } catch {}
     }
+    if (record.candidates.length > maxCandidates && out.caps.indexOf(`candidates-${maxCandidates}`) === -1) {
+      out.caps.push(`candidates-${maxCandidates}`);
+      out.truncated = true;
+    }
   }
+  if (out.truncated && out.caps.length === 0) out.caps.push("discovery-truncated");
   return out;
 }
 
 function sanitizeSampler(raw: unknown): SamplerData {
-  const out: SamplerData = { samples: [], elapsedMs: 0, truncated: false, stopReason: "" };
+  const out: SamplerData = {
+    samples: [],
+    elapsedMs: 0,
+    truncated: false,
+    stopReason: "",
+    caps: [],
+  };
   const record = asRecord(raw);
   if (!record) return out;
   out.elapsedMs = Math.max(0, safeNumber(record.elapsedMs));
   out.truncated = record.truncated === true;
   out.stopReason = safeText(record.stopReason).slice(0, 60);
+  if (Array.isArray(record.caps)) {
+    for (let i = 0; i < record.caps.length && out.caps.length < 12; i++) {
+      try {
+        const cap = safeText(record.caps[i]).slice(0, 60);
+        if (
+          /^(?:sampler-descendants-\d+|sampler-scan-120|sampler-max-samples|sampler-max-duration)$/.test(
+            cap,
+          ) &&
+          out.caps.indexOf(cap) === -1
+        ) {
+          out.caps.push(cap);
+        }
+      } catch {}
+    }
+  }
   if (!Array.isArray(record.samples)) return out;
   for (let i = 0; i < record.samples.length && out.samples.length < MICRO_LIMITS.maxSamples; i++) {
     try {
@@ -2057,7 +2762,59 @@ function sanitizeSampler(raw: unknown): SamplerData {
   }
   if (raw && Array.isArray(record.samples) && record.samples.length > MICRO_LIMITS.maxSamples) {
     out.truncated = true;
+    if (out.caps.indexOf("sampler-max-samples") === -1) out.caps.push("sampler-max-samples");
   }
+  return out;
+}
+
+function sanitizePreAnimations(raw: unknown): PreAnimation[] {
+  const out: PreAnimation[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (let i = 0; i < raw.length && out.length < 200; i++) {
+    try {
+      const row = asRecord(raw[i]);
+      if (!row) continue;
+      const targetPath = redactSelector(safeText(row.targetPath), MAX_SELECTOR);
+      if (!targetPath) continue;
+      const pseudo =
+        row.pseudoElement === "::before" || row.pseudoElement === "::after"
+          ? row.pseudoElement
+          : "";
+      const props: string[] = [];
+      if (Array.isArray(row.props)) {
+        for (let p = 0; p < row.props.length && props.length < 24; p++) {
+          const prop = safeText(row.props[p]).slice(0, 80);
+          if (SAFE_STYLE_KEY_RE.test(prop) && props.indexOf(prop) === -1) props.push(prop);
+        }
+      }
+      const duration =
+        typeof row.durationMs === "number" && Number.isFinite(row.durationMs)
+          ? Math.max(0, row.durationMs)
+          : null;
+      const iterations =
+        typeof row.iterations === "number" && Number.isFinite(row.iterations)
+          ? Math.max(0, row.iterations)
+          : null;
+      out.push({
+        targetPath,
+        pseudo,
+        name: redactMotionLabel(safeText(row.name), MAX_LABEL),
+        durationMs: duration,
+        iterations,
+        easing: redactMotionStyle(safeText(row.easing), MAX_VALUE),
+        props,
+      });
+    } catch {}
+  }
+  return out;
+}
+
+function sanitizeDocState(raw: unknown): DocState {
+  const out: DocState = { body: {}, html: {} };
+  const record = asRecord(raw);
+  if (!record) return out;
+  out.body = redactAttrRecord(record.body);
+  out.html = redactAttrRecord(record.html);
   return out;
 }
 
@@ -2081,10 +2838,45 @@ function emptyTiming(): MotionTiming {
   };
 }
 
+function splitCssValueList(raw: string): string[] {
+  const out: string[] = [];
+  if (!raw) return out;
+  let start = 0;
+  let quote = "";
+  let paren = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charAt(i);
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      paren++;
+      continue;
+    }
+    if (ch === ")" && paren > 0) {
+      paren--;
+      continue;
+    }
+    if (ch === "," && paren === 0) {
+      out.push(raw.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail) out.push(tail);
+  return out.filter((part) => part.length > 0);
+}
+
 function parseCssTimeList(raw: string): number[] {
   const out: number[] = [];
   if (!raw) return out;
-  for (const part of raw.split(",")) {
+  for (const part of splitCssValueList(raw)) {
     const token = part.trim().toLowerCase();
     if (!token) continue;
     const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(ms|s)?$/.exec(token);
@@ -2097,11 +2889,7 @@ function parseCssTimeList(raw: string): number[] {
 }
 
 function parseCssStringList(raw: string): string[] {
-  if (!raw) return [];
-  return raw
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  return splitCssValueList(raw);
 }
 
 function camelToKebab(value: string): string {
@@ -2156,7 +2944,10 @@ function cssTransitionTiming(
   return best;
 }
 
-function cssAnimationTiming(meta: SnapMeta): CssTimingInfo | null {
+function cssAnimationTiming(
+  meta: SnapMeta,
+  restMeta?: SnapMeta,
+): CssTimingInfo | null {
   const names = parseCssStringList(meta.animationName).filter(
     (name) => name && name.toLowerCase() !== "none",
   );
@@ -2164,14 +2955,25 @@ function cssAnimationTiming(meta: SnapMeta): CssTimingInfo | null {
   const durations = parseCssTimeList(meta.animationDuration);
   if (durations.length === 0) return null;
   const easings = parseCssStringList(meta.animationTimingFunction);
-  const delays = parseCssTimeList(meta.transitionDelay);
+  const delays = parseCssTimeList(meta.animationDelay);
   const iterRaw = parseCssStringList(meta.animationIterationCount);
   const directions = parseCssStringList(meta.animationDirection);
   const fills = parseCssStringList(meta.animationFillMode);
+  const restNames = restMeta ? parseCssStringList(restMeta.animationName) : [];
+  const restDurations = restMeta ? parseCssTimeList(restMeta.animationDuration) : [];
+  const restRunning = new Set<string>();
+  for (let j = 0; j < restNames.length; j++) {
+    const rn = restNames[j]!.toLowerCase();
+    if (!rn || rn === "none") continue;
+    const rd = restDurations.length > 0 ? restDurations[j % restDurations.length]! : 0;
+    if (rd > 0) restRunning.add(rn);
+  }
   let best: CssTimingInfo | null = null;
   for (let i = 0; i < durations.length; i++) {
     const dur = durations[i]!;
     if (!(dur > 0)) continue;
+    const name = names[i % names.length]!.toLowerCase();
+    if (name && restRunning.has(name)) continue; // preexisting animation
     let iterations: number | null = null;
     if (iterRaw.length > 0) {
       const token = iterRaw[i % iterRaw.length]!.toLowerCase();
@@ -2287,69 +3089,159 @@ function sampleStylesFor(
   return pseudoStyles ?? null;
 }
 
+interface ChangeWindow {
+  startMs: number;
+  endMs: number;
+}
+
+function windowOffset(t: number, window: ChangeWindow): number | null {
+  const span = window.endMs - window.startMs;
+  if (!(span > 0)) return null;
+  if (t < window.startMs - 0.001 || t > window.endMs + 0.001) return null;
+  const raw = (t - window.startMs) / span;
+  return Math.min(1, Math.max(0, raw));
+}
+
 function buildStringChannel(
   prop: string,
   series: Array<{ t: number; value: string }>,
   restValue: string | undefined,
   settledValue: string | undefined,
-): MotionPropertyChannel | null {
-  const points: Array<{ t: number; value: string }> = [];
-  if (restValue !== undefined) points.push({ t: 0, value: restValue });
-  for (const p of series) points.push(p);
-  if (settledValue !== undefined) points.push({ t: 1, value: settledValue });
-  let firstT = Infinity;
-  let lastT = -Infinity;
-  for (const p of points) {
-    if (p.t < firstT) firstT = p.t;
-    if (p.t > lastT) lastT = p.t;
+  window?: ChangeWindow,
+): { channel: MotionPropertyChannel | null; truncated: boolean } {
+  const entries: Array<{ offset: number; value: string }> = [];
+  if (restValue !== undefined) {
+    entries.push({ offset: 0, value: redactMotionStyle(restValue, MAX_VALUE) });
   }
-  if (!Number.isFinite(firstT) || !Number.isFinite(lastT)) return null;
-  const span = lastT - firstT;
-  const keyframes: { offset: number; value: string }[] = [];
-  for (const p of points) {
-    const offset = span > 0 ? Math.min(1, Math.max(0, (p.t - firstT) / span)) : 0;
-    const value = redactMotionStyle(p.value, MAX_VALUE);
-    const prev = keyframes[keyframes.length - 1];
-    if (prev && prev.value === value) {
-      prev.offset = offset;
+  if (window) {
+    for (const p of series) {
+      const offset = windowOffset(p.t, window);
+      if (offset === null) continue;
+      entries.push({
+        offset: offset <= 0 ? 0.0001 : offset >= 1 ? 0.9999 : offset,
+        value: redactMotionStyle(p.value, MAX_VALUE),
+      });
+    }
+  }
+  if (settledValue !== undefined) {
+    entries.push({ offset: 1, value: redactMotionStyle(settledValue, MAX_VALUE) });
+  }
+  if (entries.length < 2) return { channel: null, truncated: false };
+  entries.sort((a, b) => a.offset - b.offset);
+  const merged: Array<{ offset: number; value: string }> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const isLast = i === entries.length - 1;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.value === entry.value) {
+      if (isLast && entry.offset === 1) merged.push(entry);
       continue;
     }
-    if (keyframes.length >= MAX_KEYFRAMES) continue;
-    keyframes.push({ offset: Math.round(offset * 10000) / 10000, value });
+    if (prev && prev.offset === entry.offset) {
+      merged[merged.length - 1] = entry;
+      continue;
+    }
+    merged.push(entry);
   }
-  if (keyframes.length < 2) return null;
-  const first = keyframes[0]!;
-  const last = keyframes[keyframes.length - 1]!;
-  if (keyframes.length === 2 && first.value === last.value) return null;
-  keyframes[0] = { offset: 0, value: first.value };
-  keyframes[keyframes.length - 1] = { offset: 1, value: last.value };
+  if (merged.length < 2) return { channel: null, truncated: false };
+  merged[0] = { offset: 0, value: merged[0]!.value };
+  const last = merged[merged.length - 1]!;
+  if (last.offset !== 1 && settledValue !== undefined) {
+    merged.push({ offset: 1, value: last.value });
+  } else {
+    merged[merged.length - 1] = { offset: 1, value: last.value };
+  }
+  if (merged.length === 2 && merged[0]!.value === merged[1]!.value) {
+    return { channel: null, truncated: false };
+  }
+  let keyframes = merged;
+  let truncated = false;
+  if (keyframes.length > MAX_KEYFRAMES) {
+    truncated = true;
+    const selected: Array<{ offset: number; value: string }> = [];
+    const lastIndex = keyframes.length - 1;
+    selected.push(keyframes[0]!);
+    for (let k = 1; k < MAX_KEYFRAMES - 1; k++) {
+      const idx = Math.round((k * lastIndex) / (MAX_KEYFRAMES - 1));
+      if (idx <= 0 || idx >= lastIndex) continue;
+      const candidate = keyframes[idx]!;
+      if (selected.some((s) => s.offset === candidate.offset)) continue;
+      selected.push(candidate);
+    }
+    selected.push(keyframes[lastIndex]!);
+    keyframes = selected.slice(0, MAX_KEYFRAMES);
+    if (keyframes[keyframes.length - 1]!.offset !== 1) {
+      keyframes[keyframes.length - 1] = { offset: 1, value: merged[merged.length - 1]!.value };
+    }
+  }
+  const rounded = keyframes.map((k) => ({
+    offset: Math.round(k.offset * 10000) / 10000,
+    value: k.value,
+  }));
+  rounded[0] = { offset: 0, value: rounded[0]!.value };
+  rounded[rounded.length - 1] = { offset: 1, value: rounded[rounded.length - 1]!.value };
   return {
-    property: prop,
-    keyframes,
-    provenance: "observed-time-series",
-    confidence: 0.75,
-    gaps: [],
+    channel: {
+      property: prop,
+      keyframes: rounded,
+      provenance: "observed-time-series",
+      confidence: 0.75,
+      gaps: truncated ? ["budget-truncated"] : [],
+    },
+    truncated,
   };
 }
 
 function buildNumericChannel(
   prop: string,
   samples: NumericSample[],
-): MotionPropertyChannel | null {
-  if (samples.length < 2) return null;
-  const simplified = simplifyChannelSamples(samples, { maxKeyframes: MAX_KEYFRAMES });
-  if (simplified.keyframes.length < 2) return null;
+): { channel: MotionPropertyChannel | null; truncated: boolean } {
+  if (samples.length < 2) return { channel: null, truncated: false };
+  const sorted = samples.slice().sort((a, b) => a.offset - b.offset);
+  const simplified = simplifyChannelSamples(sorted, { maxKeyframes: MAX_KEYFRAMES });
+  if (simplified.keyframes.length < 2) return { channel: null, truncated: false };
   const first = simplified.keyframes[0]!;
   const last = simplified.keyframes[simplified.keyframes.length - 1]!;
-  if (simplified.keyframes.length === 2 && first.value === last.value) return null;
+  if (simplified.keyframes.length === 2 && first.value === last.value) {
+    return { channel: null, truncated: false };
+  }
   const gaps: MotionGapCode[] = simplified.truncated ? ["budget-truncated"] : [];
   return {
-    property: prop,
-    keyframes: simplified.keyframes,
-    provenance: "observed-time-series",
-    confidence: 0.8,
-    gaps,
+    channel: {
+      property: prop,
+      keyframes: simplified.keyframes,
+      provenance: "observed-time-series",
+      confidence: 0.8,
+      gaps,
+    },
+    truncated: simplified.truncated,
   };
+}
+
+function applyWaapiKeyframeEasings(
+  channels: MotionPropertyChannel[],
+  waapiRows?: RawWaapiRecord[],
+): void {
+  if (!Array.isArray(waapiRows) || waapiRows.length === 0) return;
+  for (const channel of channels) {
+    const baseProp = normalizePropKey(channel.property.split(".")[0] ?? channel.property);
+    for (const row of waapiRows) {
+      for (const kf of row.keyframes) {
+        if (!kf.easing || kf.offset >= 0.9999) continue;
+        const eased = redactMotionStyle(kf.easing, MAX_VALUE);
+        if (!eased) continue;
+        for (const prop of Object.keys(kf.props)) {
+          if (normalizePropKey(prop) !== baseProp) continue;
+          let best: { offset: number; keyframe: MotionCurveKeyframe } | null = null;
+          for (const target of channel.keyframes) {
+            const distance = Math.abs(target.offset - kf.offset);
+            if (!best || distance < best.offset) best = { offset: distance, keyframe: target };
+          }
+          if (best) best.keyframe.easing = eased;
+        }
+      }
+    }
+  }
 }
 
 function buildChannels(args: {
@@ -2359,110 +3251,101 @@ function buildChannels(args: {
   pseudo?: "::before" | "::after";
   changedProps: string[];
   samples: SampleFrame[];
+  window?: ChangeWindow;
   waapiRows?: RawWaapiRecord[];
-}): { channels: MotionPropertyChannel[]; gaps: MotionGapCode[]; truncated: boolean } {
+}): {
+  channels: MotionPropertyChannel[];
+  gaps: MotionGapCode[];
+  truncated: boolean;
+  limitations: string[];
+} {
   const channels: MotionPropertyChannel[] = [];
   const gaps: MotionGapCode[] = [];
+  const limitations: string[] = [];
   let truncated = false;
   const restStyles = targetStyles(args.restEl, args.pseudo);
   const settledStyles = targetStyles(args.settledEl, args.pseudo);
   const props = args.changedProps;
+  const addGap = (code: MotionGapCode): void => {
+    if (!gaps.includes(code)) gaps.push(code);
+  };
   for (const prop of props) {
     if (channels.length >= MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack) {
       truncated = true;
-      if (!gaps.includes("budget-truncated")) gaps.push("budget-truncated");
+      addGap("budget-truncated");
+      limitations.push(
+        `interaction channels capped at ${MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack}`,
+      );
       break;
     }
     try {
       if (prop === "transform") {
-        const scalarKeys = new Map<string, NumericSample[]>();
-        const order: string[] = [];
+        const restDecomposed = decomposeTransformChannels(restStyles.transform ?? "");
+        const settledDecomposed = decomposeTransformChannels(settledStyles.transform ?? "");
+        const restNumeric =
+          !!restDecomposed &&
+          Object.keys(restDecomposed).every((k) => typeof restDecomposed[k] === "number");
+        const settledNumeric =
+          !!settledDecomposed &&
+          Object.keys(settledDecomposed).every((k) => typeof settledDecomposed[k] === "number");
+        if (restDecomposed && settledDecomposed && restNumeric && settledNumeric) {
+          const keys = new Set([
+            ...Object.keys(restDecomposed),
+            ...Object.keys(settledDecomposed),
+          ]);
+          let made = false;
+          for (const key of keys) {
+            const samples: NumericSample[] = [];
+            const rv = Number(restDecomposed[key] ?? 0);
+            const sv = Number(settledDecomposed[key] ?? 0);
+            if (!Number.isFinite(rv) || !Number.isFinite(sv)) continue;
+            samples.push({ offset: 0, value: rv });
+            if (args.window) {
+              for (const frame of args.samples) {
+                const styles = sampleStylesFor(frame, args.targetKey, args.pseudo);
+                if (!styles || typeof styles.transform !== "string") continue;
+                const offset = windowOffset(frame.t, args.window);
+                if (offset === null || offset <= 0 || offset >= 1) continue;
+                const decomposed = decomposeTransformChannels(styles.transform);
+                if (!decomposed || typeof decomposed[key] !== "number") continue;
+                samples.push({ offset, value: decomposed[key] as number });
+              }
+            }
+            samples.push({ offset: 1, value: sv });
+            if (samples.length === 2 && rv === sv) continue;
+            const result = buildNumericChannel(key, samples);
+            if (result.channel) {
+              channels.push(result.channel);
+              made = true;
+              if (result.truncated) {
+                truncated = true;
+                addGap("budget-truncated");
+                limitations.push(`channel keyframes truncated to ${MAX_KEYFRAMES}`);
+              }
+            }
+          }
+          if (made) continue;
+        }
         const rawSeries: Array<{ t: number; value: string }> = [];
         for (const frame of args.samples) {
           const styles = sampleStylesFor(frame, args.targetKey, args.pseudo);
-          if (!styles) continue;
-          const value = styles.transform;
-          if (typeof value !== "string") continue;
-          rawSeries.push({ t: frame.t, value });
-          const decomposed = decomposeTransformChannels(value);
-          if (decomposed) {
-            const keys = Object.keys(decomposed);
-            const numeric = keys.every((k) => typeof decomposed[k] === "number");
-            if (numeric && keys.length > 0) {
-              for (const key of keys) {
-                if (!scalarKeys.has(key)) {
-                  scalarKeys.set(key, []);
-                  order.push(key);
-                }
-                scalarKeys.get(key)!.push({ offset: frame.t, value: decomposed[key] as number });
-              }
-              continue;
-            }
-            const raw = typeof decomposed.transform === "string" ? decomposed.transform : value;
-            if (!scalarKeys.has("transform")) {
-              scalarKeys.set("transform", []);
-              order.push("transform");
-            }
-            const n = parseNumeric(raw);
-            if (n !== null) scalarKeys.get("transform")!.push({ offset: frame.t, value: n });
-          }
+          if (!styles || typeof styles.transform !== "string") continue;
+          rawSeries.push({ t: frame.t, value: styles.transform });
         }
-        let made = false;
-        const restDecomposed = decomposeTransformChannels(restStyles.transform ?? "");
-        const settledDecomposed = decomposeTransformChannels(settledStyles.transform ?? "");
-        if (restDecomposed && settledDecomposed) {
-          const restNumeric = Object.keys(restDecomposed).every(
-            (k) => typeof restDecomposed[k] === "number",
-          );
-          const settledNumeric = Object.keys(settledDecomposed).every(
-            (k) => typeof settledDecomposed[k] === "number",
-          );
-          if (restNumeric && settledNumeric) {
-            const keys = new Set([
-              ...Object.keys(restDecomposed),
-              ...Object.keys(settledDecomposed),
-            ]);
-            for (const key of keys) {
-              const series = scalarKeys.get(key) ?? [];
-              const numericSamples: NumericSample[] = [];
-              for (const s of series) numericSamples.push({ offset: s.offset, value: s.value });
-              if (numericSamples.length < 2) {
-                const rv = Number(restDecomposed[key] ?? 0);
-                const sv = Number(settledDecomposed[key] ?? 0);
-                if (Number.isFinite(rv) && Number.isFinite(sv) && rv !== sv) {
-                  numericSamples.push({ offset: 0, value: rv });
-                  numericSamples.push({ offset: 1, value: sv });
-                }
-              }
-              if (numericSamples.length < 2) continue;
-              const minT = Math.min(...numericSamples.map((s) => s.offset));
-              const maxT = Math.max(...numericSamples.map((s) => s.offset));
-              const span = maxT - minT;
-              const normalized = numericSamples.map((s) => ({
-                offset: span > 0 ? (s.offset - minT) / span : 0,
-                value: s.value,
-              }));
-              // Include explicit endpoints if the sampler did not cover them.
-              const has0 = normalized.some((s) => s.offset === 0);
-              const has1 = normalized.some((s) => s.offset === 1);
-              if (!has0) normalized.unshift({ offset: 0, value: Number(restDecomposed[key] ?? series[0]?.value ?? 0) });
-              if (!has1) normalized.push({ offset: 1, value: Number(settledDecomposed[key] ?? series[series.length - 1]?.value ?? 0) });
-              const channel = buildNumericChannel(key, normalized);
-              if (channel) {
-                channels.push(channel);
-                made = true;
-              }
-            }
+        const result = buildStringChannel(
+          "transform",
+          rawSeries,
+          restStyles.transform,
+          settledStyles.transform,
+          args.window,
+        );
+        if (result.channel) {
+          channels.push(result.channel);
+          if (result.truncated) {
+            truncated = true;
+            addGap("budget-truncated");
+            limitations.push(`channel keyframes truncated to ${MAX_KEYFRAMES}`);
           }
-        }
-        if (!made) {
-          const channel = buildStringChannel(
-            "transform",
-            rawSeries,
-            restStyles.transform,
-            settledStyles.transform,
-          );
-          if (channel) channels.push(channel);
         }
         continue;
       }
@@ -2474,78 +3357,91 @@ function buildChannels(args: {
         if (typeof value === "string") seriesValues.push({ t: frame.t, value });
       }
       if (NUMERIC_PROPS.has(prop)) {
-        const numeric: NumericSample[] = [];
-        for (const s of seriesValues) {
-          const n = parseNumeric(s.value);
-          if (n !== null) numeric.push({ offset: s.t, value: n });
-        }
-        if (numeric.length < 2) {
-          const rv = parseNumeric(restStyles[prop]);
-          const sv = parseNumeric(settledStyles[prop]);
-          if (rv !== null && sv !== null && rv !== sv) {
-            numeric.push({ offset: 0, value: rv });
-            numeric.push({ offset: 1, value: sv });
+        const rv = parseNumeric(restStyles[prop]);
+        const sv = parseNumeric(settledStyles[prop]);
+        if (rv !== null && sv !== null) {
+          const samples: NumericSample[] = [{ offset: 0, value: rv }];
+          if (args.window) {
+            for (const s of seriesValues) {
+              const offset = windowOffset(s.t, args.window);
+              if (offset === null || offset <= 0 || offset >= 1) continue;
+              const n = parseNumeric(s.value);
+              if (n !== null) samples.push({ offset, value: n });
+            }
           }
-        }
-        if (numeric.length >= 2) {
-          const minT = Math.min(...numeric.map((s) => s.offset));
-          const maxT = Math.max(...numeric.map((s) => s.offset));
-          const span = maxT - minT;
-          const normalized = numeric.map((s) => ({
-            offset: span > 0 ? (s.offset - minT) / span : 0,
-            value: s.value,
-          }));
-          const rv = parseNumeric(restStyles[prop]);
-          const sv = parseNumeric(settledStyles[prop]);
-          if (rv !== null && !normalized.some((s) => s.offset === 0)) {
-            normalized.unshift({ offset: 0, value: rv });
-          }
-          if (sv !== null && !normalized.some((s) => s.offset === 1)) {
-            normalized.push({ offset: 1, value: sv });
-          }
-          const channel = buildNumericChannel(prop, normalized);
-          if (channel) {
-            channels.push(channel);
-            continue;
+          samples.push({ offset: 1, value: sv });
+          if (samples.length > 2 || rv !== sv) {
+            const result = buildNumericChannel(prop, samples);
+            if (result.channel) {
+              channels.push(result.channel);
+              if (result.truncated) {
+                truncated = true;
+                addGap("budget-truncated");
+                limitations.push(`channel keyframes truncated to ${MAX_KEYFRAMES}`);
+              }
+              continue;
+            }
           }
         }
       }
-      const channel = buildStringChannel(prop, seriesValues, restStyles[prop], settledStyles[prop]);
-      if (channel) channels.push(channel);
+      const result = buildStringChannel(
+        prop,
+        seriesValues,
+        restStyles[prop],
+        settledStyles[prop],
+        args.window,
+      );
+      if (result.channel) {
+        channels.push(result.channel);
+        if (result.truncated) {
+          truncated = true;
+          addGap("budget-truncated");
+          limitations.push(`channel keyframes truncated to ${MAX_KEYFRAMES}`);
+        }
+      }
     } catch {}
   }
   if (channels.length === 0 && args.waapiRows && args.waapiRows.length > 0) {
     for (const row of args.waapiRows) {
-      for (const kf of row.keyframes) {
-        for (const prop of Object.keys(kf.props)) {
-          if (channels.length >= MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack) break;
-          if (!SAFE_STYLE_KEY_RE.test(prop)) continue;
-          const keyframes: { offset: number; value: string | number }[] = [];
-          for (const f of row.keyframes) {
-            const rawValue = f.props[prop];
-            if (rawValue === undefined) continue;
-            const numeric = parseNumeric(rawValue);
-            const allNumeric = row.keyframes.every((x) =>
-              x.props[prop] === undefined ? true : parseNumeric(x.props[prop]) !== null,
-            );
-            keyframes.push({
-              offset: Math.min(1, Math.max(0, f.offset)),
-              value: allNumeric && numeric !== null ? numeric : redactMotionStyle(rawValue, MAX_VALUE),
-            });
-          }
-          if (keyframes.length < 2) continue;
-          channels.push({
-            property: prop,
-            keyframes,
-            provenance: "runtime-api",
-            confidence: 0.95,
-            gaps: [],
-          });
+      for (const prop of Object.keys(row.keyframes[0]?.props ?? {})) {
+        if (channels.length >= MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack) {
+          truncated = true;
+          addGap("budget-truncated");
+          limitations.push(
+            `interaction channels capped at ${MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack}`,
+          );
+          break;
         }
+        if (!SAFE_STYLE_KEY_RE.test(prop)) continue;
+        const keyframes: MotionCurveKeyframe[] = [];
+        const allNumeric = row.keyframes.every((x) =>
+          x.props[prop] === undefined ? true : parseNumeric(x.props[prop]) !== null,
+        );
+        for (const f of row.keyframes) {
+          const rawValue = f.props[prop];
+          if (rawValue === undefined) continue;
+          const numeric = parseNumeric(rawValue);
+          const kf: MotionCurveKeyframe = {
+            offset: Math.min(1, Math.max(0, f.offset)),
+            value: allNumeric && numeric !== null ? numeric : redactMotionStyle(rawValue, MAX_VALUE),
+          };
+          if (f.easing) kf.easing = redactMotionStyle(f.easing, MAX_VALUE);
+          keyframes.push(kf);
+        }
+        if (keyframes.length < 2) continue;
+        channels.push({
+          property: prop,
+          keyframes,
+          provenance: "runtime-api",
+          confidence: 0.95,
+          gaps: [],
+        });
       }
     }
+  } else {
+    applyWaapiKeyframeEasings(channels, args.waapiRows);
   }
-  return { channels, gaps, truncated };
+  return { channels, gaps, truncated, limitations };
 }
 
 function selectorMatchesTarget(
@@ -2601,19 +3497,110 @@ function findGsapMatch(
   return null;
 }
 
+function waapiProps(row: RawWaapiRecord): string[] {
+  const props: string[] = [];
+  try {
+    for (const kf of row.keyframes) {
+      for (const prop of Object.keys(kf.props)) {
+        if (!props.includes(prop)) props.push(prop);
+      }
+    }
+  } catch {}
+  return props;
+}
+
+function isPreexistingAnimation(args: {
+  path: string;
+  pseudo?: string;
+  name?: string | null;
+  durationMs?: number | null;
+  easing?: string | null;
+  props?: string[];
+  preAnims: PreAnimation[];
+}): boolean {
+  const path = args.path;
+  const pseudo = args.pseudo ?? "";
+  const name = (args.name ?? "").toLowerCase();
+  const easing = (args.easing ?? "").toLowerCase();
+  const duration = args.durationMs ?? null;
+  const props = (args.props ?? []).map(normalizePropKey);
+  for (const pre of args.preAnims) {
+    if (pre.targetPath !== path) continue;
+    if (pseudo) {
+      if (pre.pseudo && pre.pseudo !== pseudo) continue;
+    } else if (pre.pseudo) {
+      continue;
+    }
+    const nameMatch = !!name && !!pre.name && name === pre.name.toLowerCase();
+    const durationMatch =
+      pre.durationMs !== null && duration !== null && Math.abs(pre.durationMs - duration) < 1;
+    const easeMatch = !!easing && !!pre.easing && easing === pre.easing.toLowerCase();
+    const preProps = pre.props.map(normalizePropKey);
+    const propsOverlap = props.length > 0 && preProps.some((p) => props.includes(p));
+    if (nameMatch && (pre.durationMs === null || durationMatch || pre.iterations === Infinity)) {
+      return true;
+    }
+    if (durationMatch && (easeMatch || propsOverlap)) return true;
+  }
+  return false;
+}
+
+function preAnimatedPropsFor(
+  preAnims: PreAnimation[],
+  el: SnapElement,
+  pseudo?: "::before" | "::after",
+): Set<string> {
+  const out = new Set<string>();
+  const wantedPseudo = pseudo ?? "";
+  for (const pre of preAnims) {
+    if (pre.targetPath !== el.path) continue;
+    if (wantedPseudo) {
+      if (pre.pseudo && pre.pseudo !== wantedPseudo) continue;
+    } else if (pre.pseudo) {
+      continue;
+    }
+    for (const prop of pre.props) out.add(normalizePropKey(prop));
+  }
+  return out;
+}
+
 function findWaapiMatches(
   rows: RawWaapiRecord[] | undefined,
   el: SnapElement,
-  pseudo?: "::before" | "::after",
+  pseudo: "::before" | "::after" | undefined,
+  changedProps: string[],
+  preAnims: PreAnimation[],
 ): RawWaapiRecord[] {
   if (!Array.isArray(rows) || rows.length === 0) return [];
   const out: RawWaapiRecord[] = [];
+  const changedKeys = new Set(changedProps.map(normalizePropKey));
   for (const row of rows) {
     try {
       if (row.selector !== el.path && row.selector !== el.selector) continue;
       if (pseudo) {
         if (row.pseudoElement && row.pseudoElement !== pseudo) continue;
       } else if (row.pseudoElement) {
+        continue;
+      }
+      const props = waapiProps(row);
+      if (
+        isPreexistingAnimation({
+          path: row.selector,
+          pseudo: row.pseudoElement ?? undefined,
+          name: row.animationName,
+          durationMs: row.timing.durationMs,
+          easing: row.timing.easing,
+          props,
+          preAnims,
+        })
+      ) {
+        continue;
+      }
+      if (
+        changedKeys.size > 0 &&
+        props.length > 0 &&
+        !props.some((p) => changedKeys.has(normalizePropKey(p)))
+      ) {
         continue;
       }
       out.push(row);
@@ -2625,6 +3612,7 @@ function findWaapiMatches(
 function matchCdpEvent(
   events: CdpAnimationEvent[],
   el: SnapElement,
+  preAnims: PreAnimation[],
 ): CdpAnimationEvent | null {
   if (!Array.isArray(events) || events.length === 0) return null;
   let best: CdpAnimationEvent | null = null;
@@ -2632,11 +3620,84 @@ function matchCdpEvent(
     try {
       if (!ev || !ev.targetSelector) continue;
       if (ev.targetSelector !== el.path && ev.targetSelector !== el.selector) continue;
+      if (
+        isPreexistingAnimation({
+          path: ev.targetSelector,
+          name: ev.name,
+          durationMs: ev.durationMs,
+          easing: ev.easing,
+          preAnims,
+        })
+      ) {
+        continue;
+      }
       if (!best) best = ev;
       else if (best.durationMs === null && ev.durationMs !== null) best = ev;
     } catch {}
   }
   return best;
+}
+
+function waapiEffectiveEasing(rows: RawWaapiRecord[]): {
+  easing: MotionEasingEvidence;
+  conflict: boolean;
+  limitation?: string;
+} {
+  if (rows.length === 0) return { easing: emptyEasing(), conflict: false };
+  const effectEasing = rows[0]!.timing.easing ?? "";
+  const keyframeEasings: string[] = [];
+  for (const row of rows) {
+    for (const kf of row.keyframes) {
+      if (!kf.easing) continue;
+      if (kf.offset >= 0.9999) continue; // final keyframe easing has no effect
+      const e = kf.easing.trim();
+      if (!e) continue;
+      if (!keyframeEasings.some((x) => x.toLowerCase() === e.toLowerCase())) {
+        keyframeEasings.push(e);
+      }
+    }
+  }
+  if (keyframeEasings.length === 0) {
+    if (!effectEasing) return { easing: emptyEasing(), conflict: false };
+    return {
+      easing: normalizeEasingEvidence(effectEasing, "runtime-api"),
+      conflict: false,
+    };
+  }
+  if (keyframeEasings.length === 1) {
+    const kfEasing = keyframeEasings[0]!;
+    const effectLower = effectEasing.toLowerCase();
+    const kfLower = kfEasing.toLowerCase();
+    if (effectLower && effectLower !== "linear" && effectLower !== kfLower) {
+      return {
+        easing: { raw: effectEasing, normalized: null, source: "unknown", fitError: null },
+        conflict: true,
+        limitation: "WAAPI effect easing and keyframe easing conflict; easing unverified",
+      };
+    }
+    const normalized = normalizeEasingEvidence(kfEasing, "runtime-api");
+    if (normalized.source === "exact") {
+      return { easing: normalized, conflict: false };
+    }
+    return {
+      easing: { raw: kfEasing, normalized: null, source: "unknown", fitError: null },
+      conflict: false,
+    };
+  }
+  if (
+    effectEasing &&
+    keyframeEasings.every((e) => e.toLowerCase() === effectEasing.toLowerCase())
+  ) {
+    return {
+      easing: normalizeEasingEvidence(effectEasing, "runtime-api"),
+      conflict: false,
+    };
+  }
+  return {
+    easing: { raw: keyframeEasings[0]!, normalized: null, source: "unknown", fitError: null },
+    conflict: true,
+    limitation: "WAAPI keyframe easings differ; effective easing unverified",
+  };
 }
 
 interface SampleChange {
@@ -2684,7 +3745,6 @@ function sampleChangeInfo(
 
 function fitEasingFromSampleFrames(args: {
   change: SampleChange;
-  key: string;
   pseudo?: "::before" | "::after";
   changedProps: string[];
   restStyles: Record<string, string>;
@@ -2746,6 +3806,8 @@ interface ResolvedMotion {
   confidence: number;
   gaps: MotionGapCode[];
   waapiRows: RawWaapiRecord[];
+  limitations: string[];
+  dynamic: boolean;
 }
 
 function resolveTargetMotion(args: {
@@ -2758,24 +3820,52 @@ function resolveTargetMotion(args: {
   runtime: RawRuntimeCapture | null;
   cdpEvents: CdpAnimationEvent[];
   sourceSelector: string;
-  isTrigger: boolean;
-  action: MicroAction;
   viewTransition: boolean;
+  preAnims: PreAnimation[];
 }): ResolvedMotion {
   const timing = emptyTiming();
   const gaps: MotionGapCode[] = [];
-  const meta = targetMeta(args.settledEl, args.pseudo);
-  const cssTransition = cssTransitionTiming(meta, args.changedProps);
-  const cssAnimation = cssAnimationTiming(meta);
-  let cssInfo: CssTimingInfo | null = cssTransition;
-  if (!cssInfo && cssAnimation) cssInfo = cssAnimation;
-  if (cssInfo && cssTransition && cssAnimation && cssAnimation.durationMs > cssTransition.durationMs) {
-    cssInfo = cssAnimation;
+  const limitations: string[] = [];
+  let dynamic = false;
+  const addGap = (code: MotionGapCode): void => {
+    if (!gaps.includes(code)) gaps.push(code);
+  };
+  const restMeta = targetMeta(args.restEl, args.pseudo);
+  const settledMeta = targetMeta(args.settledEl, args.pseudo);
+  const cssTransition = cssTransitionTiming(settledMeta, args.changedProps);
+  let cssAnimation = cssAnimationTiming(settledMeta, restMeta);
+  if (cssTransition && cssAnimation) {
+    limitations.push("CSS animation and transition both active; using transition timing");
+    dynamic = true;
+    addGap("snapshot-dynamic");
+    cssAnimation = null;
+  }
+  let cssInfo: CssTimingInfo | null = cssTransition ?? cssAnimation;
+  const restAnimations = parseCssStringList(restMeta.animationName).filter(
+    (n) => n && n.toLowerCase() !== "none",
+  );
+  const restDurations = parseCssTimeList(restMeta.animationDuration).some((d) => d > 0);
+  const hasAmbientCss = restAnimations.length > 0 && restDurations;
+  const ambientTarget = args.preAnims.some((pre) => {
+    if (pre.targetPath !== args.settledEl.path) return false;
+    if (args.pseudo) return !pre.pseudo || pre.pseudo === args.pseudo;
+    return !pre.pseudo;
+  });
+  if (hasAmbientCss || ambientTarget) {
+    limitations.push("preexisting animation on target ignored");
+    dynamic = true;
+    addGap("snapshot-dynamic");
   }
 
   const gsap = findGsapMatch(args.runtime?.gsap, args.settledEl, args.sourceSelector);
-  const waapiRows = findWaapiMatches(args.runtime?.waapi, args.settledEl, args.pseudo);
-  const cdpEvent = matchCdpEvent(args.cdpEvents, args.settledEl);
+  const waapiRows = findWaapiMatches(
+    args.runtime?.waapi,
+    args.settledEl,
+    args.pseudo,
+    args.changedProps,
+    args.preAnims,
+  );
+  const cdpEvent = matchCdpEvent(args.cdpEvents, args.settledEl, args.preAnims);
 
   if (gsap) {
     timing.durationMs = gsap.durationMs;
@@ -2783,8 +3873,8 @@ function resolveTargetMotion(args: {
     timing.easing = gsap.ease
       ? normalizeEasingEvidence(gsap.ease, "gsap-registry")
       : emptyEasing();
-    if (timing.durationMs === null && args.changedProps.length > 0) gaps.push("unmeasured-duration");
-    if (timing.easing.source === "unknown" && args.changedProps.length > 0) gaps.push("unmeasured-easing");
+    if (timing.durationMs === null && args.changedProps.length > 0) addGap("unmeasured-duration");
+    if (timing.easing.source === "unknown" && args.changedProps.length > 0) addGap("unmeasured-easing");
     return {
       mechanism: "gsap-tween",
       timing,
@@ -2792,6 +3882,8 @@ function resolveTargetMotion(args: {
       confidence: 0.95,
       gaps,
       waapiRows,
+      limitations,
+      dynamic,
     };
   }
 
@@ -2802,23 +3894,25 @@ function resolveTargetMotion(args: {
     timing.iterations = row.timing.iterations;
     timing.direction = row.timing.direction;
     timing.fill = row.timing.fill;
-    timing.easing = row.timing.easing
-      ? normalizeEasingEvidence(row.timing.easing, "runtime-api")
-      : emptyEasing();
-    if (timing.durationMs === null && args.changedProps.length > 0) gaps.push("unmeasured-duration");
-    if (timing.easing.source === "unknown" && args.changedProps.length > 0) gaps.push("unmeasured-easing");
+    const easingInfo = waapiEffectiveEasing(waapiRows);
+    timing.easing = easingInfo.easing;
+    if (easingInfo.limitation) limitations.push(easingInfo.limitation);
+    if (timing.durationMs === null && args.changedProps.length > 0) addGap("unmeasured-duration");
+    if (timing.easing.source === "unknown" && args.changedProps.length > 0) addGap("unmeasured-easing");
     return {
       mechanism: "waapi",
       timing,
       provenance: "runtime-api",
-      confidence: 0.95,
+      confidence: easingInfo.conflict ? 0.75 : 0.95,
       gaps,
       waapiRows,
+      limitations,
+      dynamic,
     };
   }
 
   if (args.viewTransition) {
-    gaps.push("unsupported-css");
+    addGap("unsupported-css");
     return {
       mechanism: "view-transition",
       timing,
@@ -2826,6 +3920,8 @@ function resolveTargetMotion(args: {
       confidence: 0.9,
       gaps,
       waapiRows,
+      limitations,
+      dynamic,
     };
   }
 
@@ -2838,17 +3934,17 @@ function resolveTargetMotion(args: {
     if (cdpMech || cssInfo) {
       const mechanism = cdpMech ?? cssInfo?.mechanism ?? "css-transition";
       timing.durationMs =
-        cdpEvent.durationMs !== null ? cdpEvent.durationMs : (cssInfo?.durationMs ?? null);
+        cssInfo?.durationMs ?? (cdpEvent.durationMs !== null ? cdpEvent.durationMs : null);
       timing.delayMs = cssInfo?.delayMs ?? null;
       timing.iterations = cssInfo?.iterations ?? null;
       timing.direction = cssInfo?.direction ?? null;
       timing.fill = cssInfo?.fill ?? null;
-      const easingRaw = cdpEvent.easing ?? cssInfo?.easingRaw ?? null;
+      const easingRaw = cssInfo?.easingRaw ?? cdpEvent.easing ?? null;
       timing.easing = easingRaw
         ? normalizeEasingEvidence(easingRaw, "cdp")
         : emptyEasing();
-      if (timing.durationMs === null && args.changedProps.length > 0) gaps.push("unmeasured-duration");
-      if (timing.easing.source === "unknown" && args.changedProps.length > 0) gaps.push("unmeasured-easing");
+      if (timing.durationMs === null && args.changedProps.length > 0) addGap("unmeasured-duration");
+      if (timing.easing.source === "unknown" && args.changedProps.length > 0) addGap("unmeasured-easing");
       return {
         mechanism,
         timing,
@@ -2856,6 +3952,8 @@ function resolveTargetMotion(args: {
         confidence: 0.9,
         gaps,
         waapiRows,
+        limitations,
+        dynamic,
       };
     }
   }
@@ -2869,7 +3967,7 @@ function resolveTargetMotion(args: {
     timing.easing = cssInfo.easingRaw
       ? normalizeEasingEvidence(cssInfo.easingRaw, "runtime-api")
       : emptyEasing();
-    if (timing.easing.source === "unknown" && args.changedProps.length > 0) gaps.push("unmeasured-easing");
+    if (timing.easing.source === "unknown" && args.changedProps.length > 0) addGap("unmeasured-easing");
     return {
       mechanism: cssInfo.mechanism,
       timing,
@@ -2877,6 +3975,8 @@ function resolveTargetMotion(args: {
       confidence: 0.9,
       gaps,
       waapiRows,
+      limitations,
+      dynamic,
     };
   }
 
@@ -2893,13 +3993,12 @@ function resolveTargetMotion(args: {
     if (change.durationMs !== null && change.durationMs > 0) {
       const easing = fitEasingFromSampleFrames({
         change,
-        key: args.settledEl.key,
         pseudo: args.pseudo,
         changedProps: args.changedProps,
         restStyles: args.restStyles,
       });
       timing.easing = easing;
-      if (timing.easing.source === "unknown") gaps.push("unmeasured-easing");
+      if (timing.easing.source === "unknown") addGap("unmeasured-easing");
       return {
         mechanism: "js-raf",
         timing,
@@ -2907,16 +4006,20 @@ function resolveTargetMotion(args: {
         confidence: timing.easing.source === "fitted" ? 0.75 : 0.65,
         gaps,
         waapiRows,
+        limitations,
+        dynamic,
       };
     }
-    gaps.push("unmeasured-duration");
-    gaps.push("unmeasured-easing");
+    addGap("unmeasured-duration");
+    addGap("unmeasured-easing");
     return {
       timing,
       provenance: "observed-time-series",
       confidence: 0.65,
       gaps,
       waapiRows,
+      limitations,
+      dynamic,
     };
   }
 
@@ -2926,6 +4029,8 @@ function resolveTargetMotion(args: {
     confidence: 0.8,
     gaps,
     waapiRows,
+    limitations,
+    dynamic,
   };
 }
 
@@ -3032,10 +4137,16 @@ interface Collector {
   gaps: Set<MotionGapCode>;
   limitations: string[];
   truncated: boolean;
+  seenInteractions: Set<string>;
 }
 
 function makeCollector(): Collector {
-  return { gaps: new Set<MotionGapCode>(), limitations: [], truncated: false };
+  return {
+    gaps: new Set<MotionGapCode>(),
+    limitations: [],
+    truncated: false,
+    seenInteractions: new Set<string>(),
+  };
 }
 
 function addLimitation(col: Collector, message: string): void {
@@ -3094,14 +4205,19 @@ async function boxFor(
   return fallback;
 }
 
+interface PointerState {
+  down: boolean;
+}
+
 async function performAction(args: {
   page: any;
   locator: any;
   action: MicroAction;
   timeout: number;
   rect: { x: number; y: number; width: number; height: number };
+  pointer: PointerState;
 }): Promise<void> {
-  const { page, locator, action, timeout, rect } = args;
+  const { page, locator, action, timeout, rect, pointer } = args;
   if (action === "hover") {
     await locator.hover({ timeout });
     const box = await boxFor(locator, rect);
@@ -3122,10 +4238,16 @@ async function performAction(args: {
     const box = await boxFor(locator, rect);
     await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
     await page.mouse.down();
+    pointer.down = true;
     return;
   }
   if (action === "click" || action === "toggle") {
     await locator.click({ timeout });
+    // Move off the trigger before the settled snapshot so hover-only styles
+    // are not conflated with the click-driven state.
+    try {
+      await page.mouse.move(0, 0);
+    } catch {}
     return;
   }
   if (action === "pointer-path") {
@@ -3151,10 +4273,10 @@ async function reverseAction(args: {
   locator: any;
   action: MicroAction;
   timeout: number;
-  rect: { x: number; y: number; width: number; height: number };
   index: number;
+  pointer: PointerState;
 }): Promise<void> {
-  const { page, locator, action, timeout, index } = args;
+  const { page, locator, action, timeout, index, pointer } = args;
   if (action === "hover" || action === "pointer-path") {
     await page.mouse.move(0, 0);
     return;
@@ -3180,6 +4302,7 @@ async function reverseAction(args: {
     } catch {}
     try {
       await page.mouse.up();
+      pointer.down = false;
     } catch {}
     return;
   }
@@ -3192,6 +4315,14 @@ async function reverseAction(args: {
   }
 }
 
+interface DocInteractionState {
+  targetSelector: "body" | "html";
+  restAttrs: Record<string, string>;
+  settledAttrs: Record<string, string>;
+  finalAttrs: Record<string, string> | null;
+  changedKeys: string[];
+}
+
 interface TargetChange {
   restEl: SnapElement;
   settledEl: SnapElement;
@@ -3199,6 +4330,7 @@ interface TargetChange {
   changedProps: string[];
   changedAttrs: Record<string, string>;
   isTrigger: boolean;
+  docState?: DocInteractionState;
 }
 
 async function captureMicroInteractionsInternal(
@@ -3215,7 +4347,9 @@ async function captureMicroInteractionsInternal(
   const maxCandidates = clampCandidates(opts?.maxCandidates);
   const requestedActions = normalizeActions(opts?.actions);
 
-  try {
+  const evalTimeout = Math.max(20, Math.min(5000, opts?.timeoutMs ?? 5000));
+  const gotoLimit = opts?.timeoutMs ?? 45_000;
+  {
     const loader = opts?.loader ?? (() => import("playwright" as string));
     const loaded = await loader();
     const chrome = loaded?.chromium ?? loaded?.default?.chromium;
@@ -3233,36 +4367,69 @@ async function captureMicroInteractionsInternal(
         ...contextOpts,
         ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
       });
-      await installSnippetShims(page);
       try {
-        session = await installMotionRecorder(page, { cdp: true });
-      } catch (err) {
-        session = null;
-        addLimitation(
-          col,
-          "motion recorder unavailable: " + (err instanceof Error ? err.message : String(err)),
+        await withTimeout(Promise.resolve(installSnippetShims(page)), evalTimeout, "shims");
+      } catch {}
+      try {
+        session = await withTimeout(
+          installMotionRecorder(page, { cdp: true }),
+          evalTimeout,
+          "recorder-init",
         );
+      } catch {
+        session = null;
+        addLimitation(col, "motion recorder unavailable");
       }
-      await page.goto(url, {
-        waitUntil: opts?.waitStrategy ?? "networkidle",
-        timeout: opts?.timeoutMs ?? 45_000,
-      });
-      await page.waitForTimeout(1500);
+      await withTimeout(
+        page.goto(url, {
+          waitUntil: opts?.waitStrategy ?? "networkidle",
+          timeout: gotoLimit,
+        }),
+        gotoLimit + 500,
+        "goto",
+      );
+      try {
+        await withTimeout(page.waitForTimeout(1500), 4000, "settle");
+      } catch {}
 
       if (requestedActions !== undefined && requestedActions.length === 0) {
         return { interactions, candidateCount: 0, hasTouch };
       }
 
-      const rawDiscovery = await page.evaluate(MICRO_DISCOVERY_SNIPPET, {
-        ...(requestedActions !== undefined ? { actions: requestedActions } : {}),
-        maxCandidates,
-      });
+      const rawDiscovery = await withTimeout(
+        page.evaluate(MICRO_DISCOVERY_SNIPPET, {
+          ...(requestedActions !== undefined ? { actions: requestedActions } : {}),
+          maxCandidates,
+        }),
+        evalTimeout,
+        "discovery",
+      );
       const discovery = sanitizeDiscovery(rawDiscovery, maxCandidates);
       if (discovery.skippedSheets > 0) {
         addLimitation(col, `skipped ${discovery.skippedSheets} cross-origin stylesheet(s)`);
       }
-      if (discovery.truncated) {
-        markTruncated(col, `micro interaction candidates capped at ${maxCandidates}`);
+      const capMessage = (cap: string): string => {
+        if (cap.startsWith("candidates-")) {
+          return `micro interaction candidates capped at ${cap.slice("candidates-".length)}`;
+        }
+        const messages: Record<string, string> = {
+          "cssom-sheets": "CSSOM walk capped at 200 stylesheets",
+          "cssom-rules-per-level": "CSSOM walk capped at 800 rules per level",
+          "cssom-depth": "CSSOM walk capped at 12 nesting levels",
+          "cssom-total": "CSSOM walk capped at 2000 rules",
+          "cssom-selector-parts": "CSSOM selector harvest capped at 400 parts",
+          "triggers-120": "CSS rule triggers capped at 120",
+          "rule-scan-160": "rule candidate scan capped at 160 DOM nodes",
+          "interactive-elements-32": "interactive candidate elements capped at 32",
+          "interactive-scan-160": "interactive scan capped at 160 DOM nodes",
+          "interactive-selector-80": "interactive selector matches capped at 80 nodes",
+          "discovery-truncated": "micro interaction discovery truncated",
+        };
+        return messages[cap] ?? "micro interaction discovery capped";
+      };
+      for (const cap of discovery.caps) markTruncated(col, capMessage(cap));
+      if (discovery.truncated && discovery.caps.length === 0) {
+        markTruncated(col, "micro interaction discovery capped");
       }
       if (!discovery.viewTransitionSupported) {
         col.gaps.add("unsupported-css");
@@ -3293,6 +4460,7 @@ async function captureMicroInteractionsInternal(
             interactions,
             col,
             timeout,
+            evalTimeout,
           });
           if (added >= 0 && interactions.length >= MICRO_LIMITS.maxInteractions) {
             markTruncated(col, `micro interactions capped at ${MICRO_LIMITS.maxInteractions}`);
@@ -3300,19 +4468,26 @@ async function captureMicroInteractionsInternal(
           }
         } catch (err) {
           col.gaps.add("interaction-unreachable");
-          const message = err instanceof Error ? err.message : String(err);
           addLimitation(
             col,
-            `action ${candidate.action} failed on ${candidate.triggerSelector}: ${message}`,
+            `action ${candidate.action} failed (${errorClass(err)}) on ${candidate.triggerSelector}`,
           );
         } finally {
           try {
-            await page.evaluate(MICRO_CLEANUP_SNIPPET, { index: candidate.index });
+            await withTimeout(
+              page.evaluate(MICRO_CLEANUP_SNIPPET, { index: candidate.index }),
+              Math.min(evalTimeout, 1000),
+              "cleanup",
+            );
           } catch {}
         }
       }
       try {
-        await page.evaluate(MICRO_CLEANUP_SNIPPET, { maxIndex: Math.max(0, candidateCount) });
+        await withTimeout(
+          page.evaluate(MICRO_CLEANUP_SNIPPET, { maxIndex: Math.max(0, candidateCount) }),
+          Math.min(evalTimeout, 1000),
+          "cleanup-all",
+        );
       } catch {}
     } finally {
       if (session) {
@@ -3326,10 +4501,67 @@ async function captureMicroInteractionsInternal(
         } catch {}
       }
     }
-  } finally {
-    // session/browser are closed above; keep outer catch minimal.
   }
   return { interactions, candidateCount, hasTouch };
+}
+
+function emptySampler(): SamplerData {
+  return { samples: [], elapsedMs: 0, truncated: false, stopReason: "", caps: [] };
+}
+
+function applySamplerCaps(col: Collector, sampler: SamplerData): void {
+  for (const cap of sampler.caps) {
+    if (cap.startsWith("sampler-descendants-")) {
+      markTruncated(col, `sampler descendants capped at ${cap.slice("sampler-descendants-".length)}`);
+    } else if (cap === "sampler-scan-120") {
+      markTruncated(col, "sampler scan capped at 120 nodes");
+    } else if (cap === "sampler-max-samples") {
+      markTruncated(col, `sampler capped at ${MICRO_LIMITS.maxSamples} samples`);
+    } else if (cap === "sampler-max-duration") {
+      markTruncated(col, `sampler capped at ${MICRO_LIMITS.maxDurationMs}ms`);
+    }
+  }
+  if (sampler.truncated && sampler.caps.length === 0) {
+    markTruncated(
+      col,
+      `micro interaction sampling capped at ${MICRO_LIMITS.maxSamples} samples / ${MICRO_LIMITS.maxDurationMs}ms`,
+    );
+  }
+}
+
+function interactionsEquivalent(a: MotionInteraction, b: MotionInteraction): boolean {
+  try {
+    if ((a.pseudo ?? "") !== (b.pseudo ?? "")) return false;
+    if ((a.mechanism ?? "") !== (b.mechanism ?? "")) return false;
+    if (a.reverse !== b.reverse) return false;
+    if (a.timing.durationMs !== b.timing.durationMs) return false;
+    if (a.timing.delayMs !== b.timing.delayMs) return false;
+    if ((a.timing.easing.normalized ?? a.timing.easing.raw ?? "") !== (b.timing.easing.normalized ?? b.timing.easing.raw ?? "")) {
+      return false;
+    }
+    if (a.states.length !== b.states.length) return false;
+    const stateKind = (name: string): string =>
+      name === "rest" || name === "settled" || name === "leaving" || name === "reverse"
+        ? name
+        : "action";
+    for (let i = 0; i < a.states.length; i++) {
+      const sa = a.states[i]!;
+      const sb = b.states[i]!;
+      if (stateKind(sa.name) !== stateKind(sb.name)) return false;
+      if (JSON.stringify(sa.styles) !== JSON.stringify(sb.styles)) return false;
+      if (JSON.stringify(sa.attrs) !== JSON.stringify(sb.attrs)) return false;
+    }
+    if (a.channels.length !== b.channels.length) return false;
+    for (let i = 0; i < a.channels.length; i++) {
+      const ca = a.channels[i]!;
+      const cb = b.channels[i]!;
+      if (ca.property !== cb.property) return false;
+      if (JSON.stringify(ca.keyframes) !== JSON.stringify(cb.keyframes)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function probeCandidate(args: {
@@ -3340,440 +4572,810 @@ async function probeCandidate(args: {
   interactions: MotionInteraction[];
   col: Collector;
   timeout: number;
+  evalTimeout: number;
 }): Promise<number> {
-  const { page, session, candidate, discovery, interactions, col, timeout } = args;
+  const { page, session, candidate, discovery, interactions, col, timeout, evalTimeout } = args;
   const action = candidate.action;
   const actionStart = Date.now();
-  const selector = "[data-__midx='" + candidate.index + "']";
-  let locator: any = null;
-  try {
-    locator = page.locator(selector);
-  } catch {
-    locator = null;
-  }
-  const rawRest = await page.evaluate(MICRO_SNAPSHOT_SNIPPET, {
-    index: candidate.index,
-    maxDescendants: MICRO_LIMITS.maxDescendants,
-  });
-  const restSnap = sanitizeSnapshot(rawRest, MICRO_LIMITS.maxDescendants);
-  if (!restSnap || !locator) {
-    col.gaps.add("interaction-unreachable");
-    addLimitation(col, `candidate unreachable: ${candidate.triggerSelector}`);
-    return 0;
-  }
-  const triggerRest = restSnap[0]!;
-  const pseudoKeys: string[] = [triggerRest.key];
-  for (let i = 1; i < restSnap.length; i++) {
-    const el = restSnap[i]!;
-    const b = el.pseudo["::before"].styles.content;
-    const a = el.pseudo["::after"].styles.content;
-    if (
-      (b && b !== "none" && b !== "normal" && b !== '""') ||
-      (a && a !== "none" && a !== "normal" && a !== '""')
-    ) {
-      pseudoKeys.push(el.key);
-    }
-  }
-
+  const triggerSelector = redactSelector(candidate.triggerSelector, MAX_SELECTOR) || "*";
+  const pointer: PointerState = { down: false };
+  const evalSafe = <T>(promise: Promise<T>, label: string, ms = evalTimeout): Promise<T> =>
+    withTimeout(promise, ms, label);
   let samplerStarted = false;
   const startSampler = async (): Promise<void> => {
     try {
-      const ok = await page.evaluate(MICRO_SAMPLER_START_SNIPPET, {
-        index: candidate.index,
-        maxSamples: MICRO_LIMITS.maxSamples,
-        maxDurationMs: MICRO_LIMITS.maxDurationMs,
-        maxDescendants: MICRO_LIMITS.maxDescendants,
-        pseudoKeys,
-      });
+      const ok = await evalSafe(
+        page.evaluate(MICRO_SAMPLER_START_SNIPPET, {
+          index: candidate.index,
+          maxSamples: MICRO_LIMITS.maxSamples,
+          maxDurationMs: MICRO_LIMITS.maxDurationMs,
+          maxDescendants: MICRO_LIMITS.maxDescendants,
+          pseudoKeys,
+        }),
+        "sampler-start",
+      );
       samplerStarted = ok === true;
     } catch {
       samplerStarted = false;
     }
   };
   const finishSampler = async (): Promise<SamplerData> => {
-    if (!samplerStarted) return { samples: [], elapsedMs: 0, truncated: false, stopReason: "" };
+    if (!samplerStarted) return emptySampler();
     samplerStarted = false;
     try {
-      const raw = await page.evaluate(MICRO_SAMPLER_FINISH_SNIPPET, {
-        maxWaitMs: MICRO_LIMITS.maxDurationMs + 200,
-      });
+      const raw = await evalSafe(
+        page.evaluate(MICRO_SAMPLER_FINISH_SNIPPET, {
+          maxWaitMs: MICRO_LIMITS.maxDurationMs + 200,
+        }),
+        "sampler-finish",
+        Math.max(evalTimeout, 200),
+      );
       return sanitizeSampler(raw);
     } catch {
-      return { samples: [], elapsedMs: 0, truncated: false, stopReason: "" };
+      return emptySampler();
     }
   };
-
-  let actionOk = false;
-  let actionError: unknown = null;
-  let midSnap: SnapElement[] | null = null;
-  let settledSnap: SnapElement[] | null = null;
-  let sampler: SamplerData = { samples: [], elapsedMs: 0, truncated: false, stopReason: "" };
-  let runtime: RawRuntimeCapture | null = null;
-  let cdpEvents: CdpAnimationEvent[] = [];
-
-  await startSampler();
-  try {
-    if (session) {
+  let pseudoKeys: string[] = [];
+  let addedCount = 0;
+  const pointerRelease = async (): Promise<void> => {
+    if (pointer.down) {
       try {
-        await session.reset();
+        await page.mouse.move(0, 0);
+      } catch {}
+      try {
+        await page.mouse.up();
+      } catch {}
+      pointer.down = false;
+    } else {
+      try {
+        await page.mouse.move(0, 0);
       } catch {}
     }
-    await performAction({
-      page,
-      locator,
-      action,
-      timeout,
-      rect: triggerRest.rect,
-    });
-    actionOk = true;
-  } catch (err) {
-    actionError = err;
-  }
-  try {
-    if (actionOk) {
-      try {
-        const rawMid = await page.evaluate(MICRO_SNAPSHOT_SNIPPET, {
-          index: candidate.index,
-          maxDescendants: MICRO_LIMITS.maxDescendants,
-        });
-        midSnap = sanitizeSnapshot(rawMid, MICRO_LIMITS.maxDescendants);
-      } catch {
-        midSnap = null;
-      }
-    }
-    sampler = await finishSampler();
-    if (sampler.truncated) {
-      markTruncated(col, `micro interaction sampling capped at ${MICRO_LIMITS.maxDurationMs}ms`);
-    }
-    if (actionOk) {
-      try {
-        const rawSettled = await page.evaluate(MICRO_SNAPSHOT_SNIPPET, {
-          index: candidate.index,
-          maxDescendants: MICRO_LIMITS.maxDescendants,
-        });
-        settledSnap = sanitizeSnapshot(rawSettled, MICRO_LIMITS.maxDescendants);
-      } catch {
-        settledSnap = null;
-      }
-      if (session) {
-        try {
-          runtime = await session.read();
-        } catch {
-          runtime = null;
-        }
-        try {
-          cdpEvents = session.cdp?.events ? [...session.cdp.events] : [];
-        } catch {
-          cdpEvents = [];
-        }
-      }
-    }
-  } finally {
-    if (samplerStarted) await finishSampler();
-  }
-
-  if (!actionOk) {
-    col.gaps.add("interaction-unreachable");
-    const message = actionError instanceof Error ? actionError.message : String(actionError);
-    addLimitation(
-      col,
-      `action ${action} failed on ${candidate.triggerSelector}: ${message}`,
-    );
-    return 0;
-  }
-  if (!settledSnap) {
-    col.gaps.add("interaction-unreachable");
-    addLimitation(col, `settled snapshot unavailable: ${candidate.triggerSelector}`);
-    return 0;
-  }
-
-  const triggerSettled = settledSnap[0]!;
-  const viewTransition = !!(runtime && runtime.viewTransitions.length > 0);
-  const targets: TargetChange[] = [];
-
-  const pushTarget = (
-    restEl: SnapElement,
-    settledEl: SnapElement,
-    isTrigger: boolean,
-    pseudo?: "::before" | "::after",
-  ): void => {
-    const restStyles = targetStyles(restEl, pseudo);
-    const settledStyles = targetStyles(settledEl, pseudo);
-    const changedProps = changedPropsBetween(restStyles, settledStyles, !!pseudo);
-    const changedAttrs = pseudo ? {} : changedAttrsBetween(restEl.attrs, settledEl.attrs);
-    if (changedProps.length === 0 && Object.keys(changedAttrs).length === 0) return;
-    targets.push({
-      restEl,
-      settledEl,
-      ...(pseudo ? { pseudo } : {}),
-      changedProps,
-      changedAttrs,
-      isTrigger,
-    });
   };
 
-  const pseudoGenerated = (el: SnapElement, pseudo: "::before" | "::after"): boolean => {
-    const content = (el.pseudo[pseudo].styles.content ?? "").trim();
-    return (
-      content !== "" &&
-      content !== "none" &&
-      content !== "normal" &&
-      content !== '""' &&
-      content !== "''"
-    );
-  };
-  const hasPseudoChange = (
-    restEl: SnapElement,
-    settledEl: SnapElement,
-    pseudo: "::before" | "::after",
-  ): boolean => {
-    if (!pseudoGenerated(restEl, pseudo) && !pseudoGenerated(settledEl, pseudo)) return false;
-    return (
-      changedPropsBetween(
-        restEl.pseudo[pseudo].styles,
-        settledEl.pseudo[pseudo].styles,
-        true,
-      ).length > 0
-    );
-  };
-
-  // Trigger itself + pseudo-elements.
-  pushTarget(triggerRest, triggerSettled, true);
-  if (hasPseudoChange(triggerRest, triggerSettled, "::before")) {
-    pushTarget(triggerRest, triggerSettled, true, "::before");
-  }
-  if (hasPseudoChange(triggerRest, triggerSettled, "::after")) {
-    pushTarget(triggerRest, triggerSettled, true, "::after");
-  }
-  // Descendants (matched by stable key).
-  const restByKey = new Map<string, SnapElement>();
-  for (const el of restSnap) restByKey.set(el.key, el);
-  for (let i = 1; i < settledSnap.length; i++) {
-    const settledEl = settledSnap[i]!;
-    const restEl = restByKey.get(settledEl.key);
-    if (!restEl) continue;
-    pushTarget(restEl, settledEl, false);
-    if (hasPseudoChange(restEl, settledEl, "::before")) {
-      pushTarget(restEl, settledEl, false, "::before");
-    }
-    if (hasPseudoChange(restEl, settledEl, "::after")) {
-      pushTarget(restEl, settledEl, false, "::after");
-    }
-  }
-
-  const hasChanges = targets.length > 0 || viewTransition;
-  if (!hasChanges) return 0;
-
-  // Reverse action + bounded reverse sampler.
-  let reversePerformed = false;
-  let finalSnap: SnapElement[] | null = null;
-  const reverseStart = Date.now();
-  await startSampler();
   try {
-    await reverseAction({
-      page,
-      locator,
-      action,
-      timeout,
-      rect: triggerSettled.rect,
-      index: candidate.index,
-    });
-    reversePerformed = true;
-  } catch (err) {
-    reversePerformed = false;
-    addLimitation(
-      col,
-      `reverse action ${action} failed on ${candidate.triggerSelector}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-  try {
-    await finishSampler();
+    const selector = "[data-__midx='" + candidate.index + "']";
+    let locator: any = null;
     try {
-      const rawFinal = await page.evaluate(MICRO_SNAPSHOT_SNIPPET, {
+      locator = page.locator(selector);
+    } catch {
+      locator = null;
+    }
+    const rawRest = await evalSafe(
+      page.evaluate(MICRO_SNAPSHOT_SNIPPET, {
         index: candidate.index,
         maxDescendants: MICRO_LIMITS.maxDescendants,
-      });
-      finalSnap = sanitizeSnapshot(rawFinal, MICRO_LIMITS.maxDescendants);
-    } catch {
-      finalSnap = null;
+      }),
+      "snapshot-rest",
+    );
+    const restData = sanitizeSnapshot(rawRest, MICRO_LIMITS.maxDescendants);
+    if (!restData || !locator) {
+      col.gaps.add("interaction-unreachable");
+      addLimitation(col, `candidate unreachable: ${triggerSelector}`);
+      return 0;
     }
-  } finally {
-    if (samplerStarted) await finishSampler();
-  }
-  const reverseAt = Date.now();
+    const restSnap = restData.elements;
+    let snapshotTruncated = false;
+    const noteSnapshotTruncation = (data: SnapshotData, phase: string): void => {
+      if (!data.truncated) return;
+      snapshotTruncated = true;
+      if (data.descendantsCapped) {
+        markTruncated(col, `snapshot ${phase} descendants capped at ${MICRO_LIMITS.maxDescendants}`);
+      }
+      if (data.scanCapped) markTruncated(col, `snapshot ${phase} scan capped at 120 nodes`);
+      if (!data.descendantsCapped && !data.scanCapped) {
+        markTruncated(col, `snapshot ${phase} truncated`);
+      }
+    };
+    noteSnapshotTruncation(restData, "rest");
+    const triggerRest = restSnap[0]!;
+    pseudoKeys = [triggerRest.key];
+    for (let i = 1; i < restSnap.length; i++) {
+      const el = restSnap[i]!;
+      const b = el.pseudo["::before"].styles.content;
+      const a = el.pseudo["::after"].styles.content;
+      if (
+        (b && b !== "none" && b !== "normal" && b !== '""') ||
+        (a && a !== "none" && a !== "normal" && a !== '""')
+      ) {
+        pseudoKeys.push(el.key);
+      }
+    }
 
-  const triggerSelector = redactMotionLabel(candidate.triggerSelector, MAX_SELECTOR) || "*";
-  const actionElapsed = Math.max(0, reverseStart - actionStart);
-  const settledTimestamp = Math.max(1, sampler.elapsedMs || reverseStart - actionStart);
-  const midTimestamp = Math.min(settledTimestamp, Math.max(0, Math.round(actionElapsed / 2)));
-  const reverseTimestamp = Math.max(settledTimestamp + 1, reverseAt - actionStart);
+    let preAnims: PreAnimation[] = [];
+    try {
+      const rawAnims = await evalSafe(page.evaluate(MICRO_ANIMATION_SNAPSHOT_SNIPPET), "animations");
+      preAnims = sanitizePreAnimations(rawAnims);
+    } catch {
+      preAnims = [];
+    }
+    let preDoc: DocState = { body: {}, html: {} };
+    try {
+      const rawDoc = await evalSafe(page.evaluate(MICRO_DOC_STATE_SNIPPET), "doc-pre");
+      preDoc = sanitizeDocState(rawDoc);
+    } catch {
+      preDoc = { body: {}, html: {} };
+    }
 
-  let addedCount = 0;
-  const maxToAdd = MICRO_LIMITS.maxInteractions - interactions.length;
-  const candidateTargets: TargetChange[] = [...targets];
-  if (viewTransition && !candidateTargets.some((t) => t.isTrigger && !t.pseudo)) {
-    // View transition may toggle page state without changing trigger styles.
-    candidateTargets.unshift({
-      restEl: triggerRest,
-      settledEl: triggerSettled,
-      changedProps: [],
-      changedAttrs: {},
-      isTrigger: true,
-    });
-  }
+    let actionOk = false;
+    let actionError: unknown = null;
+    let midSnap: SnapElement[] | null = null;
+    let settledSnap: SnapElement[] | null = null;
+    let sampler: SamplerData = emptySampler();
+    let runtime: RawRuntimeCapture | null = null;
+    let cdpEvents: CdpAnimationEvent[] = [];
 
-  for (const target of candidateTargets) {
-    if (addedCount >= maxToAdd) {
-      markTruncated(col, `micro interactions capped at ${MICRO_LIMITS.maxInteractions}`);
-      break;
+    const readSnapshot = async (phase: string): Promise<SnapshotData | null> => {
+      try {
+        const raw = await evalSafe(
+          page.evaluate(MICRO_SNAPSHOT_SNIPPET, {
+            index: candidate.index,
+            maxDescendants: MICRO_LIMITS.maxDescendants,
+          }),
+          "snapshot-" + phase,
+        );
+        const data = sanitizeSnapshot(raw, MICRO_LIMITS.maxDescendants);
+        if (data) noteSnapshotTruncation(data, phase);
+        return data;
+      } catch {
+        return null;
+      }
+    };
+
+    await startSampler();
+    try {
+      if (session) {
+        try {
+          await evalSafe(session.reset(), "recorder-reset");
+        } catch {}
+      }
+      await evalSafe(
+        performAction({
+          page,
+          locator,
+          action,
+          timeout,
+          rect: triggerRest.rect,
+          pointer,
+        }),
+        "action",
+        timeout + 1000,
+      );
+      actionOk = true;
+    } catch (err) {
+      actionError = err;
     }
     try {
-      const restStyles = targetStyles(target.restEl, target.pseudo);
-      const settledStyles = targetStyles(target.settledEl, target.pseudo);
-      let targetSelector = triggerSelector;
-      if (!target.isTrigger) {
-        const desc = redactMotionLabel(target.settledEl.selector, MAX_SELECTOR) || "*";
-        const combined = triggerSelector + " " + desc;
-        targetSelector = redactMotionLabel(combined, MAX_SELECTOR) || triggerSelector;
+      if (actionOk) {
+        const midData = await readSnapshot("acting");
+        midSnap = midData ? midData.elements : null;
       }
-      const resolved = resolveTargetMotion({
-        restEl: target.restEl,
-        settledEl: target.settledEl,
-        ...(target.pseudo ? { pseudo: target.pseudo } : {}),
-        changedProps: target.changedProps,
-        restStyles,
-        samples: sampler.samples,
-        runtime,
-        cdpEvents,
-        sourceSelector: candidate.triggerSelector,
-        isTrigger: target.isTrigger,
-        action,
-        viewTransition: viewTransition && target.isTrigger && !target.pseudo,
-      });
-      const channelResult = buildChannels({
-        restEl: target.restEl,
-        settledEl: target.settledEl,
-        targetKey: target.settledEl.key,
-        ...(target.pseudo ? { pseudo: target.pseudo } : {}),
-        changedProps: target.changedProps,
-        samples: sampler.samples,
-        waapiRows: resolved.waapiRows,
-      });
-      if (channelResult.truncated) {
-        markTruncated(col, "micro interaction channels capped");
-      }
-      const gaps: MotionGapCode[] = [...resolved.gaps];
-      for (const g of channelResult.gaps) addInteractionGap(gaps, g);
-      if (!discovery.viewTransitionSupported && (action === "click" || action === "toggle")) {
-        addInteractionGap(gaps, "unsupported-css");
-      }
-      if (resolved.mechanism === "view-transition") {
-        addInteractionGap(gaps, "unsupported-css");
-        addLimitation(col, "view transition pseudo-element trees are not inspectable");
-      }
-
-      const states: MotionInteractionState[] = [];
-      const restStateStyles = pickStateStyles(restStyles, target.changedProps);
-      const settledStateStyles = pickStateStyles(settledStyles, target.changedProps);
-      const midEl = midSnap ? midSnap.find((el) => el.key === target.settledEl.key) : undefined;
-      const midStyles = midEl
-        ? pickStateStyles(targetStyles(midEl, target.pseudo), target.changedProps)
-        : settledStateStyles;
-      const midAttrs = midEl ? midEl.attrs : target.settledEl.attrs;
-      const restAttrs: Record<string, string> = {};
-      const unionAttrKeys = new Set([
-        ...Object.keys(target.restEl.attrs),
-        ...Object.keys(target.settledEl.attrs),
-      ]);
-      for (const key of unionAttrKeys) {
-        const value = target.pseudo
-          ? (target.settledEl.attrs[key] ?? "")
-          : (target.restEl.attrs[key] ?? "");
-        if (value !== undefined) restAttrs[key] = redactMotionText(value, MAX_VALUE);
-      }
-      const settledAttrs: Record<string, string> = {};
-      for (const key of unionAttrKeys) {
-        const value = target.pseudo
-          ? (target.settledEl.attrs[key] ?? "")
-          : (target.settledEl.attrs[key] ?? "");
-        if (value !== undefined) settledAttrs[key] = redactMotionText(value, MAX_VALUE);
-      }
-      states.push({
-        name: "rest",
-        styles: restStateStyles,
-        attrs: restAttrs,
-        timestampMs: 0,
-      });
-      states.push({
-        name: action,
-        styles: midStyles,
-        attrs: redactAttrRecord(midAttrs),
-        timestampMs: midTimestamp,
-      });
-      states.push({
-        name: "settled",
-        styles: settledStateStyles,
-        attrs: settledAttrs,
-        timestampMs: settledTimestamp,
-      });
-
-      const returned = reversePerformed
-        ? targetReturnedToRest(restSnap, finalSnap, target.settledEl.key, target.pseudo)
-        : false;
-      if (reversePerformed && finalSnap) {
-        const finalEl = finalSnap.find((el) => el.key === target.settledEl.key);
-        if (finalEl) {
-          states.push({
-            name: "reverse",
-            styles: pickStateStyles(targetStyles(finalEl, target.pseudo), target.changedProps),
-            attrs: redactAttrRecord(finalEl.attrs),
-            timestampMs: reverseTimestamp,
-          });
+      sampler = await finishSampler();
+      applySamplerCaps(col, sampler);
+      if (actionOk) {
+        const settledData = await readSnapshot("settled");
+        settledSnap = settledData ? settledData.elements : null;
+        if (session) {
+          try {
+            runtime = await evalSafe(session.read(), "recorder-read");
+          } catch {
+            runtime = null;
+          }
+          try {
+            cdpEvents = session.cdp?.events ? [...session.cdp.events] : [];
+          } catch {
+            cdpEvents = [];
+          }
         }
       }
+    } finally {
+      if (samplerStarted) sampler = await finishSampler();
+    }
 
-      const id = `micro-${interactions.length + 1}`;
-      const interaction: MotionInteraction = {
-        id,
-        triggerSelector,
-        action,
-        targetSelector,
-        ...(target.pseudo ? { pseudo: target.pseudo } : {}),
-        ...(resolved.mechanism ? { mechanism: resolved.mechanism } : {}),
-        states,
-        channels: channelResult.channels,
-        timing: {
-          ...resolved.timing,
-          easing: resolved.timing.easing ?? emptyEasing(),
-        },
-        reverse: returned,
-        provenance: resolved.provenance,
-        confidence: resolved.confidence,
-        gaps,
-      };
-      interactions.push(interaction);
-      addedCount++;
-      for (const g of gaps) col.gaps.add(g);
-    } catch (err) {
+    if (!actionOk) {
       col.gaps.add("interaction-unreachable");
+      addLimitation(col, `action ${action} failed (${errorClass(actionError)}) on ${triggerSelector}`);
+      return 0;
+    }
+    if (!settledSnap) {
+      col.gaps.add("interaction-unreachable");
+      addLimitation(col, `settled snapshot unavailable: ${triggerSelector}`);
+      return 0;
+    }
+    const samplingTruncated =
+      sampler.truncated ||
+      sampler.caps.length > 0 ||
+      snapshotTruncated;
+    const triggerSettled = settledSnap[0]!;
+    const viewTransition = !!(runtime && runtime.viewTransitions.length > 0);
+    let postDoc: DocState = preDoc;
+    if (viewTransition) {
+      try {
+        const rawPostDoc = await evalSafe(page.evaluate(MICRO_DOC_STATE_SNIPPET), "doc-post");
+        postDoc = sanitizeDocState(rawPostDoc);
+      } catch {
+        postDoc = preDoc;
+      }
+    }
+    const targets: TargetChange[] = [];
+    const samplerDivergence = (
+      restEl: SnapElement,
+      pseudo?: "::before" | "::after",
+    ): { props: string[]; attrs: Record<string, string> } => {
+      const restStyles = targetStyles(restEl, pseudo);
+      const propSet = new Set<string>();
+      const attrDiff: Record<string, string> = {};
+      const list = pseudo ? WATCH_PROPS_ALL : MICRO_WATCH_PROPS;
+      for (const frame of sampler.samples) {
+        const styles = sampleStylesFor(frame, restEl.key, pseudo);
+        if (styles) {
+          for (const prop of list) {
+            if (styles[prop] === undefined || restStyles[prop] === undefined) continue;
+            if (styles[prop] !== restStyles[prop]) propSet.add(prop);
+          }
+        }
+        if (!pseudo) {
+          const frameEl = frame.els.find((e) => e.key === restEl.key);
+          if (frameEl) {
+            const diff = changedAttrsBetween(restEl.attrs, frameEl.attrs);
+            for (const key of Object.keys(diff)) attrDiff[key] = diff[key]!;
+          }
+        }
+      }
+      return { props: Array.from(propSet), attrs: attrDiff };
+    };
+    const runtimeMatches = (
+      el: SnapElement,
+      pseudo?: "::before" | "::after",
+      changedProps: string[] = [],
+    ): { hasMatch: boolean; props: string[] } => {
+      if (!runtime) return { hasMatch: false, props: [] };
+      const waapi = findWaapiMatches(runtime.waapi, el, pseudo, changedProps, preAnims);
+      const gsap = findGsapMatch(runtime.gsap, el, candidate.triggerSelector);
+      const cdp =
+        (action === "click" || action === "toggle") && changedProps.length === 0
+          ? null
+          : matchCdpEvent(cdpEvents, el, preAnims);
+      const props: string[] = [];
+      for (const row of waapi) {
+        for (const p of waapiProps(row)) {
+          const norm = normalizePropKey(p);
+          for (const wp of MICRO_WATCH_PROPS) {
+            if (normalizePropKey(wp) === norm && !props.includes(wp)) props.push(wp);
+          }
+        }
+      }
+      return { hasMatch: waapi.length > 0 || !!gsap || !!cdp, props };
+    };
+    const pushTarget = (
+      restEl: SnapElement,
+      settledEl: SnapElement,
+      isTrigger: boolean,
+      pseudo?: "::before" | "::after",
+    ): void => {
+      const restStyles = targetStyles(restEl, pseudo);
+      const settledStyles = targetStyles(settledEl, pseudo);
+      const preSet = preAnimatedPropsFor(preAnims, settledEl, pseudo);
+      const snapshotProps = changedPropsBetween(restStyles, settledStyles, !!pseudo);
+      const divergence = samplerDivergence(restEl, pseudo);
+      const snapshotAttrs = pseudo ? {} : changedAttrsBetween(restEl.attrs, settledEl.attrs);
+      const newCssAnimation =
+        cssAnimationTiming(
+          targetMeta(settledEl, pseudo),
+          targetMeta(restEl, pseudo),
+        ) !== null;
+      const runtimeInfo = runtimeMatches(
+        settledEl,
+        pseudo,
+        snapshotProps.filter((p) => !preSet.has(normalizePropKey(p))),
+      );
+      const union = new Set<string>(snapshotProps);
+      const allowSamplerDivergence =
+        action !== "click" && action !== "toggle" ? true : newCssAnimation || runtimeInfo.hasMatch;
+      if (allowSamplerDivergence) {
+        for (const p of divergence.props) union.add(p);
+      }
+      const changedProps = Array.from(union).filter((p) => !preSet.has(normalizePropKey(p)));
+      const changedAttrs = pseudo
+        ? {}
+        : { ...(action === "click" || action === "toggle" ? {} : divergence.attrs), ...snapshotAttrs };
+      if (runtimeInfo.hasMatch && runtimeInfo.props.length > 0) {
+        for (const p of runtimeInfo.props) {
+          if (!preSet.has(normalizePropKey(p)) && !changedProps.includes(p)) changedProps.push(p);
+        }
+      }
+      if (
+        changedProps.length === 0 &&
+        Object.keys(changedAttrs).length === 0 &&
+        !runtimeInfo.hasMatch &&
+        !newCssAnimation
+      ) {
+        return;
+      }
+      targets.push({
+        restEl,
+        settledEl,
+        ...(pseudo ? { pseudo } : {}),
+        changedProps,
+        changedAttrs,
+        isTrigger,
+      });
+    };
+
+    const pseudoGenerated = (el: SnapElement, pseudo: "::before" | "::after"): boolean => {
+      const content = (el.pseudo[pseudo].styles.content ?? "").trim();
+      return (
+        content !== "" &&
+        content !== "none" &&
+        content !== "normal" &&
+        content !== '""' &&
+        content !== "''"
+      );
+    };
+    const hasPseudoChange = (
+      restEl: SnapElement,
+      settledEl: SnapElement,
+      pseudo: "::before" | "::after",
+    ): boolean => {
+      if (!pseudoGenerated(restEl, pseudo) && !pseudoGenerated(settledEl, pseudo)) return false;
+      if (
+        changedPropsBetween(
+          restEl.pseudo[pseudo].styles,
+          settledEl.pseudo[pseudo].styles,
+          true,
+        ).length > 0
+      ) {
+        return true;
+      }
+      return samplerDivergence(restEl, pseudo).props.length > 0;
+    };
+
+    pushTarget(triggerRest, triggerSettled, true);
+    if (hasPseudoChange(triggerRest, triggerSettled, "::before")) {
+      pushTarget(triggerRest, triggerSettled, true, "::before");
+    }
+    if (hasPseudoChange(triggerRest, triggerSettled, "::after")) {
+      pushTarget(triggerRest, triggerSettled, true, "::after");
+    }
+    const restByKey = new Map<string, SnapElement>();
+    for (const el of restSnap) restByKey.set(el.key, el);
+    for (let i = 1; i < settledSnap.length; i++) {
+      const settledEl = settledSnap[i]!;
+      const restEl = restByKey.get(settledEl.key);
+      if (!restEl) continue;
+      pushTarget(restEl, settledEl, false);
+      if (hasPseudoChange(restEl, settledEl, "::before")) {
+        pushTarget(restEl, settledEl, false, "::before");
+      }
+      if (hasPseudoChange(restEl, settledEl, "::after")) {
+        pushTarget(restEl, settledEl, false, "::after");
+      }
+    }
+
+    const hasChanges = targets.length > 0 || viewTransition;
+    if (!hasChanges) return 0;
+
+    // Reverse action + bounded reverse sampler (kept for leaving/reverse states).
+    let reversePerformed = false;
+    let finalSnap: SnapElement[] | null = null;
+    let reverseSampler: SamplerData = emptySampler();
+    let finalDoc: DocState | null = null;
+    const reverseStart = Date.now();
+    await startSampler();
+    try {
+      await evalSafe(
+        reverseAction({
+          page,
+          locator,
+          action,
+          timeout,
+          index: candidate.index,
+          pointer,
+        }),
+        "reverse-action",
+        timeout + 1000,
+      );
+      reversePerformed = true;
+    } catch (err) {
+      reversePerformed = false;
       addLimitation(
         col,
-        `interaction build failed for ${candidate.triggerSelector}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        `reverse action ${action} failed (${errorClass(err)}) on ${triggerSelector}`,
       );
     }
-  }
-  if (viewTransition) {
     try {
-      // A live view-transition pseudo tree can swallow pointer input for the
-      // next candidate; give it time to settle before probing onward.
-      await page.waitForTimeout(500);
+      reverseSampler = await finishSampler();
+      applySamplerCaps(col, reverseSampler);
+      if (reversePerformed || reverseSampler.samples.length > 0) {
+        const finalData = await readSnapshot("reverse");
+        finalSnap = finalData ? finalData.elements : null;
+        if (viewTransition) {
+          try {
+            const rawFinalDoc = await evalSafe(
+              page.evaluate(MICRO_DOC_STATE_SNIPPET),
+              "doc-final",
+            );
+            finalDoc = sanitizeDocState(rawFinalDoc);
+          } catch {
+            finalDoc = null;
+          }
+        }
+      }
+    } finally {
+      if (samplerStarted) reverseSampler = await finishSampler();
+    }
+    const reverseAt = Date.now();
+    const reverseSamplingTruncated =
+      samplingTruncated || reverseSampler.truncated || reverseSampler.caps.length > 0;
+
+    const actionElapsed = Math.max(0, reverseStart - actionStart);
+    const settledTimestamp = Math.max(1, sampler.elapsedMs || actionElapsed);
+    const midTimestamp = Math.min(settledTimestamp, Math.max(0, Math.round(actionElapsed / 2)));
+    const reverseTimestamp = Math.max(settledTimestamp + 1, reverseAt - actionStart);
+    const reverseStartElapsed = Math.max(settledTimestamp, reverseStart - actionStart);
+    const maxToAdd = MICRO_LIMITS.maxInteractions - interactions.length;
+
+    const candidateTargets: TargetChange[] = [];
+    if (viewTransition) {
+      const docTargets: TargetChange[] = [];
+      for (const rootName of ["body", "html"] as const) {
+        const restAttrs = preDoc[rootName];
+        const settledAttrs = postDoc[rootName];
+        const diff = changedAttrsBetween(restAttrs, settledAttrs);
+        const changedKeys = Object.keys(diff);
+        if (changedKeys.length === 0) continue;
+        addLimitation(
+          col,
+          `view transition document state changed (${rootName}: ${changedKeys.join(", ")})`,
+        );
+        docTargets.push({
+          restEl: triggerRest,
+          settledEl: triggerSettled,
+          changedProps: [],
+          changedAttrs: diff,
+          isTrigger: false,
+          docState: {
+            targetSelector: rootName,
+            restAttrs,
+            settledAttrs,
+            finalAttrs: finalDoc ? finalDoc[rootName] : null,
+            changedKeys,
+          },
+        });
+      }
+      candidateTargets.push(...docTargets);
+    }
+    candidateTargets.push(...targets);
+    if (viewTransition && !candidateTargets.some((t) => t.isTrigger && !t.pseudo && !t.docState)) {
+      candidateTargets.push({
+        restEl: triggerRest,
+        settledEl: triggerSettled,
+        changedProps: [],
+        changedAttrs: {},
+        isTrigger: true,
+      });
+    }
+
+    for (const target of candidateTargets) {
+      if (addedCount >= maxToAdd) {
+        markTruncated(col, `micro interactions capped at ${MICRO_LIMITS.maxInteractions}`);
+        break;
+      }
+      try {
+        const restStyles = targetStyles(target.restEl, target.pseudo);
+        const settledStyles = targetStyles(target.settledEl, target.pseudo);
+        const gaps: MotionGapCode[] = [];
+        const states: MotionInteractionState[] = [];
+        let targetSelector = triggerSelector;
+        let mechanism: MotionMechanism | undefined;
+        let channels: MotionPropertyChannel[] = [];
+        let timing: MotionTiming = emptyTiming();
+        let provenance: MotionProvenance = "observed-time-series";
+        let confidence = 0.8;
+        let returned = false;
+        let midStyles: Record<string, string> = {};
+        let midAttrs: Record<string, string> = {};
+        let restAttrs: Record<string, string> = {};
+        let settledAttrs: Record<string, string> = {};
+
+        if (target.docState) {
+          targetSelector = target.docState.targetSelector;
+          mechanism = "view-transition";
+          provenance = "runtime-api";
+          confidence = 0.9;
+          addInteractionGap(gaps, "unsupported-css");
+          const docRest = redactAttrRecord(target.docState.restAttrs);
+          const docSettled = redactAttrRecord(target.docState.settledAttrs);
+          states.push({ name: "rest", styles: {}, attrs: docRest, timestampMs: 0 });
+          states.push({ name: action, styles: {}, attrs: docSettled, timestampMs: midTimestamp });
+          states.push({ name: "settled", styles: {}, attrs: docSettled, timestampMs: settledTimestamp });
+          if (reversePerformed && target.docState.finalAttrs !== null) {
+            const docFinal = redactAttrRecord(target.docState.finalAttrs);
+            returned = attrsEquivalent(docRest, docFinal);
+            const leavingTimestamp = Math.max(
+              settledTimestamp,
+              Math.min(reverseTimestamp - 1, reverseStartElapsed),
+            );
+            states.push({ name: "leaving", styles: {}, attrs: docSettled, timestampMs: leavingTimestamp });
+            states.push({ name: "reverse", styles: {}, attrs: docFinal, timestampMs: reverseTimestamp });
+          }
+        } else {
+          if (!target.isTrigger) {
+            const rel =
+              redactSelector(
+                target.settledEl.relativePath || target.settledEl.selector,
+                MAX_SELECTOR,
+              ) || "*";
+            targetSelector =
+              redactSelector(triggerSelector + " " + rel, MAX_SELECTOR) ||
+              redactSelector(rel, MAX_SELECTOR) ||
+              triggerSelector;
+          }
+          const changeInfo = sampleChangeInfo(
+            sampler.samples,
+            target.settledEl.key,
+            target.pseudo,
+            target.changedProps,
+            restStyles,
+          );
+          const changeWindow: ChangeWindow | undefined =
+            changeInfo.firstChangeMs !== null &&
+            changeInfo.lastChangeMs !== null &&
+            changeInfo.lastChangeMs > changeInfo.firstChangeMs
+              ? { startMs: changeInfo.firstChangeMs, endMs: changeInfo.lastChangeMs }
+              : undefined;
+          const resolved = resolveTargetMotion({
+            restEl: target.restEl,
+            settledEl: target.settledEl,
+            ...(target.pseudo ? { pseudo: target.pseudo } : {}),
+            changedProps: target.changedProps,
+            restStyles,
+            samples: sampler.samples,
+            runtime,
+            cdpEvents,
+            sourceSelector: candidate.triggerSelector,
+            viewTransition: viewTransition && target.isTrigger && !target.pseudo,
+            preAnims,
+          });
+          mechanism = resolved.mechanism;
+          timing = resolved.timing;
+          provenance = resolved.provenance;
+          confidence = resolved.confidence;
+          for (const g of resolved.gaps) addInteractionGap(gaps, g);
+          if (resolved.dynamic) addInteractionGap(gaps, "snapshot-dynamic");
+          for (const lim of resolved.limitations) addLimitation(col, lim);
+          const channelResult = buildChannels({
+            restEl: target.restEl,
+            settledEl: target.settledEl,
+            targetKey: target.settledEl.key,
+            ...(target.pseudo ? { pseudo: target.pseudo } : {}),
+            changedProps: target.changedProps,
+            samples: sampler.samples,
+            ...(changeWindow ? { window: changeWindow } : {}),
+            waapiRows: resolved.waapiRows,
+          });
+          channels = channelResult.channels;
+          for (const g of channelResult.gaps) addInteractionGap(gaps, g);
+          if (channelResult.truncated) {
+            if (channelResult.limitations.length > 0) {
+              for (const msg of channelResult.limitations) markTruncated(col, msg);
+            } else {
+              markTruncated(col, "micro interaction channels truncated");
+            }
+            addInteractionGap(gaps, "budget-truncated");
+          }
+          if (reverseSamplingTruncated) addInteractionGap(gaps, "budget-truncated");
+          if (!discovery.viewTransitionSupported && (action === "click" || action === "toggle")) {
+            addInteractionGap(gaps, "unsupported-css");
+          }
+          if (resolved.mechanism === "view-transition") {
+            addInteractionGap(gaps, "unsupported-css");
+            addLimitation(col, "view transition pseudo-element trees are not inspectable");
+          }
+
+          const restStateStyles = pickStateStyles(restStyles, target.changedProps);
+          const settledStateStyles = pickStateStyles(settledStyles, target.changedProps);
+          const midEl = midSnap
+            ? midSnap.find((el) => el.key === target.settledEl.key)
+            : undefined;
+          midStyles = midEl
+            ? pickStateStyles(targetStyles(midEl, target.pseudo), target.changedProps)
+            : settledStateStyles;
+          midAttrs = redactAttrRecord(midEl ? midEl.attrs : target.settledEl.attrs);
+          const unionAttrKeys = new Set([
+            ...Object.keys(target.restEl.attrs),
+            ...Object.keys(target.settledEl.attrs),
+          ]);
+          for (const key of unionAttrKeys) {
+            const value = target.pseudo
+              ? (target.settledEl.attrs[key] ?? "")
+              : (target.restEl.attrs[key] ?? "");
+            if (value !== undefined) restAttrs[key] = redactMotionText(value, MAX_VALUE);
+          }
+          for (const key of unionAttrKeys) {
+            const value = target.settledEl.attrs[key] ?? "";
+            if (value !== undefined) settledAttrs[key] = redactMotionText(value, MAX_VALUE);
+          }
+          states.push({ name: "rest", styles: restStateStyles, attrs: restAttrs, timestampMs: 0 });
+          states.push({ name: action, styles: midStyles, attrs: midAttrs, timestampMs: midTimestamp });
+          states.push({
+            name: "settled",
+            styles: settledStateStyles,
+            attrs: settledAttrs,
+            timestampMs: settledTimestamp,
+          });
+
+          returned = reversePerformed
+            ? targetReturnedToRest(restSnap, finalSnap, target.settledEl.key, target.pseudo)
+            : false;
+          if (reversePerformed) {
+            const reverseChange = sampleChangeInfo(
+              reverseSampler.samples,
+              target.settledEl.key,
+              target.pseudo,
+              target.changedProps,
+              settledStyles,
+            );
+            const settledDiffersRest = target.changedProps.some(
+              (p) => settledStyles[p] !== restStyles[p],
+            );
+            const reverseMotion =
+              target.changedProps.length > 0 &&
+              (reverseChange.firstChangeMs !== null || settledDiffersRest);
+            if (reverseMotion) {
+              const restMeta = targetMeta(target.restEl, target.pseudo);
+              const reverseCss =
+                cssTransitionTiming(restMeta, target.changedProps) ??
+                cssAnimationTiming(restMeta);
+              let reverseDuration: number | null =
+                reverseCss?.durationMs ?? reverseChange.durationMs ?? null;
+              let reverseEasing: MotionEasingEvidence = emptyEasing();
+              if (reverseCss?.easingRaw) {
+                reverseEasing = normalizeEasingEvidence(reverseCss.easingRaw, "runtime-api");
+              } else if (reverseChange.durationMs !== null && reverseChange.durationMs > 0) {
+                reverseEasing = fitEasingFromSampleFrames({
+                  change: reverseChange,
+                  pseudo: target.pseudo,
+                  changedProps: target.changedProps,
+                  restStyles: settledStyles,
+                });
+              }
+              if (reverseDuration === null) {
+                const change = sampleChangeInfo(
+                  reverseSampler.samples,
+                  target.settledEl.key,
+                  target.pseudo,
+                  target.changedProps,
+                  settledStyles,
+                );
+                reverseDuration = change.durationMs;
+              }
+              if (reverseDuration === null) addInteractionGap(gaps, "unmeasured-duration");
+              if (reverseEasing.source === "unknown") addInteractionGap(gaps, "unmeasured-easing");
+            }
+            let leavingStyles = settledStateStyles;
+            let leavingAttrsMap = target.settledEl.attrs;
+            let leavingFrameT = 0;
+            if (reverseSampler.samples.length > 0) {
+              let chosen = reverseSampler.samples[0]!;
+              if (
+                reverseChange.firstChangeMs !== null &&
+                reverseChange.lastChangeMs !== null
+              ) {
+                const midMs =
+                  (reverseChange.firstChangeMs + reverseChange.lastChangeMs) / 2;
+                let bestDistance = Infinity;
+                for (const frame of reverseSampler.samples) {
+                  const dist = Math.abs(frame.t - midMs);
+                  if (dist < bestDistance) {
+                    bestDistance = dist;
+                    chosen = frame;
+                  }
+                }
+              }
+              leavingFrameT = chosen.t;
+              const frameEl = chosen.els.find((e) => e.key === target.settledEl.key);
+              if (frameEl) {
+                leavingAttrsMap = frameEl.attrs;
+                const frameStyles = target.pseudo
+                  ? frameEl.pseudo?.[target.pseudo] ?? null
+                  : frameEl.styles;
+                if (frameStyles) {
+                  leavingStyles = pickStateStyles(frameStyles, target.changedProps);
+                }
+              }
+            }
+            const leavingTimestamp = Math.max(
+              settledTimestamp,
+              Math.min(reverseTimestamp - 1, Math.round(reverseStartElapsed + leavingFrameT)),
+            );
+            states.push({
+              name: "leaving",
+              styles: leavingStyles,
+              attrs: redactAttrRecord(leavingAttrsMap),
+              timestampMs: leavingTimestamp,
+            });
+            if (finalSnap) {
+              const finalEl = finalSnap.find((el) => el.key === target.settledEl.key);
+              if (finalEl) {
+                states.push({
+                  name: "reverse",
+                  styles: pickStateStyles(
+                    targetStyles(finalEl, target.pseudo),
+                    target.changedProps,
+                  ),
+                  attrs: redactAttrRecord(finalEl.attrs),
+                  timestampMs: reverseTimestamp,
+                });
+              }
+            }
+          }
+        }
+
+        const dedupeKey = [
+          triggerSelector,
+          action,
+          targetSelector,
+          target.pseudo ?? "",
+        ].join("|");
+        if (col.seenInteractions.has(dedupeKey)) continue;
+
+        const interaction: MotionInteraction = {
+          id: `micro-${interactions.length + 1}`,
+          triggerSelector,
+          action,
+          targetSelector,
+          ...(target.pseudo ? { pseudo: target.pseudo } : {}),
+          ...(mechanism ? { mechanism } : {}),
+          states,
+          channels,
+          timing: {
+            ...timing,
+            easing: timing.easing ?? emptyEasing(),
+          },
+          reverse: returned,
+          provenance,
+          confidence,
+          gaps,
+        };
+        const equivalentClickOrToggle = interactions.some(
+          (other) =>
+            other.triggerSelector === triggerSelector &&
+            other.targetSelector === targetSelector &&
+            (other.pseudo ?? "") === (target.pseudo ?? "") &&
+            ((other.action === "click" && action === "toggle") ||
+              (other.action === "toggle" && action === "click")) &&
+            interactionsEquivalent(other, interaction),
+        );
+        if (equivalentClickOrToggle) continue;
+
+        col.seenInteractions.add(dedupeKey);
+        interactions.push(interaction);
+        addedCount++;
+        for (const g of gaps) col.gaps.add(g);
+      } catch {
+        col.gaps.add("interaction-unreachable");
+        addLimitation(col, `interaction build failed on ${triggerSelector}`);
+      }
+    }
+    if (viewTransition) {
+      try {
+        // A live view-transition pseudo tree can swallow pointer input for the
+        // next candidate; give it time to settle before probing onward.
+        await evalSafe(page.waitForTimeout(500), "vt-settle");
+      } catch {}
+    }
+    return addedCount;
+  } finally {
+    try {
+      await pointerRelease();
     } catch {}
+    if (samplerStarted) {
+      try {
+        await finishSampler();
+      } catch {}
+    }
   }
-  return addedCount;
 }
 
 export async function captureMicroInteractions(
@@ -3787,14 +5389,29 @@ export async function captureMicroInteractions(
     interactions = result.interactions;
   } catch (err) {
     col.gaps.add("interaction-unreachable");
-    addLimitation(
-      col,
-      `micro interaction capture failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    addLimitation(col, `micro interaction capture failed (${errorClass(err)})`);
   }
-  const finalInteractions = interactions.slice(0, MICRO_LIMITS.maxInteractions);
+  let finalInteractions = interactions.slice(0, MICRO_LIMITS.maxInteractions);
   if (interactions.length > finalInteractions.length) {
     markTruncated(col, `micro interactions capped at ${MICRO_LIMITS.maxInteractions}`);
+  }
+  // Cap serialized payload at 2M chars by dropping trailing interactions.
+  const serialized = (list: MotionInteraction[]): number => {
+    try {
+      return JSON.stringify(list).length;
+    } catch {
+      return Number.MAX_SAFE_INTEGER;
+    }
+  };
+  while (
+    finalInteractions.length > 0 &&
+    serialized(finalInteractions) > MOTION_EVIDENCE_LIMITS.maxPayloadChars
+  ) {
+    finalInteractions = finalInteractions.slice(0, -1);
+    markTruncated(
+      col,
+      `micro interaction payload capped at ${MOTION_EVIDENCE_LIMITS.maxPayloadChars} chars`,
+    );
   }
   return {
     interactions: finalInteractions,
