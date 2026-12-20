@@ -13,6 +13,7 @@ import {
   emitVite,
   extractScripts,
   isLocalRef,
+  isMotionLibraryScript,
   parseBuildArgs,
   parseRebuildSections,
   readDocumentAttrs,
@@ -242,6 +243,48 @@ describe("WHATWG JavaScript MIME type classification", () => {
     expect(next["app/layout.tsx"]).toContain("window.__headJs = 1;");
     expect(next["components/SiteScripts.tsx"]).toContain("window.__bodyJs = 1;");
     expect(next["app/layout.tsx"]).not.toContain('<script type="text/jscript">window.__headJs');
+  });
+
+  it("motion-library allowlist rejects opaque, protocol-relative and attacker-host scripts", () => {
+    const rejected = [
+      "data:text/javascript,window.__hits=1//gsap.min.js",
+      "blob:https://cdn.jsdelivr.net/gsap.min.js",
+      "javascript:alert(1)//gsap.min.js",
+      "//attacker.example/gsap.min.js",
+      "\\\\attacker.example\\gsap.min.js",
+      "https://attacker.example/gsap.min.js",
+      "https://cdn.jsdelivr.net.evil.example/npm/gsap@3.12.5/dist/gsap.min.js",
+      "https://cdn.jsdelivr.net/gh/attacker/repo/gsap.min.js",
+      "https://unpkg.com/evil-pkg/gsap.min.js",
+      "https://cdn.jsdelivr.net:8443/npm/gsap@3.12.5/dist/gsap.min.js",
+    ];
+    for (const src of rejected) expect(isMotionLibraryScript(src), src).toBe(false);
+    const accepted = [
+      "vendor/gsap.min.js",
+      "./vendor/ScrollTrigger.min.js",
+      "/vendor/lenis.min.js",
+      "https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js",
+      "https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js",
+      "https://unpkg.com/lenis@1.3.21/dist/lenis.min.js",
+      "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "https://cdn.jsdelivr.net/npm/split-type@0.3.4/dist/index.min.js",
+      "https://cdn.jsdelivr.net/npm/circletype@2.3.0/dist/circletype.min.js",
+      "https://esm.sh/three@0.160.0",
+    ];
+    for (const src of accepted) expect(isMotionLibraryScript(src), src).toBe(true);
+
+    const html = [
+      `<script src="data:text/javascript,window.__hits=1//gsap.min.js"></script>`,
+      `<script src="https://attacker.example/gsap.min.js"></script>`,
+      `<script src="//attacker.example/lenis.min.js"></script>`,
+      `<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>`,
+      `<script src="vendor/lenis.min.js"></script>`,
+    ].join("");
+    const stripped = stripExecutableScripts(`<div>${html}</div>`);
+    expect(stripped).not.toContain("data:");
+    expect(stripped).not.toContain("attacker.example");
+    expect(stripped).toContain("https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js");
+    expect(stripped).toContain("vendor/lenis.min.js");
   });
 
   it("authored mode and stripExecutableScripts drop executable legacy-MIME scripts", () => {

@@ -201,25 +201,32 @@ const pickTypeTag = (secrets: readonly string[], marker: string): string => {
 const escapeRegexChar = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const hexDigitsPattern = (hex: string): string =>
+  Array.from(hex)
+    .map((char) => (/[a-f]/i.test(char) ? `[${char.toLowerCase()}${char.toUpperCase()}]` : char))
+    .join("");
+
 // Match percent-encoded variants per character with case-insensitive hex
 // digits, covering encodeURIComponent/encodeURI and either hex letter case.
 const hexCasePattern = (encoded: string): string =>
-  encoded.replace(/%[0-9a-fA-F]{2}/g, (sequence) => {
-    let out = "%";
-    for (let index = 1; index < sequence.length; index++) {
-      const char = sequence.charAt(index);
-      out += /[a-f]/i.test(char) ? `[${char.toLowerCase()}${char.toUpperCase()}]` : char;
-    }
-    return out;
-  });
+  encoded.replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) => `%${hexDigitsPattern(hex)}`);
+
+// Second encoding layer: "%2F" -> "%252F" (the percent byte re-encoded, hex
+// digits still case-insensitive).
+const doubleEncodedPattern = (encoded: string): string =>
+  encoded.replace(
+    /%([0-9a-fA-F]{2})/g,
+    (_match, hex: string) => `%25${hexDigitsPattern(hex)}`,
+  );
 
 // Every character matches its literal form and its percent-encoded UTF-8 bytes
-// (including unreserved characters such as "a" -> %61); spaces also match the
-// application/x-www-form-urlencoded "+" form.
+// at encoding depth 1 and 2 (including unreserved characters such as
+// "a" -> %61 -> %2561); spaces also match the
+// application/x-www-form-urlencoded "+" form and its encodings (%2B).
 const secretPattern = (secret: string): string => {
   let pattern = "";
   for (const char of Array.from(secret)) {
-    const alternatives = [escapeRegexChar(char)];
+    const alternatives = new Set<string>([escapeRegexChar(char)]);
     let encoded = char;
     try {
       encoded = encodeURIComponent(char);
@@ -227,13 +234,19 @@ const secretPattern = (secret: string): string => {
       encoded = char;
     }
     if (encoded !== char) {
-      alternatives.push(hexCasePattern(encoded));
+      alternatives.add(hexCasePattern(encoded));
+      alternatives.add(doubleEncodedPattern(encoded));
     } else if (char.charCodeAt(0) <= 0x7f) {
       const hex = char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
-      alternatives.push(hexCasePattern(`%${hex}`));
+      alternatives.add(hexCasePattern(`%${hex}`));
+      alternatives.add(doubleEncodedPattern(`%${hex}`));
     }
-    if (char === " ") alternatives.push("\\+");
-    pattern += alternatives.length > 1 ? `(?:${alternatives.join("|")})` : alternatives[0];
+    if (char === " ") {
+      alternatives.add("\\+");
+      alternatives.add(hexCasePattern("%2B"));
+    }
+    const list = Array.from(alternatives);
+    pattern += list.length > 1 ? `(?:${list.join("|")})` : list[0];
   }
   return pattern;
 };

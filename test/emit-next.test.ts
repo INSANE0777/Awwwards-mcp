@@ -1325,3 +1325,172 @@ describe("htmlToJsx spec-parser classification (parse5 tree)", () => {
     }
   });
 });
+
+describe("emitNext: foreign raw-text and foster-parent mXSS hardening", () => {
+  const sectionHammer = (payload: string): Array<[string, string]> => [
+    ["rebuild", `<!doctype html><html><head><title>t</title></head><body><section class="c-0">${payload}</section></body></html>`],
+    [
+      "opaque",
+      `<!doctype html><html><head><title>t</title></head><body><section class="x">${payload}</section><section class="y">y</section></body></html>`,
+    ],
+    [
+      "rehost",
+      `<!doctype html><html><head><title>t</title></head><body><main id="main"><section id="a">${payload}</section><section id="b">B</section></main></body></html>`,
+    ],
+  ];
+  const assertSafeEmission = (html: string, label: string, authored = false): string[] => {
+    const emitted = emitNext(splitBuild(html), "unused", "x", authored ? { authored: true } : undefined);
+    const files = byPath(emitted.files);
+    for (const [path, content] of Object.entries(files)) {
+      if (!path.endsWith(".tsx")) continue;
+      expect(content, `${label}:${path}`).not.toContain("__hits");
+      expect(content, `${label}:${path}`).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(content, `${label}:${path}`).not.toMatch(/<img\b/i);
+      expect(transpileErrors(content, path.split("/").pop() ?? "x.tsx")).toEqual([]);
+    }
+    return emitted.warnings;
+  };
+
+  it("htmlToJsx drops foreign style/script entity and CDATA markup with warnings", () => {
+    for (const input of [
+      '<svg><style>&lt;img src=x onerror=window.__hits=1&gt;</style></svg>',
+      '<svg><style><![CDATA[<img src=x onerror=window.__hits=1>]]></style></svg>',
+      '<math><style>&lt;img src=x onerror=window.__hits=1&gt;</style></math>',
+      '<math><style><![CDATA[<img src=x onerror=window.__hits=1>]]></style></math>',
+    ]) {
+      const warnings: string[] = [];
+      const out = htmlToJsx(input, (m) => warnings.push(m));
+      expect(out, input).not.toContain("onerror");
+      expect(out, input).not.toMatch(/<img\b/i);
+      expect(warnings.some((w) => w.includes("dropped unsafe foreign style element")), input).toBe(true);
+      expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+    }
+    for (const input of [
+      "<svg><script>window.__hits=1</script></svg>",
+      '<svg><script>&lt;img src=x onerror=window.__hits=1&gt;</script></svg>',
+      '<math><script>&lt;img src=x onerror=window.__hits=1&gt;</script></math>',
+    ]) {
+      const warnings: string[] = [];
+      const out = htmlToJsx(input, (m) => warnings.push(m));
+      expect(out, input).not.toMatch(/<script\b/i);
+      expect(out, input).not.toContain("__hits");
+      expect(warnings.some((w) => w.includes("dropped foreign script element")), input).toBe(true);
+      expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+    }
+    // Ordinary SVG CSS without markup-looking '<' is still emitted as CSS text.
+    const safe = htmlToJsx("<svg><style>.a{fill:red}</style></svg>");
+    expect(safe).toContain("<style");
+    expect(safe).toContain(".a{fill:red}");
+    expect(transpileErrors(`const a = <div>${safe}</div>;`, "x.tsx")).toEqual([]);
+  });
+
+  it("default and authored rebuild/opaque/rehost paths neutralize foreign style/script payloads", () => {
+    const payloads: Array<[string, string]> = [
+      ["svg style entity", '<svg><style>&lt;img src=x onerror=window.__hits=1&gt;</style></svg>'],
+      ["svg style CDATA", '<svg><style><![CDATA[<img src=x onerror=window.__hits=1>]]></style></svg>'],
+      ["math style entity", '<math><style>&lt;img src=x onerror=window.__hits=1&gt;</style></math>'],
+      ["math style CDATA", '<math><style><![CDATA[<img src=x onerror=window.__hits=1>]]></style></math>'],
+      ["svg script entity", '<svg><script>&lt;img src=x onerror=window.__hits=1&gt;</script></svg>'],
+      ["svg script inline", "<svg><script>window.__hits=1</script></svg>"],
+      ["math script inline", "<math><script>window.__hits=1</script></math>"],
+    ];
+    for (const [label, payload] of payloads) {
+      for (const [shape, html] of sectionHammer(payload)) {
+        for (const authored of [false, true]) {
+          assertSafeEmission(html, `${label}:${shape}:${authored}`, authored);
+        }
+      }
+    }
+  });
+
+  it("default and authored paths drop foster-parented raw-text bodies for every raw-text tag", () => {
+    for (const tag of ["style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext", "textarea", "title"]) {
+      const payload =
+        tag === "plaintext"
+          ? `<math><mtext><table><mglyph><${tag}><img src=x onerror=window.__hits=1></${tag}>`
+          : `<math><mtext><table><mglyph><${tag}><img src=x onerror=window.__hits=1></${tag}>`;
+      for (const [shape, html] of sectionHammer(payload)) {
+        for (const authored of [false, true]) {
+          assertSafeEmission(html, `${tag}:${shape}:${authored}`, authored);
+        }
+      }
+    }
+  });
+
+  it("head paths never emit foster-parented raw style/script into the layout", () => {
+    const head =
+      '<title>t</title><style>.a{color:red}</style><math><mtext><table><mglyph><style><img src=x onerror=window.__hits=1></style></math><link rel="stylesheet" href="https://cdn.test/x.css">';
+    const html = `<!doctype html><html><head>${head}</head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`;
+    for (const authored of [false, true]) {
+      const emitted = emitNext(splitBuild(html), "unused", "x", authored ? { authored: true } : undefined);
+      const layout = byPath(emitted.files)["app/layout.tsx"] ?? "";
+      expect(layout).not.toContain("onerror");
+      expect(layout).not.toContain("__hits");
+      expect(layout).toContain("https://cdn.test/x.css");
+      expect(transpileErrors(layout)).toEqual([]);
+    }
+    const scriptHtml = `<!doctype html><html><head><title>t</title><style>.a{color:red}</style><math><mtext><table><mglyph><script>window.__hits=1</script></math><link rel="stylesheet" href="https://cdn.test/x.css"></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`;
+    const layout = byPath(emitNext(splitBuild(scriptHtml), "unused", "x").files)["app/layout.tsx"] ?? "";
+    expect(layout).not.toContain("__hits");
+    expect(transpileErrors(layout)).toEqual([]);
+  });
+
+  it("opaque and JSX URL attributes drop javascript/vbscript/active data schemes with warnings", () => {
+    const opaque = `<!doctype html><html><head><title>t</title></head><body><section class="x">
+<a href="javascript:window.__hits=1" id="lnk">x</a>
+<a href="vbscript:msgbox(1)">v</a>
+<a href="&#106;avascript&#58;window.__hits=1">enc</a>
+<a href="java&#x0A;script:window.__hits=1">ws</a>
+<a href="data:text/html,&lt;script&gt;window.__hits=1&lt;/script&gt;">d</a>
+<a href="https://example.test/x">ok</a>
+<a href="mailto:hi@example.test">mail</a>
+<a href="tel:+15551234">tel</a>
+<a href="/relative/path">rel</a>
+<form action="javascript:window.__hits=1"><button formaction="javascript:window.__hits=1">go</button></form>
+<object data="javascript:window.__hits=1"></object>
+<video poster="javascript:window.__hits=1"></video>
+<table background="javascript:window.__hits=1"><tr><td>x</td></tr></table>
+<blockquote cite="javascript:window.__hits=1">q</blockquote>
+<img src="javascript:window.__hits=1" alt="">
+<img src="data:image/svg+xml,&lt;svg onload=window.__hits=1&gt;" alt="bad">
+<img src="data:image/png;base64,AAAA" alt="ok">
+<svg><a xlink:href="javascript:window.__hits=1" href="javascript:window.__hits=1"><text>s</text></a></svg>
+</section><section class="y">y</section></body></html>`;
+    const emitted = emitNext(splitBuild(opaque), "unused", "x");
+    const tsx = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    const m = /__html: ("(?:[^"\\]|\\.)*")/.exec(tsx);
+    expect(m, tsx).not.toBeNull();
+    const payload = JSON.parse(m![1]!) as string;
+    expect(payload).not.toMatch(/javascript:|vbscript:|data:text\/html|data:image\/svg\+xml/i);
+    expect(payload).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(payload).toContain('href="https://example.test/x"');
+    expect(payload).toContain('href="mailto:hi@example.test"');
+    expect(payload).toContain('href="tel:+15551234"');
+    expect(payload).toContain('href="/relative/path"');
+    expect(payload).toContain("data:image/png;base64,AAAA");
+    for (const attr of ["href", "action", "formaction", "data", "poster", "background", "cite", "xlink:href"]) {
+      expect(
+        emitted.warnings.some((w) => w.includes("dropped unsafe URL attribute") && w.includes(attr)),
+        attr,
+      ).toBe(true);
+    }
+    expect(transpileErrors(tsx, "Section01.tsx")).toEqual([]);
+
+    const jsxWarnings: string[] = [];
+    const jsx = htmlToJsx('<a href="javascript:window.__hits=1">x</a><img src="vbscript:x">', (w) => jsxWarnings.push(w));
+    expect(jsx).not.toContain("javascript:");
+    expect(jsx).not.toContain("vbscript:");
+    expect(jsxWarnings.filter((w) => w.includes("dropped unsafe URL attribute")).length).toBe(2);
+
+    const headHtml = `<!doctype html><html><head><title>t</title><link rel="stylesheet" href="javascript:window.__hits=1"><script src="data:text/html,&lt;script&gt;window.__hits=1&lt;/script&gt;"></script></head><body><section class="c-0"><p>x</p></section></body></html>`;
+    const layout = byPath(nextByName(headHtml))["app/layout.tsx"] ?? "";
+    expect(layout).not.toMatch(/javascript:|data:text\/html/i);
+    expect(transpileErrors(layout)).toEqual([]);
+
+    const svgHost = `<!doctype html><html><head><title>x</title></head><body><main id="main"><svg id="a">{{x}}<a xlink:href="javascript:window.__hits=1" href="javascript:window.__hits=1">z</a></svg><section id="b">B</section></main></body></html>`;
+    const stsx = byPath(emitNext(splitBuild(svgHost), "unused", "x").files)["components/Section01.tsx"] ?? "";
+    const sm = /__html: ("(?:[^"\\]|\\.)*")/.exec(stsx);
+    expect(sm, stsx).not.toBeNull();
+    expect(JSON.parse(sm![1]!) as string).not.toMatch(/javascript:/i);
+  });
+});

@@ -1346,6 +1346,155 @@ describe("verifyFlow", () => {
     }
   });
 
+  it("scrubs double-encoded typed secrets from URLs, paths, errors, selectors and scroll roots", async () => {
+    const secret = "my secret token";
+    const doublePercent = "my%2520secret%2520token";
+    const doublePlus = "my%2Bsecret%2Btoken";
+    const doublePlusLower = "my%2bsecret%2btoken";
+    const buildDom = makeFakeDom({
+      docHeight: 500,
+      scroller: {
+        id: doublePercent,
+        className: doublePlus,
+        scrollHeight: 2000,
+        clientHeight: 500,
+      },
+    });
+    buildDom.location.pathname = `/search/${doublePercent}`;
+    buildDom.location.search = `?q=${doublePercent}`;
+    const referenceDom = makeFakeDom({
+      docHeight: 500,
+      scroller: {
+        id: doublePlusLower,
+        className: doublePercent,
+        scrollHeight: 2000,
+        clientHeight: 500,
+      },
+    });
+    referenceDom.location.pathname = `/search/${doublePercent}`;
+    referenceDom.location.search = `?q=${doublePlus}`;
+    const buildPage = makeScrollPage(
+      `https://build.example/search/${doublePercent}?q=${doublePlus}`,
+      buildDom,
+    );
+    const referencePage = makeScrollPage(
+      `https://reference.example/search/${doublePlusLower}?q=${doublePercent}`,
+      referenceDom,
+    );
+    const openFn = vi.fn(async (url: string) => ({
+      page: url.startsWith("https://build.example") ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+    const clickFn = vi.fn(async (page: any) => {
+      if (page === buildPage) {
+        throw new Error(
+          `click failed at https://example.test/search/${doublePercent}?q=${doublePlus}#${doublePlusLower}`,
+        );
+      }
+    });
+    const hoverFn = vi.fn(async (page: any) => {
+      if (page === referencePage) {
+        throw new Error(`hover failed for ${doublePercent} and ${doublePlusLower}`);
+      }
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl: `https://build.example/search/${doublePercent}?q=${doublePlus}`,
+        referenceUrl: `https://reference.example/search/${doublePlusLower}?q=${doublePercent}`,
+        steps: [
+          { action: "type", selector: `#field[data-token="${doublePercent}"]`, text: secret },
+          { action: "click", selector: `.row-${doublePercent}.${doublePlus}` },
+          { action: "hover", selector: `.hover-${doublePercent}` },
+          { action: "focus", selector: `.focus-${doublePlusLower}` },
+        ],
+      },
+      {
+        openFn,
+        clickFn,
+        hoverFn,
+        focusFn: vi.fn(async () => {}),
+        typeFn: vi.fn(async () => {}),
+      },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.buildUrl).toBe("https://build.example/search/[redacted]?q=[redacted]");
+    expect(report.referenceUrl).toBe("https://reference.example/search/[redacted]?q=[redacted]");
+    expect(report.steps[0].action).toBe(
+      `type #field[data-token="[redacted]"] [redacted, ${secret.length} chars]`,
+    );
+    expect(report.steps[1].action).toBe("click .row-[redacted].[redacted]");
+    expect(report.steps[2].action).toBe("hover .hover-[redacted]");
+    expect(report.steps[3].action).toBe("focus .focus-[redacted]");
+    expect(report.steps[0].build.path).toBe("/search/[redacted]");
+    expect(report.steps[0].reference.path).toBe("/search/[redacted]");
+    expect(report.steps[0].build.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.steps[0].reference.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.scroll?.build.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.scroll?.reference.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.steps[1].build.error).toContain("click failed");
+    expect(report.steps[1].build.error).toContain("[redacted]");
+    expect(report.steps[2].reference.error).toContain("hover failed");
+    expect(report.steps[2].reference.error).toContain("[redacted]");
+    const serialized = JSON.stringify(report);
+    for (const leaked of [secret, doublePercent, doublePlus, doublePlusLower]) {
+      expect(serialized).not.toContain(leaked);
+    }
+    expect(serialized).not.toContain("my%2520secret");
+    expect(serialized).not.toContain("my%2Bsecret");
+    expect(serialized).not.toContain("my%2bsecret");
+  });
+
+  it("scrubs lowercase depth-2 hex encodings across report fields", async () => {
+    const secret = "a/b";
+    const upper = "a%252Fb";
+    const lower = "a%252fb";
+    const buildFlowUrl = `https://build.example/${upper}?q=${lower}`;
+    const referenceFlowUrl = `https://reference.example/${lower}?q=${upper}`;
+    const deps = scriptedStates({
+      [buildFlowUrl]: [state(), state({ path: `/search/${upper}` }), state()],
+      [referenceFlowUrl]: [state(), state({ path: `/search/${lower}` }), state()],
+    });
+    deps.clickFn.mockImplementation(async (page: { url: string }) => {
+      if (page.url === buildFlowUrl) throw new Error(`click failed for ${lower}`);
+    });
+    const scrollRootFn = vi.fn(async () => ({
+      scrollMode: "element" as const,
+      scrollRoot: `div#${upper}.${lower}`,
+      detectionTruncated: false,
+    }));
+
+    const report = await verifyFlow(
+      {
+        buildUrl: buildFlowUrl,
+        referenceUrl: referenceFlowUrl,
+        steps: [
+          { action: "type", selector: `#f[data-token="${lower}"]`, text: secret },
+          { action: "click", selector: `.row-${upper}` },
+        ],
+      },
+      { ...deps, scrollRootFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.buildUrl).toBe("https://build.example/[redacted]?q=[redacted]");
+    expect(report.referenceUrl).toBe("https://reference.example/[redacted]?q=[redacted]");
+    expect(report.steps[0].action).toBe(
+      `type #f[data-token="[redacted]"] [redacted, ${secret.length} chars]`,
+    );
+    expect(report.steps[1].action).toBe("click .row-[redacted]");
+    expect(report.steps[0].build.path).toBe("/search/[redacted]");
+    expect(report.steps[0].reference.path).toBe("/search/[redacted]");
+    expect(report.scroll?.build.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.scroll?.reference.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(report.steps[1].build.error).toContain("[redacted]");
+    const serialized = JSON.stringify(report);
+    for (const leaked of [secret, upper, lower, "a%252"]) {
+      expect(serialized).not.toContain(leaked);
+    }
+  });
+
   it("scrubs percent-encoded unreserved characters from URLs, paths, errors, selectors and scroll roots", async () => {
     const lower = "%61%62%63";
     const upper = "%61%62%7A";
@@ -2097,6 +2246,46 @@ describe("readPageState", () => {
     expect(typeof capturedArg?.scrubPattern).toBe("string");
     // Raw snippet output must already be scrubbed before host-side scrubbing.
     expect(capturedRaw?.scrollRoot).toBe("div#[redacted].[redacted]");
+  });
+
+  it("scrubs double-encoded secrets in the in-page scroll-root snippet", async () => {
+    const secret = "my secret/token";
+    const cases = [
+      { id: "my%2520secret%252Ftoken", className: "my%2Bsecret%252Ftoken" },
+      { id: "my%2520secret%252ftoken", className: "my%2520secret%252Ftoken" },
+    ];
+    for (const variant of cases) {
+      const dom = makeFakeDom({
+        docHeight: 500,
+        scroller: {
+          id: variant.id,
+          className: variant.className,
+          scrollHeight: 2000,
+          clientHeight: 500,
+        },
+      });
+      const basePage = makeScrollPage("/flow", dom);
+      let capturedArg: any = null;
+      let capturedRaw: any = null;
+      const page = {
+        url: basePage.url,
+        waitForTimeout: basePage.waitForTimeout,
+        evaluate: vi.fn(async (fn: any, arg?: any) => {
+          const result = await basePage.evaluate(fn, arg);
+          if (fn === SCROLL_ROOT_SNIPPET) {
+            capturedArg = arg;
+            capturedRaw = result;
+          }
+          return result;
+        }),
+      };
+
+      const info = await detectScrollRoot(page, [secret]);
+      expect(info.scrollMode).toBe("element");
+      expect(info.scrollRoot).toBe("div#[redacted].[redacted]");
+      expect(typeof capturedArg?.scrubPattern).toBe("string");
+      expect(capturedRaw?.scrollRoot).toBe("div#[redacted].[redacted]");
+    }
   });
 
   it("flags scroll-root detection as truncated when the bounded DOM scan hits its cap", () => {

@@ -52,6 +52,9 @@ function renderTsx(source: string): string {
     if (id === "react") return React;
     if (id === "react/jsx-runtime") return jsxRuntime;
     if (id.endsWith(".css")) return {};
+    if (id.includes("components/SiteScripts") || id.includes("components/MotionRoot")) {
+      return { __esModule: true, default: () => null };
+    }
     throw new Error(`unexpected import in generated component: ${id}`);
   };
   new Function("require", "module", "exports", out.outputText)(shim, mod, mod.exports);
@@ -60,8 +63,8 @@ function renderTsx(source: string): string {
   return renderToStaticMarkup(React.createElement(Component) as never);
 }
 
-function sectionMarkup(source: string, index = 0): string {
-  const emitted = emitNext(splitBuild(source), "unused", "x");
+function sectionMarkup(source: string, index = 0, authored = false): string {
+  const emitted = emitNext(splitBuild(source), "unused", "x", authored ? { authored: true } : undefined);
   const name = `Section${String(index + 1).padStart(2, "0")}.tsx`;
   const tsx = byPath(emitted.files)[`components/${name}`] ?? "";
   return renderTsx(tsx);
@@ -80,6 +83,12 @@ const rehostSource = (payload: string): string =>
 
 const load = (page: Page, bodyHtml: string) =>
   page.goto("data:text/html;charset=utf-8," + encodeURIComponent(`<!doctype html><html><head><title>t</title></head><body>${bodyHtml}</body></html>`), {
+    waitUntil: "load",
+    timeout: 30_000,
+  });
+
+const loadDocument = (page: Page, html: string) =>
+  page.goto("data:text/html;charset=utf-8," + encodeURIComponent(html), {
     waitUntil: "load",
     timeout: 30_000,
   });
@@ -247,6 +256,125 @@ if (!browser && REQUIRED) {
         } finally {
           await page.close();
         }
+      }
+    });
+
+    const assertMarkupCannotExecute = async (markup: string, label: string) => {
+      expect(markup, label).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(markup, label).not.toContain("__hits");
+      expect(markup, label).not.toMatch(/<img\b/i);
+      const page = await browser!.newPage();
+      try {
+        await load(page, markup);
+        await page.waitForTimeout(150);
+        expect(await hits(page), label).toBeUndefined();
+      } finally {
+        await page.close();
+      }
+    };
+
+    const foreignPayloads: Array<[string, string]> = [
+      ["svg style entity", '<svg><style>&lt;img src=x onerror=window.__hits=1&gt;</style></svg>'],
+      ["svg style CDATA", '<svg><style><![CDATA[<img src=x onerror=window.__hits=1>]]></style></svg>'],
+      ["math style entity", '<math><style>&lt;img src=x onerror=window.__hits=1&gt;</style></math>'],
+      ["math style CDATA", '<math><style><![CDATA[<img src=x onerror=window.__hits=1>]]></style></math>'],
+      ["svg script entity", '<svg><script>&lt;img src=x onerror=window.__hits=1&gt;</script></svg>'],
+      ["svg script inline", "<svg><script>window.__hits=1</script></svg>"],
+      ["math script inline", "<math><script>window.__hits=1</script></math>"],
+    ];
+
+    for (const [label, payload] of foreignPayloads) {
+      it(`foreign ${label} never executes (default + authored, opaque + JSX)`, { timeout: 90_000 }, async () => {
+        for (const authored of [false, true]) {
+          for (const [pathLabel, source] of [
+            ["opaque", opaqueSource(payload)],
+            ["rebuild", rebuildSource(payload)],
+            ["rehost", rehostSource(payload)],
+          ] as const) {
+            const markup = sectionMarkup(source, 0, authored);
+            await assertMarkupCannotExecute(markup, `${label}:${pathLabel}:${authored ? "authored" : "default"}`);
+          }
+        }
+      });
+    }
+
+    const fosterPayloads: Array<[string, string]> = ["style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"].map(
+      (tag) => [
+        `foster ${tag}`,
+        `<math><mtext><table><mglyph><${tag}><img src=x onerror=window.__hits=1></${tag}>`,
+      ],
+    );
+
+    for (const [label, payload] of fosterPayloads) {
+      it(`${label} never executes (default + authored, opaque + JSX)`, { timeout: 90_000 }, async () => {
+        for (const authored of [false, true]) {
+          for (const [pathLabel, source] of [
+            ["opaque", opaqueSource(payload)],
+            ["rebuild", rebuildSource(payload)],
+            ["rehost", rehostSource(payload)],
+          ] as const) {
+            const markup = sectionMarkup(source, 0, authored);
+            await assertMarkupCannotExecute(markup, `${label}:${pathLabel}:${authored ? "authored" : "default"}`);
+          }
+        }
+      });
+    }
+
+    it("head paths never execute foster-parented raw style/script in the layout", { timeout: 60_000 }, async () => {
+      const sources = [
+        `<!doctype html><html><head><title>t</title><style>.a{color:red}</style><math><mtext><table><mglyph><style><img src=x onerror=window.__hits=1></style></math><link rel="stylesheet" href="https://cdn.test/x.css"></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`,
+        `<!doctype html><html><head><title>t</title><style>.a{color:red}</style><math><mtext><table><mglyph><script>window.__hits=1</script></math><link rel="stylesheet" href="https://cdn.test/x.css"></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`,
+      ];
+      for (const source of sources) {
+        for (const authored of [false, true]) {
+          const emitted = emitNext(splitBuild(source), "unused", "x", authored ? { authored: true } : undefined);
+          const layoutMarkup = renderTsx(byPath(emitted.files)["app/layout.tsx"] ?? "");
+          expect(layoutMarkup).not.toMatch(/\son[a-z]+\s*=/i);
+          expect(layoutMarkup).not.toContain("__hits");
+          const page = await browser!.newPage();
+          try {
+            await loadDocument(page, layoutMarkup);
+            await page.waitForTimeout(200);
+            expect(await hits(page)).toBeUndefined();
+          } finally {
+            await page.close();
+          }
+        }
+      }
+    });
+
+    it("opaque dangerous URL schemes are dropped and clicks never execute", { timeout: 60_000 }, async () => {
+      const payload = [
+        `<a href="javascript:window.__hits=1" id="lnk">x</a>`,
+        `<a href="vbscript:window.__hits=1" id="vlnk">v</a>`,
+        `<a href="data:text/html,&lt;script&gt;window.__hits=1&lt;/script&gt;" id="dlnk">d</a>`,
+        `<form action="javascript:window.__hits=1"><button id="btn" formaction="javascript:window.__hits=1">go</button></form>`,
+        `<object data="data:text/html,&lt;script&gt;window.__hits=1&lt;/script&gt;"></object>`,
+        `<video poster="javascript:window.__hits=1"></video>`,
+        `<blockquote cite="javascript:window.__hits=1">q</blockquote>`,
+        `<table background="javascript:window.__hits=1"><tr><td>x</td></tr></table>`,
+        `<svg><a xlink:href="javascript:window.__hits=1" href="javascript:window.__hits=1" id="slnk"><text>s</text></a></svg>`,
+        `<a href="https://example.test/ok" id="ok">ok</a>`,
+      ].join("");
+      const markup = sectionMarkup(opaqueSource(payload));
+      expect(markup).not.toMatch(/javascript:|vbscript:|data:text\/html/i);
+      expect(markup).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(markup).toContain('href="https://example.test/ok"');
+      const page = await browser!.newPage();
+      try {
+        await load(page, markup);
+        await page.evaluate(() => {
+          for (const id of ["lnk", "vlnk", "dlnk", "slnk"]) {
+            const el = document.getElementById(id) as (HTMLElement & { click?: () => void }) | null;
+            if (typeof el?.click === "function") el.click();
+            else el?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          }
+        });
+        await page.waitForTimeout(200);
+        expect(await hits(page)).toBeUndefined();
+        expect(await page.getAttribute("#ok", "href")).toBe("https://example.test/ok");
+      } finally {
+        await page.close();
       }
     });
   });

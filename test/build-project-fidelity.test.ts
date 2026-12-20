@@ -40,6 +40,25 @@ describe("sanitizeWarning bare-ref redaction", () => {
       expect(warning.length).toBeLessThanOrEqual(500);
     }
   });
+
+  it("scrubs query/token tails through quotes, backticks, angle brackets and opaque URLs", () => {
+    for (const [message, keep] of [
+      [`<script src="https://evil.example/a.js?token='SECRET"></script>`, "https://evil.example/a.js"],
+      ["<script src=\"https://evil.example/a.js?token=`SECRET\"></script>", "https://evil.example/a.js"],
+      [`<script src="https://evil.example/a.js?token=<SECRET>"></script>`, "https://evil.example/a.js"],
+      ["<link href=//evil.example/x?token='SECRET>", "//evil.example/x"],
+      [`fetch("data:text/javascript,x)SECRET//x.js")`, "data:text/javascript"],
+      [`fetch("blob:https://evil.example/x?token='SECRET")`, "blob:https://evil.example/x"],
+      ["data:text/javascript,x)SECRET//x.js", "data:text/javascript"],
+    ] as const) {
+      const warning = sanitizeWarning(message);
+      expect(warning).not.toContain("SECRET");
+      expect(warning).not.toContain("secret");
+      expect(warning).not.toContain("token");
+      expect(warning).toContain(keep);
+      expect(warning.length).toBeLessThanOrEqual(500);
+    }
+  });
 });
 
 describe("rebuild-shape local stylesheet folding", () => {

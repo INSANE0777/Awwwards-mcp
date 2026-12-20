@@ -33,17 +33,27 @@ import {
 import { emitNext } from "./emit-next.js";
 import { buildMotionManifest, motionManifestJson, normalizeScrollCensus, type MotionEmitOptions, type NormalizedCensus } from "./motion-manifest.js";
 import { motionHasTriggers, webMotionSkeletons } from "./motion-skeletons.js";
-import { redactUrl, redactUrlsInText } from "./public-net.js";
+import { redactUrl } from "./public-net.js";
 
 // Build/emit warnings are user-visible: URLs are redacted (credentials, query
 // and hash stripped) before length-capping so a token can never survive in a
 // truncated warning tail either. Bare relative refs with query/hash tails
-// (asset paths in warnings) go through redactUrl directly.
+// (asset paths in warnings) strip from the first ?/# so delimiters inside a
+// secret (quotes, backticks, angle brackets, parens) cannot end the scrub
+// early, and opaque data:/blob: payloads collapse to their scheme/mime prefix.
 export const MAX_WARNING_LENGTH = 500;
+const WARNING_URL_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem|data|javascript):|\/\/)/i;
+const scrubWarningToken = (token: string): string => {
+  const urlMatch = WARNING_URL_RE.exec(token);
+  const queryAt = token.search(/[?#]/);
+  if (!urlMatch && queryAt === -1) return token;
+  if (urlMatch && (queryAt === -1 || urlMatch.index <= queryAt)) {
+    return token.slice(0, urlMatch.index) + redactUrl(token.slice(urlMatch.index));
+  }
+  return token.slice(0, queryAt);
+};
 export const sanitizeWarning = (message: string): string => {
-  const redacted = redactUrlsInText(message)
-    .replace(/\/\/[^\s"'<>`,;)]+/g, (url: string) => redactUrl(url))
-    .replace(/[^\s<>]+[?#][^\s<>]*/g, (token: string) => redactUrl(token));
+  const redacted = String(message ?? "").replace(/\S+/g, scrubWarningToken);
   return redacted.length > MAX_WARNING_LENGTH ? `${redacted.slice(0, MAX_WARNING_LENGTH - 3)}...` : redacted;
 };
 
@@ -1617,16 +1627,63 @@ const stripShellAssets = (html: string): string =>
   );
 
 // `--authored` keeps the page's third-party animation libraries (known
-// basenames on local/CDN paths, plus npm-CDN package segments) and head inline
-// boot scripts; other external scripts and body inline scripts are dropped.
+// basenames on local paths or allowlisted npm CDNs, plus npm-CDN package
+// segments) and head inline boot scripts; other external scripts and body
+// inline scripts are dropped. Scheme/local validation runs first so opaque
+// data:/blob:/javascript:, protocol-relative, and arbitrary attacker-host URLs
+// can never pass by naming their file gsap.min.js.
 // Basename covers gsap.min.js / three.module.js; the package form covers CDNs
 // whose file is generic (split-type@x/umd/index.min.js).
 const MOTION_LIB_NAME = "(?:gsap|scrolltrigger|lenis|split-?type|circletype|lottie|three)";
 const MOTION_LIB_BASENAME = new RegExp(`^${MOTION_LIB_NAME}(?:[.@_-][\\w.-]*)?\\.m?js$`, "i");
 const MOTION_LIB_PACKAGE = new RegExp(`(?:^|/)${MOTION_LIB_NAME}@[^/]+(?:/|$)`, "i");
+const MOTION_LIB_PACKAGE_NAME = new RegExp(`^${MOTION_LIB_NAME}(?:[.@_-][\\w.-]*)?$`, "i");
+const MOTION_CDN_HOSTS = new Set([
+  "cdn.jsdelivr.net",
+  "fastly.jsdelivr.net",
+  "gcore.jsdelivr.net",
+  "unpkg.com",
+  "cdnjs.cloudflare.com",
+  "esm.sh",
+  "cdn.skypack.dev",
+]);
+const motionPackageName = (segment: string): string => {
+  if (segment.startsWith("@") || segment.includes("..")) return "";
+  return (segment.split("@")[0] ?? "").toLowerCase();
+};
+const isMotionCdnPath = (host: string, pathname: string): boolean => {
+  const segs = pathname.split("/").filter((seg) => seg !== "");
+  if (host.endsWith("jsdelivr.net")) {
+    return segs[0] === "npm" && segs.length >= 2 && MOTION_LIB_PACKAGE_NAME.test(motionPackageName(segs[1] ?? ""));
+  }
+  if (host === "cdnjs.cloudflare.com") {
+    return segs[0] === "ajax" && segs[1] === "libs" && segs.length >= 3 && MOTION_LIB_PACKAGE_NAME.test(motionPackageName(segs[2] ?? ""));
+  }
+  return segs.length >= 1 && MOTION_LIB_PACKAGE_NAME.test(motionPackageName(segs[0] ?? ""));
+};
 
 export const isMotionLibraryScript = (src: string): boolean => {
-  const path = (src.split(/[?#]/)[0] ?? "").replace(/\\/g, "/");
+  const normalized = String(src ?? "")
+    .trim()
+    .replace(/[\t\n\r]/g, "");
+  if (normalized === "") return false;
+  let path: string;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+    let url: URL;
+    try {
+      url = new URL(normalized);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (url.username !== "" || url.password !== "" || url.port !== "") return false;
+    const host = url.hostname.toLowerCase();
+    if (!MOTION_CDN_HOSTS.has(host) || !isMotionCdnPath(host, url.pathname)) return false;
+    path = url.pathname;
+  } else {
+    path = (normalized.split(/[?#]/)[0] ?? "").replace(/\\/g, "/");
+    if (path.startsWith("//")) return false;
+  }
   const base = path.slice(path.lastIndexOf("/") + 1);
   return MOTION_LIB_BASENAME.test(base) || MOTION_LIB_PACKAGE.test(path);
 };

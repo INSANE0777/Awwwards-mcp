@@ -54,6 +54,7 @@ import {
   SVG_NAMESPACE,
   SVG_TAG_NAMES,
   type HtmlElementInfo,
+  type HtmlNamespace,
   type Parse5Element,
   type Parse5Node,
   type Parse5Parent,
@@ -128,10 +129,12 @@ const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "i
 // semicolons) is not a tag name and must never be emitted as JSX syntax.
 const HTML_TAG_NAME = /^[a-zA-Z][a-zA-Z0-9-]*$/;
 // Local public refs (`assets/x`, `./assets/x`) must be root-absolute in the
-// Next project; remote URLs and already-absolute paths stay untouched.
-const ABSOLUTE_URL = /^(?:https?:|\/\/|\/|#|data:)/i;
+// Next project; remote/scheme URLs and already-absolute paths stay untouched
+// (so the URL-scheme sanitizer can see and drop dangerous schemes).
+const ABSOLUTE_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i;
+const SCHEME_URL = /^[\s\u0000-\u001f]*[a-z][a-z0-9+.-]*:/i;
 const rewriteLocalUrl = (url: string): string =>
-  url === "" || ABSOLUTE_URL.test(url) ? url : `/${url.replace(/^\.\//, "")}`;
+  url === "" || ABSOLUTE_URL.test(url) || SCHEME_URL.test(url) ? url : `/${url.replace(/^\.\//, "")}`;
 const rewriteLocalAssetUrl = (url: string): string =>
   /(?:^|\/)\.\.(?:\/|$)/.test(url.split(/[?#]/)[0] ?? "") ? url : rewriteLocalUrl(url);
 const ASSET_URL_ATTRS = new Set(["srcset", "imagesrcset", "poster"]);
@@ -283,6 +286,126 @@ const canonicalAttrName = (rawName: string): string => {
 const normalizeNewlines = (text: string): string => text.replace(/\r\n?/g, "\n");
 const decodeAttr = (raw: string): string => decodeHTMLAttribute(normalizeNewlines(raw));
 
+// URL attributes whose scheme can navigate or run script. Values are checked
+// after HTML decoding + browser-style control/whitespace normalization; opaque
+// innerHTML needs this because React's sanitizeURL only covers the JSX path.
+const URL_ATTRS = new Set([
+  "href",
+  "xlink:href",
+  "src",
+  "action",
+  "formaction",
+  "data",
+  "poster",
+  "background",
+  "cite",
+  "longdesc",
+  "usemap",
+  "profile",
+  "manifest",
+  "icon",
+  "codebase",
+  "classid",
+  "archive",
+  "ping",
+  "lowsrc",
+  "dynsrc",
+  "srcset",
+  "imagesrcset",
+]);
+const SAFE_URL_SCHEMES = new Set(["http", "https", "mailto", "tel", "sms", "ftp", "ftps"]);
+// Raster data images only: data:text/html and data:image/svg+xml are active
+// navigation payloads, not inert images.
+const SAFE_DATA_IMAGE_URL =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)(?:;[a-z0-9=._+-]+)*(?:;base64)?,/i;
+const isSafeUrl = (value: string): boolean => {
+  const compact = value.replace(/[\u0000-\u0020\u007f]+/g, "");
+  if (compact === "") return true;
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1]?.toLowerCase();
+  if (!scheme) return true; // relative, root-absolute, protocol-relative, fragment/query
+  if (SAFE_URL_SCHEMES.has(scheme)) return true;
+  return scheme === "data" && SAFE_DATA_IMAGE_URL.test(compact);
+};
+const parseSrcsetCandidates = (value: string): string[] => {
+  const urls: string[] = [];
+  let i = 0;
+  const n = value.length;
+  while (i < n) {
+    while (i < n && /[\s,]/.test(value[i] ?? "")) i += 1;
+    if (i >= n) break;
+    const start = i;
+    const isData = /^data:/i.test(value.slice(i, i + 5));
+    while (i < n && !/\s/.test(value[i] ?? "") && (isData || value[i] !== ",")) i += 1;
+    if (i === start) {
+      i += 1;
+      continue;
+    }
+    urls.push(value.slice(start, i));
+    // Skip the descriptor up to the next top-level comma (respect quotes/parens).
+    let depth = 0;
+    let quote = "";
+    while (i < n) {
+      const ch = value[i] ?? "";
+      if (quote !== "") {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = "";
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")" && depth > 0) depth -= 1;
+      else if (ch === "," && depth === 0) {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+  }
+  return urls;
+};
+const urlAttrValueIsSafe = (name: string, decodedValue: string): boolean => {
+  if (name === "srcset" || name === "imagesrcset") {
+    return parseSrcsetCandidates(decodedValue).every(isSafeUrl);
+  }
+  if (name === "ping" || name === "archive") {
+    return decodedValue.split(/\s+/).filter(Boolean).every(isSafeUrl);
+  }
+  return isSafeUrl(decodedValue);
+};
+
+// Parse5 nodes know their namespace ancestry; a raw-text element under a
+// foreign ancestor reparses in SVG/MathML where style/script bodies are markup.
+const hasForeignAncestor = (node: Parse5Node): boolean => {
+  let parent = (node as { parentNode?: Parse5Node | null }).parentNode ?? null;
+  while (parent) {
+    if (isHtmlElementNode(parent) && parent.namespaceURI !== HTML_NAMESPACE) return true;
+    parent = (parent as { parentNode?: Parse5Node | null }).parentNode ?? null;
+  }
+  return false;
+};
+
+// A raw style/script body may only be emitted with React raw-tag semantics when
+// wrapping it in the same tag parses back to exactly one text-only element.
+const rawTextRoundTrips = (tag: "style" | "script", body: string): boolean => {
+  const fragment = parseHtmlFragment(`<${tag}>${body}</${tag}>`);
+  if (fragment.childNodes.length !== 1) return false;
+  const el = fragment.childNodes[0];
+  if (
+    !el ||
+    !isHtmlElementNode(el) ||
+    el.namespaceURI !== HTML_NAMESPACE ||
+    el.tagName.toLowerCase() !== tag ||
+    el.attrs.length > 0
+  ) {
+    return false;
+  }
+  if (body === "") return el.childNodes.length === 0;
+  if (el.childNodes.length !== 1) return false;
+  const text = el.childNodes[0] as Parse5Node & { value?: string };
+  return text.nodeName === "#text" && text.value === body;
+};
+
 // Spread values are JS, not JSX: a JSX string literal decodes HTML entities and
 // keeps backslashes/newlines verbatim, a JS one does neither. So decode the
 // captured attribute text with the browser-equivalent HTML attribute decoder
@@ -388,6 +511,10 @@ const convertAttr = (a: ParsedAttr, warn?: (message: string) => void, options?: 
     if (key === "crossorigin") return 'crossOrigin="anonymous"';
     const name = canonicalAttrName(rawName);
     return JSX_PROP_NAME.test(name) ? name : spreadAttr(name, "");
+  }
+  if (URL_ATTRS.has(key) && !urlAttrValueIsSafe(key, decodeAttr(a.value))) {
+    warn?.(sanitizeWarning(`jsx: dropped unsafe URL attribute ${rawName}`));
+    return "";
   }
   const value =
     options?.rewriteAssetUrls && ASSET_URL_ATTRS.has(key) ? rewriteAssetAttr(key, a.value) : a.value;
@@ -561,6 +688,60 @@ export function htmlToJsx(html: string, warn?: (message: string) => void, option
       SVG_TAG_FIXES.get(rawLower) ??
       (options?.keepSectionMarkers === true && /^Section\d+$/.test(rawName) ? rawName : rawLower);
     const voidLike = selfClosed || VOID_TAGS.has(rawLower);
+    const semanticLower = el.tagName.toLowerCase();
+    const foreignContext = el.namespaceURI !== HTML_NAMESPACE || hasForeignAncestor(el);
+    // React SSR emits <style>/<script> children raw. Foreign (or foreign-
+    // ancestor) script executes as SVG/MathML script; a foreign style body
+    // reparses as markup. Never hand either React's raw-tag semantics.
+    if (semanticLower === "script") {
+      if (foreignContext) {
+        warn?.(sanitizeWarning("jsx: dropped foreign script element"));
+        return;
+      }
+      if (el.childNodes.length > 0) warn?.(sanitizeWarning("jsx: dropped script body"));
+      out += `<${fixed}${converted ? " " + converted : ""}${voidLike ? "/>" : ">"}`;
+      if (selfClosed) return;
+      if (closeHere) out += `</${fixed}>`;
+      return;
+    }
+    if (semanticLower === "style") {
+      const kids = templateKids ? templateKids.childNodes : el.childNodes;
+      let styleText = "";
+      let hasNonText = false;
+      for (const child of kids) {
+        if (child.nodeName === "#text") styleText += (child as Parse5Node & { value: string }).value;
+        else hasNonText = true;
+      }
+      if (hasNonText) warn?.(sanitizeWarning("jsx: dropped non-text style children"));
+      // A foreign style whose body carries markup-looking text would reparse
+      // as elements after entity decoding; drop it rather than betting on
+      // context.
+      if (foreignContext && MARKUP_LIKE_TEXT.test(styleText)) {
+        warn?.(sanitizeWarning("jsx: dropped unsafe foreign style element"));
+        return;
+      }
+      // Emit the CSS as a JSON string expression (JSX text entities would be
+      // decoded by TSX and raw-emitted by React). Foreign content still needs
+      // entities for &/< so the foreign data state yields text, not markup.
+      const safeCss = foreignContext
+        ? styleText.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        : styleText.replace(/</g, "&lt;");
+      out += `<${fixed}${converted ? " " + converted : ""}${voidLike ? "/>" : ">"}`;
+      if (safeCss !== "") out += `{${markerSafeJson(safeCss)}}`;
+      if (selfClosed) return;
+      if (closeHere) out += `</${fixed}>`;
+      return;
+    }
+    if (foreignContext && RAW_RCDATA_TAGS.has(semanticLower)) {
+      const text = (el.childNodes as Parse5Node[])
+        .filter((child) => child.nodeName === "#text")
+        .map((child) => (child as Parse5Node & { value: string }).value)
+        .join("");
+      if (MARKUP_LIKE_TEXT.test(text)) {
+        warn?.(sanitizeWarning(`jsx: dropped unsafe foreign ${semanticLower} element`));
+        return;
+      }
+    }
     out += `<${fixed}${converted ? " " + converted : ""}${voidLike ? "/>" : ">"}`;
     if (VOID_TAGS.has(rawLower)) return;
     const childPreserve = preserve || rawLower === "pre" || hasPreservedWhitespace(attrs);
@@ -742,9 +923,14 @@ const jsxInlineScript = (js: string, type = ""): string =>
 // attributes are converted and handlers dropped; the CSS body is raw.
 const jsxHeadStyleBlock = (tag: string, warn?: (message: string) => void): string => {
   const el = scanHtmlElements(tag).find(
-    (candidate) => candidate.namespace === HTML_NAMESPACE && candidate.lowerName === "style",
+    (candidate) =>
+      candidate.namespace === HTML_NAMESPACE && candidate.lowerName === "style" && !hasForeignAncestor(candidate.node),
   );
   if (!el) return "";
+  if (!rawTextRoundTrips("style", el.body)) {
+    warn?.(sanitizeWarning("jsx: dropped style body that cannot safely re-parse"));
+    return "";
+  }
   const headTag = htmlToJsx(el.open, warn).replace(/\s*\/?>$/, "");
   return `${headTag} dangerouslySetInnerHTML={{ __html: ${JSON.stringify(el.body).replace(/</g, "\\u003c")} }} />`;
 };
@@ -758,11 +944,90 @@ const warnHandlersInAttrs = (attrs: string, warn?: (message: string) => void): v
   }
 };
 
+const RAW_RCDATA_TAGS = new Set(["style", "script", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext", "textarea", "title"]);
+// Markup-looking body text in a raw-text/RCDATA element: a tag opener or an
+// entity-encoded '<' that a foreign/HTML reparse could turn into an element.
+const MARKUP_LIKE_TEXT = /<[a-zA-Z!/?]|&(?:lt|#0*60|#x0*3c);?/i;
+const nodeTextContent = (node: Parse5Parent): string => {
+  let text = "";
+  for (const child of node.childNodes) {
+    if (child.nodeName === "#text") text += (child as Parse5Node & { value: string }).value;
+    else if (isHtmlElementNode(child)) text += nodeTextContent(child);
+  }
+  return text;
+};
+
 // Opaque innerHTML goes through parse5's spec-compliant parser/serializer so
 // dropping attrs can never alter tag/attribute boundaries, comments, raw-text
-// states, foreign content or CDATA handling. Inline on* handlers and srcdoc are
-// stripped from every element (including template content) and local asset
-// refs are rebased before serialization.
+// states, foreign content or CDATA handling. Inline on* handlers, srcdoc and
+// dangerous URL schemes are stripped from every element (including template
+// content) and local asset refs are rebased before serialization.
+const sanitizeOpaquePass = (
+  html: string,
+  contextTag: string,
+  contextNamespace: HtmlNamespace,
+  warn?: (message: string) => void,
+): string => {
+  const fragment = parseHtmlFragment(html, { contextTag, contextNamespace });
+  const sanitizeAttrs = (node: Parse5Element): void => {
+    const kept = [];
+    for (const attr of node.attrs) {
+      const qualified = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name;
+      const lower = qualified.toLowerCase();
+      if (/^on[a-z]/i.test(qualified)) {
+        warn?.(sanitizeWarning(`jsx: dropped inline event handler ${qualified}`));
+        continue;
+      }
+      if (lower === "srcdoc") {
+        warn?.(sanitizeWarning("jsx: dropped srcdoc attribute"));
+        continue;
+      }
+      if (URL_ATTRS.has(lower) && !urlAttrValueIsSafe(lower, attr.value)) {
+        warn?.(sanitizeWarning(`jsx: dropped unsafe URL attribute ${qualified}`));
+        continue;
+      }
+      if (!attr.prefix && ASSET_URL_ATTRS.has(lower)) {
+        attr.value = rewriteAssetAttr(lower, attr.value);
+      }
+      kept.push(attr);
+    }
+    node.attrs = kept;
+  };
+  const visit = (parent: Parse5Parent): void => {
+    const keptNodes: Parse5Node[] = [];
+    for (const node of parent.childNodes) {
+      if (!isHtmlElementNode(node)) {
+        keptNodes.push(node);
+        continue;
+      }
+      sanitizeAttrs(node);
+      const lower = node.tagName.toLowerCase();
+      const foreignContext = node.namespaceURI !== HTML_NAMESPACE || hasForeignAncestor(node);
+      if (node.namespaceURI === HTML_NAMESPACE && lower === "template") {
+        visit((node as { content: Parse5Parent }).content);
+      }
+      // Recurse before dropping so handlers inside dropped subtrees still warn.
+      visit(node);
+      if (lower === "script" && foreignContext) {
+        warn?.(sanitizeWarning("jsx: dropped foreign script element"));
+        continue;
+      }
+      if (foreignContext && RAW_RCDATA_TAGS.has(lower) && MARKUP_LIKE_TEXT.test(nodeTextContent(node))) {
+        // Raw-text/RCDATA elements in (or under) a foreign namespace reparse
+        // with different tokenizer/namespace rules: their serialized body can
+        // turn into live markup. Drop them when the body carries markup-like
+        // text (tag opener or entity-encoded '<').
+        warn?.(sanitizeWarning(`jsx: dropped unsafe foreign ${lower} element`));
+        continue;
+      }
+      keptNodes.push(node);
+    }
+    (parent as { childNodes: Parse5Node[] }).childNodes = keptNodes;
+  };
+  visit(fragment);
+  return serializeHtmlFragment(fragment);
+};
+
 const sanitizeOpaqueHtml = (
   html: string,
   warn?: (message: string) => void,
@@ -771,39 +1036,18 @@ const sanitizeOpaqueHtml = (
   const host = (hostTag ?? "").toLowerCase();
   const contextNamespace =
     host === "svg" ? SVG_NAMESPACE : host === "math" ? MATHML_NAMESPACE : HTML_NAMESPACE;
-  const fragment = parseHtmlFragment(html, {
-    contextTag: contextNamespace === HTML_NAMESPACE ? host || "div" : host,
-    contextNamespace,
-  });
-  const visit = (parent: Parse5Parent): void => {
-    for (const node of parent.childNodes) {
-      if (!isHtmlElementNode(node)) continue;
-      const kept = [];
-      for (const attr of node.attrs) {
-        const qualified = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name;
-        const lower = qualified.toLowerCase();
-        if (/^on[a-z]/i.test(qualified)) {
-          warn?.(sanitizeWarning(`jsx: dropped inline event handler ${qualified}`));
-          continue;
-        }
-        if (lower === "srcdoc") {
-          warn?.(sanitizeWarning("jsx: dropped srcdoc attribute"));
-          continue;
-        }
-        if (!attr.prefix && ASSET_URL_ATTRS.has(lower)) {
-          attr.value = rewriteAssetAttr(lower, attr.value);
-        }
-        kept.push(attr);
-      }
-      node.attrs = kept;
-      if (node.namespaceURI === HTML_NAMESPACE && node.tagName.toLowerCase() === "template") {
-        visit((node as { content: Parse5Parent }).content);
-      }
-      visit(node);
-    }
-  };
-  visit(fragment);
-  return serializeHtmlFragment(fragment);
+  const contextTag = contextNamespace === HTML_NAMESPACE ? host || "div" : host;
+  // Reparse-until-stable: foster parenting / namespace shifts can reorder a
+  // serialized tree into markup that parses differently on the browser's
+  // reparse. Each pass sanitizes the reparsed tree; stop only at a fixed point.
+  let current = html;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = sanitizeOpaquePass(current, contextTag, contextNamespace, warn);
+    if (next === current) return next;
+    current = next;
+  }
+  warn?.(sanitizeWarning("jsx: dropped unstable opaque markup"));
+  return escapeHtmlText(current);
 };
 
 const sectionJsx = (html: string, warn?: (message: string) => void, options?: HtmlToJsxOptions): string => {
@@ -820,6 +1064,9 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
   const edits: Array<{ start: number; end: number; text: string }> = [];
   for (const el of scanHtmlElements(html)) {
     if (el.namespace !== HTML_NAMESPACE) continue;
+    // Foster-parented/foreign-ancestor raw elements can shift namespace on
+    // reparse; leave them to htmlToJsx's inert handling instead of raw SSR.
+    if (hasForeignAncestor(el.node)) continue;
     if (el.lowerName === "script") {
       const src = attrOf(el, "src") ?? "";
       if (src !== "") {
@@ -829,16 +1076,20 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
       }
       const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
       if (!JS_SCRIPT_TYPES.has(type)) {
+        if (!rawTextRoundTrips("script", el.body)) continue;
         rawScripts.push({ open: el.open, body: el.body });
         edits.push({ start: el.start, end: el.end, text: `${markerPrefix}RAW_${rawScripts.length - 1}@@` });
         continue;
       }
+      const js = el.body.trim();
+      if (!rawTextRoundTrips("script", el.body) || !rawTextRoundTrips("script", js)) continue;
       warnHandlersInAttrs(el.open, warn);
-      scripts.push({ js: el.body.trim(), type });
+      scripts.push({ js, type });
       edits.push({ start: el.start, end: el.end, text: `${markerPrefix}INLINE_${scripts.length - 1}@@` });
       continue;
     }
     if (el.lowerName === "style") {
+      if (!rawTextRoundTrips("style", el.body)) continue;
       warnHandlersInAttrs(el.open, warn);
       const media = (attrOf(el, "media") ?? "").trim();
       styles.push({ css: el.body, media });
@@ -859,11 +1110,11 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
       const i = Number(index);
       if (kind === "INLINE") {
         const script = scripts[i];
-        return script ? jsxInlineScript(script.js, script.type === "module" ? "module" : "") : marker;
+        return script ? safeInlineScript(script.js, script.type === "module" ? "module" : "", warn) : marker;
       }
       if (kind === "RAW") {
         const raw = rawScripts[i];
-        return raw ? jsxRawScript(htmlToJsx(raw.open, warn), raw.body) : marker;
+        return raw ? safeRawScript(htmlToJsx(raw.open, warn), raw.body, warn) : marker;
       }
       if (kind === "EXTERNAL") {
         const open = externalScripts[i];
@@ -888,6 +1139,23 @@ const escapeHtmlText = (text: string): string =>
 const jsxRawScript = (open: string, body: string): string =>
   `${open.replace(/\s*\/?>$/, "")} dangerouslySetInnerHTML={{ __html: ${JSON.stringify(body).replace(/</g, "\\u003c")} }} />`;
 
+// Raw SSR script bodies must round-trip through the HTML parser as a single
+// text-only script; otherwise a parser state difference could split markup out.
+const safeInlineScript = (js: string, type = "", warn?: (message: string) => void): string => {
+  if (!rawTextRoundTrips("script", js)) {
+    warn?.(sanitizeWarning("jsx: dropped script body that cannot safely re-parse"));
+    return "";
+  }
+  return jsxInlineScript(js, type);
+};
+const safeRawScript = (open: string, body: string, warn?: (message: string) => void): string => {
+  if (!rawTextRoundTrips("script", body)) {
+    warn?.(sanitizeWarning("jsx: dropped script body that cannot safely re-parse"));
+    return "";
+  }
+  return jsxRawScript(open, body);
+};
+
 // Document head carried into layout.tsx in exact captured order: title, meta,
 // links, data scripts, and executable scripts (their pre-paint positions). Local
 // stylesheets were folded before the split; <style> blocks are skipped because
@@ -908,6 +1176,7 @@ const rehostHeadLines = (
     if (el.namespace !== HTML_NAMESPACE) continue;
     const tag = el.tag;
     if (el.lowerName === "style") {
+      if (hasForeignAncestor(el.node)) continue;
       // Pinned head <style> blocks keep their cascade position; moving them to
       // globals.css would land them after a later remote link.
       if (pinned.has(el.start)) lines.push(jsxHeadStyleBlock(tag, warn));
@@ -930,6 +1199,7 @@ const rehostHeadLines = (
       continue;
     }
     if (el.lowerName === "script") {
+      if (hasForeignAncestor(el.node)) continue;
       const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
       if (JS_SCRIPT_TYPES.has(type)) {
         const entry = rehost.headScripts[scriptIndex];
@@ -937,7 +1207,7 @@ const rehostHeadLines = (
         if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptJsx(entry, warn));
         continue;
       }
-      lines.push(jsxRawScript(htmlToJsx(el.open, warn), el.body));
+      lines.push(safeRawScript(htmlToJsx(el.open, warn), el.body, warn));
     }
   }
   if (!hasTitle) lines.unshift(htmlToJsx(`<title>${escapeHtmlText(name)}</title>`));
@@ -960,7 +1230,7 @@ const headScriptJsx = (entry: LoaderScript, warn?: (message: string) => void): s
       warn,
     );
   }
-  return jsxRawScript(htmlToJsx(`<script${entry.attrs ? ` ${entry.attrs}` : ""}>`, warn), entry.js);
+  return safeRawScript(htmlToJsx(`<script${entry.attrs ? ` ${entry.attrs}` : ""}>`, warn), entry.js, warn);
 };
 
 // Rehost layout: document head metadata + head scripts in captured order, one
@@ -1174,8 +1444,8 @@ const layoutBodyScripts = (scripts: BodyScript[], warn?: (message: string) => vo
           b.kind === "external"
             ? htmlToJsx(rewriteLocalUrlTag(b.tag), warn)
             : b.kind === "raw"
-              ? jsxRawScript(htmlToJsx(b.open, warn), b.body)
-              : jsxInlineScript(b.js),
+              ? safeRawScript(htmlToJsx(b.open, warn), b.body, warn)
+              : safeInlineScript(b.js, "", warn),
         )
         .join("\n      ")}`
     : "";
@@ -1359,13 +1629,13 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
     .filter((t) => (authored ? keepAuthoredHeadTag(t) : true))
     .map((t) =>
       t.kind === "inline"
-        ? jsxInlineScript(t.js)
+        ? safeInlineScript(t.js, "", warn)
         : t.kind === "style"
           ? jsxSelfClose(htmlToJsx(rewriteLocalUrlTag(t.tag), warn))
           : t.kind === "styleBlock"
             ? jsxHeadStyleBlock(t.tag, warn)
             : t.kind === "raw"
-              ? jsxRawScript(htmlToJsx(t.open, warn), t.body)
+              ? safeRawScript(htmlToJsx(t.open, warn), t.body, warn)
               : htmlToJsx(rewriteLocalUrlTag(t.tag), warn),
     );
   // Generic: every loose body script (external + inline) stays raw at body end.
