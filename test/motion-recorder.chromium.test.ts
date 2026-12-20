@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { installMotionRecorder } from "../src/motion-recorder.js";
+import {
+  installMotionRecorder,
+  MOTION_RECORDER_INIT_SNIPPET,
+  MOTION_RECORDER_READ_SNIPPET,
+} from "../src/motion-recorder.js";
 
 let available = false;
 try { const { chromium } = await import("playwright"); const b = await chromium.launch(); await b.close(); available = true; } catch {}
@@ -31,6 +35,253 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
       expect(hostile.limitations.length).toBeGreaterThan(0);
       expect(hostile.opaque.workers).toBeGreaterThanOrEqual(1);
       expect(hostile.opaque.offscreenCanvases).toBeGreaterThanOrEqual(1);
+      await session.dispose();
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("captures distinct invocation-only WAAPI rows and property-indexed keyframes", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      const session = await installMotionRecorder(page, { cdp: false });
+      await page.setContent('<div id="box"></div>');
+      await page.evaluate(() => {
+        const section = document.createElement("section");
+        section.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 400, fill: "both" });
+        section.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 400, fill: "both" });
+        const article = document.createElement("article");
+        article.animate({ opacity: [0, 1] }, { duration: 300, fill: "both" });
+      });
+      const capture = await session.read();
+      const sectionRows = capture.waapi.filter((row) => row.selector === "section");
+      expect(sectionRows).toHaveLength(2);
+      expect(
+        sectionRows
+          .map((row) => row.keyframes.map((kf) => kf.props.opacity).join("->"))
+          .sort(),
+      ).toEqual(["0->1", "1->0"]);
+      const indexed = capture.waapi.find((row) => row.selector === "article");
+      expect(indexed, JSON.stringify(capture.waapi)).toBeTruthy();
+      expect(indexed!.keyframes.map((kf) => kf.offset)).toEqual([0, 1]);
+      expect(indexed!.keyframes.map((kf) => kf.props.opacity)).toEqual(["0", "1"]);
+      await session.dispose();
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("resolves CDP animation target selectors from backend node ids", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      const session = await installMotionRecorder(page, { cdp: true });
+      await page.setContent(`<div id="box" style="width:20px;height:20px"></div><script>
+        document.getElementById("box").animate([{ opacity: 0 }, { opacity: 1 }], { duration: 400, fill: "both" });
+      </script>`);
+      expect(session.cdp).not.toBeNull();
+      const deadline = Date.now() + 5000;
+      let resolved: string | null = null;
+      while (Date.now() < deadline) {
+        const found = session.cdp!.events.find(
+          (event) => typeof event.targetSelector === "string" && event.targetSelector.includes("div"),
+        );
+        if (found?.targetSelector) {
+          resolved = found.targetSelector;
+          break;
+        }
+        await page.waitForTimeout(25);
+      }
+      expect(resolved).toBe("html>body>div");
+      await session.dispose();
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("restores hooks on dispose and reinstalls recorder state on a second install", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<div id="box" style="width:20px;height:20px"></div>');
+      await page.evaluate(() => {
+        const g = window as any;
+        g.__origHooks = {
+          animate: Element.prototype.animate,
+          io: g.IntersectionObserver,
+          worker: g.Worker,
+          offscreen: HTMLCanvasElement.prototype.transferControlToOffscreen,
+          vt: document.startViewTransition,
+          push: History.prototype.pushState,
+          replace: History.prototype.replaceState,
+        };
+      });
+      const first = await installMotionRecorder(page, { cdp: false });
+      const wrapped = await page.evaluate(() => ({
+        animateWrapped: Element.prototype.animate !== (window as any).__origHooks.animate,
+        hooksMarker: "__aww_rec_hooks_installed" in window,
+        statesMarker: "__aww_rec_states" in window,
+      }));
+      expect(wrapped).toEqual({ animateWrapped: true, hooksMarker: true, statesMarker: true });
+
+      await first.dispose();
+      const restored = await page.evaluate(() => {
+        const g = window as any;
+        const orig = g.__origHooks;
+        return {
+          animate: Element.prototype.animate === orig.animate,
+          io: g.IntersectionObserver === orig.io,
+          worker: g.Worker === orig.worker,
+          offscreen: HTMLCanvasElement.prototype.transferControlToOffscreen === orig.offscreen,
+          vt: document.startViewTransition === orig.vt,
+          push: History.prototype.pushState === orig.push,
+          replace: History.prototype.replaceState === orig.replace,
+          hooksMarker: "__aww_rec_hooks_installed" in g,
+          statesMarker: "__aww_rec_states" in g,
+          animateMarker: "__aww_rec_animate_wrapped" in Element.prototype,
+          ioMarker: !!(orig.io && orig.io.prototype && "__aww_rec_io_wrapped" in orig.io.prototype),
+          offscreenMarker: "__aww_rec_offscreen_wrapped" in HTMLCanvasElement.prototype,
+          vtMarker: "__aww_rec_vt_wrapped" in document,
+          pushMarker: "__aww_rec_pushState_wrapped" in History.prototype,
+          replaceMarker: "__aww_rec_replaceState_wrapped" in History.prototype,
+        };
+      });
+      expect(restored).toEqual({
+        animate: true,
+        io: true,
+        worker: true,
+        offscreen: true,
+        vt: true,
+        push: true,
+        replace: true,
+        hooksMarker: false,
+        statesMarker: false,
+        animateMarker: false,
+        ioMarker: false,
+        offscreenMarker: false,
+        vtMarker: false,
+        pushMarker: false,
+        replaceMarker: false,
+      });
+
+      const second = await installMotionRecorder(page, { cdp: false });
+      await page.evaluate(() => {
+        const box = document.getElementById("box")!;
+        box.setAttribute("data-second", "1");
+        box.appendChild(document.createElement("span"));
+        box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, fill: "both" });
+      });
+      const capture = await second.read();
+      expect(capture.mutations.length).toBeGreaterThan(0);
+      expect(capture.waapi.length).toBeGreaterThan(0);
+      expect(capture.limitations.join(" ")).not.toContain("state missing");
+      await second.dispose();
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("sanitizes non-network schemes in-page and rejects selectors deeper than 64 levels", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<div id="box" style="width:20px;height:20px"></div>');
+      await page.evaluate(MOTION_RECORDER_INIT_SNIPPET, { key: "__probe_rec", maxRecords: 800 });
+      await page.evaluate(() => {
+        (window as any).ScrollTrigger = {
+          getAll: () => [{
+            trigger: document.getElementById("box"),
+            start: 0,
+            end: 100,
+            vars: {
+              backgroundImage: "url(javascript:\talert(secret-token))",
+              content: "java\tscript:alert(secret-token)",
+            },
+            animation: null,
+          }],
+        };
+      });
+      const raw = await page.evaluate(MOTION_RECORDER_READ_SNIPPET, {
+        key: "__probe_rec",
+        maxRecords: 800,
+      });
+      const row = raw.gsap[0]!;
+      expect(row.vars.backgroundImage).toMatch(/^url\(javascript:\)+$/);
+      expect(row.vars.content).toMatch(/^javascript:/);
+      expect(JSON.stringify(row.vars)).not.toContain("secret-token");
+
+      await page.evaluate(() => {
+        (window as any).ScrollTrigger = undefined;
+        let parent = document.body;
+        for (let i = 0; i < 70; i++) {
+          const child = document.createElement("div");
+          parent.appendChild(child);
+          parent = child;
+        }
+        parent.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, fill: "both" });
+      });
+      const deep = await page.evaluate(MOTION_RECORDER_READ_SNIPPET, {
+        key: "__probe_rec",
+        maxRecords: 800,
+      });
+      expect(deep.waapi).toHaveLength(0);
+      expect(deep.truncated).toBe(true);
+      expect(deep.limitations.join(" ").toLowerCase()).toContain("selector");
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("reports invocation property, mutation batch and renderer scan caps", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      const session = await installMotionRecorder(page, { cdp: false });
+      await page.setContent('<div id="box"></div>');
+      await page.evaluate(() => {
+        const props: Record<string, string | number> = {
+          opacity: 0,
+          transform: "translateX(0px)",
+          color: "red",
+          backgroundColor: "blue",
+          width: "10px",
+          height: "10px",
+          top: "0px",
+          left: "0px",
+          right: "0px",
+          bottom: "0px",
+          borderRadius: "1px",
+          filter: "none",
+          clipPath: "none",
+          zIndex: 0,
+          letterSpacing: "0px",
+          lineHeight: "1",
+          marginTop: "0px",
+          paddingTop: "0px",
+          fontSize: "10px",
+          boxShadow: "none",
+          textShadow: "none",
+          outlineColor: "red",
+          strokeWidth: "1px",
+          strokeDashoffset: "0px",
+          rowGap: "0px",
+          columnGap: "0px",
+        };
+        const detached = document.createElement("aside");
+        detached.animate([props, { ...props, opacity: 1 }], { duration: 100, fill: "both" });
+
+        const batch = document.createElement("div");
+        document.body.appendChild(batch);
+        for (let i = 0; i < 250; i++) batch.appendChild(document.createElement("span"));
+
+        const holder = document.createElement("div");
+        let html = "";
+        for (let i = 0; i < 4001; i++) html += '<div class="rive"></div>';
+        holder.innerHTML = html;
+        document.body.appendChild(holder);
+      });
+      const capture = await session.read();
+      expect(capture.truncated).toBe(true);
+      const joined = capture.limitations.join(" ");
+      expect(joined).toContain("WAAPI keyframe properties capped at 24");
+      expect(joined).toContain("mutation events capped at 200");
+      expect(joined).toContain("renderer node scan capped at 4000");
       await session.dispose();
     } finally { await browser.close(); }
   }, 60_000);

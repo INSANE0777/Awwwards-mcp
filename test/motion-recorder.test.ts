@@ -1,6 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeWaapiRecords } from "../src/motion-recorder.js";
+import { installMotionRecorder, sanitizeWaapiRecords } from "../src/motion-recorder.js";
 import { reduceCdpEvents } from "../src/motion-cdp.js";
+
+function emptyCapture(limitations: string[]) {
+  return {
+    waapi: [],
+    gsap: [],
+    io: [],
+    mutations: [],
+    viewTransitions: [],
+    routeChanges: [],
+    renderers: [],
+    opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 },
+    truncated: false,
+    limitations,
+  };
+}
+
+function fakePageWithCapture(capture: unknown) {
+  let calls = 0;
+  return {
+    async addInitScript() {},
+    async evaluate() {
+      calls++;
+      return calls === 2 ? capture : undefined;
+    },
+  };
+}
 
 it("sanitizes WAAPI/Cdp records before clipping and enforces caps", () => {
   const raw = Array.from({ length: 805 }, (_, i) => ({
@@ -18,4 +44,92 @@ it("sanitizes WAAPI/Cdp records before clipping and enforces caps", () => {
   const events = reduceCdpEvents([{ id: "1", type: "CSSTransition", name: "opacity", playState: "running", currentTime: 120, source: { duration: 400, easing: "ease-out", target: { selector: "html>body>div:nth-of-type(1)?x=1" } } }, { bad: true }], 200);
   expect(events).toHaveLength(1);
   expect(events[0]!.targetSelector).toBe("html>body>div:nth-of-type(1)");
+});
+
+it("redacts non-network schemes and tabs/newlines before clipping", () => {
+  const { records } = sanitizeWaapiRecords([
+    {
+      selector: "html>body>div",
+      tag: "div",
+      keyframes: [
+        {
+          offset: 0,
+          easing: null,
+          props: {
+            backgroundImage: "url(javascript:\talert(secret-token))",
+            content: "javascript:alert(secret-token)",
+          },
+        },
+      ],
+      timing: { durationMs: 300 },
+    },
+  ]);
+  expect(JSON.stringify(records)).not.toContain("secret-token");
+  expect(records[0]!.keyframes[0]!.props.content).toMatch(/^javascript:/);
+});
+
+it("clamps public recorder caps to 800 WAAPI records and 200 CDP events", () => {
+  const waapiRaw = Array.from({ length: 805 }, (_, i) => ({
+    selector: `html>body>div:nth-of-type(${i + 1})`,
+    tag: "div",
+    keyframes: [],
+    timing: { durationMs: 1, delayMs: 0, iterations: 1, direction: null, fill: null, easing: null },
+    timeline: "document",
+  }));
+  const waapi = sanitizeWaapiRecords(waapiRaw, 5000);
+  expect(waapi.records).toHaveLength(800);
+  expect(waapi.truncated).toBe(true);
+
+  const cdpRaw = Array.from({ length: 250 }, (_, i) => ({ id: String(i), kind: "started" }));
+  expect(reduceCdpEvents(cdpRaw, 500)).toHaveLength(200);
+});
+
+it("allows 30 limitations and truncates only on the 31st", async () => {
+  const thirty = Array.from({ length: 30 }, (_, i) => `limit-${i}`);
+  const session30 = await installMotionRecorder(fakePageWithCapture(emptyCapture(thirty)));
+  const capture30 = await session30.read();
+  expect(capture30.limitations).toHaveLength(30);
+  expect(capture30.truncated).toBe(false);
+
+  const thirtyOne = [...thirty, "limit-30"];
+  const session31 = await installMotionRecorder(fakePageWithCapture(emptyCapture(thirtyOne)));
+  const capture31 = await session31.read();
+  expect(capture31.limitations).toHaveLength(30);
+  expect(capture31.truncated).toBe(true);
+});
+
+it("reports the CDP event cap on read without changing capture shape", async () => {
+  const listeners = new Map<string, Array<(params: unknown) => void>>();
+  const cdp = {
+    async send() {
+      return {};
+    },
+    on(event: string, callback: (params: unknown) => void) {
+      const list = listeners.get(event) ?? [];
+      list.push(callback);
+      listeners.set(event, list);
+    },
+    async detach() {},
+  };
+  let calls = 0;
+  const page = {
+    context() {
+      return { newCDPSession: async () => cdp };
+    },
+    async addInitScript() {},
+    async evaluate() {
+      calls++;
+      return calls === 2 ? emptyCapture([]) : undefined;
+    },
+  };
+  const session = await installMotionRecorder(page, { cdp: true });
+  expect(session.cdp).not.toBeNull();
+  const created = listeners.get("Animation.animationCreated") ?? [];
+  for (let i = 0; i < 201; i++) {
+    for (const callback of created) callback({ id: String(i) });
+  }
+  const capture = await session.read();
+  expect(capture).not.toHaveProperty("cdp");
+  expect(capture.truncated).toBe(true);
+  expect(capture.limitations.join(" ")).toContain("CDP animation events capped at 200");
 });

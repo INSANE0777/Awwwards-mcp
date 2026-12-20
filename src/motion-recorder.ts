@@ -90,15 +90,23 @@ const RECORDER_MAX_VALUE = 120;
 const RECORDER_MAX_FREE_TEXT = MOTION_EVIDENCE_LIMITS.maxFreeTextChars;
 const RECORDER_MAX_LIMITATIONS = MOTION_EVIDENCE_LIMITS.maxLimitations;
 
-export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
+export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
   key: string;
   maxRecords: number;
 }): void {
   const g = globalThis as any;
+  // tsx/esbuild keepNames can inject bare __name() calls into serialized
+  // snippets; tsc/vitest builds do not, so only supply a CSP-safe no-op (Object)
+  // when the current function source actually contains those calls.
   try {
-    if (typeof g.__name !== "function" && typeof g.Function === "function") {
+    const source = String(motionRecorderInit);
+    if (
+      source.indexOf(String.fromCharCode(95, 95) + "name(") !== -1 &&
+      typeof g.__name !== "function" &&
+      typeof g.Object === "function"
+    ) {
       Object.defineProperty(g, "__name", {
-        value: g.Function("fn", "return fn"),
+        value: g.Object,
         writable: true,
         configurable: true,
         enumerable: false,
@@ -126,7 +134,8 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
   function scrubUrlValue(value: any): string {
     const raw = String(value == null ? "" : value)
       .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
-      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "")
+      .replace(/[\t\n\r]/g, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) {
       const match = /^data:([^;,#?]*)/i.exec(raw);
@@ -145,14 +154,29 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
       if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
         return scheme + ":" + scrubUrlValue(body);
       }
+      if (
+        /^[a-z][a-z0-9+.-]*:/i.test(body) &&
+        !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)
+      ) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
       const httpIndex = body.search(/https?:\/\//i);
       if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
       return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
     }
-    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
-    if (scheme) {
-      const prefix = scheme[1] + ":";
-      let rest = raw.slice(prefix.length);
+    const schemeOnly = /^([a-z][a-z0-9+.-]*):([\s\S]*)$/i.exec(raw);
+    if (schemeOnly) {
+      const scheme = schemeOnly[1].toLowerCase();
+      const networked =
+        scheme === "http" ||
+        scheme === "https" ||
+        scheme === "ftp" ||
+        scheme === "ws" ||
+        scheme === "wss" ||
+        scheme === "file";
+      if (!networked) return scheme + ":";
+      const prefix = scheme + ":";
+      let rest = schemeOnly[2];
       if (rest.slice(0, 2) === "//") {
         rest = rest.replace(/^\/\/[^\s/]*@/, "//");
       } else {
@@ -163,8 +187,36 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     }
     return scrubBareUrl(raw);
   }
+  function scrubOpaqueSchemeWhitespace(value: string): string {
+    if (value.indexOf("\t") === -1 && value.indexOf("\n") === -1 && value.indexOf("\r") === -1) {
+      return value;
+    }
+    const names = [
+      "blob",
+      "view-source",
+      "filesystem",
+      "javascript",
+      "vbscript",
+      "mailto",
+      "tel",
+      "urn",
+    ];
+    let out = value;
+    for (let n = 0; n < names.length; n++) {
+      const name = names[n];
+      let pattern = "";
+      for (let i = 0; i < name.length; i++) {
+        if (i > 0) pattern += "[\\t\\n\\r]*";
+        pattern += name.charAt(i);
+      }
+      try {
+        out = out.replace(new RegExp(pattern + ":", "gi"), name + ":");
+      } catch {}
+    }
+    return out;
+  }
   function scrubCssValue(value: any): string {
-    let out = String(value == null ? "" : value).replace(
+    let out = scrubOpaqueSchemeWhitespace(String(value == null ? "" : value)).replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -186,7 +238,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
       },
     );
     out = out.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):|data:|\/\/)(?:[^\s"'`<>)]|[\t\n\r])*/gi,
       function (match: string): string {
         return scrubUrlValue(match);
       },
@@ -328,12 +380,15 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
   function selPath(el: any, maxChars: number): string {
     const parts: string[] = [];
     let node = el;
-    for (let depth = 0; node && depth < 64; depth++) {
+    let depth = 0;
+    while (node) {
+      if (depth >= 64) return "";
       const suffix = nthOfTypeSuffix(node);
       if (suffix === null) return "";
       const tag = String(node.tagName || "*").toLowerCase();
       parts.unshift(tag + suffix);
       node = node.parentElement;
+      depth++;
     }
     const path = parts.join(">");
     return path.length > maxChars ? "" : path;
@@ -341,13 +396,22 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
   function addLimitation(target: any, message: string): void {
     try {
       if (!target || !Array.isArray(target.limitations)) return;
+      const clean = scrubTextValue(message, 300);
+      if (!clean || target.limitations.indexOf(clean) !== -1) return;
       if (target.limitations.length >= 30) {
         target.truncated = true;
         return;
       }
-      const clean = scrubTextValue(message, 300);
-      if (clean && target.limitations.indexOf(clean) === -1) target.limitations.push(clean);
+      target.limitations.push(clean);
     } catch {}
+  }
+  function markAllStates(message: string): void {
+    forEachState(function (s) {
+      try {
+        s.truncated = true;
+        addLimitation(s, message);
+      } catch {}
+    });
   }
   function pushBounded(
     target: any,
@@ -378,6 +442,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
       return "";
     }
   }
+  const restoreActions: Array<() => void> = [];
 
   const state: any = {
     maxRecords: maxRecords,
@@ -466,33 +531,34 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     return { threshold: threshold, rootMargin: rootMargin };
   }
 
-  function recordInvocation(el: any, keyframesArg: any, optionsArg: any): void {
-    const selector = selPath(el, 200);
-    if (!selector) {
-      forEachState(function (s) {
-        s.truncated = true;
-        addLimitation(s, "WAAPI invocation selector exceeded bounds");
-      });
-      return;
-    }
-    const tag = String((el && el.tagName) || "*").toLowerCase().slice(0, 40) || "element";
-    const rawKfs = Array.isArray(keyframesArg)
-      ? keyframesArg
-      : keyframesArg && typeof keyframesArg === "object"
-        ? [keyframesArg]
-        : [];
+  function invocationKeyframesFromList(rawList: any[]): any[] {
     const kfs: any[] = [];
-    const kfLimit = Math.min(rawKfs.length, 24);
-    for (let i = 0; i < kfLimit; i++) {
+    let listLength = 0;
+    try {
+      listLength = Math.max(0, Math.floor(Number(rawList && rawList.length) || 0));
+    } catch {
+      listLength = 0;
+    }
+    if (listLength > 24) markAllStates("WAAPI keyframes capped at 24");
+    const limit = Math.min(listLength, 24);
+    for (let i = 0; i < limit; i++) {
       let kf: any = null;
       try {
-        kf = rawKfs[i];
+        kf = rawList[i];
       } catch {
         kf = null;
       }
       if (!kf || typeof kf !== "object") continue;
-      let offset = Number(kf.offset);
-      if (!isFinite(offset)) offset = rawKfs.length <= 1 ? 0 : i / (rawKfs.length - 1);
+      let offset: number | null =
+        typeof kf.offset === "number" && isFinite(kf.offset) ? kf.offset : null;
+      if (
+        offset === null &&
+        typeof kf.computedOffset === "number" &&
+        isFinite(kf.computedOffset)
+      ) {
+        offset = kf.computedOffset;
+      }
+      if (offset === null) offset = listLength <= 1 ? 0 : i / (listLength - 1);
       offset = Math.max(0, Math.min(1, offset));
       let easing: string | null = null;
       try {
@@ -508,12 +574,17 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
       } catch {
         keys = [];
       }
-      for (let k = 0; k < keys.length && count < 24; k++) {
+      let cappedProps = false;
+      for (let k = 0; k < keys.length; k++) {
         const key = keys[k];
         if (key === "offset" || key === "easing" || key === "composite" || key === "computedOffset") {
           continue;
         }
         if (key.length > 80 || !/^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/.test(key)) continue;
+        if (count >= 24) {
+          cappedProps = true;
+          break;
+        }
         let val: any = null;
         try {
           val = kf[key];
@@ -527,12 +598,163 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
         props[key] = scrubCssValue(text).slice(0, 120);
         count++;
       }
+      if (cappedProps) markAllStates("WAAPI keyframe properties capped at 24");
       kfs.push({
         offset: Math.round(offset * 10000) / 10000,
         easing: easing,
         props: props,
       });
     }
+    return kfs;
+  }
+
+  function expandInputKeyframes(keyframesArg: any): any[] {
+    if (Array.isArray(keyframesArg)) return keyframesArg;
+    if (!keyframesArg || typeof keyframesArg !== "object") return [];
+    let keys: string[] = [];
+    try {
+      keys = Object.keys(keyframesArg);
+    } catch {
+      keys = [];
+    }
+    let maxLen = 0;
+    let hasArray = false;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === "offset" || key === "easing" || key === "composite" || key === "computedOffset") {
+        continue;
+      }
+      let val: any = null;
+      try {
+        val = keyframesArg[key];
+      } catch {
+        continue;
+      }
+      if (Array.isArray(val)) {
+        hasArray = true;
+        if (val.length > maxLen) maxLen = val.length;
+      }
+    }
+    if (!hasArray || maxLen <= 0) return [keyframesArg];
+    const frames: any[] = [];
+    for (let i = 0; i < maxLen; i++) {
+      const frame: any = { offset: maxLen <= 1 ? 0 : i / (maxLen - 1) };
+      for (let k = 0; k < keys.length; k++) {
+        const key = keys[k];
+        if (key === "offset" || key === "easing" || key === "composite" || key === "computedOffset") {
+          continue;
+        }
+        let val: any = null;
+        try {
+          val = keyframesArg[key];
+        } catch {
+          continue;
+        }
+        if (Array.isArray(val)) {
+          if (val.length > 0) frame[key] = val[Math.min(i, val.length - 1)];
+        } else if (typeof val === "string" || typeof val === "number") {
+          frame[key] = val;
+        }
+      }
+      frames.push(frame);
+    }
+    return frames;
+  }
+
+  function readEffectTimingInto(timing: any, effect: any): void {
+    let rawT: any = null;
+    let comp: any = null;
+    try {
+      if (effect && typeof effect.getTiming === "function") rawT = effect.getTiming();
+    } catch {}
+    try {
+      if (effect && typeof effect.getComputedTiming === "function") comp = effect.getComputedTiming();
+    } catch {}
+    try {
+      const compDur =
+        comp && typeof comp.duration === "number" && isFinite(comp.duration)
+          ? comp.duration
+          : null;
+      const rawDur =
+        rawT && typeof rawT.duration === "number" && isFinite(rawT.duration) ? rawT.duration : null;
+      const dur = compDur !== null ? compDur : rawDur;
+      if (dur !== null) timing.durationMs = Math.max(0, dur);
+    } catch {}
+    try {
+      const delay =
+        rawT && typeof rawT.delay === "number" && isFinite(rawT.delay)
+          ? rawT.delay
+          : comp && typeof comp.delay === "number" && isFinite(comp.delay)
+            ? comp.delay
+            : null;
+      if (delay !== null) timing.delayMs = Math.max(0, delay);
+    } catch {}
+    try {
+      const iterations =
+        rawT && typeof rawT.iterations === "number" && isFinite(rawT.iterations)
+          ? rawT.iterations
+          : comp && typeof comp.iterations === "number" && isFinite(comp.iterations)
+            ? comp.iterations
+            : null;
+      if (iterations !== null) timing.iterations = Math.max(0, iterations);
+    } catch {}
+    try {
+      const direction =
+        rawT && typeof rawT.direction === "string" && rawT.direction
+          ? rawT.direction
+          : comp && typeof comp.direction === "string" && comp.direction
+            ? comp.direction
+            : "";
+      if (direction) timing.direction = scrubCssValue(direction).slice(0, 40);
+    } catch {}
+    try {
+      const fill =
+        rawT && typeof rawT.fill === "string" && rawT.fill
+          ? rawT.fill
+          : comp && typeof comp.fill === "string" && comp.fill
+            ? comp.fill
+            : "";
+      if (fill) timing.fill = scrubCssValue(fill).slice(0, 40);
+    } catch {}
+    try {
+      const easing =
+        rawT && typeof rawT.easing === "string" && rawT.easing
+          ? rawT.easing
+          : comp && typeof comp.easing === "string" && comp.easing
+            ? comp.easing
+            : "";
+      if (easing) timing.easing = scrubCssValue(easing).slice(0, 120);
+    } catch {}
+  }
+
+  function recordInvocation(
+    el: any,
+    animation: any,
+    keyframesArg: any,
+    optionsArg: any,
+  ): void {
+    const selector = selPath(el, 200);
+    if (!selector) {
+      markAllStates("WAAPI invocation selector exceeded bounds");
+      return;
+    }
+    const tag = String((el && el.tagName) || "*").toLowerCase().slice(0, 40) || "element";
+    let effect: any = null;
+    try {
+      effect = animation && animation.effect ? animation.effect : null;
+    } catch {
+      effect = null;
+    }
+    let effectKeyframes: any[] | null = null;
+    if (effect && typeof effect.getKeyframes === "function") {
+      try {
+        const list = effect.getKeyframes();
+        if (Array.isArray(list) && list.length > 0) effectKeyframes = list;
+      } catch {}
+    }
+    const kfs = effectKeyframes
+      ? invocationKeyframesFromList(effectKeyframes)
+      : invocationKeyframesFromList(expandInputKeyframes(keyframesArg));
     let animationName: string | null = null;
     const timing: any = {
       durationMs: null,
@@ -569,6 +791,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
         }
       } catch {}
     }
+    readEffectTimingInto(timing, effect);
     const record = {
       selector: selector,
       tag: tag,
@@ -583,10 +806,6 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     forEachState(function (s) {
       const cap = Math.max(1, Math.min(800, Number(s.maxRecords) || 800));
       pushBounded(s, "invocations", cap, record, "WAAPI invocation records");
-      if (kfs.length < rawKfs.length) {
-        s.truncated = true;
-        addLimitation(s, "WAAPI invocation keyframes capped at 24");
-      }
     });
   }
 
@@ -598,7 +817,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     const wrappedAnimate = function (this: any) {
       const result = origAnimate.apply(this, arguments);
       try {
-        recordInvocation(this, arguments[0], arguments[1]);
+        recordInvocation(this, result, arguments[0], arguments[1]);
       } catch {}
       return result;
     };
@@ -621,6 +840,27 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
         enumerable: false,
       });
     } catch {}
+    restoreActions.push(function () {
+      try {
+        if (proto.animate === wrappedAnimate) {
+          try {
+            Object.defineProperty(proto, "animate", {
+              value: origAnimate,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+          } catch {
+            try {
+              proto.animate = origAnimate;
+            } catch {}
+          }
+        }
+      } catch {}
+      try {
+        delete proto.__aww_rec_animate_wrapped;
+      } catch {}
+    });
   }
 
   function installIOHook(): void {
@@ -676,8 +916,9 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
       if (Object.setPrototypeOf) Object.setPrototypeOf(RecIO, OrigIO);
     } catch {}
     const origObserve = proto.observe;
+    let wrappedObserve: any = null;
     if (typeof origObserve === "function") {
-      const wrappedObserve = function (this: any, target: any) {
+      wrappedObserve = function (this: any, target: any) {
         try {
           const opts = load(this) || { threshold: [0], rootMargin: null };
           const selector = selPath(target, 200);
@@ -695,6 +936,8 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
                 "IntersectionObserver records",
               );
             });
+          } else if (target && target.nodeType === 1) {
+            markAllStates("IntersectionObserver selector exceeded bounds");
           }
         } catch {}
         return origObserve.apply(this, arguments);
@@ -722,6 +965,30 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     try {
       g.IntersectionObserver = RecIO;
     } catch {}
+    restoreActions.push(function () {
+      try {
+        if (g.IntersectionObserver === RecIO) g.IntersectionObserver = OrigIO;
+      } catch {}
+      try {
+        if (origObserve && wrappedObserve && proto.observe === wrappedObserve) {
+          try {
+            Object.defineProperty(proto, "observe", {
+              value: origObserve,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+          } catch {
+            try {
+              proto.observe = origObserve;
+            } catch {}
+          }
+        }
+      } catch {}
+      try {
+        delete proto.__aww_rec_io_wrapped;
+      } catch {}
+    });
   }
 
   function installWorkerHook(): void {
@@ -752,6 +1019,11 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     try {
       g.Worker = RecWorker;
     } catch {}
+    restoreActions.push(function () {
+      try {
+        if (g.Worker === RecWorker) g.Worker = OrigWorker;
+      } catch {}
+    });
   }
 
   function installOffscreenHook(): void {
@@ -796,11 +1068,33 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
         enumerable: false,
       });
     } catch {}
+    restoreActions.push(function () {
+      try {
+        if (proto.transferControlToOffscreen === wrapped) {
+          try {
+            Object.defineProperty(proto, "transferControlToOffscreen", {
+              value: orig,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+          } catch {
+            try {
+              proto.transferControlToOffscreen = orig;
+            } catch {}
+          }
+        }
+      } catch {}
+      try {
+        delete proto.__aww_rec_offscreen_wrapped;
+      } catch {}
+    });
   }
 
   function installViewTransitionHook(): void {
     const d = g.document;
     if (!d || typeof d.startViewTransition !== "function" || d.__aww_rec_vt_wrapped) return;
+    const hadOwn = Object.prototype.hasOwnProperty.call(d, "startViewTransition");
     const orig = d.startViewTransition;
     const wrapped = function (this: any) {
       try {
@@ -835,6 +1129,33 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
         enumerable: false,
       });
     } catch {}
+    restoreActions.push(function () {
+      try {
+        if (hadOwn) {
+          if (d.startViewTransition === wrapped) {
+            try {
+              Object.defineProperty(d, "startViewTransition", {
+                value: orig,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            } catch {
+              try {
+                d.startViewTransition = orig;
+              } catch {}
+            }
+          }
+        } else {
+          try {
+            delete d.startViewTransition;
+          } catch {}
+        }
+      } catch {}
+      try {
+        delete d.__aww_rec_vt_wrapped;
+      } catch {}
+    });
   }
 
   function pushRoute(s: any, from: string, to: string): void {
@@ -891,10 +1212,31 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
           enumerable: false,
         });
       } catch {}
+      restoreActions.push(function () {
+        try {
+          if (proto[name] === wrapped) {
+            try {
+              Object.defineProperty(proto, name, {
+                value: orig,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            } catch {
+              try {
+                proto[name] = orig;
+              } catch {}
+            }
+          }
+        } catch {}
+        try {
+          delete proto["__aww_rec_" + name + "_wrapped"];
+        } catch {}
+      });
     }
     try {
       if (typeof g.addEventListener === "function") {
-        g.addEventListener("popstate", function () {
+        const popHandler = function () {
           try {
             const to = currentHref();
             forEachState(function (s) {
@@ -902,6 +1244,14 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
               pushRoute(s, from, to);
               s.lastHref = to;
             });
+          } catch {}
+        };
+        g.addEventListener("popstate", popHandler);
+        restoreActions.push(function () {
+          try {
+            if (typeof g.removeEventListener === "function") {
+              g.removeEventListener("popstate", popHandler);
+            }
           } catch {}
         });
       }
@@ -912,7 +1262,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     try {
       const nav = g.navigation;
       if (!nav || typeof nav.addEventListener !== "function") return;
-      nav.addEventListener("navigate", function (ev: any) {
+      const navHandler = function (ev: any) {
         try {
           const from = currentHref();
           let to = from;
@@ -927,6 +1277,14 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
             pushRoute(s, prev, to || from);
             s.lastHref = to || from;
           });
+        } catch {}
+      };
+      nav.addEventListener("navigate", navHandler);
+      restoreActions.push(function () {
+        try {
+          if (typeof nav.removeEventListener === "function") {
+            nav.removeEventListener("navigate", navHandler);
+          }
         } catch {}
       });
     } catch {}
@@ -945,7 +1303,10 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
           let el: any = m.target || null;
           if (el && el.nodeType !== 1) el = el.parentElement || null;
           const selector = el ? selPath(el, 200) : "";
-          if (!selector) return;
+          if (!selector) {
+            if (el) markAllStates("mutation selector exceeded bounds");
+            return;
+          }
           const atMs = nowMs();
           forEachState(function (s) {
             pushBounded(
@@ -958,11 +1319,17 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
           });
         } catch {}
       }
-      const observer = new MO(function (records: any) {
+      function processBatch(records: any): void {
         try {
           const list = records || [];
-          for (let i = 0; i < list.length && i < 200; i++) processRecord(list[i]);
+          const total = Math.max(0, Math.floor(Number(list.length) || 0));
+          if (total > 200) markAllStates("mutation events capped at 200");
+          const limit = Math.min(total, 200);
+          for (let i = 0; i < limit; i++) processRecord(list[i]);
         } catch {}
+      }
+      const observer = new MO(function (records: any) {
+        processBatch(records);
       });
       const opts = {
         subtree: true,
@@ -970,7 +1337,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
         characterData: true,
         attributes: true,
       };
-      const target = d.documentElement || d;
+      const target = d;
       if (target) {
         try {
           observer.observe(target, opts);
@@ -978,15 +1345,14 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
       } else if (typeof g.addEventListener === "function") {
         g.addEventListener("DOMContentLoaded", function () {
           try {
-            observer.observe(d.documentElement || d, opts);
+            observer.observe(d, opts);
           } catch {}
         });
       }
       state.__flushMutations = function (): void {
         try {
           if (typeof observer.takeRecords !== "function") return;
-          const pending = observer.takeRecords() || [];
-          for (let i = 0; i < pending.length && i < 200; i++) processRecord(pending[i]);
+          processBatch(observer.takeRecords() || []);
         } catch {}
       };
       state.__disconnect = function (): void {
@@ -994,6 +1360,11 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
           observer.disconnect();
         } catch {}
       };
+      restoreActions.push(function () {
+        try {
+          observer.disconnect();
+        } catch {}
+      });
       forEachState(function (s) {
         if (!s.__flushMutations) s.__flushMutations = state.__flushMutations;
         if (!s.__disconnect) s.__disconnect = state.__disconnect;
@@ -1001,13 +1372,45 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     } catch {}
   }
 
-  let installed = false;
-  try {
-    installed = g.__aww_rec_hooks_installed === true;
-  } catch {
-    installed = false;
+  function restoreHooks(): void {
+    for (let i = restoreActions.length - 1; i >= 0; i--) {
+      try {
+        restoreActions[i]();
+      } catch {}
+    }
+    restoreActions.length = 0;
+    try {
+      delete g.__aww_rec_hooks_installed;
+    } catch {}
   }
+  let markerInstalled = false;
+  try {
+    markerInstalled = g.__aww_rec_hooks_installed === true;
+  } catch {
+    markerInstalled = false;
+  }
+  let existingControl: any = null;
+  try {
+    if (Array.isArray(states)) {
+      for (let i = 0; i < states.length && i < 8; i++) {
+        if (
+          states[i] &&
+          states[i] !== state &&
+          typeof states[i].__restoreHooks === "function"
+        ) {
+          existingControl = states[i];
+          break;
+        }
+      }
+    }
+  } catch {}
+  const installed = markerInstalled && existingControl !== null;
   if (!installed) {
+    if (markerInstalled) {
+      try {
+        delete g.__aww_rec_hooks_installed;
+      } catch {}
+    }
     try {
       Object.defineProperty(g, "__aww_rec_hooks_installed", {
         value: true,
@@ -1060,18 +1463,28 @@ export const MOTION_RECORDER_INIT_SNIPPET = function (arg: {
     } catch {
       addLimitation(state, "MutationObserver hook install failed");
     }
+    state.__restoreHooks = restoreHooks;
+  } else {
+    state.__restoreHooks = existingControl.__restoreHooks;
+    state.__flushMutations = existingControl.__flushMutations;
+    state.__disconnect = existingControl.__disconnect;
   }
 };
 
-export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
+export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
   key: string;
   maxRecords: number;
 }): RawRuntimeCapture {
   const g = globalThis as any;
   try {
-    if (typeof g.__name !== "function" && typeof g.Function === "function") {
+    const source = String(motionRecorderRead);
+    if (
+      source.indexOf(String.fromCharCode(95, 95) + "name(") !== -1 &&
+      typeof g.__name !== "function" &&
+      typeof g.Object === "function"
+    ) {
       Object.defineProperty(g, "__name", {
-        value: g.Function("fn", "return fn"),
+        value: g.Object,
         writable: true,
         configurable: true,
         enumerable: false,
@@ -1105,7 +1518,8 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
   function scrubUrlValue(value: any): string {
     const raw = String(value == null ? "" : value)
       .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
-      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "")
+      .replace(/[\t\n\r]/g, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) {
       const match = /^data:([^;,#?]*)/i.exec(raw);
@@ -1124,14 +1538,29 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
       if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
         return scheme + ":" + scrubUrlValue(body);
       }
+      if (
+        /^[a-z][a-z0-9+.-]*:/i.test(body) &&
+        !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)
+      ) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
       const httpIndex = body.search(/https?:\/\//i);
       if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(body.slice(httpIndex));
       return scheme + ":" + scrubBareUrl(body).replace(/^[^/@\s]+@/, "");
     }
-    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
-    if (scheme) {
-      const prefix = scheme[1] + ":";
-      let rest = raw.slice(prefix.length);
+    const schemeOnly = /^([a-z][a-z0-9+.-]*):([\s\S]*)$/i.exec(raw);
+    if (schemeOnly) {
+      const scheme = schemeOnly[1].toLowerCase();
+      const networked =
+        scheme === "http" ||
+        scheme === "https" ||
+        scheme === "ftp" ||
+        scheme === "ws" ||
+        scheme === "wss" ||
+        scheme === "file";
+      if (!networked) return scheme + ":";
+      const prefix = scheme + ":";
+      let rest = schemeOnly[2];
       if (rest.slice(0, 2) === "//") {
         rest = rest.replace(/^\/\/[^\s/]*@/, "//");
       } else {
@@ -1142,8 +1571,36 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
     }
     return scrubBareUrl(raw);
   }
+  function scrubOpaqueSchemeWhitespace(value: string): string {
+    if (value.indexOf("\t") === -1 && value.indexOf("\n") === -1 && value.indexOf("\r") === -1) {
+      return value;
+    }
+    const names = [
+      "blob",
+      "view-source",
+      "filesystem",
+      "javascript",
+      "vbscript",
+      "mailto",
+      "tel",
+      "urn",
+    ];
+    let out = value;
+    for (let n = 0; n < names.length; n++) {
+      const name = names[n];
+      let pattern = "";
+      for (let i = 0; i < name.length; i++) {
+        if (i > 0) pattern += "[\\t\\n\\r]*";
+        pattern += name.charAt(i);
+      }
+      try {
+        out = out.replace(new RegExp(pattern + ":", "gi"), name + ":");
+      } catch {}
+    }
+    return out;
+  }
   function scrubCssValue(value: any): string {
-    let out = String(value == null ? "" : value).replace(
+    let out = scrubOpaqueSchemeWhitespace(String(value == null ? "" : value)).replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -1165,7 +1622,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
       },
     );
     out = out.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):|data:|\/\/)(?:[^\s"'`<>)]|[\t\n\r])*/gi,
       function (match: string): string {
         return scrubUrlValue(match);
       },
@@ -1315,24 +1772,28 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
   function selPath(el: any, maxChars: number): string {
     const parts: string[] = [];
     let node = el;
-    for (let depth = 0; node && depth < 64; depth++) {
+    let depth = 0;
+    while (node) {
+      if (depth >= 64) return "";
       const suffix = nthOfTypeSuffix(node);
       if (suffix === null) return "";
       const tag = String(node.tagName || "*").toLowerCase();
       parts.unshift(tag + suffix);
       node = node.parentElement;
+      depth++;
     }
     const path = parts.join(">");
     return path.length > maxChars ? "" : path;
   }
   function addLimitation(message: any): void {
     try {
+      const clean = scrubTextValue(message, 300);
+      if (!clean || out.limitations.indexOf(clean) !== -1) return;
       if (out.limitations.length >= 30) {
         out.truncated = true;
         return;
       }
-      const clean = scrubTextValue(message, 300);
-      if (clean && out.limitations.indexOf(clean) === -1) out.limitations.push(clean);
+      out.limitations.push(clean);
     } catch {}
   }
   function markTruncated(message: string): void {
@@ -1373,6 +1834,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
         addLimitation(state.limitations[i]);
       } catch {}
     }
+    if (state.limitations.length > 30) markTruncated("recorder limitations capped at 30");
   }
   if (state && state.truncated === true) {
     out.truncated = true;
@@ -1658,6 +2120,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
             if (subj && subj.nodeType === 1) {
               const subjPath = selPath(subj, 200);
               if (subjPath) subjectSelector = subjPath;
+              else markTruncated("WAAPI timeline subject selector exceeded bounds");
             }
           } catch {
             addLimitation("WAAPI timeline subject probe failed");
@@ -1787,13 +2250,16 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
         addLimitation("WAAPI animation read failed");
       }
     }
-    const seen: Record<string, boolean> = {};
-    const seenLoose: Record<string, boolean> = {};
+    const remainingRows: Array<{ exact: string; loose: string }> = [];
     for (let i = 0; i < out.waapi.length; i++) {
       try {
-        seen[waapiSignature(out.waapi[i])] = true;
-        seenLoose[waapiLooseSignature(out.waapi[i])] = true;
-      } catch {}
+        remainingRows.push({
+          exact: waapiSignature(out.waapi[i]),
+          loose: waapiLooseSignature(out.waapi[i]),
+        });
+      } catch {
+        remainingRows.push({ exact: "", loose: "" });
+      }
     }
     const invocations = state && Array.isArray(state.invocations) ? state.invocations : [];
     if (state && Array.isArray(state.invocations) && state.invocations.length > maxRecords) {
@@ -1818,7 +2284,27 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
         sig = "";
         looseSig = "";
       }
-      if ((sig && seen[sig]) || (looseSig && seenLoose[looseSig])) continue;
+      let matchedIndex = -1;
+      if (sig) {
+        for (let r = 0; r < remainingRows.length; r++) {
+          if (remainingRows[r].exact === sig) {
+            matchedIndex = r;
+            break;
+          }
+        }
+      }
+      if (matchedIndex === -1 && looseSig) {
+        for (let r = 0; r < remainingRows.length; r++) {
+          if (remainingRows[r].loose === looseSig) {
+            matchedIndex = r;
+            break;
+          }
+        }
+      }
+      if (matchedIndex !== -1) {
+        remainingRows.splice(matchedIndex, 1);
+        continue;
+      }
       if (out.waapi.length >= maxRecords) {
         markTruncated("WAAPI records capped at " + maxRecords);
         break;
@@ -1847,8 +2333,6 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
           playState: null,
         };
         out.waapi.push(row);
-        if (sig) seen[sig] = true;
-        if (looseSig) seenLoose[looseSig] = true;
       } catch {
         addLimitation("WAAPI invocation read failed");
       }
@@ -1929,7 +2413,10 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
     let selector = "";
     if (target && target.nodeType === 1) selector = selPath(target, 200);
     else if (typeof target === "string") selector = scrubLabelValue(target, 200);
-    if (!selector) return null;
+    if (!selector) {
+      if (target) markTruncated("GSAP child selector exceeded bounds");
+      return null;
+    }
     let startTimeMs = 0;
     try {
       let v = child.startTime;
@@ -2045,7 +2532,10 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
     } catch {
       addLimitation("GSAP trigger selector probe failed");
     }
-    if (!selector) return null;
+    if (!selector) {
+      markTruncated("GSAP trigger selector exceeded bounds");
+      return null;
+    }
     let scrub = false;
     let pin = false;
     try {
@@ -2238,6 +2728,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
         } catch {
           nodeTotal = 0;
         }
+        if (nodeTotal > 4000) markTruncated("renderer node scan capped at 4000");
         const scanTotal = Math.min(nodeTotal, 4000);
         let rendererCapped = false;
         for (let i = 0; i < scanTotal; i++) {
@@ -2291,7 +2782,10 @@ export const MOTION_RECORDER_READ_SNIPPET = function (arg: {
               renderer = "rive";
             }
             const selector = selPath(el, 200);
-            if (!selector) continue;
+            if (!selector) {
+              markTruncated("renderer selector exceeded bounds");
+              continue;
+            }
             let roi = { x: 0, y: 0, width: 0, height: 0 };
             try {
               const r = el.getBoundingClientRect();
@@ -2431,7 +2925,7 @@ function sanitizeFreeText(value: unknown, max: number): string {
 
 function sanitizeOneWaapiRecord(
   item: unknown,
-  onCap: () => void,
+  onCap: (reason: "keyframes" | "props") => void,
 ): RawWaapiRecord | null {
   if (!isRecord(item)) return null;
   const selector = sanitizeSelector(item.selector, RECORDER_MAX_SELECTOR);
@@ -2440,7 +2934,7 @@ function sanitizeOneWaapiRecord(
   const animationName =
     typeof item.animationName === "string" ? sanitizeLabel(item.animationName, 120) || null : null;
   const rawKeyframes = Array.isArray(item.keyframes) ? item.keyframes : [];
-  if (rawKeyframes.length > RECORDER_MAX_KEYFRAMES) onCap();
+  if (rawKeyframes.length > RECORDER_MAX_KEYFRAMES) onCap("keyframes");
   const keyframes: RawWaapiRecord["keyframes"] = [];
   const kfLimit = Math.min(rawKeyframes.length, RECORDER_MAX_KEYFRAMES);
   for (let i = 0; i < kfLimit; i++) {
@@ -2467,7 +2961,7 @@ function sanitizeOneWaapiRecord(
       const key = keys[k]!;
       if (key.length > 80 || !SAFE_CSS_PROP_RE.test(key)) continue;
       if (propCount >= RECORDER_MAX_PROPS) {
-        onCap();
+        onCap("props");
         break;
       }
       let value: unknown = null;
@@ -2544,26 +3038,31 @@ function sanitizeOneWaapiRecord(
   };
 }
 
-export function sanitizeWaapiRecords(
+function sanitizeWaapiRecordsInner(
   raw: unknown,
   max?: number,
-): { records: RawWaapiRecord[]; truncated: boolean } {
+): { records: RawWaapiRecord[]; truncated: boolean; reasons: string[] } {
   try {
-    const limit =
-      typeof max === "number" && Number.isFinite(max)
-        ? Math.max(0, Math.floor(max))
-        : RECORDER_MAX_WAAPI;
-    if (!Array.isArray(raw)) return { records: [], truncated: false };
-    if (limit === 0) return { records: [], truncated: raw.length > 0 };
+    const requested =
+      typeof max === "number" && Number.isFinite(max) ? Math.floor(max) : RECORDER_MAX_WAAPI;
+    const limit = Math.max(0, Math.min(RECORDER_MAX_WAAPI, requested));
+    if (!Array.isArray(raw)) return { records: [], truncated: false, reasons: [] };
+    if (limit === 0) {
+      return { records: [], truncated: raw.length > 0, reasons: raw.length > 0 ? ["records"] : [] };
+    }
+    const reasons = new Set<string>();
     let truncated = raw.length > limit;
-    const onCap = (): void => {
+    if (truncated) reasons.add("records");
+    const onCap = (reason: "keyframes" | "props"): void => {
       truncated = true;
+      reasons.add(reason);
     };
     const records: RawWaapiRecord[] = [];
     const scanLimit = Math.min(raw.length, Math.max(limit * 4, limit + 100));
     for (let i = 0; i < scanLimit; i++) {
       if (records.length >= limit) {
         truncated = true;
+        reasons.add("records");
         break;
       }
       try {
@@ -2573,11 +3072,22 @@ export function sanitizeWaapiRecords(
         // skip malformed rows
       }
     }
-    if (raw.length > scanLimit) truncated = true;
-    return { records, truncated };
+    if (raw.length > scanLimit) {
+      truncated = true;
+      reasons.add("records");
+    }
+    return { records, truncated, reasons: Array.from(reasons) };
   } catch {
-    return { records: [], truncated: false };
+    return { records: [], truncated: false, reasons: [] };
   }
+}
+
+export function sanitizeWaapiRecords(
+  raw: unknown,
+  max?: number,
+): { records: RawWaapiRecord[]; truncated: boolean } {
+  const result = sanitizeWaapiRecordsInner(raw, max);
+  return { records: result.records, truncated: result.truncated };
 }
 
 function sanitizeSnap(raw: unknown, onCap: (message: string) => void): RawGsapTrigger["snap"] {
@@ -2711,7 +3221,7 @@ function sanitizeRuntimeCapture(raw: unknown, maxRecords: number): RawRuntimeCap
     }
     if (!clean) return;
     if (limitations.includes(clean)) return;
-    if (limitations.length >= RECORDER_MAX_LIMITATIONS - 1) {
+    if (limitations.length >= RECORDER_MAX_LIMITATIONS) {
       truncated = true;
       return;
     }
@@ -2719,22 +3229,42 @@ function sanitizeRuntimeCapture(raw: unknown, maxRecords: number): RawRuntimeCap
   };
   const markCap = (message: string): void => {
     truncated = true;
-    if (limitations.length < RECORDER_MAX_LIMITATIONS) addLimitation(message);
-    if (limitations.length >= RECORDER_MAX_LIMITATIONS - 1) truncated = true;
+    addLimitation(message);
   };
   try {
     if (Array.isArray(source.limitations)) {
       const lim = source.limitations;
-      if (lim.length > RECORDER_MAX_LIMITATIONS) {
-        markCap(`motion recorder limitations capped at ${RECORDER_MAX_LIMITATIONS}`);
-      }
-      for (let i = 0; i < lim.length && i < RECORDER_MAX_LIMITATIONS; i++) {
+      for (
+        let i = 0;
+        i < lim.length && i < RECORDER_MAX_LIMITATIONS && limitations.length < RECORDER_MAX_LIMITATIONS;
+        i++
+      ) {
         if (typeof lim[i] === "string") addLimitation(lim[i]);
+      }
+      if (lim.length > RECORDER_MAX_LIMITATIONS) {
+        truncated = true;
+        addLimitation(`motion recorder limitations capped at ${RECORDER_MAX_LIMITATIONS}`);
       }
     }
     if (source.truncated === true) truncated = true;
-    const waapiResult = sanitizeWaapiRecords(source.waapi, maxRecords);
-    if (waapiResult.truncated) markCap(`WAAPI records capped at ${maxRecords}`);
+    const waapiResult = sanitizeWaapiRecordsInner(source.waapi, maxRecords);
+    if (waapiResult.truncated) {
+      const clampedLimit = Math.min(
+        RECORDER_MAX_WAAPI,
+        Math.max(0, Math.floor(Number.isFinite(maxRecords) ? maxRecords : RECORDER_MAX_WAAPI)),
+      );
+      if (waapiResult.reasons.indexOf("records") !== -1) {
+        markCap(`WAAPI records capped at ${clampedLimit}`);
+      }
+      if (waapiResult.reasons.indexOf("keyframes") !== -1) {
+        markCap(`WAAPI keyframes capped at ${RECORDER_MAX_KEYFRAMES}`);
+      }
+      if (waapiResult.reasons.indexOf("props") !== -1) {
+        markCap(`WAAPI keyframe properties capped at ${RECORDER_MAX_PROPS}`);
+      }
+      if (waapiResult.reasons.length === 0) markCap("WAAPI records truncated");
+      truncated = true;
+    }
 
     const gsap = sanitizeGsapTriggers(source.gsap, markCap);
 
@@ -2926,10 +3456,35 @@ const CLEANUP_SNIPPET = function (arg: { key: string }): void {
     if (Array.isArray(list) && state) {
       const idx = list.indexOf(state);
       if (idx !== -1) list.splice(idx, 1);
-      if (list.length === 0 && typeof state.__disconnect === "function") state.__disconnect();
+      if (list.length === 0) {
+        try {
+          if (typeof state.__restoreHooks === "function") state.__restoreHooks();
+          else if (typeof state.__disconnect === "function") state.__disconnect();
+        } catch {}
+        try {
+          delete g.__aww_rec_states;
+        } catch {}
+        try {
+          delete g.__aww_rec_hooks_installed;
+        } catch {}
+      }
     }
   } catch {}
 };
+
+function addCaptureLimitation(capture: RawRuntimeCapture, message: unknown): void {
+  try {
+    const clean = sanitizeFreeText(message, RECORDER_MAX_FREE_TEXT).trim();
+    if (!clean || capture.limitations.includes(clean)) return;
+    if (capture.limitations.length >= RECORDER_MAX_LIMITATIONS) {
+      capture.truncated = true;
+      return;
+    }
+    capture.limitations.push(clean);
+  } catch {
+    // ignore malformed limitation strings
+  }
+}
 
 function makeRecorderKey(): string {
   return "__aww_rec_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -2999,6 +3554,10 @@ export async function installMotionRecorder(
   const session: MotionRecorderSession = {
     cdp: cdpSession,
     async read(): Promise<RawRuntimeCapture> {
+      try {
+        const waitForPending = cdpSession ? (cdpSession as any).__waitForPending : null;
+        if (typeof waitForPending === "function") await waitForPending();
+      } catch {}
       let raw: unknown = null;
       let readError = "";
       try {
@@ -3019,23 +3578,21 @@ export async function installMotionRecorder(
       try {
         if (readError) {
           capture.truncated = true;
-          const message = sanitizeFreeText("recorder read failed: " + readError, RECORDER_MAX_FREE_TEXT);
-          if (message && !capture.limitations.includes(message)) {
-            if (capture.limitations.length >= RECORDER_MAX_LIMITATIONS - 1) {
-              capture.truncated = true;
-            } else {
-              capture.limitations.push(message);
-            }
+          addCaptureLimitation(capture, "recorder read failed: " + readError);
+        }
+        if (cdpSession) {
+          const capHit = (cdpSession as any).__capHit;
+          if (typeof capHit === "function" && capHit()) {
+            capture.truncated = true;
+            const cap = (cdpSession as any).__cap;
+            addCaptureLimitation(
+              capture,
+              `CDP animation events capped at ${typeof cap === "number" ? cap : RECORDER_MAX_CDP}`,
+            );
           }
         }
         for (const limitation of extraLimitations) {
-          const clean = sanitizeFreeText(limitation, RECORDER_MAX_FREE_TEXT).trim();
-          if (!clean || capture.limitations.includes(clean)) continue;
-          if (capture.limitations.length >= RECORDER_MAX_LIMITATIONS) {
-            capture.truncated = true;
-            break;
-          }
-          capture.limitations.push(clean);
+          addCaptureLimitation(capture, limitation);
         }
       } catch {}
       return capture;
@@ -3054,6 +3611,8 @@ export async function installMotionRecorder(
       try {
         if (cdpSession) await cdpSession.dispose();
       } catch {}
+      // Playwright addInitScript registrations cannot be unregistered; cleanup
+      // restores current-document hooks and removes the state key/markers.
       try {
         if (page && typeof page.evaluate === "function") {
           await page.evaluate(CLEANUP_SNIPPET, { key });
