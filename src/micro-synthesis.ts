@@ -196,6 +196,19 @@ const parseNumericValue = (value: unknown): number | null => {
   return null;
 };
 
+const MAX_GSAP_NUMERIC = 1e9;
+
+const hasOutOfRangeNumeric = (raw: unknown): boolean => {
+  if (typeof raw !== "string") return false;
+  const matches = raw.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi);
+  if (!matches) return false;
+  for (const token of matches) {
+    const value = Number(token);
+    if (Number.isFinite(value) && Math.abs(value) > MAX_GSAP_NUMERIC) return true;
+  }
+  return false;
+};
+
 // ---------------------------------------------------------------------------
 // Selectors and state helpers
 // ---------------------------------------------------------------------------
@@ -1383,7 +1396,10 @@ const synthesizeCssOutput = (
   const diff = buildStyleDiff(ex.rest, ex.settled, col);
   const forward = resolveTiming(interaction.timing, col, "css");
   const isAnimation = interaction.mechanism === "css-animation";
-  const reverse = isAnimation ? null : resolveReverseTiming(interaction, forward, col, "css");
+  const reverse = resolveReverseTiming(interaction, forward, col, "css");
+  const rawReverseTiming = (interaction as unknown as { reverseTiming?: unknown }).reverseTiming;
+  const hasCapturedReverseTiming =
+    interaction.reverse === true && rawReverseTiming !== undefined && rawReverseTiming !== null;
 
   const triggerSelector = sanitizeSelector(interaction.triggerSelector);
   const targetSelector = sanitizeSelector(interaction.targetSelector);
@@ -1417,6 +1433,11 @@ const synthesizeCssOutput = (
   const extraNotes: string[] = [];
   const mediaBody: string[] = [];
   if (isAnimation) {
+    if (hasCapturedReverseTiming) {
+      col.addGap("unsupported-css");
+      col.warn("css-animation cannot express reverse timing; reverse timing omitted");
+      extraNotes.push("unsupported-css: reverse timing not representable by css-animation");
+    }
     const frames = forward.durationMs !== null ? buildCssAnimationFrames(interaction, diff, col) : null;
     let animationLine: string | null = null;
     if (forward.durationMs !== null && frames && frames.length > 0) {
@@ -1728,11 +1749,12 @@ const synthesizeWaapiOutput = (
   const forward = resolveTiming(interaction.timing, col, "waapi");
   const reverse = resolveReverseTiming(interaction, forward, col, "waapi");
   const targetSelector = sanitizeSelector(interaction.targetSelector);
+  const triggerSelector = sanitizeSelector(interaction.triggerSelector) ?? targetSelector;
   const extraNotes: string[] = [];
   if (attrDiff.dropped > 0) extraNotes.push("unsupported-css: unsafe DOM attribute dropped");
   if (attrDiff.truncated) extraNotes.push("budget-truncated: attribute state cap reached");
   const comments = buildGapComments(diff, forward, reverse, false, "//", extraNotes);
-  if (!targetSelector) {
+  if (!targetSelector || !triggerSelector) {
     col.addGap("interaction-unreachable");
     col.warn("interaction selector rejected");
     return {
@@ -1768,14 +1790,16 @@ const synthesizeWaapiOutput = (
   const switches = displaySwitches(diff);
   const body: string[] = [...comments];
   body.push(`const el = document.querySelector(${jsString(targetSelector)});`);
+  body.push(`const triggers = Array.from(document.querySelectorAll(${jsString(triggerSelector)}));`);
   body.push(
-    'if (!el || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
+    'if (!el || !triggers.length || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
   );
   body.push("const frames = [");
   body.push(...formatWaapiFrames(frames));
   body.push("];");
   body.push(`const timing = ${formatWaapiTiming(forward)};`);
   body.push(`const reverseTiming = ${formatWaapiTiming(reverse ?? forward)};`);
+  body.push('const reverseOptions = { ...reverseTiming, direction: "reverse" };');
   body.push("let anim = null;");
   body.push("let active = false;");
   body.push(...buildDomMutatorLines(switches, attrDiff.changes));
@@ -1794,7 +1818,7 @@ const synthesizeWaapiOutput = (
   body.push("  active = false;");
   body.push("  if (anim) anim.cancel();");
   if (interaction.reverse === true) {
-    body.push("  anim = el.animate(frames.slice().reverse(), reverseTiming);");
+    body.push("  anim = el.animate(frames, reverseOptions);");
   } else {
     body.push("  anim = null;");
   }
@@ -1806,15 +1830,22 @@ const synthesizeWaapiOutput = (
     listeners.push({ event: "mouseenter", handler: "playForward" });
     listeners.push({ event: "mouseleave", handler: "playBackward" });
   } else if (action === "focus-visible") {
+    body.push("let visibleFocus = false;");
     body.push("const onFocus = (event) => {");
     body.push('  const node = event && event.currentTarget;');
     body.push(
       '  if (node && typeof node.matches === "function" && !node.matches(":focus-visible")) return;',
     );
+    body.push("  visibleFocus = true;");
     body.push("  playForward();");
     body.push("};");
+    body.push("const onBlur = () => {");
+    body.push("  if (!visibleFocus) return;");
+    body.push("  visibleFocus = false;");
+    body.push("  playBackward();");
+    body.push("};");
     listeners.push({ event: "focus", handler: "onFocus" });
-    listeners.push({ event: "blur", handler: "playBackward" });
+    listeners.push({ event: "blur", handler: "onBlur" });
   } else if (action === "active" || action === "press") {
     listeners.push({ event: "pointerdown", handler: "playForward" });
     listeners.push({ event: "pointerup", handler: "playBackward" });
@@ -1827,11 +1858,15 @@ const synthesizeWaapiOutput = (
     listeners.push({ event: "click", handler: "onClick" });
   }
   for (const entry of listeners) {
-    body.push(`el.addEventListener(${jsString(entry.event)}, ${entry.handler});`);
+    body.push(
+      `for (const trig of triggers) trig.addEventListener(${jsString(entry.event)}, ${entry.handler});`,
+    );
   }
   body.push("const cleanup = () => {");
   for (const entry of listeners) {
-    body.push(`  el.removeEventListener(${jsString(entry.event)}, ${entry.handler});`);
+    body.push(
+      `  for (const trig of triggers) trig.removeEventListener(${jsString(entry.event)}, ${entry.handler});`,
+    );
   }
   body.push('  window.removeEventListener("pagehide", cleanup);');
   body.push("};");
@@ -1858,10 +1893,11 @@ const gsapKeyForCssProp = (prop: string): string | null => {
 const buildGsapVarsFromDiff = (
   diff: StyleDiff,
   col: SynthesisCollector,
-): { fromVars: GsapVars; toVars: GsapVars; droppedReserved: number } => {
+): { fromVars: GsapVars; toVars: GsapVars; droppedReserved: number; droppedOutOfRange: number } => {
   const restStyles: Record<string, string> = {};
   const settledStyles: Record<string, string> = {};
   let droppedReserved = 0;
+  let droppedOutOfRange = 0;
   for (const entry of diff.props) {
     if (entry.prop === "display" || entry.prop === "visibility") continue;
     if (!entry.prop.startsWith("--")) {
@@ -1871,6 +1907,10 @@ const buildGsapVarsFromDiff = (
         continue;
       }
     }
+    if (hasOutOfRangeNumeric(entry.restValue) || hasOutOfRangeNumeric(entry.settledValue)) {
+      droppedOutOfRange++;
+      continue;
+    }
     if (entry.restValue !== undefined) restStyles[entry.prop] = entry.restValue;
     const settled = entry.settledValue ?? (entry.restValue !== undefined ? "revert" : undefined);
     if (settled !== undefined) settledStyles[entry.prop] = settled;
@@ -1878,6 +1918,10 @@ const buildGsapVarsFromDiff = (
   if (droppedReserved > 0) {
     col.addGap("unsupported-css");
     col.warn("reserved GSAP option key dropped");
+  }
+  if (droppedOutOfRange > 0) {
+    col.addGap("unsupported-css");
+    col.warn("numeric GSAP value out of range; dropped");
   }
   const filterVars = (vars: GsapVars): GsapVars => {
     const out: GsapVars = {};
@@ -1891,14 +1935,24 @@ const buildGsapVarsFromDiff = (
     fromVars: filterVars(stylesToGsapVars(restStyles)),
     toVars: filterVars(stylesToGsapVars(settledStyles)),
     droppedReserved,
+    droppedOutOfRange,
   };
 };
 
-const buildChannelKeyframeVars = (rawProp: string, rawValue: unknown): GsapVars | null => {
+const buildChannelKeyframeVars = (
+  rawProp: string,
+  rawValue: unknown,
+  col: SynthesisCollector,
+): GsapVars | null => {
   const sub = TRANSFORM_SUBPROP[rawProp];
   if (sub) {
     const num = parseNumericValue(rawValue);
     if (num === null) return null;
+    if (Math.abs(num) > MAX_GSAP_NUMERIC) {
+      col.addGap("unsupported-css");
+      col.warn("numeric transform value out of range; dropped");
+      return null;
+    }
     return { [GSAP_TRANSFORM_KEYS[sub.key] ?? sub.key]: roundNumber(num, 4) };
   }
   if (rawProp === "transform") {
@@ -1908,6 +1962,11 @@ const buildChannelKeyframeVars = (rawProp: string, rawValue: unknown): GsapVars 
         : typeof rawValue === "number" && Number.isFinite(rawValue)
           ? String(rawValue)
           : null;
+    if (raw !== null && hasOutOfRangeNumeric(raw)) {
+      col.addGap("unsupported-css");
+      col.warn("numeric transform value out of range; dropped");
+      return null;
+    }
     const safe = raw === null ? null : sanitizeCssValue(raw);
     if (!safe) return null;
     const vars = stylesToGsapVars({ transform: safe });
@@ -1925,8 +1984,18 @@ const buildChannelKeyframeVars = (rawProp: string, rawValue: unknown): GsapVars 
   }
   let valueText: string | null = null;
   if (typeof rawValue === "number" && Number.isFinite(rawValue)) {
+    if (Math.abs(rawValue) > MAX_GSAP_NUMERIC) {
+      col.addGap("unsupported-css");
+      col.warn("numeric GSAP value out of range; dropped");
+      return null;
+    }
     valueText = String(roundNumber(rawValue, 4));
   } else if (typeof rawValue === "string") {
+    if (hasOutOfRangeNumeric(rawValue)) {
+      col.addGap("unsupported-css");
+      col.warn("numeric GSAP value out of range; dropped");
+      return null;
+    }
     valueText = sanitizeCssValue(rawValue);
   }
   if (valueText === null) return null;
@@ -1993,7 +2062,7 @@ const buildGsapChannelSegments = (
           ? Math.min(1, Math.max(0, kf.offset))
           : null;
       if (offsetRaw === null) continue;
-      const vars = buildChannelKeyframeVars(rawProp, kf.value);
+      const vars = buildChannelKeyframeVars(rawProp, kf.value, col);
       if (!vars) {
         dropped++;
         continue;
@@ -2197,8 +2266,12 @@ const synthesizeGsapEventsOutput = (
   const attrChanges = attrDiff.changes;
   const hasSwitches = switches.length > 0;
   const hasAttrs = attrChanges.length > 0;
-  const forwardCfg = forwardLoopParts.length > 0 ? `{ ${forwardLoopParts.join(", ")} }` : "{}";
-  const reverseCfg = reverseLoopParts.length > 0 ? `{ ${reverseLoopParts.join(", ")} }` : "{}";
+  const forwardCfgParts = [...forwardLoopParts];
+  if (forward.delayMs > 0) forwardCfgParts.push(`delay: ${seconds(forward.delayMs)}`);
+  const forwardCfg = forwardCfgParts.length > 0 ? `{ ${forwardCfgParts.join(", ")} }` : "{}";
+  const reverseCfgParts = [...reverseLoopParts];
+  if (reverse && reverse.delayMs > 0) reverseCfgParts.push(`delay: ${seconds(reverse.delayMs)}`);
+  const reverseCfg = reverseCfgParts.length > 0 ? `{ ${reverseCfgParts.join(", ")} }` : "{}";
   const staggerOpt = staggerSec !== undefined ? { stagger: staggerSec } : {};
 
   const body: string[] = [...comments];
@@ -2237,7 +2310,6 @@ const synthesizeGsapEventsOutput = (
   } else {
     const tweenVars = formatGsapTweenVars(toVars, {
       duration: seconds(forward.durationMs),
-      delay: seconds(forward.delayMs),
       ease: forward.easing,
       ...staggerOpt,
     });
@@ -2255,7 +2327,6 @@ const synthesizeGsapEventsOutput = (
     body.push(`  activeTl = gsap.timeline(${reverseCfg});`);
     const backTweenVars = formatGsapTweenVars(fromVars, {
       duration: seconds(reverse.durationMs),
-      delay: seconds(reverse.delayMs),
       ease: reverse.easing,
       ...staggerOpt,
     });
@@ -2272,15 +2343,22 @@ const synthesizeGsapEventsOutput = (
     listeners.push({ event: "mouseenter", handler: "playForward" });
     listeners.push({ event: "mouseleave", handler: "playBackward" });
   } else if (action === "focus-visible") {
+    body.push("let visibleFocus = false;");
     body.push("const onFocus = (event) => {");
     body.push("  const node = event && event.currentTarget;");
     body.push(
       '  if (node && typeof node.matches === "function" && !node.matches(":focus-visible")) return;',
     );
+    body.push("  visibleFocus = true;");
     body.push("  playForward();");
     body.push("};");
+    body.push("const onBlur = () => {");
+    body.push("  if (!visibleFocus) return;");
+    body.push("  visibleFocus = false;");
+    body.push("  playBackward();");
+    body.push("};");
     listeners.push({ event: "focus", handler: "onFocus" });
-    listeners.push({ event: "blur", handler: "playBackward" });
+    listeners.push({ event: "blur", handler: "onBlur" });
   } else if (action === "active" || action === "press") {
     listeners.push({ event: "pointerdown", handler: "playForward" });
     listeners.push({ event: "pointerup", handler: "playBackward" });
@@ -2457,20 +2535,27 @@ const synthesizeViewTransitionOutput = (
   body.push("};");
   const eventName = actionEventName(interaction.action);
   if (interaction.action === "focus-visible") {
-    body.push("const onEvent = (event) => {");
+    body.push("let visibleFocus = false;");
+    body.push("const onFocus = (event) => {");
     body.push("  const node = event && event.currentTarget;");
     body.push(
       '  if (node && typeof node.matches === "function" && !node.matches(":focus-visible")) return;',
     );
+    body.push("  visibleFocus = true;");
     body.push("  run();");
     body.push("};");
-    body.push(
-      `for (const trig of triggers) trig.addEventListener(${jsString(eventName)}, onEvent);`,
-    );
+    body.push("const onBlur = () => {");
+    body.push("  if (!visibleFocus) return;");
+    body.push("  visibleFocus = false;");
+    body.push("  run();");
+    body.push("};");
+    body.push(`for (const trig of triggers) trig.addEventListener(${jsString(eventName)}, onFocus);`);
+    body.push('for (const trig of triggers) trig.addEventListener("blur", onBlur);');
     body.push("const cleanup = () => {");
     body.push(
-      `  for (const trig of triggers) trig.removeEventListener(${jsString(eventName)}, onEvent);`,
+      `  for (const trig of triggers) trig.removeEventListener(${jsString(eventName)}, onFocus);`,
     );
+    body.push('  for (const trig of triggers) trig.removeEventListener("blur", onBlur);');
   } else {
     body.push(`for (const trig of triggers) trig.addEventListener(${jsString(eventName)}, run);`);
     body.push("const cleanup = () => {");
@@ -2512,6 +2597,9 @@ const synthesizeGsapOutput = (
   if (attrDiff.dropped > 0) extraNotes.push("unsupported-css: unsafe DOM attribute dropped");
   if (attrDiff.truncated) extraNotes.push("budget-truncated: attribute state cap reached");
   if (vars.droppedReserved > 0) extraNotes.push("unsupported-css: reserved GSAP option key dropped");
+  if (vars.droppedOutOfRange > 0) {
+    extraNotes.push("unsupported-css: numeric GSAP value out of range dropped");
+  }
 
   if (interaction.action === "pointer-path") {
     const pointerTiming = isRecord(interaction.timing)
@@ -2568,6 +2656,35 @@ const synthesizeGsapOutput = (
   const staggerMs = clampStaggerMs(timing?.staggerMs, col);
   const staggerSec = staggerMs !== null ? seconds(staggerMs) : undefined;
   const segments = buildGsapChannelSegments(interaction, forward, col);
+  let mergedSegments = segments;
+  if (segments && segments.length > 0) {
+    const covered = new Set<string>();
+    for (const segment of segments) {
+      for (const key of Object.keys(segment.fromVars)) covered.add(key);
+      for (const key of Object.keys(segment.toVars)) covered.add(key);
+    }
+    const missingFrom: GsapVars = {};
+    const missingTo: GsapVars = {};
+    for (const key of Object.keys(vars.fromVars)) {
+      const value = vars.fromVars[key];
+      if (value !== undefined && !covered.has(key)) missingFrom[key] = value;
+    }
+    for (const key of Object.keys(vars.toVars)) {
+      const value = vars.toVars[key];
+      if (value !== undefined && !covered.has(key)) missingTo[key] = value;
+    }
+    if (Object.keys(missingFrom).length > 0 || Object.keys(missingTo).length > 0) {
+      mergedSegments = segments.map((segment, index) =>
+        index === 0
+          ? {
+              ...segment,
+              fromVars: { ...missingFrom, ...segment.fromVars },
+              toVars: { ...segment.toVars, ...missingTo },
+            }
+          : segment,
+      );
+    }
+  }
   const comments = buildGapComments(diff, forward, reverse, false, "//", extraNotes);
   if (!targetSelector || !triggerSelector) {
     col.addGap("interaction-unreachable");
@@ -2586,7 +2703,7 @@ const synthesizeGsapOutput = (
     attrDiff,
     vars.fromVars,
     vars.toVars,
-    segments,
+    mergedSegments,
     forward,
     reverse,
     forwardLoopParts,

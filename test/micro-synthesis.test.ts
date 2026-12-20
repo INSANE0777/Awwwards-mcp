@@ -591,6 +591,11 @@ describe("micro synthesis", () => {
     expect(waapiFocus.target).toBe("waapi");
     expect(waapiFocus.js).toContain('matches(":focus-visible")');
     expect(waapiFocus.js).toContain("onFocus");
+    expect(waapiFocus.js).toContain("visibleFocus");
+    expect(waapiFocus.js).toContain("if (!visibleFocus) return;");
+    expect(waapiFocus.js).toContain("visibleFocus = false;");
+    expect(waapiFocus.js).toContain('addEventListener("blur", onBlur)');
+    expect(waapiFocus.js).not.toContain('addEventListener("blur", playBackward)');
 
     const gsapFocus = synthesizeMicroInteraction(
       interaction({
@@ -605,6 +610,9 @@ describe("micro synthesis", () => {
     )!;
     expect(gsapFocus.target).toBe("gsap");
     expect(gsapFocus.js).toContain('matches(":focus-visible")');
+    expect(gsapFocus.js).toContain("visibleFocus");
+    expect(gsapFocus.js).toContain("if (!visibleFocus) return;");
+    expect(gsapFocus.js).not.toContain('addEventListener("blur", playBackward)');
   });
 
   it("emits CSS @keyframes animations and flags unrepresentable transition loops", () => {
@@ -823,5 +831,192 @@ describe("micro synthesis", () => {
     expect(staggerCap.gaps).toContain("budget-truncated");
     expect(staggerCap.warnings.some((w) => /stagger/i.test(w) && /cap|clamp/i.test(w))).toBe(true);
     expect(staggerCap.js).toContain("stagger: 1000");
+  });
+
+  it("uses ascending WAAPI frame offsets with direction reverse for reverse playback", () => {
+    const out = synthesizeMicroInteraction(
+      interaction({
+        action: "hover",
+        mechanism: "js-raf",
+        states: [
+          { name: "rest", styles: { opacity: "0" }, attrs: {}, timestampMs: 0 },
+          { name: "settled", styles: { opacity: "1" }, attrs: {}, timestampMs: 200 },
+        ],
+        channels: [
+          {
+            property: "opacity",
+            keyframes: [
+              { offset: 0, value: 0 },
+              { offset: 0.5, value: 0.8 },
+              { offset: 1, value: 1 },
+            ],
+            provenance: "observed-time-series",
+            confidence: 0.8,
+            gaps: [],
+          },
+        ],
+      }),
+    )!;
+    expect(out.target).toBe("waapi");
+    const offsets = Array.from(out.js.matchAll(/offset:\s*([0-9.]+)/g), (m) => Number(m[1]));
+    expect(offsets).toEqual([0, 0.5, 1]);
+    expect(out.js).toContain('const reverseOptions = { ...reverseTiming, direction: "reverse" };');
+    expect(out.js).toContain("el.animate(frames, reverseOptions)");
+    expect(out.js).not.toContain("frames.slice().reverse()");
+  });
+
+  it("binds WAAPI listeners to triggerSelector for descendant targets", () => {
+    const desc = interaction({
+      action: "hover",
+      mechanism: "js-raf",
+      triggerSelector: "html>body>nav:nth-of-type(1)",
+      targetSelector: "html>body>nav:nth-of-type(1) span",
+      states: [
+        { name: "rest", styles: { opacity: "0" }, attrs: {}, timestampMs: 0 },
+        { name: "settled", styles: { opacity: "1" }, attrs: {}, timestampMs: 200 },
+      ],
+    });
+    expect(chooseMicroSynthesisTarget(desc)).toBe("waapi");
+    const out = synthesizeMicroInteraction(desc)!;
+    expect(out.js).toContain('const el = document.querySelector("html>body>nav:nth-of-type(1) span");');
+    expect(out.js).toContain(
+      'const triggers = Array.from(document.querySelectorAll("html>body>nav:nth-of-type(1)"));',
+    );
+    expect(out.js).toContain("!triggers.length");
+    expect(out.js).toContain(
+      'for (const trig of triggers) trig.addEventListener("mouseenter", playForward);',
+    );
+    expect(out.js).toContain(
+      'for (const trig of triggers) trig.removeEventListener("mouseenter", playForward);',
+    );
+    expect(out.js).not.toContain('el.addEventListener("mouseenter"');
+  });
+
+  it("applies GSAP forward delay and merges non-channel state props into channel timelines", () => {
+    const selectorList = "html>body>div:nth-of-type(1), html>body>div:nth-of-type(2)";
+    const withChannels = interaction({
+      action: "click",
+      mechanism: "js-raf",
+      triggerSelector: selectorList,
+      targetSelector: selectorList,
+      timing: timing({ durationMs: 200, delayMs: 50 }),
+      states: [
+        {
+          name: "rest",
+          styles: { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 0)" },
+          attrs: {},
+          timestampMs: 0,
+        },
+        {
+          name: "settled",
+          styles: { opacity: "1", transform: "matrix(1, 0, 0, 1, 12, 0)" },
+          attrs: {},
+          timestampMs: 200,
+        },
+      ],
+      channels: [
+        {
+          property: "opacity",
+          keyframes: [
+            { offset: 0, value: 0 },
+            { offset: 0.5, value: 0.6 },
+            { offset: 1, value: 1 },
+          ],
+          provenance: "observed-time-series",
+          confidence: 0.8,
+          gaps: [],
+        },
+      ],
+    });
+    const out = synthesizeMicroInteraction(withChannels)!;
+    expect(out.target).toBe("gsap");
+    expect(out.js).toMatch(/gsap\.timeline\(\{[^}]*delay:\s*0\.05/);
+    expect(out.js).toContain("0.6");
+    expect(out.js).toContain("x: 12");
+  });
+
+  it("flags css-animation reverse timing as unsupported instead of dropping it silently", () => {
+    const out = synthesizeMicroInteraction(
+      interaction({
+        mechanism: "css-animation",
+        reverseTiming: timing({
+          durationMs: 150,
+          easing: { raw: "ease-in", normalized: "ease-in", source: "exact", fitError: 0 },
+        }),
+      }),
+    )!;
+    expect(out.target).toBe("css");
+    expect(out.gaps).toContain("unsupported-css");
+    expect(out.warnings.some((w) => /reverse timing/i.test(w))).toBe(true);
+    expect(out.css).toContain("unsupported-css: reverse timing not representable by css-animation");
+    expect(out.css).toContain("@keyframes aww-micro-");
+  });
+
+  it("flags out-of-range GSAP numeric transform values instead of clamping silently", () => {
+    const selectorList = "html>body>div:nth-of-type(1), html>body>div:nth-of-type(2)";
+    const hugeState = synthesizeMicroInteraction(
+      interaction({
+        action: "hover",
+        mechanism: "js-raf",
+        triggerSelector: selectorList,
+        targetSelector: selectorList,
+        states: [
+          {
+            name: "rest",
+            styles: { transform: "matrix(1, 0, 0, 1, 2000000000, 0)" },
+            attrs: {},
+            timestampMs: 0,
+          },
+          {
+            name: "settled",
+            styles: { transform: "matrix(1, 0, 0, 1, 0, 0)" },
+            attrs: {},
+            timestampMs: 200,
+          },
+        ],
+      }),
+    )!;
+    expect(hugeState.target).toBe("gsap");
+    expect(hugeState.gaps).toContain("unsupported-css");
+    expect(hugeState.warnings.some((w) => /out of range/i.test(w))).toBe(true);
+    expect(hugeState.js).not.toContain("1000000000");
+
+    const hugeChannel = synthesizeMicroInteraction(
+      interaction({
+        action: "hover",
+        mechanism: "js-raf",
+        triggerSelector: selectorList,
+        targetSelector: selectorList,
+        states: [
+          { name: "rest", styles: { opacity: "0" }, attrs: {}, timestampMs: 0 },
+          { name: "settled", styles: { opacity: "1" }, attrs: {}, timestampMs: 200 },
+        ],
+        channels: [
+          {
+            property: "opacity",
+            keyframes: [
+              { offset: 0, value: 0 },
+              { offset: 1, value: 1 },
+            ],
+            provenance: "observed-time-series",
+            confidence: 0.8,
+            gaps: [],
+          },
+          {
+            property: "transform.x",
+            keyframes: [
+              { offset: 0, value: 0 },
+              { offset: 1, value: 2000000000 },
+            ],
+            provenance: "observed-time-series",
+            confidence: 0.8,
+            gaps: [],
+          },
+        ],
+      }),
+    )!;
+    expect(hugeChannel.gaps).toContain("unsupported-css");
+    expect(hugeChannel.warnings.some((w) => /out of range/i.test(w))).toBe(true);
+    expect(hugeChannel.js).not.toContain("1000000000");
   });
 });
