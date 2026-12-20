@@ -90,6 +90,7 @@ const MAX_TIMELINE_LABELS = MOTION_EVIDENCE_LIMITS.maxScenes;
 const MAX_SNAP_POINTS = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
 const MAX_STATE_KEYS = MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack;
 const MAX_VARIANTS = MOTION_EVIDENCE_LIMITS.maxTimelines;
+const MAX_KEYFRAME_SCAN = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel * 16;
 
 const PROVENANCE_SET = new Set<MotionProvenance>([
   "runtime-api",
@@ -194,27 +195,186 @@ function isPathLikePrefix(prefix: string, token: string): boolean {
   );
 }
 
-function scrubRelativeToken(token: string): string {
-  if (/^["'`(]*data:/i.test(token)) return token;
-  let out = token;
-  const query = out.indexOf("?");
-  if (query !== -1) out = out.slice(0, query);
-  let hashAt = out.indexOf("#");
-  while (hashAt !== -1) {
-    const prefix = out.slice(0, hashAt);
-    if (hashAt > 0 && isPathLikePrefix(prefix, out)) {
-      out = prefix;
-      break;
+function scrubRelativeContent(content: string): string {
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]!;
+    if (ch === "?") return content.slice(0, i);
+    if (ch === "#" && i > 0) {
+      const prefix = content.slice(0, i);
+      if (isPathLikePrefix(prefix, content)) return content.slice(0, i);
     }
-    hashAt = out.indexOf("#", hashAt + 1);
+  }
+  return content;
+}
+
+// Cut a relative URL tail through the rest of its unquoted span, including
+// punctuation such as (, ), , and ; that may be part of the URL suffix.
+function skipUnquotedSuffix(value: string, start: number): number {
+  let i = start;
+  let depth = 0;
+  let quote = "";
+  while (i < value.length) {
+    const ch = value[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+      i++;
+      continue;
+    }
+    if (depth === 0 && /\s/.test(ch)) break;
+    i++;
+  }
+  return i;
+}
+
+function scrubStyleRelative(value: string): string {
+  let out = "";
+  let i = 0;
+  let segmentStart = 0;
+  while (i < value.length) {
+    const ch = value[i]!;
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      let inner = "";
+      let closed = false;
+      while (j < value.length) {
+        const c = value[j]!;
+        if (c === "\\") {
+          inner += c;
+          if (j + 1 < value.length) {
+            inner += value[j + 1]!;
+            j += 2;
+          } else {
+            j++;
+          }
+          continue;
+        }
+        if (c === ch) {
+          closed = true;
+          break;
+        }
+        inner += c;
+        j++;
+      }
+      out += ch + scrubRelativeContent(inner) + (closed ? ch : "");
+      i = closed ? j + 1 : value.length;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      out += ch;
+      i++;
+      segmentStart = i;
+      continue;
+    }
+    if (ch === "?") {
+      i = skipUnquotedSuffix(value, i);
+      continue;
+    }
+    if (ch === "#") {
+      const prefix = value.slice(segmentStart, i);
+      const token = value.slice(segmentStart);
+      if (i > segmentStart && isPathLikePrefix(prefix, token)) {
+        i = skipUnquotedSuffix(value, i);
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    out += ch;
+    if (ch === ";") segmentStart = i + 1;
+    i++;
+  }
+  return out;
+}
+
+function scrubTextRelative(value: string): string {
+  let out = "";
+  let i = 0;
+  let spanStart = 0;
+  while (i < value.length) {
+    const ch = value[i]!;
+    if (/\s/.test(ch)) {
+      out += ch;
+      i++;
+      spanStart = i;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      let j = i + 1;
+      let inner = "";
+      let closed = false;
+      while (j < value.length) {
+        const c = value[j]!;
+        if (c === "\\") {
+          inner += c;
+          if (j + 1 < value.length) {
+            inner += value[j + 1]!;
+            j += 2;
+          } else {
+            j++;
+          }
+          continue;
+        }
+        if (/\s/.test(c)) break;
+        if (c === ch) {
+          closed = true;
+          break;
+        }
+        inner += c;
+        j++;
+      }
+      if (closed) {
+        out += ch + scrubRelativeContent(inner) + ch;
+        i = j + 1;
+        continue;
+      }
+    }
+    if (ch === "?") {
+      i = skipUnquotedSuffix(value, i);
+      continue;
+    }
+    if (ch === "#") {
+      const prefix = value.slice(spanStart, i);
+      const token = value.slice(spanStart);
+      if (i > spanStart && isPathLikePrefix(prefix, token)) {
+        i = skipUnquotedSuffix(value, i);
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
   }
   return out;
 }
 
 function redactTextInternal(value: unknown, max: number, onCut?: () => void): string {
-  const text = redactUrlsInText(toText(value))
-    .replace(/[^\s"'(),;]+/g, scrubRelativeToken)
-    .trim();
+  const text = scrubTextRelative(redactUrlsInText(toText(value))).trim();
   if (text.length <= max) return text;
   onCut?.();
   return text.slice(0, max);
@@ -253,8 +413,7 @@ function redactStyleInternal(value: unknown, max: number, onCut?: () => void): s
   if (typeof value === "string") text = value;
   else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
   else return "";
-  let out = redactCssUrls(text);
-  out = out.replace(/[^\s"'(),;]+/g, scrubRelativeToken);
+  const out = scrubStyleRelative(redactCssUrls(text));
   if (out.length <= max) return out;
   onCut?.();
   return out.slice(0, max);
@@ -558,14 +717,16 @@ function normalizeKeyframes(
   ctx: NormCtx,
 ): { keyframes: MotionCurveKeyframe[]; truncated: boolean } {
   if (!Array.isArray(raw)) return { keyframes: [], truncated: false };
-  const list: MotionCurveKeyframe[] = [];
-  for (const item of raw) {
-    if (!isObject(item)) continue;
+  const limit = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
+  const scanLimit = MAX_KEYFRAME_SCAN;
+  const byOffset = new Map<number, MotionCurveKeyframe>();
+  const visit = (item: unknown): void => {
+    if (!isObject(item)) return;
     const offset = finiteNumber(item.offset);
-    if (offset === null) continue;
+    if (offset === null) return;
     let value: string | number;
     if (typeof item.value === "number") {
-      if (!Number.isFinite(item.value)) continue;
+      if (!Number.isFinite(item.value)) return;
       value = item.value;
     } else if (typeof item.value === "string") {
       value = redactStyleField(
@@ -575,7 +736,7 @@ function normalizeKeyframes(
         ctx,
       );
     } else {
-      continue;
+      return;
     }
     const keyframe: MotionCurveKeyframe = {
       offset: Math.min(1, Math.max(0, offset)),
@@ -590,23 +751,38 @@ function normalizeKeyframes(
       );
       if (easing) keyframe.easing = easing;
     }
-    list.push(keyframe);
-  }
-  list.sort((a, b) => a.offset - b.offset);
-  const deduped: MotionCurveKeyframe[] = [];
-  for (const keyframe of list) {
-    if (deduped.length > 0 && deduped[deduped.length - 1]!.offset === keyframe.offset) {
-      deduped[deduped.length - 1] = keyframe;
-    } else {
-      deduped.push(keyframe);
+    byOffset.set(keyframe.offset, keyframe);
+  };
+
+  const rawLength = raw.length;
+  let scanCapped = false;
+  if (rawLength <= scanLimit) {
+    for (let i = 0; i < rawLength; i++) visit(raw[i]);
+  } else {
+    scanCapped = true;
+    for (let k = 0; k < scanLimit; k++) {
+      const idx = Math.floor((k * (rawLength - 1)) / (scanLimit - 1));
+      visit(raw[idx]);
     }
   }
-  const limit = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
-  if (deduped.length > limit) {
-    ctx.markTruncated(`keyframes capped at ${limit}`);
-    return { keyframes: deduped.slice(0, limit), truncated: true };
+  if (scanCapped) ctx.markTruncated(`keyframes scan capped at ${scanLimit} entries`);
+
+  const sorted = Array.from(byOffset.values()).sort((a, b) => a.offset - b.offset);
+  if (sorted.length <= limit) {
+    return { keyframes: sorted, truncated: scanCapped };
   }
-  return { keyframes: deduped, truncated: false };
+  ctx.markTruncated(`keyframes capped at ${limit}`);
+  const selected: MotionCurveKeyframe[] = [];
+  if (limit <= 1) {
+    selected.push(sorted[0]!);
+  } else {
+    const lastIndex = sorted.length - 1;
+    for (let i = 0; i < limit; i++) {
+      const idx = Math.round((i * lastIndex) / (limit - 1));
+      selected.push(sorted[idx]!);
+    }
+  }
+  return { keyframes: selected, truncated: true };
 }
 
 function normalizeChannel(
@@ -943,13 +1119,13 @@ function normalizeStyleRecord(
       capped = true;
       break;
     }
-    let key = originalKey;
+    const key = originalKey;
     if (key.length > MOTION_EVIDENCE_LIMITS.maxLabelChars) {
-      key = key.slice(0, MOTION_EVIDENCE_LIMITS.maxLabelChars);
       ctx.markTruncated(
-        `style key exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was truncated`,
+        `style key exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was dropped`,
       );
       capped = true;
+      continue;
     }
     if (!SAFE_CSS_KEY_RE.test(key)) continue;
     if (Object.prototype.hasOwnProperty.call(record, key)) continue;
@@ -981,13 +1157,13 @@ function normalizeAttrRecord(
       capped = true;
       break;
     }
-    let key = originalKey;
+    const key = originalKey;
     if (key.length > MOTION_EVIDENCE_LIMITS.maxLabelChars) {
-      key = key.slice(0, MOTION_EVIDENCE_LIMITS.maxLabelChars);
       ctx.markTruncated(
-        `attribute key exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was truncated`,
+        `attribute key exceeded ${MOTION_EVIDENCE_LIMITS.maxLabelChars} chars and was dropped`,
       );
       capped = true;
+      continue;
     }
     if (!SAFE_ATTR_KEY_RE.test(key)) continue;
     if (Object.prototype.hasOwnProperty.call(record, key)) continue;

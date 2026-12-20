@@ -172,6 +172,30 @@ describe("motion evidence redaction", () => {
     expect(graph.interactions[0]!.states[0]!.attrs.title).toBe("image.png");
   });
 
+  it("scrubs query and path-like hash tails through punctuation in style and text", () => {
+    expect(redactMotionStyle("background: /a.png?token=(SECRET)")).toBe(
+      "background: /a.png",
+    );
+    expect(redactMotionStyle('image-set("/a.png?token=(SECRET)" 1x)')).toBe(
+      'image-set("/a.png" 1x)',
+    );
+    expect(redactMotionStyle('image-set("/a.png?x=1,SECRET" 1x)')).toBe(
+      'image-set("/a.png" 1x)',
+    );
+    expect(redactMotionStyle("background: image.png?token=abc;SECRET")).toBe(
+      "background: image.png",
+    );
+    expect(redactMotionStyle("background: /a.png?token=(SECRET); color: #fff url(#id)")).toBe(
+      "background: /a.png color: #fff url(#id)",
+    );
+    expect(redactMotionText("see /a.png?token=(SECRET) now")).toBe("see /a.png now");
+    expect(redactMotionText("see /a.png?x=1,SECRET now")).toBe("see /a.png now");
+    expect(redactMotionText("see /a.png?token=abc;SECRET now")).toBe("see /a.png now");
+    expect(redactMotionText('see "/a.png?token=(SECRET)" now')).toBe('see "/a.png" now');
+    expect(redactMotionText("see /a.png#frag,next now")).toBe("see /a.png now");
+    expect(redactMotionText("see #fff and color:#fff now")).toBe("see #fff and color:#fff now");
+  });
+
   it("redacts URLs and relative tails in limitations", () => {
     const { graph } = normalizeMotionEvidence({
       version: 1,
@@ -222,6 +246,76 @@ describe("motion evidence redaction", () => {
 });
 
 describe("motion evidence bounds and defaults", () => {
+  it("rejects overlong style and attribute keys instead of truncating them into accepted keys", () => {
+    const longStyleKey = "a".repeat(130) + " bad";
+    const longAttrKey = "data-" + "a".repeat(130) + " bad";
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      interactions: [{
+        triggerSelector: "#a",
+        targetSelector: "#b",
+        action: "hover",
+        provenance: "runtime-api",
+        states: [{
+          name: "rest",
+          styles: { [longStyleKey]: "1", opacity: "0" },
+          attrs: { [longAttrKey]: "x", role: "button" },
+          timestampMs: 0,
+        }],
+      }],
+    });
+    const state = graph.interactions[0]!.states[0]!;
+    expect(state.styles).toEqual({ opacity: "0" });
+    expect(state.attrs).toEqual({ role: "button" });
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+  });
+
+  it("bounds keyframe scan work while preserving first and last endpoints", () => {
+    const count = 6000;
+    const keyframes = Array.from({ length: count }, (_, i) => ({
+      offset: i / (count - 1),
+      value: `v${i}`,
+    }));
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{
+        selector: "#a",
+        provenance: "runtime-api",
+        channels: [{ property: "opacity", provenance: "runtime-api", keyframes }],
+      }],
+    });
+    const normalized = graph.tracks[0]!.channels[0]!.keyframes;
+    expect(normalized.length).toBeLessThanOrEqual(L.maxKeyframesPerChannel);
+    expect(normalized.length).toBeGreaterThanOrEqual(2);
+    expect(normalized[0]!.offset).toBe(0);
+    expect(normalized[normalized.length - 1]!.offset).toBe(1);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+    expect(graph.tracks[0]!.channels[0]!.gaps).toContain("budget-truncated");
+
+    const smallCount = 30;
+    const smallGraph = normalizeMotionEvidence({
+      version: 1,
+      tracks: [{
+        selector: "#b",
+        provenance: "runtime-api",
+        channels: [{
+          property: "opacity",
+          provenance: "runtime-api",
+          keyframes: Array.from({ length: smallCount }, (_, i) => ({
+            offset: i / (smallCount - 1),
+            value: i,
+          })),
+        }],
+      }],
+    }).graph;
+    const selected = smallGraph.tracks[0]!.channels[0]!.keyframes;
+    expect(selected).toHaveLength(L.maxKeyframesPerChannel);
+    expect(selected[0]!.offset).toBe(0);
+    expect(selected[selected.length - 1]!.offset).toBe(1);
+  });
+
   it("sorts and dedupes keyframes by offset with the last duplicate winning", () => {
     const { graph } = normalizeMotionEvidence({
       version: 1,
