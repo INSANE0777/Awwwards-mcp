@@ -48,10 +48,10 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
       await page.setContent('<div id="box"></div>');
       await page.evaluate(() => {
         const section = document.createElement("section");
-        section.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 400, fill: "both" });
-        section.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 400, fill: "both" });
+        section.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 400 });
+        section.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 400 });
         const article = document.createElement("article");
-        article.animate({ opacity: [0, 1] }, { duration: 300, fill: "both" });
+        article.animate({ opacity: [0, 1] }, { duration: 300 });
       });
       const capture = await session.read();
       const sectionRows = capture.waapi.filter((row) => row.selector === "section");
@@ -65,6 +65,34 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
       expect(indexed, JSON.stringify(capture.waapi)).toBeTruthy();
       expect(indexed!.keyframes.map((kf) => kf.offset)).toEqual([0, 1]);
       expect(indexed!.keyframes.map((kf) => kf.props.opacity)).toEqual(["0", "1"]);
+      await session.dispose();
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("keeps a finished invocation and a live same-shape animation with different values", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      const session = await installMotionRecorder(page, { cdp: false });
+      await page.setContent('<div id="box" style="width:20px;height:20px"></div>');
+      const liveCount = await page.evaluate(async () => {
+        const box = document.getElementById("box")!;
+        const finished = box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 500 });
+        finished.finish();
+        await finished.finished;
+        const live = box.animate([{ opacity: 1 }, { opacity: 2 }], { duration: 500 });
+        live.pause();
+        return document.documentElement.getAnimations({ subtree: true }).length;
+      });
+      expect(liveCount).toBe(1);
+      const capture = await session.read();
+      expect(capture.waapi).toHaveLength(2);
+      expect(
+        capture.waapi
+          .map((row) => row.keyframes.map((kf) => kf.props.opacity).join("->"))
+          .sort(),
+      ).toEqual(["0->1", "1->2"]);
       await session.dispose();
     } finally { await browser.close(); }
   }, 60_000);
@@ -193,6 +221,10 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
             vars: {
               backgroundImage: "url(javascript:\talert(secret-token))",
               content: "java\tscript:alert(secret-token)",
+              maskImage: "url(https:/u:p@x.test/a.png?token=secret)",
+              cursor: "image-set('https:/u:p@x.test/a.png' 1x)",
+              filter: "url(user:pass@x)",
+              background: "token:secret@x.test/path",
             },
             animation: null,
           }],
@@ -205,7 +237,12 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
       const row = raw.gsap[0]!;
       expect(row.vars.backgroundImage).toMatch(/^url\(javascript:\)+$/);
       expect(row.vars.content).toMatch(/^javascript:/);
-      expect(JSON.stringify(row.vars)).not.toContain("secret-token");
+      expect(row.vars.maskImage).toBe("url(https://x.test/a.png)");
+      expect(row.vars.cursor).not.toContain("u:p@");
+      expect(row.vars.cursor).toContain("https://x.test/a.png");
+      expect(row.vars.filter).toBe("url(x)");
+      expect(row.vars.background).toBe("x.test/path");
+      expect(JSON.stringify(row.vars)).not.toMatch(/secret-token|u:p@|user:pass@|secret@/);
 
       await page.evaluate(() => {
         (window as any).ScrollTrigger = undefined;

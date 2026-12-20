@@ -431,6 +431,12 @@ export async function attachCdpAnimations(
         }
       },
     };
+    const resetSession = (): void => {
+      capHit = false;
+      try {
+        events.length = 0;
+      } catch {}
+    };
     try {
       Object.defineProperties(session, {
         __capHit: {
@@ -445,6 +451,11 @@ export async function attachCdpAnimations(
         },
         __waitForPending: {
           value: waitForPending,
+          enumerable: false,
+          configurable: true,
+        },
+        __reset: {
+          value: resetSession,
           enumerable: false,
           configurable: true,
         },

@@ -68,6 +68,37 @@ it("redacts non-network schemes and tabs/newlines before clipping", () => {
   expect(records[0]!.keyframes[0]!.props.content).toMatch(/^javascript:/);
 });
 
+it("normalizes scheme slashes and bare credentials in Node sanitization", () => {
+  const { records } = sanitizeWaapiRecords([
+    {
+      selector: "html>body>div",
+      tag: "div",
+      keyframes: [
+        {
+          offset: 0,
+          easing: null,
+          props: {
+            backgroundImage: "url(https:/u:p@x.test/a.png?token=secret)",
+            content: "https:\\u:p@x.test/a.png",
+            tokenPath: "token:secret@x.test/path",
+            cursor: "image-set('https:/u:p@x.test/a.png' 1x)",
+            filter: "url(user:pass@x)",
+          },
+        },
+      ],
+      timing: { durationMs: 100 },
+    },
+  ]);
+  const props = records[0]!.keyframes[0]!.props;
+  expect(props.backgroundImage).toBe("url(https://x.test/a.png)");
+  expect(props.content).not.toContain("u:p@");
+  expect(props.tokenPath).toBe("x.test/path");
+  expect(props.cursor).not.toContain("u:p@");
+  expect(props.cursor).toContain("https://x.test/a.png");
+  expect(props.filter).not.toContain("user:pass@");
+  expect(JSON.stringify(records)).not.toMatch(/u:p@|secret-token|token:secret@|user:pass@/);
+});
+
 it("clamps public recorder caps to 800 WAAPI records and 200 CDP events", () => {
   const waapiRaw = Array.from({ length: 805 }, (_, i) => ({
     selector: `html>body>div:nth-of-type(${i + 1})`,
@@ -119,7 +150,7 @@ it("reports the CDP event cap on read without changing capture shape", async () 
     async addInitScript() {},
     async evaluate() {
       calls++;
-      return calls === 2 ? emptyCapture([]) : undefined;
+      return calls === 1 ? undefined : emptyCapture([]);
     },
   };
   const session = await installMotionRecorder(page, { cdp: true });
@@ -132,4 +163,9 @@ it("reports the CDP event cap on read without changing capture shape", async () 
   expect(capture).not.toHaveProperty("cdp");
   expect(capture.truncated).toBe(true);
   expect(capture.limitations.join(" ")).toContain("CDP animation events capped at 200");
+  await session.reset();
+  expect(session.cdp!.events).toHaveLength(0);
+  const afterReset = await session.read();
+  expect(afterReset.truncated).toBe(false);
+  expect(afterReset.limitations.join(" ")).not.toContain("CDP animation events capped");
 });

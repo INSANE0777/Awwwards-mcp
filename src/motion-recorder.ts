@@ -177,7 +177,15 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
       if (!networked) return scheme + ":";
       const prefix = scheme + ":";
       let rest = schemeOnly[2];
-      if (rest.slice(0, 2) === "//") {
+      if (rest.charAt(0) === "/" || rest.charAt(0) === "\\") {
+        let slashEnd = 0;
+        while (
+          slashEnd < rest.length &&
+          (rest.charAt(slashEnd) === "/" || rest.charAt(slashEnd) === "\\")
+        ) {
+          slashEnd++;
+        }
+        rest = "//" + rest.slice(slashEnd);
         rest = rest.replace(/^\/\/[^\s/]*@/, "//");
       } else {
         rest = rest.replace(/^[^/@\s]+@/, "");
@@ -215,8 +223,26 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
     }
     return out;
   }
+  function scrubSchemeSlashes(value: string): string {
+    return value.replace(
+      /\b([a-z][a-z0-9+.-]*):[\/\\]+/gi,
+      function (_match: string, scheme: string): string {
+        return String(scheme).toLowerCase() + "://";
+      },
+    );
+  }
+  function scrubBareUserInfo(value: string): string {
+    return value.replace(
+      /(^|[\s"'(\[{=,;])([^\s/@:()\[\]{}=,;'"]+:[^\s/@()\[\]{}=,;'"]*@)/g,
+      function (_match: string, prefix: string): string {
+        return prefix;
+      },
+    );
+  }
   function scrubCssValue(value: any): string {
-    let out = scrubOpaqueSchemeWhitespace(String(value == null ? "" : value)).replace(
+    let out = scrubBareUserInfo(
+      scrubSchemeSlashes(scrubOpaqueSchemeWhitespace(String(value == null ? "" : value))),
+    ).replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -456,6 +482,9 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
     limitations: [],
     lastHref: currentHref(),
   };
+  try {
+    if (typeof g.WeakMap === "function") state.__animationMap = new g.WeakMap();
+  } catch {}
   let stored = false;
   try {
     Object.defineProperty(g, key, {
@@ -792,6 +821,24 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
       } catch {}
     }
     readEffectTimingInto(timing, effect);
+    let startTimeMs: number | null = null;
+    try {
+      if (animation && typeof animation.startTime === "number" && isFinite(animation.startTime)) {
+        startTimeMs = Math.round(animation.startTime * 100) / 100;
+      } else if (
+        animation &&
+        animation.timeline &&
+        typeof animation.timeline.currentTime === "number" &&
+        isFinite(animation.timeline.currentTime)
+      ) {
+        startTimeMs = Math.round(animation.timeline.currentTime * 100) / 100;
+      }
+    } catch {}
+    if (startTimeMs === null) {
+      try {
+        startTimeMs = nowMs();
+      } catch {}
+    }
     const record = {
       selector: selector,
       tag: tag,
@@ -802,10 +849,22 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
       timelineRange: null,
       pseudoElement: null,
       playState: null,
+      __startTimeMs: startTimeMs,
     };
     forEachState(function (s) {
       const cap = Math.max(1, Math.min(800, Number(s.maxRecords) || 800));
-      pushBounded(s, "invocations", cap, record, "WAAPI invocation records");
+      const pushed = pushBounded(s, "invocations", cap, record, "WAAPI invocation records");
+      if (!pushed) return;
+      try {
+        if (animation && typeof animation === "object") {
+          if (!s.__animationMap && typeof g.WeakMap === "function") {
+            s.__animationMap = new g.WeakMap();
+          }
+          if (s.__animationMap && typeof s.__animationMap.set === "function") {
+            s.__animationMap.set(animation, record);
+          }
+        }
+      } catch {}
     });
   }
 
@@ -1561,7 +1620,15 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
       if (!networked) return scheme + ":";
       const prefix = scheme + ":";
       let rest = schemeOnly[2];
-      if (rest.slice(0, 2) === "//") {
+      if (rest.charAt(0) === "/" || rest.charAt(0) === "\\") {
+        let slashEnd = 0;
+        while (
+          slashEnd < rest.length &&
+          (rest.charAt(slashEnd) === "/" || rest.charAt(slashEnd) === "\\")
+        ) {
+          slashEnd++;
+        }
+        rest = "//" + rest.slice(slashEnd);
         rest = rest.replace(/^\/\/[^\s/]*@/, "//");
       } else {
         rest = rest.replace(/^[^/@\s]+@/, "");
@@ -1599,8 +1666,26 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     }
     return out;
   }
+  function scrubSchemeSlashes(value: string): string {
+    return value.replace(
+      /\b([a-z][a-z0-9+.-]*):[\/\\]+/gi,
+      function (_match: string, scheme: string): string {
+        return String(scheme).toLowerCase() + "://";
+      },
+    );
+  }
+  function scrubBareUserInfo(value: string): string {
+    return value.replace(
+      /(^|[\s"'(\[{=,;])([^\s/@:()\[\]{}=,;'"]+:[^\s/@()\[\]{}=,;'"]*@)/g,
+      function (_match: string, prefix: string): string {
+        return prefix;
+      },
+    );
+  }
   function scrubCssValue(value: any): string {
-    let out = scrubOpaqueSchemeWhitespace(String(value == null ? "" : value)).replace(
+    let out = scrubBareUserInfo(
+      scrubSchemeSlashes(scrubOpaqueSchemeWhitespace(String(value == null ? "" : value))),
+    ).replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -2242,29 +2327,59 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     }
     if (animTotal > maxRecords) markTruncated("WAAPI animations capped at " + maxRecords);
     const animLimit = Math.min(animTotal, maxRecords);
+    const rowMeta: Array<{ identityRecord: any; startTimeMs: number | null }> = [];
     for (let i = 0; i < animLimit; i++) {
       try {
-        const row = readAnimation(anims[i]);
-        if (row) out.waapi.push(row);
+        const anim = anims[i];
+        const row = readAnimation(anim);
+        if (row) {
+          out.waapi.push(row);
+          let identityRecord: any = null;
+          try {
+            const map = state && state.__animationMap;
+            if (map && typeof map.get === "function") identityRecord = map.get(anim) || null;
+          } catch {}
+          let startTimeMs: number | null = null;
+          try {
+            if (anim && typeof anim.startTime === "number" && isFinite(anim.startTime)) {
+              startTimeMs = Math.round(anim.startTime * 100) / 100;
+            }
+          } catch {}
+          rowMeta.push({ identityRecord: identityRecord, startTimeMs: startTimeMs });
+        }
       } catch {
         addLimitation("WAAPI animation read failed");
       }
     }
-    const remainingRows: Array<{ exact: string; loose: string }> = [];
+    const actualRows: Array<{
+      exact: string;
+      loose: string;
+      identityRecord: any;
+      startTimeMs: number | null;
+    }> = [];
     for (let i = 0; i < out.waapi.length; i++) {
       try {
-        remainingRows.push({
+        const meta = i < rowMeta.length ? rowMeta[i] : null;
+        actualRows.push({
           exact: waapiSignature(out.waapi[i]),
           loose: waapiLooseSignature(out.waapi[i]),
+          identityRecord: meta ? meta.identityRecord : null,
+          startTimeMs: meta ? meta.startTimeMs : null,
         });
       } catch {
-        remainingRows.push({ exact: "", loose: "" });
+        actualRows.push({ exact: "", loose: "", identityRecord: null, startTimeMs: null });
       }
     }
     const invocations = state && Array.isArray(state.invocations) ? state.invocations : [];
     if (state && Array.isArray(state.invocations) && state.invocations.length > maxRecords) {
       markTruncated("WAAPI invocation records capped at " + maxRecords);
     }
+    const invEntries: Array<{
+      inv: any;
+      exact: string;
+      loose: string;
+      startTimeMs: number | null;
+    }> = [];
     for (let i = 0; i < invocations.length && i < maxRecords; i++) {
       let inv: any = null;
       try {
@@ -2275,36 +2390,81 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
       if (!inv || typeof inv !== "object" || typeof inv.selector !== "string" || !inv.selector) {
         continue;
       }
-      let sig = "";
-      let looseSig = "";
+      let exact = "";
+      let loose = "";
       try {
-        sig = waapiSignature(inv);
-        looseSig = waapiLooseSignature(inv);
+        exact = waapiSignature(inv);
+        loose = waapiLooseSignature(inv);
       } catch {
-        sig = "";
-        looseSig = "";
+        exact = "";
+        loose = "";
       }
-      let matchedIndex = -1;
-      if (sig) {
-        for (let r = 0; r < remainingRows.length; r++) {
-          if (remainingRows[r].exact === sig) {
-            matchedIndex = r;
-            break;
-          }
+      let startTimeMs: number | null = null;
+      try {
+        if (typeof inv.__startTimeMs === "number" && isFinite(inv.__startTimeMs)) {
+          startTimeMs = inv.__startTimeMs;
+        }
+      } catch {}
+      invEntries.push({ inv: inv, exact: exact, loose: loose, startTimeMs: startTimeMs });
+    }
+    const rowConsumed: boolean[] = [];
+    for (let r = 0; r < actualRows.length; r++) rowConsumed.push(false);
+    const invMatched: boolean[] = [];
+    for (let j = 0; j < invEntries.length; j++) invMatched.push(false);
+    for (let j = 0; j < invEntries.length; j++) {
+      for (let r = 0; r < actualRows.length; r++) {
+        if (rowConsumed[r]) continue;
+        if (
+          actualRows[r].identityRecord &&
+          actualRows[r].identityRecord === invEntries[j].inv
+        ) {
+          rowConsumed[r] = true;
+          invMatched[j] = true;
+          break;
         }
       }
-      if (matchedIndex === -1 && looseSig) {
-        for (let r = 0; r < remainingRows.length; r++) {
-          if (remainingRows[r].loose === looseSig) {
-            matchedIndex = r;
-            break;
-          }
+    }
+    for (let j = 0; j < invEntries.length; j++) {
+      if (invMatched[j]) continue;
+      const sig = invEntries[j].exact;
+      if (!sig) continue;
+      for (let r = 0; r < actualRows.length; r++) {
+        if (rowConsumed[r]) continue;
+        if (actualRows[r].exact === sig) {
+          rowConsumed[r] = true;
+          invMatched[j] = true;
+          break;
         }
       }
-      if (matchedIndex !== -1) {
-        remainingRows.splice(matchedIndex, 1);
-        continue;
+    }
+    for (let j = 0; j < invEntries.length; j++) {
+      if (invMatched[j]) continue;
+      const looseSig = invEntries[j].loose;
+      if (!looseSig) continue;
+      let best = -1;
+      let bestDiff = Infinity;
+      for (let r = 0; r < actualRows.length; r++) {
+        if (rowConsumed[r]) continue;
+        if (actualRows[r].loose !== looseSig) continue;
+        let diff = 0;
+        const invStart = invEntries[j].startTimeMs;
+        const rowStart = actualRows[r].startTimeMs;
+        if (typeof invStart === "number" && typeof rowStart === "number") {
+          diff = Math.abs(invStart - rowStart);
+        }
+        if (best === -1 || diff < bestDiff) {
+          best = r;
+          bestDiff = diff;
+        }
       }
+      if (best !== -1) {
+        rowConsumed[best] = true;
+        invMatched[j] = true;
+      }
+    }
+    for (let j = 0; j < invEntries.length; j++) {
+      if (invMatched[j]) continue;
+      const inv = invEntries[j].inv;
       if (out.waapi.length >= maxRecords) {
         markTruncated("WAAPI records capped at " + maxRecords);
         break;
@@ -2899,28 +3059,53 @@ function clampCount(value: unknown, max: number): number {
 const SAFE_CSS_PROP_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
 const SAFE_VAR_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$:-]*$/;
 
+function normalizeSchemeSlashes(value: string): string {
+  return value.replace(
+    /\b([a-z][a-z0-9+.-]*):[\/\\]+/gi,
+    function (_match: string, scheme: string): string {
+      return String(scheme).toLowerCase() + "://";
+    },
+  );
+}
+
+function stripBareUserInfo(value: string): string {
+  return value.replace(
+    /(^|[\s"'(\[{=,;])([^\s/@:()\[\]{}=,;'"]+:[^\s/@()\[\]{}=,;'"]*@)/g,
+    function (_match: string, prefix: string): string {
+      return prefix;
+    },
+  );
+}
+
+function preprocessUrlDetection(value: string): string {
+  return stripBareUserInfo(normalizeSchemeSlashes(value));
+}
+
 function sanitizeSelector(value: unknown, max: number): string {
   if (typeof value !== "string") return "";
-  return redactMotionLabel(redactUrlsInText(value), max);
+  return redactMotionLabel(redactUrlsInText(preprocessUrlDetection(value)), max);
 }
 
 function sanitizeLabel(value: unknown, max: number): string {
   if (typeof value !== "string") return "";
-  return redactMotionLabel(redactUrlsInText(value), max);
+  return redactMotionLabel(redactUrlsInText(preprocessUrlDetection(value)), max);
 }
 
 function sanitizeStyle(value: unknown, max: number): string {
   if (typeof value !== "string" && typeof value !== "number") return "";
   if (typeof value === "number" && !Number.isFinite(value)) return "";
   const text = typeof value === "number" ? String(value) : value;
-  return redactMotionStyle(redactCssUrls(text), max);
+  return redactMotionStyle(redactCssUrls(preprocessUrlDetection(text)), max);
 }
 
 function sanitizeFreeText(value: unknown, max: number): string {
   if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
     return "";
   }
-  return redactMotionText(redactUrlsInText(String(value)), max);
+  return redactMotionText(
+    redactUrlsInText(preprocessUrlDetection(String(value))),
+    max,
+  );
 }
 
 function sanitizeOneWaapiRecord(
@@ -3410,6 +3595,9 @@ const RESET_SNIPPET = function (arg: { key: string }): void {
     if (Array.isArray(state.invocations)) state.invocations.length = 0;
   } catch {}
   try {
+    state.__animationMap = null;
+  } catch {}
+  try {
     if (Array.isArray(state.io)) state.io.length = 0;
   } catch {}
   try {
@@ -3599,7 +3787,11 @@ export async function installMotionRecorder(
     },
     async reset(): Promise<void> {
       try {
-        if (cdpSession) cdpSession.events.length = 0;
+        if (cdpSession) {
+          const resetHook = (cdpSession as any).__reset;
+          if (typeof resetHook === "function") resetHook();
+          cdpSession.events.length = 0;
+        }
       } catch {}
       try {
         if (page && typeof page.evaluate === "function") {
