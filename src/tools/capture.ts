@@ -111,7 +111,7 @@ export function registerAnalyzeHoverCensus(ctx: ToolContext): void {
       actions: z
         .array(z.enum(["hover", "focus-visible", "active", "press", "click", "toggle", "pointer-path"]))
         .optional()
-        .describe("when interactions=true, restrict probing to these actions in deterministic order: hover, focus-visible, active, press, click, toggle, pointer-path (optional; default all discovered actions). Note click/toggle/active/press perform real pointer input with side effects"),
+        .describe("when interactions=true, restrict probing to these actions in deterministic order: hover, focus-visible, active, press, click, toggle, pointer-path (optional; default all discovered actions). press is the pointer-down label for active; when both active and press are requested, active wins and press is not duplicated. Note click/toggle/active/press perform real pointer input with side effects"),
     },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     (args: any) => asMcpResult(ctx.handlers.analyze_hover_census(args)),

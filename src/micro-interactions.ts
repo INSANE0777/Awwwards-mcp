@@ -1123,7 +1123,8 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       for (let a = 0; a < hit.actions.length; a++) {
         const action = hit.actions[a];
         if (action === "active") {
-          addRuleEntry(hit.triggerSelector, pressExplicit ? "press" : "active");
+          if (allows("active")) addRuleEntry(hit.triggerSelector, "active");
+          else if (pressExplicit) addRuleEntry(hit.triggerSelector, "press");
         } else {
           addRuleEntry(hit.triggerSelector, action);
         }
@@ -1267,8 +1268,8 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       if (focusable) addAction("focus-visible");
       if (clickable) addAction("click");
       if (clickable) {
-        if (pressExplicit) addAction("press");
-        else addAction("active");
+        if (allows("active")) addAction("active");
+        else if (pressExplicit) addAction("press");
       }
       if (toggleCapable) addAction("toggle");
       if (actions.length === 0) continue;
@@ -1285,33 +1286,75 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
   if (interactiveCapHit) addCap("interactive-elements-32");
   if (interactiveScanHit) addCap("interactive-scan-160");
   if (interactiveNodeCapHit) addCap("interactive-selector-80");
-  const interactivePos: number[] = [];
-  for (let i = 0; i < interactiveEls.length; i++) interactivePos.push(0);
-  let moreInteractive = interactiveEls.length > 0;
-  while (moreInteractive && out.candidates.length < maxCandidates) {
-    moreInteractive = false;
-    for (let e = 0; e < interactiveEls.length; e++) {
-      if (out.candidates.length >= maxCandidates) break;
-      const el = interactiveEls[e];
-      const actions = interactiveActions[e];
+  const priorityActions = ["pointer-path", "hover", "focus-visible"];
+  const secondaryActions = ["click", "active", "press", "toggle"];
+  const buckets: Record<string, any[]> = {};
+  for (let i = 0; i < priorityActions.length; i++) buckets[priorityActions[i]!] = [];
+  for (let i = 0; i < secondaryActions.length; i++) buckets[secondaryActions[i]!] = [];
+  for (let e = 0; e < interactiveEls.length; e++) {
+    const el = interactiveEls[e];
+    const actions = interactiveActions[e]!;
+    for (let a = 0; a < actions.length; a++) {
+      const bucket = buckets[actions[a]!];
+      if (bucket) bucket.push(el);
+    }
+  }
+  let interactiveRemaining = false;
+  let priorityProcessed = 0;
+  let priorityTotal = 0;
+  for (let p = 0; p < priorityActions.length; p++) {
+    priorityTotal += buckets[priorityActions[p]!]!.length;
+  }
+  let priorityDone = false;
+  for (let p = 0; p < priorityActions.length && !priorityDone; p++) {
+    const action = priorityActions[p]!;
+    const bucket = buckets[action]!;
+    for (let i = 0; i < bucket.length; i++) {
+      if (out.candidates.length >= maxCandidates) {
+        if (priorityProcessed < priorityTotal) interactiveRemaining = true;
+        priorityDone = true;
+        break;
+      }
+      const el = bucket[i];
+      priorityProcessed++;
+      if (hasCandidate(el, action)) continue;
+      addCandidate(el, describeElement(el), action);
+    }
+  }
+  const bucketPos: Record<string, number> = {};
+  for (let i = 0; i < secondaryActions.length; i++) bucketPos[secondaryActions[i]!] = 0;
+  let secondaryProgress = true;
+  while (out.candidates.length < maxCandidates && secondaryProgress) {
+    secondaryProgress = false;
+    for (let a = 0; a < secondaryActions.length; a++) {
+      if (out.candidates.length >= maxCandidates) {
+        secondaryProgress = false;
+        break;
+      }
+      const action = secondaryActions[a]!;
+      const bucket = buckets[action]!;
+      let pos = bucketPos[action]!;
       let added = false;
-      while (interactivePos[e] < actions.length && !added && out.candidates.length < maxCandidates) {
-        const action = actions[interactivePos[e]];
-        interactivePos[e]++;
+      while (pos < bucket.length && !added && out.candidates.length < maxCandidates) {
+        const el = bucket[pos]!;
+        pos++;
         if (hasCandidate(el, action)) continue;
         if (addCandidate(el, describeElement(el), action)) added = true;
       }
-      if (interactivePos[e] < actions.length) moreInteractive = true;
+      bucketPos[action] = pos;
+      if (added) secondaryProgress = true;
+      if (pos < bucket.length) secondaryProgress = true;
     }
   }
   if (out.candidates.length >= maxCandidates) {
-    let hadMore = false;
+    let hadMore = interactiveRemaining;
     for (let p = 0; p < rulePools.length; p++) {
       const len = typeof rulePools[p].pool.length === "number" ? rulePools[p].pool.length : 0;
       if (rulePos[p] < len) hadMore = true;
     }
-    for (let e = 0; e < interactiveEls.length; e++) {
-      if (interactivePos[e] < interactiveActions[e].length) hadMore = true;
+    for (let a = 0; a < secondaryActions.length; a++) {
+      const action = secondaryActions[a]!;
+      if (bucketPos[action]! < buckets[action]!.length) hadMore = true;
     }
     if (hadMore) addCap("candidates-" + maxCandidates);
   }
@@ -2151,6 +2194,207 @@ export const MICRO_SAMPLER_FINISH_SNIPPET = async function (arg?: {
     }
     poll();
   });
+};
+
+export const MICRO_STABILITY_SNIPPET = function (arg: {
+  index: number;
+  maxDescendants?: number;
+}): { running: number; signature: string; maxTransitionMs: number } | null {
+  const g = globalThis as any;
+  const doc = g.document;
+  const WATCH = [
+    "transform",
+    "opacity",
+    "color",
+    "backgroundColor",
+    "backgroundPosition",
+    "backgroundSize",
+    "filter",
+    "boxShadow",
+    "letterSpacing",
+    "borderRadius",
+    "borderColor",
+    "borderTopColor",
+    "borderRightColor",
+    "borderBottomColor",
+    "borderLeftColor",
+    "clipPath",
+    "scale",
+    "translate",
+    "rotate",
+    "fill",
+    "stroke",
+    "strokeDashoffset",
+    "strokeDasharray",
+    "maskPosition",
+    "maskSize",
+    "textShadow",
+    "fontWeight",
+    "fontVariationSettings",
+    "width",
+    "height",
+    "display",
+    "visibility",
+    "outlineColor",
+    "outlineWidth",
+  ];
+  const maxDesc = Math.max(0, Math.min(24, Math.floor(Number(arg && arg.maxDescendants) || 24)));
+  function parseTimes(raw: any): number[] {
+    const out: number[] = [];
+    let s = "";
+    try {
+      s = String(raw == null ? "" : raw);
+    } catch {
+      s = "";
+    }
+    const parts = s.split(",");
+    for (let i = 0; i < parts.length && out.length < 16; i++) {
+      const token = parts[i].trim().toLowerCase();
+      if (!token) continue;
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(ms|s)?$/.exec(token);
+      if (!m) continue;
+      const n = Number(m[1]);
+      if (!isFinite(n)) continue;
+      out.push(m[2] === "s" ? n * 1000 : n);
+    }
+    return out;
+  }
+  function transitionMax(cs: any): number {
+    if (!cs) return 0;
+    let durations: number[] = [];
+    let delays: number[] = [];
+    try {
+      durations = parseTimes(cs.transitionDuration);
+      delays = parseTimes(cs.transitionDelay);
+    } catch {
+      return 0;
+    }
+    let best = 0;
+    for (let i = 0; i < durations.length && i < 16; i++) {
+      const delay = delays.length > 0 ? delays[i % delays.length]! : 0;
+      const total = Math.max(0, durations[i]! + delay);
+      if (total > best) best = total;
+    }
+    return best;
+  }
+  try {
+    const trigger = doc.querySelector("[data-__midx='" + Number(arg && arg.index) + "']");
+    if (!trigger) return null;
+    const elements: any[] = [trigger];
+    let nodes: any = null;
+    try {
+      if (typeof trigger.getElementsByTagName === "function") nodes = trigger.getElementsByTagName("*");
+      else if (typeof trigger.querySelectorAll === "function") nodes = trigger.querySelectorAll("*");
+    } catch {
+      nodes = null;
+    }
+    if (nodes) {
+      const len = Math.min(Number(nodes.length) || 0, 120);
+      for (let n = 0; n < len && elements.length <= maxDesc; n++) {
+        try {
+          if (nodes[n]) elements.push(nodes[n]);
+        } catch {}
+      }
+    }
+    let maxTransitionMs = 0;
+    let hash = 5381;
+    let sigLen = 0;
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      let cs: any = null;
+      try {
+        cs = g.getComputedStyle(el);
+      } catch {
+        cs = null;
+      }
+      if (cs) {
+        const tmax = transitionMax(cs);
+        if (tmax > maxTransitionMs) maxTransitionMs = tmax;
+      }
+      for (let p = 0; p < WATCH.length; p++) {
+        let value = "";
+        try {
+          if (cs) {
+            const raw = cs[WATCH[p]];
+            value = raw === undefined || raw === null ? String(cs.getPropertyValue(WATCH[p]) || "") : String(raw);
+          }
+        } catch {
+          value = "";
+        }
+        if (value.length > 100) value = value.slice(0, 100);
+        const text = i + ":" + WATCH[p] + "=" + value + ";";
+        sigLen += text.length;
+        for (let k = 0; k < text.length; k++) {
+          hash = ((hash * 33) ^ text.charCodeAt(k)) >>> 0;
+        }
+      }
+      if (i === 0) {
+        for (let pi = 0; pi < 2; pi++) {
+          try {
+            const pcs = g.getComputedStyle(el, pi === 0 ? "::before" : "::after");
+            const pMax = transitionMax(pcs);
+            if (pMax > maxTransitionMs) maxTransitionMs = pMax;
+            for (const prop of ["opacity", "transform", "content"]) {
+              const raw = pcs ? pcs[prop] : "";
+              const text = "p" + pi + ":" + prop + "=" + String(raw || "").slice(0, 100) + ";";
+              sigLen += text.length;
+              for (let k = 0; k < text.length; k++) {
+                hash = ((hash * 33) ^ text.charCodeAt(k)) >>> 0;
+              }
+            }
+          } catch {}
+        }
+      }
+    }
+    let running = 0;
+    try {
+      let anims: any = null;
+      try {
+        if (typeof trigger.getAnimations === "function") {
+          anims = trigger.getAnimations({ subtree: true });
+        }
+      } catch {
+        anims = null;
+      }
+      if (!anims) {
+        try {
+          anims = typeof doc.getAnimations === "function" ? doc.getAnimations() : [];
+        } catch {
+          anims = [];
+        }
+      }
+      const len = Math.min(typeof anims?.length === "number" ? anims.length : 0, 400);
+      for (let i = 0; i < len; i++) {
+        try {
+          const an = anims[i];
+          if (!an || an.playState !== "running") continue;
+          let isTransition = false;
+          try {
+            const ctorName = an.constructor && an.constructor.name ? String(an.constructor.name) : "";
+            if (ctorName === "CSSTransition" || typeof an.transitionProperty === "string") {
+              isTransition = true;
+            }
+          } catch {}
+          if (!isTransition) continue;
+          const target = an.effect && an.effect.target ? an.effect.target : null;
+          if (
+            target &&
+            (target === trigger ||
+              (typeof trigger.contains === "function" && trigger.contains(target)))
+          ) {
+            running++;
+          }
+        } catch {}
+      }
+    } catch {}
+    return {
+      running: running,
+      signature: hash.toString(16) + ":" + sigLen,
+      maxTransitionMs: Math.round(maxTransitionMs * 100) / 100,
+    };
+  } catch {
+    return null;
+  }
 };
 
 export const MICRO_SAMPLER_MARK_SNIPPET = function (arg?: {
@@ -4438,14 +4682,7 @@ async function performAction(args: {
     return;
   }
   if (action === "click" || action === "toggle") {
-    await locator.hover({ timeout });
-    // Let hover-only styles settle before the click baseline is marked.
-    try {
-      await page.waitForTimeout(180);
-    } catch {}
-    try {
-      await page.evaluate(MICRO_SAMPLER_MARK_SNIPPET, { phase: "click" });
-    } catch {}
+    // Hover precondition and settle already ran before the click window opened.
     await locator.click({ timeout });
     return;
   }
@@ -4755,7 +4992,31 @@ function interactionsEquivalent(a: MotionInteraction, b: MotionInteraction): boo
       const ca = a.channels[i]!;
       const cb = b.channels[i]!;
       if (ca.property !== cb.property) return false;
-      if (JSON.stringify(ca.keyframes) !== JSON.stringify(cb.keyframes)) return false;
+      const aKeys = ca.keyframes;
+      const bKeys = cb.keyframes;
+      if (aKeys.length !== bKeys.length) return false;
+      if (aKeys.length > 0) {
+        if (JSON.stringify(aKeys[0]!.value) !== JSON.stringify(bKeys[0]!.value)) return false;
+        if (
+          JSON.stringify(aKeys[aKeys.length - 1]!.value) !==
+          JSON.stringify(bKeys[bKeys.length - 1]!.value)
+        ) {
+          return false;
+        }
+      }
+    }
+    const rtA = a.reverseTiming;
+    const rtB = b.reverseTiming;
+    if (!!rtA !== !!rtB) return false;
+    if (rtA && rtB) {
+      if (rtA.durationMs !== rtB.durationMs) return false;
+      if (rtA.delayMs !== rtB.delayMs) return false;
+      if (rtA.iterations !== rtB.iterations) return false;
+      if (rtA.direction !== rtB.direction) return false;
+      if (rtA.fill !== rtB.fill) return false;
+      const easeA = rtA.easing.normalized ?? rtA.easing.raw ?? "";
+      const easeB = rtB.easing.normalized ?? rtB.easing.raw ?? "";
+      if (easeA !== easeB) return false;
     }
     return true;
   } catch {
@@ -4839,6 +5100,47 @@ async function probeCandidate(args: {
       } catch {}
     }
   };
+  const waitForTransitionsSettled = async (
+    label: string,
+  ): Promise<{ settled: boolean; elapsedMs: number; maxTransitionMs: number }> => {
+    const started = Date.now();
+    let prevSig = "";
+    let stable = 0;
+    let lastMax = 0;
+    while (Date.now() - started < MICRO_LIMITS.maxDurationMs) {
+      let snap: any = null;
+      try {
+        snap = await evalSafe(
+          page.evaluate(MICRO_STABILITY_SNIPPET, {
+            index: candidate.index,
+            maxDescendants: MICRO_LIMITS.maxDescendants,
+          }),
+          "stability-" + label,
+          Math.min(evalTimeout, 1000),
+        );
+      } catch {
+        snap = null;
+      }
+      if (snap) {
+        lastMax = Math.max(lastMax, Math.max(0, safeNumber(snap.maxTransitionMs)));
+        const running = Math.max(0, Math.floor(safeNumber(snap.running)));
+        const sig = safeText(snap.signature);
+        if (running === 0 && sig && sig === prevSig) {
+          stable++;
+          if (stable >= 2) {
+            return { settled: true, elapsedMs: Date.now() - started, maxTransitionMs: lastMax };
+          }
+        } else {
+          stable = 0;
+        }
+        prevSig = sig;
+      }
+      try {
+        await evalSafe(page.waitForTimeout(30), "stability-wait", 500);
+      } catch {}
+    }
+    return { settled: false, elapsedMs: Date.now() - started, maxTransitionMs: lastMax };
+  };
 
   try {
     const selector = "[data-__midx='" + candidate.index + "']";
@@ -4890,30 +5192,37 @@ async function probeCandidate(args: {
     }
 
     let preAnims: PreAnimation[] = [];
-    try {
-      const rawAnims = await evalSafe(page.evaluate(MICRO_ANIMATION_SNAPSHOT_SNIPPET), "animations");
-      const preAnimData = sanitizePreAnimations(rawAnims);
-      preAnims = preAnimData.animations;
-      if (preAnimData.truncated) markTruncated(col, "pre-animation snapshot capped at 200");
-    } catch {
-      preAnims = [];
-    }
     let preGsap: RawGsapTrigger[] = [];
-    if (session) {
-      try {
-        const preRuntime = await evalSafe(session.read(), "recorder-pre");
-        preGsap = Array.isArray(preRuntime?.gsap) ? preRuntime.gsap : [];
-      } catch {
-        preGsap = [];
-      }
-    }
     let preDoc: DocState = { body: {}, html: {} };
-    try {
-      const rawDoc = await evalSafe(page.evaluate(MICRO_DOC_STATE_SNIPPET), "doc-pre");
-      preDoc = sanitizeDocState(rawDoc);
-    } catch {
-      preDoc = { body: {}, html: {} };
-    }
+    let settleTruncated = false;
+    const capturePreState = async (): Promise<void> => {
+      try {
+        const rawAnims = await evalSafe(
+          page.evaluate(MICRO_ANIMATION_SNAPSHOT_SNIPPET),
+          "animations",
+        );
+        const preAnimData = sanitizePreAnimations(rawAnims);
+        preAnims = preAnimData.animations;
+        if (preAnimData.truncated) markTruncated(col, "pre-animation snapshot capped at 200");
+      } catch {
+        preAnims = [];
+      }
+      if (session) {
+        try {
+          const preRuntime = await evalSafe(session.read(), "recorder-pre");
+          preGsap = Array.isArray(preRuntime?.gsap) ? preRuntime.gsap : [];
+        } catch {
+          preGsap = [];
+          addLimitation(col, "preexisting GSAP snapshot unavailable");
+        }
+      }
+      try {
+        const rawDoc = await evalSafe(page.evaluate(MICRO_DOC_STATE_SNIPPET), "doc-pre");
+        preDoc = sanitizeDocState(rawDoc);
+      } catch {
+        preDoc = { body: {}, html: {} };
+      }
+    };
 
     let actionOk = false;
     let actionError: unknown = null;
@@ -4940,10 +5249,35 @@ async function probeCandidate(args: {
       }
     };
 
+    const clickLike = action === "click" || action === "toggle";
+    if (clickLike) {
+      try {
+        await evalSafe(locator.hover({ timeout }), "hover-precondition", timeout + 1000);
+        const preHover = await waitForTransitionsSettled("hover");
+        if (!preHover.settled) {
+          settleTruncated = true;
+          markTruncated(col, `hover precondition settle capped at ${MICRO_LIMITS.maxDurationMs}ms`);
+        }
+      } catch (err) {
+        col.gaps.add("interaction-unreachable");
+        addLimitation(
+          col,
+          `action ${action} hover precondition failed (${errorClass(err)}) on ${triggerSelector}`,
+        );
+        return 0;
+      }
+    }
+    await capturePreState();
+    if (clickLike && session) {
+      try {
+        await evalSafe(session.reset(), "recorder-reset");
+      } catch {}
+    }
     await startSampler();
     await markSampler("action");
+    if (clickLike) await markSampler("click");
     try {
-      if (session) {
+      if (session && !clickLike) {
         try {
           await evalSafe(session.reset(), "recorder-reset");
         } catch {}
@@ -4973,19 +5307,8 @@ async function probeCandidate(args: {
       sampler = await finishSampler();
       applySamplerCaps(col, sampler);
       if (actionOk) {
-        if (action === "click" || action === "toggle") {
-          // Move off the trigger after sampling so hover-only styles are not
-          // conflated with the click-driven settled state.
-          await pointerRelease();
-          const durations = parseCssTimeList(triggerRest.meta.transitionDuration);
-          const maxDuration = durations.length > 0 ? Math.max(...durations) : 0;
-          const hoverWait = maxDuration > 0 ? Math.min(500, maxDuration + 60) : 120;
-          try {
-            await evalSafe(page.waitForTimeout(hoverWait), "hover-settle");
-          } catch {}
-        }
-        const settledData = await readSnapshot("settled");
-        settledSnap = settledData ? settledData.elements : null;
+        // Read runtime evidence before moving the pointer off for click/toggle
+        // so hover-leave transitions stay outside click evidence.
         if (session) {
           try {
             runtime = await evalSafe(session.read(), "recorder-read");
@@ -4998,6 +5321,16 @@ async function probeCandidate(args: {
             cdpEvents = [];
           }
         }
+        if (clickLike) {
+          await pointerRelease();
+          const leave = await waitForTransitionsSettled("leave");
+          if (!leave.settled) {
+            settleTruncated = true;
+            markTruncated(col, `hover leave settle capped at ${MICRO_LIMITS.maxDurationMs}ms`);
+          }
+        }
+        const settledData = await readSnapshot("settled");
+        settledSnap = settledData ? settledData.elements : null;
       }
     } finally {
       if (samplerStarted) sampler = await finishSampler();
@@ -5016,7 +5349,8 @@ async function probeCandidate(args: {
     const samplingTruncated =
       sampler.truncated ||
       sampler.caps.length > 0 ||
-      snapshotTruncated;
+      snapshotTruncated ||
+      settleTruncated;
     const triggerSettled = settledSnap[0]!;
     const viewTransition = !!(runtime && runtime.viewTransitions.length > 0);
     let postDoc: DocState = preDoc;
@@ -5665,7 +5999,7 @@ async function probeCandidate(args: {
           confidence,
           gaps,
         };
-        const equivalentClickOrToggle = interactions.some(
+        const equivalentIndex = interactions.findIndex(
           (other) =>
             other.triggerSelector === triggerSelector &&
             other.targetSelector === targetSelector &&
@@ -5676,7 +6010,17 @@ async function probeCandidate(args: {
               (other.action === "press" && action === "active")) &&
             interactionsEquivalent(other, interaction),
         );
-        if (equivalentClickOrToggle) continue;
+        if (equivalentIndex !== -1) {
+          const other = interactions[equivalentIndex]!;
+          const preferNew =
+            (other.action === "toggle" && action === "click") ||
+            (other.action === "press" && action === "active");
+          if (preferNew) {
+            interactions[equivalentIndex] = { ...interaction, id: other.id };
+            col.seenInteractions.add(dedupeKey);
+          }
+          continue;
+        }
 
         col.seenInteractions.add(dedupeKey);
         interactions.push(interaction);

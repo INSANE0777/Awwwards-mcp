@@ -381,6 +381,7 @@ describe.skipIf(!available)("micro interaction capture (Chromium)", () => {
       .b{width:70px;height:28px;margin:2px;transition:none}
       .b:hover{color:rgb(255,0,0)}
       .b:focus-visible{outline:2px solid rgb(0,0,255)}
+      .b:active{background-color:rgb(200,200,200)}
     </style>${Array.from({ length: 8 }, (_, i) => `<button class="b">B${i}</button>`).join("")}`);
     const def = await captureMicroInteractions(url, { maxCandidates: 24 });
     expect(def.interactions.some((i) => i.action === "hover")).toBe(true);
@@ -391,5 +392,55 @@ describe.skipIf(!available)("micro interaction capture (Chromium)", () => {
     expect(pressOut.interactions.some((i) => i.action === "press")).toBe(true);
     expect(pressOut.interactions.some((i) => i.action === "active")).toBe(false);
     expect(pressOut.interactions.some((i) => i.action === "click" || i.action === "hover")).toBe(false);
+
+    const bothOut = await captureMicroInteractions(url, {
+      actions: ["active", "press"],
+      maxCandidates: 8,
+    });
+    const pointerDown = bothOut.interactions.filter(
+      (i) => i.action === "active" || i.action === "press",
+    );
+    expect(pointerDown.length).toBeGreaterThan(0);
+    expect(pointerDown.every((i) => i.action === "active")).toBe(true);
+    const pairKeys = pointerDown.map((i) => `${i.triggerSelector}|${i.targetSelector}`);
+    expect(new Set(pairKeys).size).toBe(pairKeys.length);
+  }, 90_000);
+
+  it("does not treat a slow hover transition with a no-op click as click evidence", async () => {
+    const url = fixtureFile("slow-noop.html", `<!doctype html><style>
+      .slow-noop{width:90px;height:36px;background:#ddd;transition:transform .6s linear}
+      .slow-noop:hover{transform:translateY(-10px)}
+    </style><button class="slow-noop">Noop</button>
+    <script>document.querySelector(".slow-noop").addEventListener("click", () => {});</script>`);
+    const out = await captureMicroInteractions(url, { actions: ["click"], maxCandidates: 4 });
+    expect(out.interactions.some((i) => i.action === "click")).toBe(false);
+    expect(out.gaps).not.toContain("unmeasured-duration");
+    expect(out.limitations.some((l) => l.includes("settle capped"))).toBe(false);
+  }, 90_000);
+
+  it("waits out a slow hover leave transition before reading the click settled state", async () => {
+    const url = fixtureFile("slow-click.html", `<!doctype html><style>
+      .slow-click{width:110px;height:36px;background-color:rgb(0,0,0);transition:transform .6s linear,background-color .2s linear}
+      .slow-click:hover{transform:translateY(-10px)}
+      .slow-click.clicked{background-color:rgb(255,0,0)}
+    </style><button class="slow-click">Slow</button>
+    <script>
+      document.querySelector(".slow-click").addEventListener("click", (e) => {
+        e.currentTarget.classList.add("clicked");
+        e.currentTarget.setAttribute("aria-expanded", "true");
+      });
+    </script>`);
+    const out = await captureMicroInteractions(url, { actions: ["click"], maxCandidates: 4 });
+    const click = out.interactions.find((i) => i.action === "click");
+    expect(click, JSON.stringify({ gaps: out.gaps, limitations: out.limitations })).toBeTruthy();
+    const settled = click!.states.find((s) => s.name === "settled")!;
+    expect(settled.attrs["aria-expanded"]).toBe("true");
+    expect(settled.attrs["class"]).toBe("slow-click clicked");
+    expect(settled.styles["backgroundColor"]).toBe("rgb(255, 0, 0)");
+    expect(Object.keys(settled.styles)).not.toContain("transform");
+    expect(click!.channels.some((c) => c.property === "transform")).toBe(false);
+    expect(click!.channels.some((c) => c.property === "backgroundColor")).toBe(true);
+    expect(click!.gaps).not.toContain("budget-truncated");
+    expect(out.limitations.some((l) => l.includes("hover leave settle capped"))).toBe(false);
   }, 90_000);
 });
