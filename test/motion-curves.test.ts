@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import gsap from "gsap";
 import { MOTION_EVIDENCE_LIMITS } from "../src/motion-evidence.js";
 import {
   MOTION_CURVE_LIMITS,
@@ -8,6 +9,10 @@ import {
   sampleEasing,
   simplifyChannelSamples,
 } from "../src/motion-curves.js";
+
+const parseGsapEase = ((gsap as any).parseEase ??
+  (gsap as any).default?.parseEase ??
+  (gsap as any).gsap?.parseEase) as (ease: string) => (progress: number) => number;
 
 it("simplifies dense curves within the error tolerance, keeping endpoints and steps", () => {
   const smooth = Array.from({ length: 41 }, (_, i) => ({ offset: i / 40, value: Math.sin((i / 40) * Math.PI) }));
@@ -19,6 +24,20 @@ it("simplifies dense curves within the error tolerance, keeping endpoints and st
   const step = [{ offset: 0, value: 0 }, { offset: 0.49, value: 0 }, { offset: 0.5, value: 1 }, { offset: 1, value: 1 }];
   const stepped = simplifyChannelSamples(step, { maxKeyframes: 16, errorTolerance: 0.01 });
   expect(stepped.keyframes.map((k) => k.offset)).toEqual([0, 0.49, 0.5, 1]);
+  const kfs = out.keyframes as { offset: number; value: number }[];
+  const interpolate = (offset: number): number => {
+    if (offset <= kfs[0]!.offset) return kfs[0]!.value;
+    if (offset >= kfs.at(-1)!.offset) return kfs.at(-1)!.value;
+    for (let i = 0; i < kfs.length - 1; i++) {
+      const a = kfs[i]!;
+      const b = kfs[i + 1]!;
+      if (offset <= b.offset) return a.value + ((b.value - a.value) * (offset - a.offset)) / (b.offset - a.offset);
+    }
+    return kfs.at(-1)!.value;
+  };
+  const independentMax = Math.max(...smooth.map((s) => Math.abs(s.value - interpolate(s.offset))));
+  expect(independentMax).toBeLessThanOrEqual(0.01);
+  expect(out.maxError).toBeCloseTo(independentMax, 5);
 });
 
 it("preserves exact easing strings and fits known cubic-bezier curves", () => {
@@ -57,6 +76,13 @@ describe("simplifyChannelSamples edge cases", () => {
     const bounded = simplifyChannelSamples([{ offset: 0, value: -1e30 }, { offset: 1, value: 1e30 }]);
     expect(bounded.keyframes.every((k) => typeof k.value === "number" && Number.isFinite(k.value))).toBe(true);
     expect(Math.max(...bounded.keyframes.map((k) => Math.abs(k.value as number)))).toBeLessThanOrEqual(1e9);
+    const dupZero = simplifyChannelSamples([
+      { offset: 0, value: 0 },
+      { offset: 0, value: 1 },
+      { offset: 1, value: 1 },
+    ]);
+    expect(dupZero.keyframes.every((k) => k.offset >= 0 && k.offset <= 1)).toBe(true);
+    expect(dupZero.keyframes.map((k) => k.offset)).toEqual([0, 1]);
   });
 
   it("handles empty/malformed input and reports truncation when keyframe cap forces error", () => {
@@ -122,14 +148,15 @@ describe("sampleEasing", () => {
     expect(sampleEasing("linear")).toHaveLength(MOTION_CURVE_LIMITS.easingSamples);
     const bez = sampleEasing("cubic-bezier(0.42, 0, 0.58, 1)", 5)!;
     expect(bez[0]).toBe(0);
+    expect(bez[1]).toBeCloseTo(0.129162, 5);
     expect(bez[2]).toBeCloseTo(0.5, 5);
     expect(bez[4]).toBe(1);
     expect(sampleEasing("steps(4)", 5)).toEqual([0, 0.25, 0.5, 0.75, 1]);
     expect(sampleEasing("steps(4, jump-start)", 2)).toEqual([0.25, 1]);
     expect(sampleEasing("linear(0, 0.5, 1)", 3)).toEqual([0, 0.5, 1]);
     expect(sampleEasing("linear(0 0%, 1 100%)", 3)).toEqual([0, 0.5, 1]);
-    expect(sampleEasing("power2.in", 3)).toEqual([0, 0.25, 1]);
-    expect(sampleEasing("power2.out", 3)).toEqual([0, 0.75, 1]);
+    expect(sampleEasing("power2.in", 3)).toEqual([0, 0.125, 1]);
+    expect(sampleEasing("power2.out", 3)).toEqual([0, 0.875, 1]);
     expect(sampleEasing("power2.inOut", 3)).toEqual([0, 0.5, 1]);
     const sine = sampleEasing("sine.inOut", 3)!;
     expect(sine[0]).toBe(0);
@@ -145,7 +172,26 @@ describe("sampleEasing", () => {
     expect(sampleEasing("back.out", 33)!.some((v) => v > 1)).toBe(true);
   });
 
-  it("returns null for invalid easing specs without throwing", () => {
+  it("matches gsap.parseEase values for power, back and elastic families", () => {
+    const tokens = [
+      ...["power1", "power2", "power3", "power4"].flatMap((f) => ["in", "out", "inOut"].map((d) => `${f}.${d}`)),
+      ...["sine", "expo", "circ", "back", "elastic", "bounce"].flatMap((f) =>
+        ["in", "out", "inOut"].map((d) => `${f}.${d}`),
+      ),
+    ];
+    for (const token of tokens) {
+      const expected = parseGsapEase(token);
+      const actual = sampleEasing(token, 33)!;
+      expect(actual).not.toBeNull();
+      for (let i = 0; i < 33; i++) {
+        expect(actual[i], `${token}@${i / 32}`).toBeCloseTo(expected(i / 32), 6);
+      }
+    }
+    expect(sampleEasing("back.inOut", 5)![1]).toBeCloseTo(-0.04384875, 6);
+    expect(sampleEasing("elastic.inOut", 5)![1]).toBeCloseTo(0.01196944, 6);
+  });
+
+  it("returns null for invalid and unsafe prototype-key easing specs without throwing", () => {
     for (const bad of [
       "",
       "bogus",
@@ -160,11 +206,26 @@ describe("sampleEasing", () => {
       "power2.sideways",
       "power5.in",
       "cubic-bezier(0, 0, 1, 1, 2)",
+      "constructor",
+      "__proto__",
+      "hasOwnProperty",
+      "steps(4, constructor)",
+      "steps(4, __proto__)",
+      "back.out(1e308)",
+      "elastic.out(1e308, 0.3)",
+      "elastic.out(1, 1e308)",
+      "linear(0, 1e308)",
+      "cubic-bezier(0, 1e308, 1, 1)",
+      "spring(1e308, 2)",
     ]) {
       expect(sampleEasing(bad)).toBeNull();
     }
+    expect(() => sampleEasing("constructor")).not.toThrow();
+    expect(() => sampleEasing("__proto__")).not.toThrow();
     expect(() => sampleEasing(null as any)).not.toThrow();
     expect(sampleEasing(null as any)).toBeNull();
+    const bounded = sampleEasing("back.out(100)", 33)!;
+    expect(bounded.every((v) => Number.isFinite(v) && Math.abs(v) <= 100)).toBe(true);
   });
 });
 
@@ -191,6 +252,33 @@ describe("normalizeEasingEvidence", () => {
     expect(secret.raw ?? "").not.toContain("SECRET");
     const long = normalizeEasingEvidence("a".repeat(500), "cdp");
     expect((long.raw ?? "").length).toBeLessThanOrEqual(MOTION_EVIDENCE_LIMITS.maxValueChars);
+    expect(normalizeEasingEvidence("steps(4, constructor)", "runtime-api").source).toBe("unknown");
+    expect(normalizeEasingEvidence("steps(4, __proto__)", "runtime-api").source).toBe("unknown");
+    expect(normalizeEasingEvidence("back.out(1e308)", "gsap-registry").source).toBe("unknown");
+  });
+
+  it("only claims exact easing for runtime/API, CDP and GSAP registry provenance", () => {
+    for (const provenance of ["observed-time-series", "visual-inference"] as const) {
+      const css = normalizeEasingEvidence("cubic-bezier(0.2, 0.8, 0.2, 1)", provenance);
+      expect(css).toEqual({
+        raw: "cubic-bezier(0.2, 0.8, 0.2, 1)",
+        normalized: null,
+        source: "unknown",
+        fitError: null,
+      });
+      const gsapToken = normalizeEasingEvidence("Power2.inOut", provenance);
+      expect(gsapToken).toEqual({
+        raw: "Power2.inOut",
+        normalized: null,
+        source: "unknown",
+        fitError: null,
+      });
+    }
+    for (const provenance of ["runtime-api", "cdp", "gsap-registry"] as const) {
+      const exact = normalizeEasingEvidence("power2.inout", provenance);
+      expect(exact.source).toBe("exact");
+      expect(exact.normalized).toBe("power2.inOut");
+    }
   });
 });
 
@@ -236,5 +324,12 @@ describe("fitEasing", () => {
     expect(fitted.source).toBe("fitted");
     expect(fitted.fitError).toBeLessThanOrEqual(0.04);
     expect(fitted.normalized).toMatch(/back\.out/);
+  });
+
+  it("recovers the exact GSAP power token for real power2 input", () => {
+    const curve = sampleEasing("power2.in", 21)!;
+    const fitted = fitEasing(curve.map((value, i) => ({ offset: i / 20, value })));
+    expect(fitted.source).toBe("fitted");
+    expect(fitted.normalized).toBe("power2.in");
   });
 });

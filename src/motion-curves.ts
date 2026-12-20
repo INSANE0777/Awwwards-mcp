@@ -85,7 +85,7 @@ export function simplifyChannelSamples(
     if (prevIdx >= i) {
       const nudged = roundTo(offset - STEP_EPS, 6);
       const prevOffset = pts.at(-1)?.offset ?? -1;
-      if (nudged > prevOffset && nudged < offset) {
+      if (offset > STEP_EPS && nudged >= 0 && nudged > prevOffset && nudged < offset) {
         pts.push({ offset: nudged, value: rawPoints[prevIdx]!.value });
       }
     }
@@ -248,6 +248,8 @@ type EasingFn = (t: number) => number;
 
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 const PERCENT_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%$/i;
+const EASING_PARAM_LIMIT = 100;
+const EASING_OUTPUT_LIMIT = 100;
 
 const parseNumberToken = (token: string): number | null => {
   const s = token.trim();
@@ -306,6 +308,7 @@ const parseCubicBezierArgs = (args: string): [number, number, number, number] | 
   if (nums.some((n) => n === null)) return null;
   const [x1, y1, x2, y2] = nums as [number, number, number, number];
   if (x1 < 0 || x1 > 1 || x2 < 0 || x2 > 1) return null;
+  if (Math.abs(y1) > EASING_PARAM_LIMIT || Math.abs(y2) > EASING_PARAM_LIMIT) return null;
   return [x1, y1, x2, y2];
 };
 
@@ -327,17 +330,17 @@ const parseStepsArgs = (args: string): { n: number; jump: "start" | "end" | "non
   let jump: "start" | "end" | "none" | "both" = "end";
   if (parts.length === 2) {
     const rawJump = parts[1]!.toLowerCase();
-    const mapped: Record<string, "start" | "end" | "none" | "both"> = {
-      "jump-end": "end",
-      end: "end",
-      "jump-start": "start",
-      start: "start",
-      "jump-none": "none",
-      none: "none",
-      "jump-both": "both",
-      both: "both",
-    };
-    const value = mapped[rawJump];
+    const mapped = new Map<string, "start" | "end" | "none" | "both">([
+      ["jump-end", "end"],
+      ["end", "end"],
+      ["jump-start", "start"],
+      ["start", "start"],
+      ["jump-none", "none"],
+      ["none", "none"],
+      ["jump-both", "both"],
+      ["both", "both"],
+    ]);
+    const value = mapped.get(rawJump);
     if (!value) return null;
     jump = value;
   }
@@ -352,7 +355,7 @@ const parseLinearStopsArgs = (args: string): { values: number[]; positions: numb
     const tokens = part.trim().split(/\s+/);
     if (tokens.length < 1 || tokens.length > 2) return null;
     const value = parseNumberToken(tokens[0]!);
-    if (value === null) return null;
+    if (value === null || Math.abs(value) > EASING_PARAM_LIMIT) return null;
     let pos: number | null = null;
     if (tokens.length === 2) {
       const match = PERCENT_RE.exec(tokens[1]!);
@@ -416,6 +419,7 @@ const parseSpringArgs = (args: string): { k: number; w: number } | null => {
   const k = parseNumberToken(tokens[0]!);
   const w = parseNumberToken(tokens[1]!);
   if (k === null || w === null || k < 0 || w < 0) return null;
+  if (k > EASING_PARAM_LIMIT || w > EASING_PARAM_LIMIT) return null;
   return { k, w };
 };
 
@@ -459,7 +463,8 @@ const buildGsapFn = (
   params: number[],
 ): EasingFn => {
   if (base === "power") {
-    const p = exponent || 1;
+    // GSAP Power0..4 map to linear, Quad(2), Cubic(3), Quart(4), Quint(5).
+    const p = exponent + 1;
     const inFn: EasingFn = (t) => Math.pow(t, p);
     if (dir === "in") return inFn;
     if (dir === "out") return (t) => 1 - Math.pow(1 - t, p);
@@ -484,32 +489,34 @@ const buildGsapFn = (
   }
   if (base === "back") {
     const s = params[0] ?? 1.70158;
-    if (dir === "in") return (t) => (s + 1) * t * t * t - s * t * t;
-    if (dir === "out") {
-      return (t) => {
-        const x = t - 1;
-        return 1 + (s + 1) * x * x * x + s * x * x;
-      };
-    }
-    const c2 = s * 1.525;
-    return (t) => {
-      if (t < 0.5) {
-        const x = 2 * t;
-        return (x * x * ((c2 + 1) * x - c2)) / 2;
-      }
-      const x = 2 * t - 2;
-      return (x * x * ((c2 + 1) * x + c2) + 2) / 2;
+    const outFn: EasingFn = (t) => {
+      if (t === 0) return 0;
+      const x = t - 1;
+      return x * x * ((s + 1) * x + s) + 1;
     };
+    const inFn: EasingFn = (t) => 1 - outFn(1 - t);
+    if (dir === "in") return inFn;
+    if (dir === "out") return outFn;
+    return inOutFrom(inFn);
   }
   if (base === "elastic") {
-    const rawAmplitude = params[0] ?? 1;
-    const amplitude = Math.max(1, Math.abs(rawAmplitude));
-    const period = params[1] ?? 0.3;
-    const offset = (period / (2 * Math.PI)) * Math.asin(1 / amplitude);
+    const hasAmplitude = params.length >= 1;
+    const hasPeriod = params.length >= 2;
+    const amplitudeArg = hasAmplitude ? params[0]! : undefined;
+    const periodArg = hasPeriod ? params[1]! : undefined;
+    // Mirrors GSAP _configElastic: inOut has a 0.45 default period, and
+    // amplitudes below 1 normalize p1 to 1 while scaling the period.
+    const p1 = amplitudeArg !== undefined && amplitudeArg >= 1 ? amplitudeArg : 1;
+    const defaultPeriod = dir === "inOut" ? 0.45 : 0.3;
+    const periodInput = periodArg || defaultPeriod;
+    const amplitudeDivisor = amplitudeArg !== undefined && amplitudeArg < 1 ? amplitudeArg : 1;
+    const periodBase = periodInput / amplitudeDivisor;
+    const p3 = (periodBase / (2 * Math.PI)) * (Math.asin(1 / p1) || 0);
+    // GSAP computes p3 from periodBase, then uses 2PI / periodBase as frequency.
+    const frequency = (2 * Math.PI) / periodBase;
     const outFn: EasingFn = (t) => {
-      if (t <= 0) return 0;
-      if (t >= 1) return 1;
-      return amplitude * Math.pow(2, -10 * t) * Math.sin(((t - offset) * 2 * Math.PI) / period) + 1;
+      if (t === 1) return 1;
+      return p1 * Math.pow(2, -10 * t) * Math.sin((t - p3) * frequency) + 1;
     };
     const inFn: EasingFn = (t) => 1 - outFn(1 - t);
     if (dir === "in") return inFn;
@@ -542,11 +549,14 @@ const parseGsapToken = (raw: string): ParsedGsapToken | null => {
     if (tokens.length > 2) return null;
     for (const token of tokens) {
       const num = parseNumberToken(token);
-      if (num === null) return null;
+      if (num === null || Math.abs(num) > EASING_PARAM_LIMIT) return null;
       params.push(num);
     }
     if (base === "back" && params.length > 1) return null;
-    if (base === "elastic" && params.length === 2 && params[1]! <= 0) return null;
+    if (base === "elastic") {
+      if (params.length >= 1 && params[0]! <= 0) return null;
+      if (params.length === 2 && params[1]! <= 0) return null;
+    }
     if (base !== "back" && base !== "elastic" && params.length > 0) return null;
   }
   const canonical = `${family}.${dir}${params.length ? `(${params.map((n) => fmtNum(n, 6)).join(", ")})` : ""}`;
@@ -554,12 +564,12 @@ const parseGsapToken = (raw: string): ParsedGsapToken | null => {
   return { family, dir, exponent, params, canonical, fn };
 };
 
-const CSS_KEYWORD_BEZIER: Record<string, [number, number, number, number]> = {
-  ease: [0.25, 0.1, 0.25, 1],
-  "ease-in": [0.42, 0, 1, 1],
-  "ease-out": [0, 0, 0.58, 1],
-  "ease-in-out": [0.42, 0, 0.58, 1],
-};
+const CSS_KEYWORD_BEZIER = new Map<string, [number, number, number, number]>([
+  ["ease", [0.25, 0.1, 0.25, 1]],
+  ["ease-in", [0.42, 0, 1, 1]],
+  ["ease-out", [0, 0, 0.58, 1]],
+  ["ease-in-out", [0.42, 0, 0.58, 1]],
+]);
 
 interface ParsedEasing {
   fn: EasingFn;
@@ -573,7 +583,7 @@ const buildEasing = (spec: string): ParsedEasing | null => {
   if (lower === "none" || lower === "linear") return { fn: (t) => clamp(t, 0, 1), gsap: null };
   if (lower === "step-start") return { fn: stepsFn(1, "start"), gsap: null };
   if (lower === "step-end") return { fn: stepsFn(1, "end"), gsap: null };
-  const keyword = CSS_KEYWORD_BEZIER[lower];
+  const keyword = CSS_KEYWORD_BEZIER.get(lower);
   if (keyword) return { fn: cubicBezierFn(...keyword), gsap: null };
 
   const cbMatch = /^cubic-bezier\(\s*([^)]*)\)$/i.exec(trimmed);
@@ -618,7 +628,8 @@ export function sampleEasing(spec: string, count: number = MOTION_CURVE_LIMITS.e
   for (let i = 0; i < n; i++) {
     const value = parsed.fn(i / (n - 1));
     if (!Number.isFinite(value)) return null;
-    out[i] = Object.is(value, -0) ? 0 : value;
+    const bounded = clamp(value, -EASING_OUTPUT_LIMIT, EASING_OUTPUT_LIMIT);
+    out[i] = Object.is(bounded, -0) ? 0 : bounded;
   }
   return out;
 }
@@ -626,8 +637,9 @@ export function sampleEasing(spec: string, count: number = MOTION_CURVE_LIMITS.e
 const CSS_EASING_RE =
   /^(?:linear|ease|ease-in|ease-out|ease-in-out|step-start|step-end|cubic-bezier\([^)]*\)|steps\([^)]*\)|linear\([^)]*\))$/i;
 
+const EXACT_PROVENANCE = new Set<MotionProvenance>(["runtime-api", "cdp", "gsap-registry"]);
+
 export function normalizeEasingEvidence(raw: unknown, provenance: MotionProvenance): MotionEasingEvidence {
-  void provenance;
   const fallback: MotionEasingEvidence = { raw: null, normalized: null, source: "default", fitError: 0 };
   if (typeof raw !== "string") return fallback;
   const trimmed = raw.trim();
@@ -637,6 +649,9 @@ export function normalizeEasingEvidence(raw: unknown, provenance: MotionProvenan
   const lower = clean.toLowerCase();
   if (lower === "none") {
     return { raw: clean, normalized: "none", source: "none", fitError: 0 };
+  }
+  if (!EXACT_PROVENANCE.has(provenance)) {
+    return { raw: clean, normalized: null, source: "unknown", fitError: null };
   }
   const gsap = parseGsapToken(clean);
   if (gsap) {
