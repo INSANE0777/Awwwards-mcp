@@ -375,23 +375,23 @@ function scrubTextRelative(value: string): string {
 }
 
 const SECRET_KEY_SOURCE =
-  "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+  "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
 const AUTHORIZATION_RE =
-  /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+  /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
 const BEARER_RE =
-  /\b(Bearer)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]{6,}=*)/gi;
+  /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const BASIC_RE =
-  /\b(Basic)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]{6,}=*)/gi;
+  /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]+)/gi;
 const SECRET_PROSE_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     SECRET_KEY_SOURCE +
-    ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+    ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
   "gi",
 );
 const SECRET_KV_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     SECRET_KEY_SOURCE +
-    ")\\2(\\s*[:=]\\s*)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+    ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
   "gi",
 );
 

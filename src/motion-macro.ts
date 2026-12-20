@@ -540,16 +540,13 @@ function roiCellIndices(
   const viewport = frame.viewport ?? globalViewport;
   if (!viewport) return null;
   let roi: { x: number; y: number; width: number; height: number } | null = null;
-  if (fallbackRoi.width > 0 && fallbackRoi.height > 0) {
-    roi = fallbackRoi;
-  } else {
-    for (const rect of frame.rects) {
-      if (rect.selector === selector && rect.width > 0 && rect.height > 0) {
-        roi = rect;
-        break;
-      }
+  for (const rect of frame.rects) {
+    if (rect.selector === selector && rect.width > 0 && rect.height > 0) {
+      roi = rect;
+      break;
     }
   }
+  if (!roi && fallbackRoi.width > 0 && fallbackRoi.height > 0) roi = fallbackRoi;
   if (!roi) return null;
   const cells: number[] = [];
   const cw = viewport.width / 8;
@@ -643,7 +640,14 @@ export function inferVisualTracks(
     const out: MotionVisualTrack[] = [];
     const seenSelectors = new Set<string>();
     const framesTruncated = geometry.length > maxFrames;
-    const renderersTruncated = renderers.length > MOTION_EVIDENCE_LIMITS.maxVisualTracks;
+    const uniqueValidSelectors = new Set<string>();
+    for (const raw of renderers) {
+      if (!isObject(raw)) continue;
+      const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars).trim();
+      if (selector) uniqueValidSelectors.add(selector);
+    }
+    const renderersTruncated =
+      uniqueValidSelectors.size > MOTION_EVIDENCE_LIMITS.maxVisualTracks;
     for (const raw of renderers) {
       if (out.length >= MOTION_EVIDENCE_LIMITS.maxVisualTracks) break;
       if (!isObject(raw)) continue;
@@ -782,6 +786,9 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       _svgDTruncated: [],
       _rectEls: [],
       _rectSels: [],
+      _textCapHit: false,
+      _svgCapHit: false,
+      _rectCapHit: false,
       _scanned: false,
       _mo: null,
       _mutationQueue: [],
@@ -861,23 +868,23 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
     }
 
     const SECRET_KEY_SOURCE =
-      "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
     const AUTHORIZATION_RE =
-      /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
     const BEARER_RE =
-      /\b(Bearer)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]{6,}=*)/gi;
+      /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
     const BASIC_RE =
-      /\b(Basic)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]{6,}=*)/gi;
+      /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]+)/gi;
     const SECRET_PROSE_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
       "gi",
     );
     const SECRET_KV_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s*[:=]\\s*)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
       "gi",
     );
 
@@ -1034,33 +1041,58 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       }
     }
 
-    function extractAllowedText(el: any): string {
+    function extractAllowedText(el: any): { text: string; truncated: boolean } {
       try {
-        if (!el || el.nodeType !== 1) return "";
-        if (isSensitiveNode(el)) return "";
-        if (el.isContentEditable === true) return "";
+        if (!el || el.nodeType !== 1) return { text: "", truncated: false };
+        if (isSensitiveNode(el)) return { text: "", truncated: false };
+        if (el.isContentEditable === true) return { text: "", truncated: false };
+        const MAX_EXTRACT_CHARS = 1024;
+        const MAX_EXTRACT_NODES = 256;
         const stack: any[] = [el];
         let nodes = 0;
         let out = "";
-        while (stack.length > 0 && nodes < 256 && out.length < 1024) {
+        let truncated = false;
+        while (stack.length > 0) {
+          if (nodes >= MAX_EXTRACT_NODES) {
+            truncated = true;
+            break;
+          }
+          if (out.length >= MAX_EXTRACT_CHARS) {
+            if (stack.length > 0) truncated = true;
+            break;
+          }
           const node = stack.pop();
           nodes++;
           if (!node) continue;
           if (node.nodeType === 3) {
             const value = String(node.nodeValue || "");
-            if (value) out += value;
+            if (value) {
+              const remaining = MAX_EXTRACT_CHARS - out.length;
+              if (remaining <= 0) {
+                truncated = true;
+                break;
+              }
+              if (value.length > remaining) {
+                out += value.slice(0, remaining);
+                truncated = true;
+                break;
+              }
+              out += value;
+            }
             continue;
           }
           if (node.nodeType !== 1) continue;
           if (node !== el && isSensitiveNode(node)) continue;
           const children = node.childNodes;
           if (!children) continue;
-          const total = Math.min(128, Number(children.length) || 0);
+          const rawLength = Number(children.length) || 0;
+          const total = Math.min(128, rawLength);
+          if (rawLength > 128) truncated = true;
           for (let i = total - 1; i >= 0; i--) stack.push(children[i]);
         }
-        return out;
+        return { text: out, truncated: truncated };
       } catch {
-        return "";
+        return { text: "", truncated: false };
       }
     }
 
@@ -1117,26 +1149,41 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
     }
 
     function addRectEl(el: any, rectEls: any[], rectSels: string[]): void {
-      if (rectEls.length >= maxCandidates) return;
+      if (state._rectCapHit) return;
       if (!el || el.nodeType !== 1) return;
       const sel = selPath(el, 200);
       if (!sel || rectSels.indexOf(sel) !== -1) return;
+      if (rectEls.length >= maxCandidates) {
+        state._rectCapHit = true;
+        markTruncatedLocal("dom candidates capped at 40");
+        return;
+      }
       rectEls.push(el);
       rectSels.push(sel);
     }
 
     function addTextEl(el: any): boolean {
-      if (state._textEls.length >= maxTextSelectors) return false;
+      if (state._textCapHit) return false;
       if (!el || el.nodeType !== 1) return false;
       if (containsSensitive(el)) return false;
       const tag = String(el.tagName || "").toLowerCase();
       if (tag === "html" || tag === "body" || tag === "head" || tag === "svg" || tag === "path") return false;
-      const raw = extractAllowedText(el);
+      const extracted = extractAllowedText(el);
+      if (extracted.truncated) {
+        markTruncatedLocal("text candidate exceeded 1024 char bound; truncated");
+        return false;
+      }
+      const raw = extracted.text;
       if (!raw.replace(/\s+/g, " ").trim()) return false;
       const text = redactSampleText(raw);
       if (!text) return false;
       const sel = selPath(el, 200);
       if (!sel || state._textSels.indexOf(sel) !== -1) return false;
+      if (state._textEls.length >= maxTextSelectors) {
+        state._textCapHit = true;
+        markTruncatedLocal("text candidates capped at 40");
+        return false;
+      }
       state._textEls.push(el);
       state._textSels.push(sel);
       state._textCounts.push(0);
@@ -1145,10 +1192,15 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
     }
 
     function addSvgEl(el: any): boolean {
-      if (state._svgEls.length >= maxSvgSelectors) return false;
+      if (state._svgCapHit) return false;
       if (!el || el.nodeType !== 1) return false;
       const sel = selPath(el, 200);
       if (!sel || state._svgSels.indexOf(sel) !== -1) return false;
+      if (state._svgEls.length >= maxSvgSelectors) {
+        state._svgCapHit = true;
+        markTruncatedLocal("svg candidates capped at 40");
+        return false;
+      }
       state._svgEls.push(el);
       state._svgSels.push(sel);
       state._svgCounts.push(0);
@@ -1208,8 +1260,8 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         }
         if (idNodes) {
           const total = Math.min(4096, Number(idNodes.length) || 0);
-          for (let i = 0; i < total && rectEls.length < maxCandidates; i++) addRectEl(idNodes[i], rectEls, rectSels);
-          for (let i = 0; i < total && state._textEls.length < maxTextSelectors; i++) addTextEl(idNodes[i]);
+          for (let i = 0; i < total && !state._rectCapHit; i++) addRectEl(idNodes[i], rectEls, rectSels);
+          for (let i = 0; i < total && !state._textCapHit; i++) addTextEl(idNodes[i]);
         }
         let all: any = null;
         try {
@@ -1219,8 +1271,8 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         }
         if (all) {
           const total = Math.min(4000, Number(all.length) || 0);
-          if (state._textEls.length < maxTextSelectors) {
-            for (let i = 0; i < total && state._textEls.length < maxTextSelectors; i++) {
+          if (!state._textCapHit) {
+            for (let i = 0; i < total && !state._textCapHit; i++) {
               const el = all[i];
               if (!el || el.nodeType !== 1) continue;
               try {
@@ -1240,12 +1292,12 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
               } catch {}
               addTextEl(el);
             }
-            for (let i = 0; i < total && state._textEls.length < maxTextSelectors; i++) {
+            for (let i = 0; i < total && !state._textCapHit; i++) {
               addTextEl(all[i]);
             }
           }
-          if (rectEls.length < maxCandidates) {
-            for (let i = 0; i < total && rectEls.length < maxCandidates; i++) {
+          if (!state._rectCapHit) {
+            for (let i = 0; i < total && !state._rectCapHit; i++) {
               const el = all[i];
               if (!el || el.nodeType !== 1) continue;
               const tag = String(el.tagName || "").toLowerCase();
@@ -1253,6 +1305,8 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
                 tag === "script" ||
                 tag === "style" ||
                 tag === "head" ||
+                tag === "html" ||
+                tag === "body" ||
                 tag === "meta" ||
                 tag === "link" ||
                 tag === "title"
@@ -1262,9 +1316,6 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
               addRectEl(el, rectEls, rectSels);
             }
           }
-        }
-        if (state._textEls.length >= maxTextSelectors) {
-          markTruncatedLocal("text candidates capped at 40");
         }
 
         let svgNodes: any = null;
@@ -1277,17 +1328,11 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         }
         if (svgNodes) {
           const total = Math.min(4000, Number(svgNodes.length) || 0);
-          for (let i = 0; i < total && state._svgEls.length < maxSvgSelectors; i++) {
+          for (let i = 0; i < total && !state._svgCapHit; i++) {
             addSvgEl(svgNodes[i]);
           }
         }
-        if (state._svgEls.length >= maxSvgSelectors) {
-          markTruncatedLocal("svg candidates capped at 40");
-        }
         scanSmil();
-        if (rectSels.length >= maxCandidates) {
-          markTruncatedLocal("dom candidates capped at 40");
-        }
         state._rectEls = rectEls;
         state._rectSels = rectSels;
         state.candidates = rectSels.slice();
@@ -1308,8 +1353,8 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
           const el = batch[i];
           if (!el || el.nodeType !== 1) continue;
           if (containsSensitive(el)) continue;
-          if (state._textEls.length < maxTextSelectors) addTextEl(el);
-          if (state._svgEls.length < maxSvgSelectors) {
+          if (!state._textCapHit) addTextEl(el);
+          if (!state._svgCapHit) {
             try {
               const tag = String(el.tagName || "").toLowerCase();
               if (tag === "svg" || tag === "path" || tag === "circle" || tag === "line" || tag === "rect") {
@@ -1347,7 +1392,12 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
           if (!el || el.nodeType !== 1 || isSensitiveNode(el)) continue;
           let text = "";
           try {
-            text = redactSampleText(extractAllowedText(el));
+            const extracted = extractAllowedText(el);
+            if (extracted.truncated) {
+              markTruncatedLocal("text candidate exceeded 1024 char bound; truncated");
+              continue;
+            }
+            text = redactSampleText(extracted.text);
           } catch {
             text = "";
           }
@@ -2126,6 +2176,7 @@ function applyRouteTransitions(
     let list = Array.isArray(inputScenes) ? inputScenes.map((scene) => ({ ...scene })) : [];
     if (!Array.isArray(events) || events.length === 0) return { scenes: list, truncated: false };
     let truncated = false;
+    const minMs = Math.max(0, finiteNumber(opts.minSceneMs) ?? 0);
     let lastEnd = 0;
     for (const scene of list) {
       const end = finiteNumber(scene.endMs);
@@ -2164,7 +2215,7 @@ function applyRouteTransitions(
       const scene = list[idx]!;
       const start = finiteNumber(scene.startMs) ?? 0;
       const end = finiteNumber(scene.endMs) ?? lastEnd;
-      if (t > start && t < end) {
+      if (t > start && t < end && t - start >= minMs && end - t >= minMs) {
         const pre: MotionScene = {
           ...scene,
           endMs: t,
@@ -2223,6 +2274,22 @@ function parseSvgNumber(value: string | null | undefined): number | null {
   if (!match) return null;
   const n = Number(match[0]);
   return Number.isFinite(n) ? n : null;
+}
+
+function normalizeSvgDasharray(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === "none") return "none";
+  const matches = trimmed.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi);
+  if (!matches || matches.length === 0) return null;
+  const numbers: number[] = [];
+  for (const match of matches) {
+    const n = Number(match);
+    if (!Number.isFinite(n)) return null;
+    numbers.push(n);
+  }
+  return numbers.map((n) => String(roundTo(n, 4))).join(" ");
 }
 
 function svgSamplesToTracks(samples: SanitizedSvgSample[]): {
@@ -2295,8 +2362,52 @@ function svgSamplesToTracks(samples: SanitizedSvgSample[]): {
           gaps,
         });
       };
+      const buildStringSeries = (
+        property: string,
+        pick: (row: SanitizedSvgSample) => string | null,
+      ): void => {
+        const points: { atMs: number; value: string }[] = [];
+        for (const row of rows) {
+          const value = normalizeSvgDasharray(pick(row));
+          if (value === null) continue;
+          points.push({ atMs: row.atMs, value });
+        }
+        if (points.length < 2) return;
+        if (new Set(points.map((point) => point.value)).size < 2) return;
+        let capped = false;
+        let selected = points;
+        if (points.length > maxKeyframes) {
+          capped = true;
+          selected = [];
+          const seen = new Set<number>();
+          for (let i = 0; i < maxKeyframes; i++) {
+            const idx = maxKeyframes <= 1 ? 0 : Math.round((i * (points.length - 1)) / (maxKeyframes - 1));
+            if (seen.has(idx)) continue;
+            seen.add(idx);
+            selected.push(points[idx]!);
+          }
+          trackTruncated = true;
+          truncated = true;
+        }
+        const firstAt = selected[0]!.atMs;
+        const lastAt = selected[selected.length - 1]!.atMs;
+        const span = lastAt - firstAt;
+        const keyframes = selected.map((point) => ({
+          offset: span > 0 ? roundTo(clamp01((point.atMs - firstAt) / span), 6) : 0,
+          value: point.value,
+        }));
+        const gaps: MotionGapCode[] = ["unmeasured-easing"];
+        if (capped) gaps.push("budget-truncated");
+        channels.push({
+          property,
+          keyframes,
+          provenance: "observed-time-series",
+          confidence: 0.6,
+          gaps,
+        });
+      };
       buildSeries("stroke-dashoffset", (row) => row.strokeDashoffset);
-      buildSeries("stroke-dasharray", (row) => row.strokeDasharray);
+      buildStringSeries("stroke-dasharray", (row) => row.strokeDasharray);
       if (channels.length === 0) continue;
       if (tracks.length >= MOTION_EVIDENCE_LIMITS.maxTracks) {
         truncated = true;
@@ -2766,13 +2877,22 @@ export async function captureMacroMotion(
   try {
     const renderers = runtime && Array.isArray(runtime.renderers) ? runtime.renderers : [];
     macro.visualTracks = inferVisualTracks(macro.frames, renderers);
-    if (renderers.length > MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
+    const uniqueRendererSelectors = new Set<string>();
+    for (const raw of renderers) {
+      if (!isObject(raw)) continue;
+      const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars).trim();
+      if (selector) uniqueRendererSelectors.add(selector);
+    }
+    if (uniqueRendererSelectors.size > MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
       markTruncated(`visual tracks capped at ${MOTION_EVIDENCE_LIMITS.maxVisualTracks} renderers`);
     }
     if (macro.visualTracks.some((track) => track.gaps.includes("budget-truncated"))) {
       markTruncated("visual tracks truncated");
     }
-    if (macro.frames.length > MOTION_EVIDENCE_LIMITS.maxVisualFrames) {
+    if (
+      macro.visualTracks.length > 0 &&
+      macro.frames.length > MOTION_EVIDENCE_LIMITS.maxVisualFrames
+    ) {
       markTruncated(`visual frames capped at ${MOTION_EVIDENCE_LIMITS.maxVisualFrames} per track`);
     }
     for (const track of macro.visualTracks) {
@@ -2828,6 +2948,9 @@ export async function captureMacroMotion(
       ...track,
       id: `visual-${index + 1}`,
     }));
+    if (macro.visualTracks.some((track) => track.gaps.includes("budget-truncated"))) {
+      markTruncated("visual tracks truncated");
+    }
     if (runtime && runtime.truncated) {
       markTruncated("runtime recorder truncated");
     }

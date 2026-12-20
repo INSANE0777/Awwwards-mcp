@@ -119,6 +119,52 @@ it("scrubs headers, bearer/basic, prose, key/value, JSON pairs and opaque scheme
   expect(animations[0]!.kind).toBe("substitution");
 });
 
+it("scrubs compound keys and short bearer/basic tokens idempotently", () => {
+  const cases: [string, string][] = [
+    ["private_key: PRIVATE_SECRET_XYZ", "PRIVATE_SECRET_XYZ"],
+    ["secret_key=SECRET_KEY_VALUE", "SECRET_KEY_VALUE"],
+    ["ssh_key: SSH_SECRET", "SSH_SECRET"],
+    ["accessKey=AK_SECRET", "AK_SECRET"],
+    ["encryptionKey: ENC_SECRET", "ENC_SECRET"],
+    ["Bearer abc12", "abc12"],
+    ["Basic YQ==", "YQ=="],
+    ["Authorization: Bearer sk-live-SECRET123", "sk-live-SECRET123"],
+    ["password is hunter2", "hunter2"],
+    ['apiKey="SECRET";hello', "SECRET"],
+    ['{"token":"JSONSECRET","name":"ok"}', "JSONSECRET"],
+  ];
+  for (const [input, secret] of cases) {
+    const once = redactMotionText(input);
+    expect(once, input).not.toContain(secret);
+    expect(once, input).not.toContain("[redacted]]");
+    const twice = redactMotionText(once);
+    expect(twice, input).toBe(once);
+    expect(twice, input).not.toContain(secret);
+  }
+  expect(redactMotionText('apiKey="[redacted]";hello')).toBe('apiKey="[redacted]";hello');
+  const animations = inferTextAnimations([
+    { selector: "#k", atMs: 0, text: "private_key: PRIVATE_SECRET_XYZ" },
+    {
+      selector: "#k",
+      atMs: 100,
+      text: "secret_key=SECRET_KEY_VALUE ssh_key: SSH_SECRET accessKey=AK_SECRET encryptionKey: ENC_SECRET",
+    },
+    { selector: "#k", atMs: 200, text: "Bearer abc12 Basic YQ==" },
+  ]);
+  const blob = JSON.stringify(animations);
+  for (const secret of [
+    "PRIVATE_SECRET_XYZ",
+    "SECRET_KEY_VALUE",
+    "SSH_SECRET",
+    "AK_SECRET",
+    "ENC_SECRET",
+    "abc12",
+    "YQ==",
+  ]) {
+    expect(blob).not.toContain(secret);
+  }
+});
+
 it("restricts visual delta and hashes to cells intersecting the renderer ROI", () => {
   const base = new Array(64).fill(0.5);
   const changed = base.slice();
@@ -151,6 +197,53 @@ it("restricts visual delta and hashes to cells intersecting the renderer ROI", (
   expect(left.frames[1]!.shotHash).not.toBe(left.frames[0]!.shotHash);
   expect(right.frames[1]!.meanDelta).toBe(0);
   expect(right.frames[1]!.shotHash).toBe(right.frames[0]!.shotHash);
+});
+
+it("prefers moving per-frame renderer rects over a stale positive fallback ROI", () => {
+  const base = new Array(64).fill(0.5);
+  const changed = base.slice();
+  changed[0] = 1;
+  const frames: FilmstripFrame[] = [
+    {
+      atMs: 0,
+      scrollY: 0,
+      shotHash: "a",
+      signature: base,
+      changedFraction: 0,
+      viewport: { width: 800, height: 600 },
+      rects: [{ selector: "canvas:mover", x: 0, y: 0, width: 100, height: 100 }],
+    },
+    {
+      atMs: 100,
+      scrollY: 0,
+      shotHash: "b",
+      signature: changed,
+      changedFraction: 0.01,
+      viewport: { width: 800, height: 600 },
+      rects: [{ selector: "canvas:mover", x: 600, y: 500, width: 100, height: 100 }],
+    },
+  ];
+  const tracks = inferVisualTracks(frames, [
+    {
+      selector: "canvas:mover",
+      renderer: "canvas-2d",
+      roi: { x: 0, y: 0, width: 100, height: 100 },
+    },
+  ]);
+  expect(tracks[0]!.frames[1]!.meanDelta).toBe(0);
+  expect(tracks[0]!.frames[1]!.shotHash).toBe(tracks[0]!.frames[0]!.shotHash);
+});
+
+it("does not mark renderer truncation for duplicate or invalid renderer entries", () => {
+  const frames = [makeFrame(0, 0), makeFrame(100, 1)];
+  const renderers = Array.from({ length: 25 }, (_, i) => ({
+    selector: i === 24 ? "" : "canvas:nth-of-type(1)",
+    renderer: "canvas-2d" as const,
+    roi: { x: 10, y: 10, width: 100, height: 100 },
+  }));
+  const tracks = inferVisualTracks(frames, renderers);
+  expect(tracks).toHaveLength(1);
+  expect(tracks[0]!.gaps).not.toContain("budget-truncated");
 });
 
 it("marks budget-truncated gaps when text and visual records hit caps", () => {
