@@ -634,6 +634,16 @@ describe("reduceObservedMotion", () => {
     expect(result.limitations.join("\n")).toContain("tel:");
     expect(result.limitations.join("\n")).toContain("urn:");
     expect(result.note).toBe("//host/note");
+
+    const pathFragment = reduceObservedMotion(
+      rawCapture(
+        [0, 100, 200],
+        { 1: [{ index: 0, props: { opacity: "1" } }] },
+        [candidate("section/path#FRAGMENT", "section", { opacity: "0" })],
+        {},
+      ),
+    );
+    expect(pathFragment.tracks[0]!.selector).toBe("section/path");
   });
 
   it("bounds oversized tampered candidates, steps and rows before iterating them", () => {

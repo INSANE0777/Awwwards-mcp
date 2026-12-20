@@ -42,7 +42,7 @@ import { redactUrl } from "./public-net.js";
 // secret (quotes, backticks, angle brackets, parens) cannot end the scrub
 // early, and opaque data:/blob: payloads collapse to their scheme/mime prefix.
 export const MAX_WARNING_LENGTH = 500;
-const WARNING_URL_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto):|\/\/)/i;
+const WARNING_URL_RE = /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):|\/\/)/i;
 const scrubWarningToken = (token: string): string => {
   const urlMatch = WARNING_URL_RE.exec(token);
   const queryAt = token.search(/[?#]/);
@@ -139,7 +139,7 @@ export interface EmitResult {
 }
 
 export type HeadTag =
-  | { kind: "external"; tag: string }
+  | { kind: "external"; tag: string; src?: string }
   | { kind: "inline"; js: string }
   | { kind: "style"; tag: string }
   | { kind: "styleBlock"; tag: string } // inline <style> pinned before a kept stylesheet link
@@ -1128,7 +1128,7 @@ export const collectHeadTags = (html: string, keptLinksAreBarriers = false): Hea
     }
     if (el.lowerName !== "script") continue;
     if ((attrOf(el, "src") ?? "") !== "") {
-      tags.push({ kind: "external", tag });
+      tags.push({ kind: "external", tag, src: attrOf(el, "src") ?? "" });
       continue;
     }
     const type = attrOf(el, "type") ?? "";
@@ -1709,8 +1709,14 @@ export const keepAuthoredBodyScript = (
 export const keepAuthoredHeadScript = (entry: LoaderScript): boolean =>
   entry.kind === "inline" || keepAuthoredExternalScript(entry.src);
 
+// Parse5-decoded attrs captured on the HeadTag are authoritative; legacy/
+// hand-built tags without the field decode the raw attribute once. Never
+// regex-scan raw tags (a ` src=` inside an earlier attribute value would fool it).
+const headTagSrc = (tag: Extract<HeadTag, { kind: "external" }>): string =>
+  typeof tag.src === "string" ? tag.src : decodeHTMLAttribute(attr(tag.tag, "src"));
+
 export const keepAuthoredHeadTag = (tag: HeadTag): boolean =>
-  tag.kind !== "external" || keepAuthoredExternalScript(attr(tag.tag, "src"));
+  tag.kind !== "external" || keepAuthoredExternalScript(headTagSrc(tag));
 
 export const stripExecutableScripts = (html: string): string =>
   removeHtmlRanges(
@@ -1738,7 +1744,7 @@ export const authoredScriptWarnings = (split: Split): string[] => {
   const externals = split.rehost
     ? [...split.rehost.headScripts, ...split.rehost.scripts].flatMap((s) => (s.kind === "external" ? [s.src] : []))
     : [
-        ...split.headTags.flatMap((t) => (t.kind === "external" ? [attr(t.tag, "src")] : [])),
+        ...split.headTags.flatMap((t) => (t.kind === "external" ? [headTagSrc(t)] : [])),
         ...split.scripts.bodyScripts.flatMap((b) => (b.kind === "external" ? [b.src] : [])),
       ];
   const seen = new Set<string>();

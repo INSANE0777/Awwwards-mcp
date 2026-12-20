@@ -60,6 +60,27 @@ describe("redactUrl", () => {
     expect(opaque).not.toContain("secret-value");
     expect(opaque).toContain("tel:");
     expect(opaque).toContain("urn:");
+
+    // Opaque schemes are collapsed by identity even with `//`, tab/newline
+    // obfuscation, or nesting inside another opaque scheme.
+    expect(redactUrl("javascript://user:pass@host/SECRET")).toBe("javascript:");
+    expect(redactUrl("tel://+123SECRET")).toBe("tel:");
+    expect(redactUrl("vbscript://user:pass@host/SECRET")).toBe("vbscript:");
+    expect(redactUrl("java\tscript:alert(SECRET)")).toBe("javascript:");
+    expect(redactUrl("java\nscript:alert(SECRET)")).toBe("javascript:");
+    expect(redactUrl("view-source:javascript:alert(SECRET)")).toBe("view-source:javascript:");
+    expect(redactUrl("blob:tel:+123SECRET")).toBe("blob:tel:");
+    const quoted = redactUrlsInText("failed javascript:alert('SECRET') here");
+    expect(quoted).not.toContain("SECRET");
+    expect(quoted).toContain("javascript:");
+  });
+
+  it("redacts full srcset candidates before capping", () => {
+    const hugeUser = `https://${"u:".repeat(5000)}TOPSECRET@example.com/a.png`;
+    const out = redactSrcset(`"${hugeUser}" 1x, https://cdn.example.com/b.png 2x`);
+    expect(out).not.toContain("TOPSECRET");
+    expect(out).toContain("https://example.com/a.png 1x");
+    expect(out).toContain("https://cdn.example.com/b.png 2x");
   });
 
   it("recursively redacts embedded http(s) URLs in opaque schemes", () => {

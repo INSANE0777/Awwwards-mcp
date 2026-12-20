@@ -406,6 +406,57 @@ describe("observed motion normalization", () => {
     expect(invalidMode.tracks[0]?.scrollRoot).toBeUndefined();
   });
 
+  it("strips path-like relative fragment tails from labels while keeping #id selectors", () => {
+    const parsed = normalizeObservedMotion({
+      scrollMode: "element",
+      scrollRoot: "div/path#FRAGMENT",
+      tracks: [observedTrack({ selector: "section/path#FRAGMENT" })],
+    });
+    expect(parsed.tracks[0]?.selector).toBe("section/path");
+    expect(parsed.tracks[0]?.scrollRoot).toBe("div/path");
+    const direct = normalizeObservedMotion({
+      tracks: [
+        {
+          selector: "#keep/path#FRAGMENT",
+          startPx: 0,
+          endPx: 10,
+          keyframes: [{ progress: 0, styles: { opacity: "0" } }],
+        },
+      ],
+    });
+    expect(direct.tracks[0]?.selector).toBe("#keep/path");
+  });
+
+  it("re-sanitizes tampered keyframes/props passed directly to buildMotionManifest", () => {
+    const parsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [],
+      observed: { tracks: [observedTrack({ selector: "#a .title" })] },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const tampered = parsed.census.observedTracks[0]! as any;
+    tampered.props = ["opacity", "https://user:pw@host/k?token=SECRET", "--bad key"];
+    tampered.keyframes = [
+      {
+        progress: 0,
+        styles: {
+          opacity: "0",
+          "bad key": "url(https://user:SECRET@host/x)",
+          backgroundImage: "url(https://user:SECRET@host/y?token=SECRET)",
+        },
+      },
+      { progress: 1, styles: { opacity: "1" } },
+    ];
+    const manifest = buildMotionManifest(splitBuild(sample4()), parsed.census);
+    const trigger = manifest.sections[0]?.triggers[0];
+    expect(trigger?.props).toEqual(["opacity"]);
+    const styles = trigger?.keyframes?.[0]?.styles ?? {};
+    expect(Object.keys(styles)).toEqual(["opacity", "backgroundImage"]);
+    expect(styles.backgroundImage).toContain("https://host/y");
+    expect(JSON.stringify(manifest)).not.toContain("SECRET");
+    expect(JSON.stringify(manifest)).not.toContain("token=");
+  });
+
   it("drops overlong structural paths instead of cutting them mid-segment", () => {
     const longPath = Array.from({ length: 30 }, (_, i) => `div:nth-of-type(${i + 1})`).join(">");
     expect(longPath.length).toBeGreaterThan(200);

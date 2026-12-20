@@ -9,6 +9,10 @@ import {
   buildProject,
   bodyBounds,
   copyAssets,
+  collectHeadTags,
+  keepAuthoredHeadTag,
+  authoredScriptWarnings,
+  sanitizeWarning,
   emitAstro,
   emitVite,
   extractScripts,
@@ -293,6 +297,32 @@ describe("WHATWG JavaScript MIME type classification", () => {
     expect(stripped).not.toContain("attacker.example");
     expect(stripped).toContain("https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js");
     expect(stripped).toContain("vendor/lenis.min.js");
+  });
+
+  it("uses parse5-decoded head src attrs and decoded warnings, not raw regex scans", () => {
+    const html = [
+      `<html><head>`,
+      `<script data-x=' src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"' src="https://evil.example/pwn.js"></script>`,
+      `<script src="https&colon;&sol;&sol;user:SECRET@evil.example/x.js"></script>`,
+      `<script src="&#104;ttps://evil.example/entity.js"></script>`,
+      `<script src="&#1;https://evil.example/c0.js"></script>`,
+      `</head><body></body></html>`,
+    ].join("");
+    const tags = collectHeadTags(html);
+    const externals = tags.filter((t) => t.kind === "external");
+    const spoofed = externals.find((t) => t.kind === "external" && t.tag.includes("evil.example/pwn.js"));
+    expect(spoofed).toBeTruthy();
+    expect(keepAuthoredHeadTag(spoofed!)).toBe(false);
+    const warnings = authoredScriptWarnings({
+      headTags: tags,
+      scripts: { bodyScripts: [] },
+      rehost: null,
+    } as any).map(sanitizeWarning);
+    const text = warnings.join("\n");
+    expect(text).not.toContain("SECRET");
+    expect(text).not.toContain("&colon;");
+    expect(text).toContain("https://evil.example/x.js");
+    expect(text).toContain("https://evil.example/pwn.js");
   });
 
   it("authored mode and stripExecutableScripts drop executable legacy-MIME scripts", () => {

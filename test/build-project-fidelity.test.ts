@@ -53,6 +53,9 @@ describe("sanitizeWarning bare-ref redaction", () => {
       ["authored: dropped external script javascript:alert(SECRET)", "javascript:"],
       ["authored: dropped external script vbscript:msgbox(SECRET)", "vbscript:"],
       ["mailto:user:SECRET@example.com", "mailto:"],
+      ["authored: dropped external script tel:+123SECRET", "tel:"],
+      ["authored: dropped external script urn:secret-value", "urn:"],
+      ["authored: dropped //user:SECRET@evil.example/x?token=SECRET", "//evil.example/x"],
     ] as const) {
       const warning = sanitizeWarning(message);
       expect(warning).not.toContain("SECRET");

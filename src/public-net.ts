@@ -55,7 +55,7 @@ function redactBareUrl(value: string): string {
 function redactOpaqueUrl(scheme: string, rest: string): string {
   const body = rest.trim();
   if (!body) return `${scheme}:`;
-  if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+  if (/^(?:blob|view-source|filesystem|data|https?|javascript|vbscript|mailto|tel|urn):/i.test(body)) {
     return `${scheme}:${redactUrl(body)}`;
   }
   const httpIndex = body.search(/https?:\/\//i);
@@ -66,8 +66,13 @@ function redactOpaqueUrl(scheme: string, rest: string): string {
   return `${scheme}:${cleaned}`;
 }
 
+const NETWORK_SCHEMES = new Set(["http", "https", "ftp", "ws", "wss", "file"]);
+
 export function redactUrl(value: string): string {
-  const raw = trimUrlInput(value);
+  // WHATWG URL preprocessing strips ASCII tab/newline anywhere and leading/
+  // trailing C0/space before scheme parsing; apply it here too so obfuscated
+  // opaque schemes (java\tscript:) cannot bypass the scheme checks.
+  const raw = trimUrlInput(value).replace(/[\t\n\r]/g, "");
   if (/^data:/i.test(raw)) {
     const match = /^data:([^;,#?]*)/i.exec(raw);
     let mime = match && match[1] ? match[1].trim().toLowerCase() : "";
@@ -78,11 +83,11 @@ export function redactUrl(value: string): string {
   if (opaque) {
     return redactOpaqueUrl(opaque[1].toLowerCase(), opaque[2]);
   }
-  // Non-hierarchical/opaque schemes carry their payload in the path; new URL
-  // would preserve it (javascript:, vbscript:, mailto: credentials, urn:, tel:).
-  // Collapse them to the scheme prefix rather than leaking arbitrary payloads.
+  // Networked hierarchical schemes keep origin+path; every other scheme is
+  // opaque/non-network (javascript:, vbscript:, mailto:, tel:, urn:, even with
+  // `//`) and collapses to its scheme prefix so payloads cannot leak.
   const schemeOnly = /^([a-z][a-z0-9+.-]*):([\s\S]*)$/i.exec(raw);
-  if (schemeOnly && !schemeOnly[2]!.startsWith("//")) {
+  if (schemeOnly && !NETWORK_SCHEMES.has(schemeOnly[1]!.toLowerCase())) {
     return `${schemeOnly[1]!.toLowerCase()}:`;
   }
   try {
@@ -97,7 +102,7 @@ export function redactUrl(value: string): string {
   }
 }
 
-const URL_START_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/)/i;
+const URL_START_RE = /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/)/i;
 
 function findDataUrlEnd(text: string, start: number): number {
   const len = text.length;
@@ -158,6 +163,40 @@ export function redactUrlsInText(value: string): string {
     out += text.slice(cursor, start);
     if (/^data:/i.test(match[0])) {
       const end = findDataUrlEnd(text, start);
+      out += redactUrl(text.slice(start, end));
+      cursor = end;
+      continue;
+    }
+    if (/^(?:javascript|vbscript|mailto|tel|urn):/i.test(match[0])) {
+      // Opaque payloads can contain quotes/parens (javascript:alert('x')) or
+      // whitespace-free arguments; consume to the next whitespace/markup
+      // delimiter. When the match starts inside a quoted value (CSS url("...")),
+      // consume through the matching closing quote so the surrounding wrapper
+      // stays intact.
+      let end = start + match[0].length;
+      const opener = start > 0 ? text.charAt(start - 1) : "";
+      let closeQuote = opener === '"' || opener === "'" || opener === "`" ? opener : "";
+      if (closeQuote) {
+        let escaped = false;
+        while (end < text.length) {
+          const c = text.charAt(end);
+          if (escaped) {
+            escaped = false;
+            end++;
+            continue;
+          }
+          if (c === "\\") {
+            escaped = true;
+            end++;
+            continue;
+          }
+          if (c === closeQuote) break;
+          end++;
+        }
+      } else {
+        closeQuote = "";
+        while (end < text.length && !/[\s<>`]/.test(text.charAt(end))) end++;
+      }
       out += redactUrl(text.slice(start, end));
       cursor = end;
       continue;
@@ -436,7 +475,7 @@ export function redactSrcset(value: string): string {
         }
         i++;
       }
-      url = raw.slice(start, i).slice(0, 8000);
+      url = raw.slice(start, i);
       if (closed) i++;
       if (closed) expectDescriptor = true;
     } else {
@@ -465,7 +504,7 @@ export function redactSrcset(value: string): string {
       i = j < len && raw.charAt(j) === "," ? j + 1 : j;
     }
     if (!url) continue;
-    const redacted = redactUrlsInText(redactUrl(url));
+    const redacted = redactUrlsInText(redactUrl(url)).slice(0, 2000);
     if (!redacted) continue;
     out.push(redacted + (descriptor ? " " + descriptor : ""));
   }

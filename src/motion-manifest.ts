@@ -146,12 +146,84 @@ const text = (v: unknown, max = MAX_SELECTOR_CHARS): string =>
 const manifestLabel = (v: unknown, max = MAX_SELECTOR_CHARS): string => {
   const raw =
     typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
-  const cleaned = redactUrlsInText(raw).replace(/\?[\s\S]*$/, "").trim();
+  let cleaned = redactUrlsInText(raw).replace(/\?[\s\S]*$/, "").trim();
+  // Strip path-like relative fragment tails while preserving #id selectors.
+  let hashAt = cleaned.indexOf("#");
+  while (hashAt !== -1) {
+    const prefix = cleaned.slice(0, hashAt);
+    if (
+      hashAt > 0 &&
+      (prefix.includes("/") || cleaned.startsWith("./") || cleaned.startsWith("../"))
+    ) {
+      cleaned = prefix;
+      break;
+    }
+    hashAt = cleaned.indexOf("#", hashAt + 1);
+  }
   // Structural > paths are positional; slicing one mid-segment yields an
   // invalid selector (e.g. a half-written :nth-of-type(). Drop overlong paths
   // instead (callers skip the row / root and report it via warnings).
   if (cleaned.includes(">") && cleaned.length > max) return "";
   return cleaned.slice(0, max);
+};
+
+const manifestStyleValue = (v: unknown): string => {
+  const raw =
+    typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  return redactCssUrls(raw).trim().slice(0, MAX_OBSERVED_VALUE_CHARS);
+};
+
+// Defense in depth for direct NormalizedCensus callers: re-sanitize raw
+// observed keyframes/props in buildMotionManifest (public JSON paths already
+// normalize, but a hand-built census must not smuggle secrets or bad keys).
+const sanitizeObservedKeyframes = (raw: unknown): MotionKeyframe[] => {
+  if (!Array.isArray(raw)) return [];
+  const frames = raw
+    .slice(0, MAX_OBSERVED_RAW_ROWS)
+    .map((frame) => {
+      const row = asRecord(frame);
+      if (!row) return null;
+      const progress = finite(row.progress);
+      if (progress === null) return null;
+      const stylesRow = asRecord(row.styles);
+      const styles: Record<string, string> = {};
+      let count = 0;
+      if (stylesRow) {
+        for (const rawKey in stylesRow) {
+          if (!Object.prototype.hasOwnProperty.call(stylesRow, rawKey)) continue;
+          if (count >= MAX_OBSERVED_PROPS) break;
+          const key = manifestLabel(rawKey, MAX_OBSERVED_VALUE_CHARS);
+          if (key === "" || !SAFE_CSS_PROP_RE.test(key)) continue;
+          const value = manifestStyleValue(stylesRow[rawKey]);
+          if (value === "") continue;
+          styles[key] = value;
+          count += 1;
+        }
+      }
+      return { progress: Math.min(1, Math.max(0, progress)), styles };
+    })
+    .filter((frame): frame is MotionKeyframe => frame !== null)
+    .sort((a, b) => a.progress - b.progress);
+  if (frames.length <= MAX_OBSERVED_KEYFRAMES) return frames;
+  const sampled: MotionKeyframe[] = [];
+  for (let i = 0; i < MAX_OBSERVED_KEYFRAMES; i++) {
+    const at = Math.round((i * (frames.length - 1)) / (MAX_OBSERVED_KEYFRAMES - 1));
+    const frame = frames[at];
+    if (frame) sampled.push(frame);
+  }
+  return sampled;
+};
+
+const sanitizeObservedProps = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const rawProp of raw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+    const prop = manifestLabel(rawProp, MAX_OBSERVED_VALUE_CHARS);
+    if (prop === "" || !SAFE_CSS_PROP_RE.test(prop) || out.includes(prop)) continue;
+    if (out.length >= MAX_OBSERVED_PROPS) break;
+    out.push(prop);
+  }
+  return out;
 };
 
 const bool = (v: unknown): boolean => v === true;
@@ -735,10 +807,8 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     const index = owner(trackSelector);
     const list = index === -1 ? pageTriggers : result[index]?.triggers;
     if (!list) continue;
-    const keyframes = Array.isArray(track.keyframes)
-      ? track.keyframes.map((k) => ({ progress: k.progress, styles: { ...k.styles } }))
-      : [];
-    const props = Array.isArray(track.props) ? [...track.props] : [];
+    const keyframes = sanitizeObservedKeyframes(track.keyframes);
+    const props = sanitizeObservedProps(track.props);
     const scrollMode: MotionTrigger["scrollMode"] =
       track.scrollMode === "element" ? "element" : track.scrollMode === "document" ? "document" : undefined;
     const rawScrollRoot = scrollMode === "element" ? manifestLabel(track.scrollRoot) : "";

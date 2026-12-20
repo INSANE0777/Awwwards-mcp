@@ -931,9 +931,21 @@ const redactSelectorValue = (
   max: number,
 ): { value: string; dropped: boolean } => {
   if (typeof v !== "string") return { value: "", dropped: false };
-  const cleaned = redactUrlsInText(v)
+  let cleaned = redactUrlsInText(v)
     .trim()
     .replace(/\?[\s\S]*$/, "");
+  let hashAt = cleaned.indexOf("#");
+  while (hashAt !== -1) {
+    const prefix = cleaned.slice(0, hashAt);
+    if (
+      hashAt > 0 &&
+      (prefix.includes("/") || cleaned.startsWith("./") || cleaned.startsWith("../"))
+    ) {
+      cleaned = prefix;
+      break;
+    }
+    hashAt = cleaned.indexOf("#", hashAt + 1);
+  }
   if (cleaned.length <= max) return { value: cleaned, dropped: false };
   if (cleaned.indexOf(">") !== -1) return { value: "", dropped: true };
   return { value: cleaned.slice(0, max), dropped: false };
