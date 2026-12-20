@@ -9,7 +9,11 @@
 import type { ScrollCensus } from "./census.js";
 import type { PoseGrid } from "./pose3d.js";
 import type { MotionManifest, MotionTrigger } from "./motion-manifest.js";
-import type { MotionEvidenceGraph, MotionTriggerEvidence } from "./motion-evidence.js";
+import type {
+  MotionEvidenceGraph,
+  MotionGapCode,
+  MotionTriggerEvidence,
+} from "./motion-evidence.js";
 import { normalizeObservedMotion } from "./motion-manifest.js";
 import { normalizeMotionEvidence } from "./motion-evidence.js";
 import { normalizeEase, synthesizeTimelineCode, synthesizeTimelineGroupCode } from "./motion-synthesis.js";
@@ -59,7 +63,6 @@ const buildEvidenceStubData = (
   } catch {
     return null;
   }
-  if (!Array.isArray(graph.tracks) || graph.tracks.length === 0) return null;
   const triggerByTrack = new Map<string, MotionTriggerEvidence>();
   for (const trigger of Array.isArray(graph.triggers) ? graph.triggers : []) {
     if (!trigger || typeof trigger !== "object") continue;
@@ -71,7 +74,7 @@ const buildEvidenceStubData = (
   }
   const rows: EvidenceRow[] = [];
   const seenTrackIds = new Set<string>();
-  for (const track of graph.tracks) {
+  for (const track of Array.isArray(graph.tracks) ? graph.tracks : []) {
     if (!track || typeof track.selector !== "string" || !track.selector.trim()) continue;
     if (typeof track.id === "string" && track.id) {
       if (seenTrackIds.has(track.id)) continue;
@@ -115,6 +118,22 @@ const buildEvidenceStubData = (
       typeof timing?.staggerMs === "number" && Number.isFinite(timing.staggerMs)
         ? Math.max(0, timing.staggerMs)
         : null;
+    const mergedGaps: MotionGapCode[] = [];
+    const gapSeen = new Set<string>();
+    for (const gap of [
+      ...(trigger && Array.isArray(trigger.gaps) ? trigger.gaps : []),
+      ...(Array.isArray(track.gaps) ? track.gaps : []),
+      ...(Array.isArray(channels)
+        ? channels.flatMap((channel) =>
+            channel && Array.isArray(channel.gaps) ? channel.gaps : [],
+          )
+        : []),
+    ]) {
+      if (typeof gap !== "string" || !gap || gapSeen.has(gap)) continue;
+      if (mergedGaps.length >= 30) break;
+      gapSeen.add(gap);
+      mergedGaps.push(gap as MotionGapCode);
+    }
     const row: EvidenceRow = {
       selector: track.selector,
       start: range?.startPx ?? null,
@@ -140,15 +159,30 @@ const buildEvidenceStubData = (
       ...(range?.scrollMode === "element" && range.scrollRoot ? { scrollRoot: range.scrollRoot } : {}),
       ...(track.provenance ? { provenance: track.provenance } : {}),
       ...(typeof track.confidence === "number" ? { confidence: track.confidence } : {}),
-      ...(Array.isArray(track.gaps) ? { gaps: track.gaps } : {}),
+      ...(mergedGaps.length > 0 ? { gaps: mergedGaps } : {}),
       ...(Array.isArray(graph.visualTracks) && graph.visualTracks.length > 0
         ? { visualTracks: graph.visualTracks }
         : {}),
     };
     rows.push(row);
   }
-  if (rows.length === 0) return null;
 
+  const visualComments: string[] = [];
+  const seenVisualComments = new Set<string>();
+  for (const track of (Array.isArray(graph.visualTracks) ? graph.visualTracks : []).slice(0, 20)) {
+    if (!track || typeof track !== "object") continue;
+    const selector = note(
+      typeof track.selector === "string" && track.selector.trim() ? track.selector : "visual",
+    );
+    const renderer = note(
+      typeof track.renderer === "string" && track.renderer.trim() ? track.renderer : "unknown",
+    );
+    const line = `  // opaque-renderer: ${selector} (${renderer}) not recreated`;
+    if (!seenVisualComments.has(line)) {
+      seenVisualComments.add(line);
+      visualComments.push(line);
+    }
+  }
   const codeLines: string[] = [];
   const groups = new Map<string, EvidenceRow[]>();
   const ordered: (EvidenceRow | EvidenceRow[])[] = [];
@@ -181,6 +215,13 @@ const buildEvidenceStubData = (
     );
   }
 
+  if (
+    visualComments.length > 0 &&
+    !codeLines.some((line) => line.includes("opaque-renderer:"))
+  ) {
+    codeLines.unshift(...visualComments);
+  }
+
   const manifestLike: MotionManifest = {
     version: 1,
     measured: true,
@@ -199,6 +240,7 @@ const buildEvidenceStubData = (
       selectors.add(trigger.selector);
     }
   }
+  if (codeLines.length === 0 && !css && selectors.size === 0) return null;
   return { codeLines, css, selectors: Array.from(selectors) };
 };
 

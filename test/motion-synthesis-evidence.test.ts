@@ -372,4 +372,189 @@ it("caps direct channel/keyframe inputs with budget warnings", () => {
   const code = synthesizeTimelineCode(base({ ...trigger, mechanism: "gsap-scrolltrigger" }))!;
   expect(code).toContain("budget-truncated");
   expect(code.length).toBeLessThan(20000);
+
+  const legacyCapped = synthesizeTimelineCode(base({
+    scrub: true, ease: "power2.out", channels: [], mechanism: "gsap-scrolltrigger",
+    keyframes: Array.from({ length: 100 }, (_, i) => ({
+      progress: i / 99,
+      styles: { opacity: String(i / 99) },
+    })),
+  }))!;
+  expect(legacyCapped).toContain("budget-truncated");
+  expect((legacyCapped.match(/\.to\(/g) ?? []).length).toBeLessThanOrEqual(63);
+});
+
+it("rejects CSS-scroll for heterogeneous or explicit-vs-omitted channel easing", () => {
+  const baseChannels = (opacityEase?: string, transformEase?: string) => [
+    {
+      property: "opacity", provenance: "gsap-registry" as const, confidence: 1, gaps: [],
+      keyframes: [{ offset: 0, value: 0, ...(opacityEase ? { easing: opacityEase } : {}) }, { offset: 1, value: 1 }],
+    },
+    {
+      property: "transform.x", provenance: "gsap-registry" as const, confidence: 1, gaps: [],
+      keyframes: [{ offset: 0, value: 0, ...(transformEase ? { easing: transformEase } : {}) }, { offset: 1, value: 100 }],
+    },
+  ];
+  const explicitVsOmitted = cssSimple({
+    ease: "linear", keyframes: undefined, channels: baseChannels(undefined, "ease-out"),
+  });
+  expect(chooseScrollSynthesisTarget(explicitVsOmitted)).toBe("gsap");
+  expect(renderCssScrollAnimation(explicitVsOmitted)).toBeNull();
+
+  const sameValueExplicitVsOmitted = cssSimple({
+    ease: "linear", keyframes: undefined, channels: baseChannels(undefined, "linear"),
+  });
+  expect(chooseScrollSynthesisTarget(sameValueExplicitVsOmitted)).toBe("gsap");
+
+  const differingEffective = cssSimple({
+    ease: "linear", keyframes: undefined,
+    channels: [
+      { property: "opacity", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }] },
+      { property: "transform.x", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0.5, value: 0, easing: "ease-out" }, { offset: 1, value: 100 }] },
+    ],
+  });
+  expect(chooseScrollSynthesisTarget(differingEffective)).toBe("gsap");
+  expect(renderCssScrollAnimation(differingEffective)).toBeNull();
+
+  const homogeneous = cssSimple({
+    ease: "linear", keyframes: undefined, channels: baseChannels("ease-out", "ease-out"),
+  });
+  expect(chooseScrollSynthesisTarget(homogeneous)).toBe("css-scroll");
+  expect(renderCssScrollAnimation(homogeneous)?.css).toContain("animation-timing-function: ease-out");
+});
+
+it("respects fitted fitError thresholds for linear and exact GSAP token easing", () => {
+  expect(
+    gsapEaseFromEvidence({ raw: null, normalized: "linear", source: "fitted", fitError: 0.005 }),
+  ).toEqual({ ease: "none", approximate: false });
+  expect(
+    gsapEaseFromEvidence({ raw: null, normalized: "none", source: "fitted", fitError: 0 }),
+  ).toEqual({ ease: "none", approximate: false });
+  expect(
+    gsapEaseFromEvidence({ raw: null, normalized: "power2.out", source: "fitted", fitError: 0 }),
+  ).toEqual({ ease: "power2.out", approximate: false });
+  expect(
+    gsapEaseFromEvidence({ raw: null, normalized: "power2.out", source: "fitted", fitError: 0.05 }).approximate,
+  ).toBe(true);
+  expect(
+    gsapEaseFromEvidence({ raw: null, normalized: "linear", source: "fitted", fitError: null }).approximate,
+  ).toBe(true);
+  expect(
+    gsapEaseFromEvidence({ raw: "cubic-bezier(0.25, 0.1, 0.25, 1)", normalized: "cubic-bezier(0.25, 0.1, 0.25, 1)", source: "fitted", fitError: 0 }).approximate,
+  ).toBe(true);
+});
+
+it("preserves trigger gaps in stub evidence rows and emits opaque comments without track rows", () => {
+  const graphWithGaps = {
+    version: 1, scenes: [], timelines: [], interactions: [], textAnimations: [], visualTracks: [],
+    triggers: [{
+      id: "tr1", sceneId: "s", selector: ".box", trackIds: ["tk1"], mechanism: "gsap-scrolltrigger", kind: "scroll-scrub",
+      range: { startPx: 0, endPx: 500, scrollMode: "document", pin: false, pinSpacingPx: null, scrub: true, snap: null },
+      timing: { durationMs: null, delayMs: null, staggerMs: null, iterations: null, direction: null, fill: null, easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 } },
+      provenance: "gsap-registry", confidence: 1, gaps: ["snapshot-dynamic"],
+    }],
+    tracks: [{
+      id: "tk1", selector: ".box",
+      channels: [{ property: "opacity", keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }], provenance: "gsap-registry", confidence: 1, gaps: ["budget-truncated"] }],
+      timing: { durationMs: null, delayMs: null, staggerMs: null, iterations: null, direction: null, fill: null, easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 } },
+      provenance: "gsap-registry", confidence: 1, gaps: ["snapshot-dynamic"],
+    }],
+    variants: [], truncated: false, gaps: [], limitations: [],
+  };
+  const stubWithGaps = buildGsapStub(null, { anims: [], gsapTriggers: [], evidence: graphWithGaps });
+  expect(stubWithGaps).toContain("// gap: snapshot-dynamic");
+  expect(stubWithGaps).toContain("// gap: budget-truncated");
+
+  const visualOnly = {
+    version: 1, scenes: [], timelines: [], interactions: [], textAnimations: [],
+    visualTracks: [{ id: "vt1", selector: "</script>\n.canvas", renderer: "webgl", opaque: true, roi: { x: 0, y: 0, width: 1, height: 1 }, frames: [], provenance: "visual-inference", confidence: 0.5, gaps: [] }],
+    triggers: [], tracks: [], variants: [], truncated: false, gaps: [], limitations: [],
+  };
+  const visualStub = buildGsapStub(null, { anims: [], gsapTriggers: [], evidence: visualOnly });
+  expect(visualStub).toContain("opaque-renderer:");
+  expect(visualStub).toContain(".canvas (webgl) not recreated");
+  expect(visualStub).not.toContain("</script> .canvas");
+});
+
+it("emits opaque visual-track comments for CSS-only skeletons", () => {
+  const trigger = cssSimple({
+    gaps: [],
+    keyframes: [{ progress: 0, styles: { opacity: "0" } }, { progress: 1, styles: { opacity: "1" } }],
+  });
+  const evidence = {
+    version: 1, scenes: [], timelines: [], interactions: [], textAnimations: [],
+    visualTracks: [{ id: "vt1", selector: ".canvas", renderer: "webgl", opaque: true, roi: { x: 0, y: 0, width: 1, height: 1 }, frames: [], provenance: "visual-inference", confidence: 0.5, gaps: [] }],
+    triggers: [], tracks: [], variants: [], truncated: false, gaps: [], limitations: [],
+  };
+  const manifest: MotionManifest = {
+    version: 1, measured: true,
+    sections: [{ id: "s", component: "Section01", measured: true, triggers: [trigger], initialHidden: [], animatedSelectors: [trigger.selector] }],
+    pageTriggers: [], pageAnimatedSelectors: [], evidence: evidence as any,
+  } as any;
+  const next = Object.fromEntries(nextMotionSkeletons(manifest).map((f) => [f.path, f.content]));
+  expect(next["components/motion.initial.css"]).toContain("/* opaque-renderer: .canvas (webgl) not recreated */");
+  expect(next["components/motion.initial.css"]).toContain("animation-timeline: view()");
+  expect(next["hooks/useSection01Motion.ts"]).toContain("// opaque-renderer: .canvas (webgl) not recreated");
+  expect(next["hooks/useSection01Motion.ts"]).not.toContain(".fromTo(");
+});
+
+it("resets initial hiding properties missing from a partially captured final frame under reduced motion", () => {
+  const manifest: MotionManifest = {
+    version: 1, measured: true, sections: [], pageTriggers: [base({
+      selector: "#partial", mechanism: "css-view-timeline", scrub: true, pin: false, snap: null,
+      keyframes: undefined,
+      channels: [
+        { property: "opacity", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }] },
+        { property: "transform.x", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 20 }] },
+      ],
+    })], pageAnimatedSelectors: ["#partial"],
+  } as any;
+  const initial = renderInitialStateCss(manifest);
+  expect(initial).toContain("opacity: 0");
+  expect(initial).toContain("transform: translateX(20px)");
+  const reduced = renderReducedMotionCss(manifest);
+  expect(reduced).toContain("opacity: 1");
+  expect(reduced).toContain("transform: none");
+  expect(reduced).not.toContain("translateX(20px)");
+});
+
+it("rejects unbalanced parentheses and brackets in CSS values and selectors", () => {
+  const calcManifest: MotionManifest = {
+    version: 1, measured: true, sections: [], pageTriggers: [base({
+      selector: "div:nth-of-type(1",
+      mechanism: "css-view-timeline", scrub: true, pin: false, snap: null,
+      keyframes: undefined,
+      channels: [
+        { property: "opacity", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 0 }] },
+        { property: "width", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: "calc(100%" }] },
+      ],
+    })], pageAnimatedSelectors: [],
+  } as any;
+  expect(renderInitialStateCss(calcManifest)).not.toContain("calc(");
+  expect(renderInitialStateCss(calcManifest)).not.toContain("nth-of-type");
+
+  const badSelectorTrigger = cssSimple({ selector: "div:nth-of-type(1" });
+  expect(chooseScrollSynthesisTarget(badSelectorTrigger)).toBe("gsap");
+  expect(renderCssScrollAnimation(badSelectorTrigger)).toBeNull();
+
+  const badValues = cssSimple({
+    keyframes: [
+      { progress: 0, styles: { opacity: "0", width: "calc(100%", "grid-template-columns": "[a" } },
+      { progress: 1, styles: { opacity: "1", height: "50%)" } },
+    ],
+  });
+  const rendered = renderCssScrollAnimation(badValues)!;
+  expect(rendered.css).not.toContain("calc(");
+  expect(rendered.css).not.toContain("[a");
+  expect(rendered.css).not.toContain("50%)");
+  expect(rendered.warnings.some((warning) => /skipped \d+ unsafe declaration/.test(warning))).toBe(true);
+});
+
+it("summarizes capped CSS gap warnings", () => {
+  const gaps = Array.from({ length: 40 }, (_, i) => `gap-code-${i}` as any);
+  const trigger = cssSimple({ ease: "linear", keyframes: undefined, gaps });
+  const rendered = renderCssScrollAnimation(trigger)!;
+  expect(rendered.warnings.filter((warning) => warning.includes("evidence gap")).length).toBe(30);
+  expect(rendered.warnings.some((warning) => warning.includes("10 more gap(s) omitted"))).toBe(true);
+  expect(rendered.warnings.length).toBeLessThanOrEqual(33);
 });

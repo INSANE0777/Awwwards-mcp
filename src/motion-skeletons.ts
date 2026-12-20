@@ -145,6 +145,10 @@ const nextSectionHook = (
       void TRIGGERS;
 `
     : "";
+  const opaqueBlock =
+    !synth && visualTracks?.length
+      ? `${opaqueJsComments(visualTracks).map((line) => `      ${line}`).join("\n")}\n`
+      : "";
   return `"use client";
 
 import { useEffect } from "react";
@@ -160,7 +164,7 @@ export function useSection${nn}Motion(): void {
     if (prefersReducedMotion()) return; // prefers-reduced-motion: static first frame
     gsap.registerPlugin(ScrollTrigger);
     const ctx = gsap.context(() => {
-${synth ? `${synth}\n` : ""}${todo}      ScrollTrigger.refresh();
+${synth ? `${synth}\n` : opaqueBlock}${todo}      ScrollTrigger.refresh();
     });
     return () => ctx.revert();
   }, []);
@@ -173,6 +177,9 @@ const nextPageHook = (
   remap: ((selector: string) => string) | undefined,
 ): string => {
   if (manifest.pageTriggers.length === 0) {
+    const opaquePageComments = opaqueJsComments(manifest.evidence?.visualTracks)
+      .map((line) => `    ${line}\n`)
+      .join("");
     return `"use client";
 
 import { useEffect } from "react";
@@ -182,7 +189,7 @@ import { prefersReducedMotion } from "./useSectionMotion";
 export function usePageMotion(): void {
   useEffect(() => {
     if (prefersReducedMotion()) return; // prefers-reduced-motion: static first frame
-    // TODO: author steps — page-level timeline for motion.manifest.json pageTriggers.
+${opaquePageComments}    // TODO: author steps — page-level timeline for motion.manifest.json pageTriggers.
   }, []);
 }
 `;
@@ -199,6 +206,10 @@ export function usePageMotion(): void {
       void PAGE_TRIGGERS;
 `
     : "";
+  const opaqueBlock =
+    !synth && manifest.evidence?.visualTracks?.length
+      ? `${opaqueJsComments(manifest.evidence.visualTracks).map((line) => `      ${line}`).join("\n")}\n`
+      : "";
   return `"use client";
 
 import { useEffect } from "react";
@@ -215,7 +226,7 @@ export function usePageMotion(): void {
     if (prefersReducedMotion()) return; // prefers-reduced-motion: static first frame
     gsap.registerPlugin(ScrollTrigger);
     const ctx = gsap.context(() => {
-${synth ? `${synth}\n` : ""}${todo}      void PAGE_SELECTORS;
+${synth ? `${synth}\n` : opaqueBlock}${todo}      void PAGE_SELECTORS;
       ScrollTrigger.refresh();
     });
     return () => ctx.revert();
@@ -281,12 +292,66 @@ const sanitizeCssComment = (value: unknown, max = 300): string =>
     .replace(/</g, "\\3c ")
     .slice(0, max);
 
+const sanitizeJsComment = (value: unknown, max = 160): string =>
+  String(value ?? "")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .slice(0, max);
+
+const opaqueCssComments = (manifest: MotionManifest): string[] => {
+  const tracks = manifest.evidence?.visualTracks;
+  if (!Array.isArray(tracks)) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const track of tracks.slice(0, 20)) {
+    if (!track || typeof track !== "object") continue;
+    const selector = sanitizeCssComment(
+      typeof track.selector === "string" && track.selector.trim() ? track.selector : "visual",
+      100,
+    );
+    const renderer = sanitizeCssComment(
+      typeof track.renderer === "string" && track.renderer.trim() ? track.renderer : "unknown",
+      24,
+    );
+    const line = `/* opaque-renderer: ${selector} (${renderer}) not recreated */`;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    lines.push(line);
+  }
+  return lines;
+};
+
+const opaqueJsComments = (tracks?: MotionVisualTrack[]): string[] => {
+  if (!Array.isArray(tracks)) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const track of tracks.slice(0, 20)) {
+    if (!track || typeof track !== "object") continue;
+    const selector = sanitizeJsComment(
+      typeof track.selector === "string" && track.selector.trim() ? track.selector : "visual",
+      100,
+    );
+    const renderer = sanitizeJsComment(
+      typeof track.renderer === "string" && track.renderer.trim() ? track.renderer : "unknown",
+      24,
+    );
+    const line = `// opaque-renderer: ${selector} (${renderer}) not recreated`;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    lines.push(line);
+  }
+  return lines;
+};
+
 const motionCssContent = (
   manifest: MotionManifest,
   remap?: (selector: string) => string,
 ): string => {
   const cssManifest = remap ? remapMotionManifest(manifest, remap) : manifest;
   const parts: string[] = [];
+  const opaque = opaqueCssComments(cssManifest);
+  if (opaque.length) parts.push(opaque.join("\n"));
   const initial = renderInitialStateCss(cssManifest);
   if (initial) parts.push(initial);
   for (const trigger of allTriggersOf(cssManifest)) {
@@ -375,6 +440,10 @@ export function init${section.component}() {
     for (const trigger of TRIGGERS) void trigger;
 `
     : "";
+  const opaqueBlock =
+    !synth && visualTracks?.length
+      ? `${opaqueJsComments(visualTracks).map((line) => `    ${line}`).join("\n")}\n`
+      : "";
   return `// ${section.component} motion skeleton — measured by analyze_scroll_map${synth ? "; observed keyframes synthesized" : "; inert until authored"}.
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
@@ -385,7 +454,7 @@ export function init${section.component}() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return () => {};
   gsap.registerPlugin(ScrollTrigger);
   const ctx = gsap.context(() => {
-${synth ? `${synth}\n` : ""}${todo}    ScrollTrigger.refresh();
+${synth ? `${synth}\n` : opaqueBlock}${todo}    ScrollTrigger.refresh();
   });
   return () => ctx.revert();
 }
@@ -394,12 +463,15 @@ ${synth ? `${synth}\n` : ""}${todo}    ScrollTrigger.refresh();
 
 const webPageModule = (manifest: MotionManifest): string => {
   if (manifest.pageTriggers.length === 0) {
+    const opaquePageComments = opaqueJsComments(manifest.evidence?.visualTracks)
+      .map((line) => `  ${line}\n`)
+      .join("");
     return `// Page motion skeleton — no measured page triggers; author from motion.manifest.json hints.
 const PAGE_TRIGGERS = [];
 
 export function initPageMotion() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return () => {};
-  // TODO: author steps for page-level motion (see motion.manifest.json pageTriggers).
+${opaquePageComments}  // TODO: author steps for page-level motion (see motion.manifest.json pageTriggers).
   void PAGE_TRIGGERS;
   return () => {};
 }
@@ -416,6 +488,10 @@ export function initPageMotion() {
     for (const trigger of PAGE_TRIGGERS) void trigger;
 `
     : "";
+  const opaqueBlock =
+    !synth && manifest.evidence?.visualTracks?.length
+      ? `${opaqueJsComments(manifest.evidence.visualTracks).map((line) => `    ${line}`).join("\n")}\n`
+      : "";
   return `// Page motion skeleton — census triggers with no section owner (page scrubs)${synth ? "; observed keyframes synthesized" : "; inert until authored"}.
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
@@ -427,7 +503,7 @@ export function initPageMotion() {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return () => {};
   gsap.registerPlugin(ScrollTrigger);
   const ctx = gsap.context(() => {
-${synth ? `${synth}\n` : ""}${todo}    void PAGE_SELECTORS;
+${synth ? `${synth}\n` : opaqueBlock}${todo}    void PAGE_SELECTORS;
     ScrollTrigger.refresh();
   });
   return () => ctx.revert();

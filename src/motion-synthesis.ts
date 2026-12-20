@@ -454,11 +454,14 @@ export function gsapEaseFromEvidence(
   const value = normalized || raw;
   if (!value) return { ease: FALLBACK_EASE, approximate: true };
   if (source !== "exact" && source !== "fitted") return { ease: FALLBACK_EASE, approximate: true };
-  const sourceApprox = source !== "exact";
+  const fittedApprox =
+    source === "fitted" &&
+    !(typeof evidence.fitError === "number" && Number.isFinite(evidence.fitError) && evidence.fitError <= 0.01);
+  const directApprox = source === "fitted" ? fittedApprox : false;
   const compact = value.replace(/\s+/g, "").toLowerCase();
-  if (compact === "none" || compact === "linear") return { ease: "none", approximate: sourceApprox };
+  if (compact === "none" || compact === "linear") return { ease: "none", approximate: directApprox };
   const token = normalizeGsapEaseToken(value);
-  if (token) return { ease: token, approximate: sourceApprox };
+  if (token) return { ease: token, approximate: directApprox };
   // CSS keywords and cubic-bezier curves are only approximated by a GSAP token.
   if (compact === "ease") return { ease: "power2.out", approximate: true };
   if (compact === "ease-in") return { ease: "power2.in", approximate: true };
@@ -631,6 +634,7 @@ const cssChannelToGsapVars = (property: string, value: string | number): GsapVar
 
 const MAX_SYNTH_CHANNELS = 16;
 const MAX_SYNTH_KEYFRAMES = 24;
+const MAX_SYNTH_LEGACY_KEYFRAMES = 64;
 
 const resolveChannels = (
   trigger: SynthesizeTriggerInput,
@@ -751,8 +755,10 @@ const chainFromLegacyKeyframes = (
   trigger: SynthesizeTriggerInput,
   triggerEase: ResolvedEaseInfo,
   scrub: boolean,
-): TweenChain | null => {
-  const rawKeyframes = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
+): { chain: TweenChain; truncated: boolean } | null => {
+  const allKeyframes = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
+  const truncated = allKeyframes.length > MAX_SYNTH_LEGACY_KEYFRAMES;
+  const rawKeyframes = allKeyframes.slice(0, MAX_SYNTH_LEGACY_KEYFRAMES);
   if (rawKeyframes.length < 2) return null;
   const frames = rawKeyframes
     .map((kf, index) => {
@@ -774,9 +780,12 @@ const chainFromLegacyKeyframes = (
     const last = frames[frames.length - 1]!;
     if (!(last.progress > first.progress)) return null;
     return {
-      offsets: [first.progress, last.progress],
-      frames: [first.vars, last.vars],
-      eases: [triggerEase],
+      chain: {
+        offsets: [first.progress, last.progress],
+        frames: [first.vars, last.vars],
+        eases: [triggerEase],
+      },
+      truncated,
     };
   }
   const unique = new Map<number, GsapVars>();
@@ -784,9 +793,12 @@ const chainFromLegacyKeyframes = (
   const sorted = Array.from(unique.entries()).sort((a, b) => a[0] - b[0]);
   if (sorted.length < 2) return null;
   return {
-    offsets: sorted.map(([offset]) => offset),
-    frames: sorted.map(([, vars]) => vars),
-    eases: sorted.slice(0, -1).map(() => triggerEase),
+    chain: {
+      offsets: sorted.map(([offset]) => offset),
+      frames: sorted.map(([, vars]) => vars),
+      eases: sorted.slice(0, -1).map(() => triggerEase),
+    },
+    truncated,
   };
 };
 
@@ -1005,8 +1017,14 @@ const addPlanHeaderComments = (
     }
   }
   if (Array.isArray(trigger.gaps)) {
-    for (const gap of trigger.gaps.slice(0, 30)) {
-      if (typeof gap === "string" && gap.trim()) add(`// gap: ${sanitizeCommentText(gap.trim(), 60)}`);
+    const validGaps = trigger.gaps.filter(
+      (gap) => typeof gap === "string" && Boolean(gap.trim()),
+    );
+    for (const gap of validGaps.slice(0, 30)) {
+      add(`// gap: ${sanitizeCommentText(gap.trim(), 60)}`);
+    }
+    if (validGaps.length > 30) {
+      add(`// gap: ${validGaps.length - 30} more evidence gap(s) omitted`);
     }
   }
   if (truncated) add("// budget-truncated: channel/keyframe cap reached");
@@ -1038,16 +1056,18 @@ const prepareTweenPlan = (
   const triggerEase = resolveTriggerEase(trigger, scrub);
   const resolved = resolveChannels(trigger, triggerEase);
   let chains = buildChannelChains(resolved.channels);
+  let truncated = resolved.truncated;
   if (chains.length === 0) {
     const legacy = chainFromLegacyKeyframes(trigger, triggerEase, scrub);
     if (!legacy) return null;
-    chains = [legacy];
+    chains = [legacy.chain];
+    truncated = truncated || legacy.truncated;
   }
   const baseSec = resolveBaseSeconds(trigger);
   const durationSec = resolveEnterDurationSeconds(trigger);
   const plan = emitChainTweens(chains, selector, scrub, durationSec, baseSec, indent, triggerEase);
   if (!plan.hasTweens) return null;
-  return addPlanHeaderComments(trigger, plan, resolved.truncated);
+  return addPlanHeaderComments(trigger, plan, truncated);
 };
 
 const synthesizeEnrichedTimelineCode = (
