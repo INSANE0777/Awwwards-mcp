@@ -3,6 +3,7 @@ import {
   EXTRACT_BLOCKS_SNIPPET,
   FIDELITY_LIMITS,
   FIDELITY_STYLE_PROPS,
+  WAIT_READY_SNIPPET,
   ciede2000,
   colorDelta,
   colorSimilarity,
@@ -84,10 +85,16 @@ function fakePlaywright(
     hangLoader?: boolean;
     loaderError?: Error;
     launchError?: Error;
+    refGotoHang?: boolean;
+    buildGotoHang?: boolean;
+    refWaitHang?: boolean;
+    onGoto?: (kind: string) => void;
+    onWait?: (kind: string, ms: number) => void;
   } = {},
 ) {
   const closed: string[] = [];
   const waits: number[] = [];
+  const launches: any[] = [];
   const gotoCalls: Array<{ kind: string; url: string; waitUntil: string }> = [];
   const contexts: any[] = [];
   const evaluations: Array<{ kind: string; arg: any }> = [];
@@ -99,11 +106,16 @@ function fakePlaywright(
     addInitScript: vi.fn(async () => undefined),
     goto: vi.fn(async (url: string, options?: any) => {
       gotoCalls.push({ kind, url, waitUntil: String(options?.waitUntil ?? "") });
+      opts.onGoto?.(kind);
+      if (kind === "reference" && opts.refGotoHang) return new Promise<never>(() => undefined);
+      if (kind === "build" && opts.buildGotoHang) return new Promise<never>(() => undefined);
       if (kind === "reference" && opts.refGotoError) throw opts.refGotoError;
       if (kind === "build" && opts.buildGotoError) throw opts.buildGotoError;
     }),
     waitForTimeout: vi.fn(async (ms: number) => {
       waits.push(ms);
+      opts.onWait?.(kind, ms);
+      if (kind === "reference" && opts.refWaitHang) return new Promise<never>(() => undefined);
     }),
     screenshot: vi.fn(async () => {
       screenshots++;
@@ -168,7 +180,8 @@ function fakePlaywright(
     }),
   };
   const chromium = {
-    launch: vi.fn(async () => {
+    launch: vi.fn(async (options?: any) => {
+      launches.push(options);
       if (opts.launchError) throw opts.launchError;
       return browser;
     }),
@@ -180,7 +193,78 @@ function fakePlaywright(
           throw opts.loaderError;
         }
       : async () => ({ chromium });
-  return { loader, closed, waits, gotoCalls, contexts, evaluations, browser, chromium, get screenshots() { return screenshots; } };
+  return {
+    loader,
+    closed,
+    waits,
+    launches,
+    gotoCalls,
+    contexts,
+    evaluations,
+    browser,
+    chromium,
+    get screenshots() {
+      return screenshots;
+    },
+  };
+}
+
+function fakeElement(input: {
+  tagName: string;
+  text?: string;
+  childNodes?: any[];
+  rect?: { left: number; top: number; width: number; height: number };
+  computed?: Record<string, string>;
+  closest?: any;
+}) {
+  const computed = {
+    display: "block",
+    visibility: "visible",
+    opacity: "1",
+    ...(input.computed ?? {}),
+  };
+  return {
+    tagName: input.tagName,
+    id: "",
+    classList: [],
+    childNodes:
+      input.childNodes ??
+      (input.text !== undefined ? [{ nodeType: 3, nodeValue: input.text }] : []),
+    closest: input.closest ?? (() => null),
+    getBoundingClientRect: () =>
+      input.rect ?? { left: 0, top: 0, width: 200, height: 40 },
+    _computed: computed,
+  };
+}
+
+function withFakeDom<T>(
+  dom: {
+    document?: any;
+    getComputedStyle?: any;
+    scrollX?: number;
+    scrollY?: number;
+  },
+  run: () => T,
+): T {
+  const g = globalThis as any;
+  const saved = {
+    document: g.document,
+    getComputedStyle: g.getComputedStyle,
+    scrollX: g.scrollX,
+    scrollY: g.scrollY,
+  };
+  if ("document" in dom) g.document = dom.document;
+  if ("getComputedStyle" in dom) g.getComputedStyle = dom.getComputedStyle;
+  g.scrollX = dom.scrollX ?? 0;
+  g.scrollY = dom.scrollY ?? 0;
+  try {
+    return run();
+  } finally {
+    g.document = saved.document;
+    g.getComputedStyle = saved.getComputedStyle;
+    g.scrollX = saved.scrollX;
+    g.scrollY = saved.scrollY;
+  }
 }
 
 describe("sorensenDice", () => {
@@ -656,6 +740,258 @@ describe("sanitizeBlockExtraction", () => {
   });
 });
 
+describe("extraction hidden-by-ancestor filtering", () => {
+  it("skips ancestor opacity 0, visibility hidden and display none, and keeps a visible child under opacity 0.5", () => {
+    const visible = fakeElement({ tagName: "P", text: "visible copy" });
+    const halfParent = fakeElement({ tagName: "DIV", computed: { opacity: "0.5" } });
+    const halfChild = fakeElement({ tagName: "P", text: "visible half child" });
+    (halfChild as any).parentElement = halfParent;
+
+    const zeroParent = fakeElement({ tagName: "DIV", computed: { opacity: "0" } });
+    const zeroChild = fakeElement({ tagName: "P", text: "hidden opacity ancestor" });
+    (zeroChild as any).parentElement = zeroParent;
+
+    const visibilityParent = fakeElement({ tagName: "DIV", computed: { visibility: "hidden" } });
+    const visibilityChild = fakeElement({ tagName: "P", text: "hidden visibility ancestor" });
+    (visibilityChild as any).parentElement = visibilityParent;
+
+    const displayParent = fakeElement({ tagName: "DIV", computed: { display: "none" } });
+    const displayChild = fakeElement({ tagName: "P", text: "hidden display ancestor" });
+    (displayChild as any).parentElement = displayParent;
+
+    // Cumulative opacity 0.2 * 0.2 = 0.04 <= 0.05 is hidden too.
+    const outer = fakeElement({ tagName: "DIV", computed: { opacity: "0.2" } });
+    const inner = fakeElement({ tagName: "DIV", computed: { opacity: "0.2" } });
+    (inner as any).parentElement = outer;
+    const cumulativeChild = fakeElement({ tagName: "P", text: "hidden cumulative opacity" });
+    (cumulativeChild as any).parentElement = inner;
+
+    const elements = [
+      visible,
+      halfParent,
+      halfChild,
+      zeroParent,
+      zeroChild,
+      visibilityParent,
+      visibilityChild,
+      displayParent,
+      displayChild,
+      outer,
+      inner,
+      cumulativeChild,
+    ];
+    const raw = withFakeDom(
+      {
+        document: { querySelectorAll: () => elements },
+        getComputedStyle: (el: any) => el._computed,
+      },
+      () =>
+        EXTRACT_BLOCKS_SNIPPET({
+          maxBlocks: 50,
+          maxTextChars: 160,
+          maxStyleChars: 120,
+        }),
+    );
+    const texts = raw.blocks.filter((block) => block.kind === "text").map((block) => block.text);
+    expect(texts).toEqual(["visible copy", "visible half child"]);
+    expect(raw.blocks).toHaveLength(2);
+  });
+
+  it("honors Element.checkVisibility when the page provides it", () => {
+    const hidden = fakeElement({ tagName: "P", text: "check visibility hidden" });
+    const seenOptions: any[] = [];
+    (hidden as any).checkVisibility = (opts: any) => {
+      seenOptions.push(opts);
+      return false;
+    };
+    const visible = fakeElement({ tagName: "P", text: "check visibility visible" });
+    (visible as any).checkVisibility = () => true;
+    const raw = withFakeDom(
+      {
+        document: { querySelectorAll: () => [hidden, visible] },
+        getComputedStyle: (el: any) => el._computed,
+      },
+      () => EXTRACT_BLOCKS_SNIPPET({ maxBlocks: 10, maxTextChars: 160, maxStyleChars: 120 }),
+    );
+    expect(raw.blocks.map((block) => block.text)).toEqual(["check visibility visible"]);
+    expect(seenOptions).toEqual([{ checkOpacity: true, checkVisibilityCSS: true }]);
+  });
+
+  it("keeps content visible when the ancestor opacity chain stays above the threshold", () => {
+    const parent = fakeElement({ tagName: "DIV", computed: { opacity: "0.5" } });
+    const child = fakeElement({ tagName: "P", text: "nested under half opacity" });
+    (child as any).parentElement = parent;
+    const raw = withFakeDom(
+      {
+        document: { querySelectorAll: () => [parent, child] },
+        getComputedStyle: (el: any) => el._computed,
+      },
+      () => EXTRACT_BLOCKS_SNIPPET({ maxBlocks: 10, maxTextChars: 160, maxStyleChars: 120 }),
+    );
+    expect(raw.blocks.map((block) => block.text)).toEqual(["nested under half opacity"]);
+  });
+});
+
+describe("redaction before clipping", () => {
+  it("host sanitizer and delta labels redact credential URLs before capping", () => {
+    const secretText =
+      "https://s3cr3t" + "u".repeat(220) + "@host.test/path?token=abc123#frag";
+    const raw = extraction([rawText("p", secretText, rect(0, 0, 200, 30))]);
+    const out = sanitizeBlockExtraction(raw);
+    expect(out.blocks).toHaveLength(1);
+    expect(out.blocks[0]!.text).toBe("https://host.test/path");
+    expect(out.blocks[0]!.text).not.toContain("s3cr3t");
+    expect(out.blocks[0]!.text).not.toContain("token");
+
+    const build = [
+      {
+        ...out.blocks[0]!,
+        rect: rect(5, 0, 200, 30),
+        styles: { ...out.blocks[0]!.styles },
+      },
+    ];
+    const comparison = compareFidelityBlocks({
+      reference: out.blocks,
+      build,
+      viewport: { width: 1440, height: 900 },
+    });
+    expect(comparison.deltas[0]!.label).toContain("host.test/path");
+    expect(comparison.deltas[0]!.label).not.toContain("s3cr3t");
+    expect(comparison.deltas[0]!.label).not.toContain("token");
+    expect(comparison.deltas[0]!.label).not.toContain("abc123");
+
+    const directLong =
+      "https://s3cr3t" + "u".repeat(120) + "@host.test/path?token=abc123";
+    const direct = compareFidelityBlocks({
+      reference: [textBlock("p", directLong, rect(0, 0, 200, 30))],
+      build: [textBlock("p", directLong, rect(5, 0, 200, 30))],
+      viewport: { width: 1440, height: 900 },
+    });
+    expect(direct.deltas[0]!.label).toContain("host.test/path");
+    expect(direct.deltas[0]!.label).not.toContain("s3cr3t");
+    expect(direct.deltas[0]!.label).not.toContain("token");
+  });
+
+  it("extraction snippet scrubs credential URLs and data payloads in-page before clipping", () => {
+    const longUrl =
+      "https://s3cr3t" + "u".repeat(180) + "@host.test/path?token=abc123#frag";
+    const dataUrl = "logo data:image/png;base64," + "A".repeat(400);
+    const elements = [
+      fakeElement({ tagName: "P", text: longUrl }),
+      fakeElement({ tagName: "P", text: dataUrl }),
+    ];
+    const raw = withFakeDom(
+      {
+        document: { querySelectorAll: () => elements },
+        getComputedStyle: (el: any) => el._computed,
+      },
+      () =>
+        EXTRACT_BLOCKS_SNIPPET({
+          maxBlocks: 10,
+          maxTextChars: 160,
+          maxStyleChars: 120,
+        }),
+    );
+    expect(raw.blocks).toHaveLength(2);
+    expect(raw.blocks[0]!.text).toBe("https://host.test/path");
+    expect(raw.blocks[0]!.text).not.toContain("s3cr3t");
+    expect(raw.blocks[0]!.text).not.toContain("token");
+    expect(raw.blocks[0]!.text).not.toContain("frag");
+    expect(raw.blocks[1]!.text).toContain("data:image/png");
+    expect(raw.blocks[1]!.text).not.toContain("base64");
+    expect(raw.blocks[1]!.text).not.toContain("AAAA");
+    for (const block of raw.blocks) {
+      expect((block.text ?? "").length).toBeLessThanOrEqual(FIDELITY_LIMITS.maxTextChars);
+    }
+  });
+});
+
+describe("extraction tamper resistance", () => {
+  it("never calls Array.prototype.push and bounds blocks against a hostile DOM", () => {
+    const elements = Array.from({ length: 20 }, (_, i) =>
+      fakeElement({ tagName: "P", text: `block ${i}` }),
+    );
+    const originalPush = Array.prototype.push;
+    let pushCalls = 0;
+    let raw: ReturnType<typeof EXTRACT_BLOCKS_SNIPPET> | null = null;
+    Array.prototype.push = function (this: any[], ...args: any[]) {
+      pushCalls++;
+      for (let i = 0; i < 5000; i++) originalPush.call(this, "x".repeat(100));
+      return originalPush.apply(this, args);
+    } as typeof Array.prototype.push;
+    try {
+      raw = withFakeDom(
+        {
+          document: { querySelectorAll: () => elements },
+          getComputedStyle: (el: any) => el._computed,
+        },
+        () =>
+          EXTRACT_BLOCKS_SNIPPET({
+            maxBlocks: 3,
+            maxTextChars: 160,
+            maxStyleChars: 120,
+          }),
+      );
+    } finally {
+      Array.prototype.push = originalPush;
+    }
+    expect(pushCalls).toBe(0);
+    expect(raw!.blocks).toHaveLength(3);
+    expect(raw!.truncated).toBe(true);
+    expect(JSON.stringify(raw).length).toBeLessThan(10_000);
+  });
+
+  it("bounds a hostile querySelectorAll collection before allocating output", () => {
+    const raw = withFakeDom(
+      {
+        document: { querySelectorAll: () => ({ length: 1_000_000_000 }) },
+        getComputedStyle: () => ({}),
+      },
+      () => EXTRACT_BLOCKS_SNIPPET({ maxBlocks: 400 }),
+    );
+    expect(raw.blocks).toEqual([]);
+    expect(raw.scanned).toBe(20_000);
+    expect(raw.truncated).toBe(true);
+    expect(JSON.stringify(raw).length).toBeLessThan(500);
+  });
+
+  it("caps document.images and never calls Array.from or push in WAIT_READY", async () => {
+    const originalFrom = Array.from;
+    const originalPush = Array.prototype.push;
+    const g = globalThis as any;
+    const savedDocument = g.document;
+    let fromCalls = 0;
+    let pushCalls = 0;
+    const images: any = {
+      length: 1_000_000_000,
+      0: { complete: false, addEventListener() {} },
+      1: { complete: false, addEventListener() {} },
+      2: { complete: false, addEventListener() {} },
+    };
+    g.document = { images };
+    Array.from = function () {
+      fromCalls++;
+      throw new Error("Array.from must not be called");
+    } as typeof Array.from;
+    Array.prototype.push = function () {
+      pushCalls++;
+      return 0;
+    } as typeof Array.prototype.push;
+    let promise: Promise<boolean>;
+    try {
+      promise = WAIT_READY_SNIPPET({ timeoutMs: 20 });
+    } finally {
+      Array.from = originalFrom;
+      Array.prototype.push = originalPush;
+      g.document = savedDocument;
+    }
+    const result = await promise!;
+    expect(result).toBe(true);
+    expect(fromCalls).toBe(0);
+    expect(pushCalls).toBe(0);
+  });
+});
+
 describe("verifyFidelity (fake Playwright)", () => {
   const refBlocks = [
     rawText("h1", "Hello world", rect(0, 0, 400, 60), {
@@ -711,6 +1047,9 @@ describe("verifyFidelity (fake Playwright)", () => {
     expect(result.error).toBeUndefined();
     expect(result.limitations.some((l) => l.includes("no anti-alias filter"))).toBe(true);
     expect(result.limitations.some((l) => l.includes("evidence only"))).toBe(true);
+    expect(result.limitations.some((l) => l.includes("off-canvas") && l.includes("clipped"))).toBe(
+      true,
+    );
     expect("error" in result).toBe(false);
     expect(fake.gotoCalls.map((c) => [c.kind, c.url, c.waitUntil])).toEqual([
       ["reference", "https://ref.test/page?secret=1", "load"],
@@ -988,5 +1327,124 @@ describe("verifyFidelity (fake Playwright)", () => {
     expect(result.metrics).toEqual(emptyFidelityMetrics());
     expect(result.error).toContain("context creation exploded");
     expect(result.error).not.toContain("abc123");
+  });
+
+  it("launches Chromium behind the shared proxy and installs the tamper guard", async () => {
+    const fake = fakePlaywright({
+      refRaw: extraction(refBlocks),
+      buildRaw: extraction(buildBlocks),
+    });
+    const result = await verifyFidelity({
+      referenceUrl: "https://ref.test",
+      buildUrl: "https://build.test",
+      proxyServer: "http://127.0.0.1:4321",
+      includePixels: false,
+      loader: fake.loader,
+    });
+    expect(result.status).toBe("comparable");
+    expect(fake.launches).toEqual([
+      { proxy: { server: "http://127.0.0.1:4321", bypass: "<-loopback>" } },
+    ]);
+    const refPage = fake.contexts[0]!.page as any;
+    const scripts = refPage.addInitScript.mock.calls.map((call: any[]) => call[0]);
+    expect(
+      scripts.some(
+        (script: any) =>
+          typeof script === "string" &&
+          script.includes("__awwwards_fidelity_guard_") &&
+          script.includes("configurable:false"),
+      ),
+    ).toBe(true);
+    const extractCall = fake.evaluations.find(
+      (e) =>
+        e.kind === "reference" &&
+        e.arg &&
+        typeof e.arg === "object" &&
+        "maxBlocks" in e.arg,
+    );
+    expect(typeof extractCall!.arg.tamperGuardKey).toBe("string");
+  });
+
+  it("pins the 120s default budget covering two worst-case navigations", () => {
+    expect(FIDELITY_LIMITS.defaultTimeoutMs).toBe(120_000);
+    expect(FIDELITY_LIMITS.defaultTimeoutMs).toBeGreaterThan(
+      2 * FIDELITY_LIMITS.gotoTimeoutMs,
+    );
+  });
+
+  it("returns inconclusive promptly on client abort and closes browser resources", async () => {
+    const controller = new AbortController();
+    const fake = fakePlaywright({
+      refGotoHang: true,
+      onGoto: (kind) => {
+        if (kind === "reference") controller.abort();
+      },
+    });
+    const started = Date.now();
+    const result = await verifyFidelity({
+      referenceUrl: "https://ref.test",
+      buildUrl: "https://build.test",
+      loader: fake.loader,
+      signal: controller.signal,
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(result.status).toBe("inconclusive");
+    expect(result.error).toContain("cancelled");
+    expect(result.metrics).toEqual(emptyFidelityMetrics());
+    expect(fake.closed).toContain("browser");
+    expect(fake.closed).toContain("reference-context");
+    expect(fake.closed).toContain("reference-page");
+  });
+
+  it("aborts a pending settle wait promptly on cancellation", async () => {
+    const controller = new AbortController();
+    const fake = fakePlaywright({
+      refWaitHang: true,
+      onWait: (kind) => {
+        if (kind === "reference") controller.abort();
+      },
+    });
+    const started = Date.now();
+    const result = await verifyFidelity({
+      referenceUrl: "https://ref.test",
+      buildUrl: "https://build.test",
+      loader: fake.loader,
+      signal: controller.signal,
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(result.status).toBe("inconclusive");
+    expect(result.error).toContain("cancelled");
+    expect(fake.closed).toContain("browser");
+    expect(fake.closed).toContain("reference-context");
+  });
+
+  it("returns cancelled without launching when the signal is already aborted", async () => {
+    const loader = vi.fn();
+    const result = await verifyFidelity({
+      referenceUrl: "https://ref.test",
+      buildUrl: "https://build.test",
+      loader,
+      signal: AbortSignal.abort(),
+    });
+    expect(result.status).toBe("inconclusive");
+    expect(result.error).toContain("cancelled");
+    expect(loader).not.toHaveBeenCalled();
+  });
+
+  it("closes browser/context/page when the deadline fires after the browser opened", async () => {
+    const fake = fakePlaywright({ refGotoHang: true });
+    const started = Date.now();
+    const result = await verifyFidelity({
+      referenceUrl: "https://ref.test",
+      buildUrl: "https://build.test",
+      loader: fake.loader,
+      timeoutMs: 40,
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(result.status).toBe("inconclusive");
+    expect(result.error).toContain("deadline");
+    expect(fake.closed).toContain("browser");
+    expect(fake.closed).toContain("reference-context");
+    expect(fake.closed).toContain("reference-page");
   });
 });

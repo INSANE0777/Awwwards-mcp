@@ -507,9 +507,141 @@ function sceneErrorResult(reason: string): Scene3dVerifyResult {
 // Scene-enabled verification may not make an unguarded request. When the guard
 // refuses either URL, no page is acquired and this report says so instead of
 // inventing bands or motion; the scene gate carries the same reason.
+// Local URL redaction for evidence/error text. verify-build keeps zero runtime
+// imports (see module header), so this mirrors public-net's redactUrlsInText
+// contract in a linear scan: credentials, query, hash and data payloads are
+// stripped from the FULL string before any length cap.
+const EVIDENCE_URL_START = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:)/i;
+
+function trimEvidenceUrlInput(value: unknown): string {
+  return String(value ?? "")
+    .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+    .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+}
+
+function redactBareEvidenceUrl(value: string): string {
+  let out = value.replace(/[?#][\s\S]*$/, "");
+  out = out.replace(/\/\/[^/\s?#]*@/g, "//");
+  return out;
+}
+
+function redactOpaqueEvidenceUrl(scheme: string, rest: string): string {
+  const body = rest.trim();
+  if (!body) return `${scheme}:`;
+  if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+    return `${scheme}:${redactEvidenceUrl(body)}`;
+  }
+  const httpIndex = body.search(/https?:\/\//i);
+  if (httpIndex !== -1) return `${scheme}:${redactEvidenceUrl(body.slice(httpIndex))}`;
+  const cleaned = redactBareEvidenceUrl(body).replace(/^[^/@\s]+@/, "");
+  return `${scheme}:${cleaned}`;
+}
+
+function redactEvidenceUrl(value: string): string {
+  const raw = trimEvidenceUrlInput(value);
+  if (/^data:/i.test(raw)) {
+    const match = /^data:([^;,#?]*)/i.exec(raw);
+    let mime = match && match[1] ? match[1].trim().toLowerCase() : "";
+    mime = mime.replace(/[\s\u0000-\u001f\u007f]/g, "").slice(0, 120);
+    return mime ? `data:${mime}` : "data:";
+  }
+  const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+  if (opaque) return redactOpaqueEvidenceUrl(opaque[1]!.toLowerCase(), opaque[2]!);
+  try {
+    const url = new URL(raw);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return redactBareEvidenceUrl(raw);
+  }
+}
+
+function findEvidenceDataUrlEnd(text: string, start: number): number {
+  const len = text.length;
+  const previous = start > 0 ? text.charAt(start - 1) : "";
+  if (previous === '"' || previous === "'" || previous === "`") {
+    let i = start;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === previous) {
+        const next = text.charAt(i + 1);
+        if (!next || /[\s),;.:?!>/\}\\]`]/.test(next)) {
+          let nextQuote = -1;
+          for (let j = i + 1; j < len; j++) {
+            const jc = text.charAt(j);
+            if (jc === "\\") {
+              j++;
+              continue;
+            }
+            if (jc === previous) {
+              nextQuote = j;
+              break;
+            }
+          }
+          if (nextQuote === -1) return i;
+          if (!/[?#<>]/.test(text.slice(i + 1, nextQuote))) return i;
+        }
+      }
+      i++;
+    }
+    return len;
+  }
+  let i = start;
+  while (i < len) {
+    const c = text.charAt(i);
+    if (c === "\n" || c === "\r" || c === ")") return i;
+    i++;
+  }
+  return len;
+}
+
+function redactEvidenceText(value: unknown): string {
+  const text = String(value ?? "");
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    const rest = text.slice(cursor);
+    const match = EVIDENCE_URL_START.exec(rest);
+    if (!match) {
+      out += rest;
+      break;
+    }
+    const start = cursor + match.index;
+    out += text.slice(cursor, start);
+    if (/^data:/i.test(match[0])) {
+      const end = findEvidenceDataUrlEnd(text, start);
+      out += redactEvidenceUrl(text.slice(start, end));
+      cursor = end;
+      continue;
+    }
+    let end = start + match[0].length;
+    while (end < text.length && !/[\s"'<>`]/.test(text.charAt(end))) end++;
+    let trimmed = end;
+    while (trimmed > start && /[),.;:\]}]$/.test(text.charAt(trimmed - 1))) trimmed--;
+    if (trimmed <= start) {
+      out += text.slice(start, end);
+    } else {
+      out += redactEvidenceUrl(text.slice(start, trimmed)) + text.slice(trimmed, end);
+    }
+    cursor = end;
+  }
+  return out;
+}
+
+const sanitizeEvidenceReason = (value: unknown, maxChars = 500): string =>
+  redactEvidenceText(value).replace(/\s+/g, " ").trim().slice(0, maxChars);
+
 // Fidelity failure must never fail the legacy verification: degrade to a
 // well-formed inconclusive result (same shape as fidelity.ts's inconclusive).
 function fidelityErrorResult(reason: string): FidelityResult {
+  const safe = sanitizeEvidenceReason(reason, 500) || "fidelity comparison failed";
   return {
     status: "inconclusive",
     metrics: {
@@ -531,9 +663,189 @@ function fidelityErrorResult(reason: string): FidelityResult {
     },
     deltas: [],
     pixel: null,
-    limitations: [reason],
-    error: reason,
+    limitations: [safe],
+    error: safe,
   };
+}
+
+const FIDELITY_METRIC_KEYS = [
+  "blockMatch",
+  "text",
+  "position",
+  "overlap",
+  "size",
+  "color",
+  "style",
+] as const;
+
+const malformedFidelityResult = (): FidelityResult =>
+  fidelityErrorResult("fidelity comparison returned a malformed result");
+
+function normalizeFidelityRect(raw: unknown): FidelityResult["deltas"][number]["referenceRect"] {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("bad rect");
+  const rec = raw as Record<string, unknown>;
+  const x = rec.x;
+  const y = rec.y;
+  const width = rec.width;
+  const height = rec.height;
+  if (
+    typeof x !== "number" ||
+    !Number.isFinite(x) ||
+    typeof y !== "number" ||
+    !Number.isFinite(y) ||
+    typeof width !== "number" ||
+    !Number.isFinite(width) ||
+    typeof height !== "number" ||
+    !Number.isFinite(height)
+  ) {
+    throw new Error("bad rect");
+  }
+  return { x, y, width, height };
+}
+
+function normalizeFidelityDelta(raw: unknown): FidelityResult["deltas"][number] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("bad delta");
+  const rec = raw as Record<string, unknown>;
+  const status = rec.status;
+  if (status !== "matched" && status !== "reference-only" && status !== "build-only") {
+    throw new Error("bad delta status");
+  }
+  const kind = rec.kind;
+  if (kind !== "text" && kind !== "media") throw new Error("bad delta kind");
+  if (typeof rec.label !== "string") throw new Error("bad delta label");
+  const nullableIndex = (v: unknown): number | null => {
+    if (v === null) return null;
+    if (typeof v !== "number" || !Number.isFinite(v)) throw new Error("bad delta index");
+    return v;
+  };
+  const nullableNumber = (v: unknown): number | null => {
+    if (v === null) return null;
+    if (typeof v !== "number" || !Number.isFinite(v)) throw new Error("bad delta number");
+    return v;
+  };
+  if (!Array.isArray(rec.changedStyles) || rec.changedStyles.some((v) => typeof v !== "string")) {
+    throw new Error("bad changedStyles");
+  }
+  if (!Array.isArray(rec.issues) || rec.issues.some((v) => typeof v !== "string")) {
+    throw new Error("bad issues");
+  }
+  if (typeof rec.severity !== "number" || !Number.isFinite(rec.severity)) {
+    throw new Error("bad delta severity");
+  }
+  return {
+    status,
+    kind,
+    label: redactEvidenceText(rec.label),
+    referenceIndex: nullableIndex(rec.referenceIndex),
+    buildIndex: nullableIndex(rec.buildIndex),
+    referenceRect: normalizeFidelityRect(rec.referenceRect),
+    buildRect: normalizeFidelityRect(rec.buildRect),
+    rectDelta: normalizeFidelityRect(rec.rectDelta),
+    textSimilarity: nullableNumber(rec.textSimilarity),
+    overlap: nullableNumber(rec.overlap),
+    colorDelta: nullableNumber(rec.colorDelta),
+    changedStyles: [...(rec.changedStyles as string[])],
+    issues: [...(rec.issues as string[])],
+    severity: rec.severity,
+  };
+}
+
+/** Validate/coerce an injected fidelity result so a malformed shape degrades to inconclusive. */
+function normalizeFidelityResult(raw: unknown): FidelityResult {
+  try {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return malformedFidelityResult();
+    const rec = raw as Record<string, unknown>;
+    const status = rec.status;
+    if (status !== "comparable" && status !== "inconclusive") return malformedFidelityResult();
+    const metricsRaw = rec.metrics;
+    if (!metricsRaw || typeof metricsRaw !== "object" || Array.isArray(metricsRaw)) {
+      return malformedFidelityResult();
+    }
+    const metricSource = metricsRaw as Record<string, unknown>;
+    const metrics = {} as FidelityResult["metrics"];
+    for (const key of FIDELITY_METRIC_KEYS) {
+      const value = metricSource[key];
+      if (value === null) metrics[key] = null;
+      else if (typeof value === "number" && Number.isFinite(value)) metrics[key] = value;
+      else return malformedFidelityResult();
+    }
+    const countsRaw = rec.counts;
+    if (!countsRaw || typeof countsRaw !== "object" || Array.isArray(countsRaw)) {
+      return malformedFidelityResult();
+    }
+    const countsSource = countsRaw as Record<string, unknown>;
+    const countNum = (value: unknown): number => {
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new Error("bad count");
+      }
+      return Math.trunc(value);
+    };
+    let counts: FidelityResult["counts"];
+    try {
+      counts = {
+        referenceBlocks: countNum(countsSource.referenceBlocks),
+        buildBlocks: countNum(countsSource.buildBlocks),
+        matched: countNum(countsSource.matched),
+        refOnly: countNum(countsSource.refOnly),
+        buildOnly: countNum(countsSource.buildOnly),
+        truncated: countsSource.truncated === true,
+      };
+    } catch {
+      return malformedFidelityResult();
+    }
+    if (!Array.isArray(rec.deltas)) return malformedFidelityResult();
+    let deltas: FidelityResult["deltas"];
+    try {
+      deltas = rec.deltas.map((delta) => normalizeFidelityDelta(delta));
+    } catch {
+      return malformedFidelityResult();
+    }
+    if (!("pixel" in rec)) return malformedFidelityResult();
+    let pixel: FidelityResult["pixel"] = null;
+    if (rec.pixel !== null) {
+      if (typeof rec.pixel !== "object" || Array.isArray(rec.pixel)) {
+        return malformedFidelityResult();
+      }
+      const p = rec.pixel as Record<string, unknown>;
+      const fields = [
+        p.width,
+        p.height,
+        p.changedPixelFraction,
+        p.meanAbsoluteChannelError,
+        p.threshold,
+      ];
+      if (fields.some((v) => typeof v !== "number" || !Number.isFinite(v))) {
+        return malformedFidelityResult();
+      }
+      pixel = {
+        width: p.width as number,
+        height: p.height as number,
+        changedPixelFraction: p.changedPixelFraction as number,
+        meanAbsoluteChannelError: p.meanAbsoluteChannelError as number,
+        threshold: p.threshold as number,
+      };
+    }
+    if (
+      !Array.isArray(rec.limitations) ||
+      rec.limitations.some((v) => typeof v !== "string")
+    ) {
+      return malformedFidelityResult();
+    }
+    const limitations = [...(rec.limitations as string[])];
+    const error = typeof rec.error === "string" ? redactEvidenceText(rec.error) : undefined;
+    return {
+      status,
+      metrics,
+      counts,
+      deltas,
+      pixel,
+      limitations,
+      ...(error ? { error } : {}),
+    };
+  } catch {
+    return malformedFidelityResult();
+  }
 }
 
 function sceneGuardUnavailableReport(
@@ -639,27 +951,41 @@ async function rulesEvidenceLine(
 }
 
 // One evidence line for the opt-in fidelity block; null metrics print as n/a
-// (never a fabricated 1).
+// (never a fabricated 1). Reason text is redacted before capping and malformed
+// result shapes fail closed instead of throwing.
 export function fidelityEvidenceLine(f: FidelityResult): string {
-  const clean = (s: string): string =>
-    String(s ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 240);
-  if (f.status !== "comparable") {
-    return `fidelity: inconclusive (${clean(f.error ?? f.limitations[0] ?? "no comparable blocks")})`;
+  try {
+    if (!f || typeof f !== "object") {
+      return "fidelity: inconclusive (malformed fidelity result)";
+    }
+    const clean = (s: unknown): string => sanitizeEvidenceReason(s, 240);
+    if (f.status !== "comparable") {
+      const firstLimitation =
+        Array.isArray(f.limitations) && typeof f.limitations[0] === "string"
+          ? f.limitations[0]
+          : "";
+      const reason =
+        (typeof f.error === "string" && f.error) || firstLimitation || "no comparable blocks";
+      return `fidelity: inconclusive (${clean(reason)})`;
+    }
+    const metric = (v: unknown): string =>
+      typeof v === "number" && Number.isFinite(v) ? v.toFixed(2) : "n/a";
+    const m = f.metrics && typeof f.metrics === "object" ? f.metrics : ({} as FidelityResult["metrics"]);
+    const c = f.counts && typeof f.counts === "object" ? f.counts : ({} as FidelityResult["counts"]);
+    const num = (v: unknown): number =>
+      typeof v === "number" && Number.isFinite(v) ? v : 0;
+    const p = f.pixel && typeof f.pixel === "object" ? f.pixel : null;
+    const pixel = p
+      ? `changed=${num(p.changedPixelFraction).toFixed(4)} mae=${num(p.meanAbsoluteChannelError).toFixed(4)}`
+      : "n/a";
+    return (
+      `fidelity: comparable (matched=${num(c.matched)} ref=${num(c.referenceBlocks)} build=${num(c.buildBlocks)} refOnly=${num(c.refOnly)} buildOnly=${num(c.buildOnly)}; ` +
+      `blockMatch=${metric(m.blockMatch)} text=${metric(m.text)} position=${metric(m.position)} overlap=${metric(m.overlap)} size=${metric(m.size)} color=${metric(m.color)} style=${metric(m.style)}; ` +
+      `pixel ${pixel}${c.truncated === true ? "; truncated" : ""})`
+    );
+  } catch {
+    return "fidelity: inconclusive (fidelity evidence could not be formatted)";
   }
-  const metric = (v: number | null): string => (v === null ? "n/a" : v.toFixed(2));
-  const m = f.metrics;
-  const c = f.counts;
-  const pixel = f.pixel
-    ? `changed=${f.pixel.changedPixelFraction.toFixed(4)} mae=${f.pixel.meanAbsoluteChannelError.toFixed(4)}`
-    : "n/a";
-  return (
-    `fidelity: comparable (matched=${c.matched} ref=${c.referenceBlocks} build=${c.buildBlocks} refOnly=${c.refOnly} buildOnly=${c.buildOnly}; ` +
-    `blockMatch=${metric(m.blockMatch)} text=${metric(m.text)} position=${metric(m.position)} overlap=${metric(m.overlap)} size=${metric(m.size)} color=${metric(m.color)} style=${metric(m.style)}; ` +
-    `pixel ${pixel}${c.truncated ? "; truncated" : ""})`
-  );
 }
 
 export async function verifyBuild(
@@ -946,26 +1272,26 @@ export async function verifyBuild(
             buildUrl: args.buildUrl,
             ...(args.viewport ? { viewport: args.viewport } : {}),
             ...(args.waitStrategy ? { waitStrategy: args.waitStrategy } : {}),
+            ...(proxyServer ? { proxyServer } : {}),
+            ...(args.signal ? { signal: args.signal } : {}),
           });
-          fidelity =
-            result && typeof result === "object" && "status" in result
-              ? result
-              : fidelityErrorResult("fidelity comparison returned no result");
+          fidelity = normalizeFidelityResult(result);
         }
       } catch (err) {
-        const raw = (err instanceof Error ? err.message : String(err))
-          .replace(/\s+/g, " ")
-          .trim();
-        let reason = raw.slice(0, 500);
-        try {
-          const { redactUrlsInText } = await import("./public-net.js");
-          reason = redactUrlsInText(reason);
-        } catch {
-          /* keep the bounded reason if the redaction helper cannot be loaded */
-        }
+        // Redact the FULL reason first, then cap: slicing a credential URL
+        // before redaction can cut it before '@' and leak the userinfo prefix.
+        const reason = sanitizeEvidenceReason(
+          err instanceof Error ? err.message : String(err),
+          500,
+        );
         fidelity = fidelityErrorResult(reason || "fidelity comparison failed");
       }
-      fidelityLine = fidelityEvidenceLine(fidelity);
+      try {
+        fidelityLine = fidelityEvidenceLine(fidelity);
+      } catch {
+        fidelity = fidelityErrorResult("fidelity evidence could not be formatted");
+        fidelityLine = fidelityEvidenceLine(fidelity);
+      }
     }
 
     return {

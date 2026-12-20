@@ -1154,6 +1154,252 @@ describe("verifyBuild orchestrator", () => {
       expect(line).toContain("pixel n/a");
       expect(line).toContain("truncated");
     });
+
+    it("degrades malformed injected fidelity results to inconclusive without failing the report", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+      const throwing = {};
+      Object.defineProperty(throwing, "status", {
+        enumerable: true,
+        get() {
+          throw new Error("getter boom https://user:pass@secret.test/x?token=abc123");
+        },
+      });
+      const malformedCases: Array<[string, unknown]> = [
+        ["null", null],
+        ["missing fields", { status: "comparable" }],
+        ["bad status", { status: "weird" }],
+        ["bad metrics", { ...fakeFidelity(), metrics: null }],
+        ["bad deltas", { ...fakeFidelity(), deltas: "nope" }],
+        ["missing pixel", { ...fakeFidelity(), pixel: undefined }],
+        ["bad pixel", { ...fakeFidelity(), pixel: { width: 1440 } }],
+        ["getter throw", throwing],
+      ];
+      for (const [label, bad] of malformedCases) {
+        const report = await verifyBuild({
+          ...common,
+          fidelity: true,
+          fidelityFn: async () => bad as FidelityResult,
+          ...offlineEvidence,
+        });
+        expect("error" in report, label).toBe(false);
+        if ("error" in report) continue;
+        expect(report.overall, label).toBe(control.overall);
+        expect(report.verdict, label).toBe(control.verdict);
+        expect(report.bands, label).toEqual(control.bands);
+        expect(report.motion, label).toEqual(control.motion);
+        expect(report.evidence.slice(0, control.evidence.length), label).toEqual(
+          control.evidence,
+        );
+        expect(report.evidence.at(-1), label).toMatch(/^fidelity: inconclusive \(/);
+        const f = report.fidelity!;
+        expect(f.status, label).toBe("inconclusive");
+        expect(Object.values(f.metrics).every((v) => v === null), label).toBe(true);
+        expect(f.counts, label).toEqual({
+          referenceBlocks: 0,
+          buildBlocks: 0,
+          matched: 0,
+          refOnly: 0,
+          buildOnly: 0,
+          truncated: false,
+        });
+        expect(f.deltas, label).toEqual([]);
+        expect(f.pixel, label).toBeNull();
+        expect(JSON.stringify(report), label).not.toContain("user:pass");
+        expect(JSON.stringify(report), label).not.toContain("abc123");
+      }
+    });
+
+    it("redacts long credential URLs before the 500-char cap and in fidelityEvidenceLine", async () => {
+      const error =
+        "p".repeat(450) +
+        " https://user:s3cr3t" +
+        "u".repeat(80) +
+        "@host.test/path?token=abc123#frag";
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(error);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["s3cr3t", "token", "abc123", "frag", "user:"]) {
+        expect(serialized).not.toContain(secret);
+      }
+      expect(report.fidelity!.error).toContain("https://host.test/path");
+      expect(report.evidence.at(-1)).not.toContain("s3cr3t");
+
+      const direct = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error:
+          "x".repeat(180) +
+          " https://user:s3cr3t" +
+          "u".repeat(40) +
+          "@host.test/path?token=abc123#frag",
+        limitations: ["leaked"],
+      });
+      expect(direct).toMatch(/^fidelity: inconclusive \(/);
+      for (const secret of ["s3cr3t", "token", "abc123", "frag", "user:"]) {
+        expect(direct).not.toContain(secret);
+      }
+
+      const dataLine = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error:
+          "failed at data:image/png;base64,AAAA1234 and https://user:pass@host.test/p?token=abc",
+        limitations: [],
+      });
+      expect(dataLine).toContain("data:image/png");
+      expect(dataLine).not.toContain("AAAA1234");
+      expect(dataLine).not.toContain("base64");
+      expect(dataLine).not.toContain("user:pass");
+      expect(dataLine).not.toContain("token");
+    });
+
+    it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
+      const controller = new AbortController();
+      let seen: AbortSignal | undefined;
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        signal: controller.signal,
+        fidelityFn: async (args) => {
+          seen = args.signal;
+          return fakeFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(seen).toBe(controller.signal);
+      expect(report.fidelity!.status).toBe("comparable");
+
+      const aborted = new AbortController();
+      let fidelityCalls = 0;
+      const cancelled = await verifyBuild({
+        ...common,
+        fidelity: true,
+        signal: aborted.signal,
+        scrollFn: async () => {
+          aborted.abort();
+          return scrollCensus();
+        },
+        fidelityFn: async () => {
+          fidelityCalls++;
+          return fakeFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in cancelled).toBe(false);
+      if ("error" in cancelled) return;
+      expect(fidelityCalls).toBe(0);
+      expect(cancelled.fidelity!.status).toBe("inconclusive");
+      expect(cancelled.fidelity!.error).toContain("cancelled by the client");
+      expect(cancelled.verdict).toMatch(/pass|warn|fail/);
+    });
+
+    it("passes the scene3d guard proxy to the default fidelity browser launch", async () => {
+      const launches: Array<{ proxy?: { server?: string; bypass?: string } } | undefined> = [];
+      let sceneProxyUrl = "";
+      let contextIndex = 0;
+      const fakePage = (kind: string) => ({
+        setDefaultTimeout() {},
+        addInitScript: async () => undefined,
+        goto: async () => undefined,
+        waitForTimeout: async () => undefined,
+        screenshot: async () => Buffer.from([1, 2, 3]),
+        evaluate: async (_fn: unknown, arg: any) => {
+          if (kind === "comparator") {
+            return {
+              width: 1440,
+              height: 900,
+              changedPixelFraction: 0,
+              meanAbsoluteChannelError: 0,
+              threshold: 0.1,
+            };
+          }
+          if (arg && typeof arg === "object" && "maxBlocks" in arg) {
+            return {
+              blocks: [
+                {
+                  kind: "text",
+                  tag: "h1",
+                  text: "Fixture",
+                  rect: { x: 0, y: 0, width: 200, height: 40 },
+                  styles: { color: "rgb(0, 0, 0)" },
+                },
+              ],
+              truncated: false,
+              textTruncated: false,
+              styleTruncated: false,
+              scanned: 1,
+            };
+          }
+          return true;
+        },
+        close: async () => undefined,
+      });
+      const browser = {
+        newContext: async () => {
+          const index = contextIndex++;
+          const kind = index === 0 ? "reference" : index === 1 ? "build" : "comparator";
+          return {
+            newPage: async () => fakePage(kind),
+            close: async () => undefined,
+            route: async () => undefined,
+            on() {},
+          };
+        },
+        close: async () => undefined,
+      };
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        scene3d: {
+          referenceCaptureId: "scene-mg2k3j4p-0123abcd",
+          buildSelector: "#scene",
+        },
+        resolveHost: async () => ["93.184.216.34"],
+        loader: async () => ({
+          chromium: {
+            launch: async (options?: { proxy?: { server?: string; bypass?: string } }) => {
+              launches.push(options);
+              return browser;
+            },
+          },
+        }),
+        sceneFn: async (sceneArgs) => {
+          sceneProxyUrl = sceneArgs.networkGuard?.proxy.url ?? "";
+          return {
+            status: "comparable" as const,
+            verdict: "within-tolerance" as const,
+            requested: 1,
+            compared: 1,
+            checkpoints: [],
+            coverage: { status: "complete" as const, collected: 1, excluded: 0, limitations: [] },
+            limitations: [],
+          };
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(sceneProxyUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(launches).toHaveLength(1);
+      expect(launches[0]?.proxy).toEqual({
+        server: sceneProxyUrl,
+        bypass: "<-loopback>",
+      });
+      expect(report.scene3d?.status).toBe("comparable");
+      expect(report.fidelity?.status).toBe("comparable");
+    });
   });
 });
 

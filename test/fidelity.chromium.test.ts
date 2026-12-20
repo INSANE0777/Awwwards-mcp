@@ -38,6 +38,46 @@ svg { display: block; margin: 30px 60px; }
 <svg width="120" height="60"><rect width="120" height="60" fill="rgb(30, 120, 220)"/></svg>
 </body></html>`;
 
+const hiddenHtml = `<!doctype html><html><head><style>
+html, body { margin: 0; padding: 0; background: rgb(255, 255, 255); }
+p { margin: 0 60px; font: 400 18px/1.4 Arial, sans-serif; color: rgb(68, 68, 68); }
+</style></head><body>
+<div style="opacity: 0.5"><p>Visible nested half</p></div>
+<p>Visible base</p>
+<div style="opacity: 0"><p>Hidden ancestor opacity</p></div>
+<div style="visibility: hidden"><p>Hidden ancestor visibility</p></div>
+<div style="display: none"><p>Hidden ancestor display</p></div>
+</body></html>`;
+
+const visibleOnlyHtml = `<!doctype html><html><head><style>
+html, body { margin: 0; padding: 0; background: rgb(255, 255, 255); }
+p { margin: 0 60px; font: 400 18px/1.4 Arial, sans-serif; color: rgb(68, 68, 68); }
+</style></head><body>
+<div style="opacity: 0.5"><p>Visible nested half</p></div>
+<p>Visible base</p>
+</body></html>`;
+
+const tamperedHtml = `<!doctype html><html><head><style>
+html, body { margin: 0; padding: 0; background: rgb(255, 255, 255); }
+h1 { margin: 40px 60px; font: 700 40px/1.2 Arial, sans-serif; color: rgb(17, 17, 17); }
+p { margin: 0 60px; font: 400 18px/1.4 Arial, sans-serif; color: rgb(68, 68, 68); }
+svg { display: block; margin: 30px 60px; }
+</style></head><body>
+<script>
+Object.defineProperty(document, "images", {
+  configurable: true,
+  get: function () { return { length: 1000000000 }; }
+});
+document.querySelectorAll = function () { return { length: 1000000000 }; };
+window.getComputedStyle = function () { throw new Error("tampered getComputedStyle"); };
+Element.prototype.getBoundingClientRect = function () { throw new Error("tampered rect"); };
+Element.prototype.closest = function () { throw new Error("tampered closest"); };
+</script>
+<h1>Design rebuilt</h1>
+<p>Fidelity comparison fixture paragraph.</p>
+<svg width="120" height="60"><rect width="120" height="60" fill="rgb(30, 120, 220)"/></svg>
+</body></html>`;
+
 let server: ReturnType<typeof createServer> | null = null;
 let baseUrl = "";
 if (available) {
@@ -46,6 +86,9 @@ if (available) {
     res.setHeader("content-type", "text/html; charset=utf-8");
     if (path === "/reference" || path === "/reference-copy") res.end(referenceHtml);
     else if (path === "/changed") res.end(changedHtml);
+    else if (path === "/hidden") res.end(hiddenHtml);
+    else if (path === "/visible") res.end(visibleOnlyHtml);
+    else if (path === "/tampered") res.end(tamperedHtml);
     else {
       res.statusCode = 404;
       res.end("not found");
@@ -114,6 +157,46 @@ describe("verifyFidelity Chromium parity", () => {
       expect(heading!.overlap).not.toBeNull();
       expect(result.pixel).not.toBeNull();
       expect(result.pixel!.changedPixelFraction).toBeGreaterThan(0.001);
+    },
+    60_000,
+  );
+
+  it.skipIf(!available)(
+    "excludes content hidden by ancestor opacity, visibility or display from blocks and counts",
+    async () => {
+      const result = await verifyFidelity({
+        referenceUrl: `${baseUrl}/hidden`,
+        buildUrl: `${baseUrl}/visible`,
+        includePixels: false,
+      });
+      expect(result.status).toBe("comparable");
+      expect(result.counts.referenceBlocks).toBe(2);
+      expect(result.counts.buildBlocks).toBe(2);
+      expect(result.counts.matched).toBe(2);
+      expect(result.counts.refOnly).toBe(0);
+      expect(result.counts.buildOnly).toBe(0);
+      const serialized = JSON.stringify(result.deltas);
+      expect(serialized).not.toContain("Hidden ancestor");
+    },
+    60_000,
+  );
+
+  it.skipIf(!available)(
+    "resists hostile page tampering with document.images, querySelectorAll and DOM probes",
+    async () => {
+      const result = await verifyFidelity({
+        referenceUrl: `${baseUrl}/tampered`,
+        buildUrl: `${baseUrl}/tampered`,
+      });
+      expect(result.status).toBe("comparable");
+      expect(result.error).toBeUndefined();
+      expect(result.counts.referenceBlocks).toBeGreaterThanOrEqual(3);
+      expect(result.counts.referenceBlocks).toBeLessThanOrEqual(400);
+      expect(result.counts.buildBlocks).toBe(result.counts.referenceBlocks);
+      expect(result.metrics.blockMatch).toBeGreaterThan(0.98);
+      expect(result.deltas).toEqual([]);
+      expect(result.pixel).not.toBeNull();
+      expect(JSON.stringify(result).length).toBeLessThan(100_000);
     },
     60_000,
   );

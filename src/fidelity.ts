@@ -4,8 +4,9 @@
 // overall/verdict stay structure+motion. Every failure degrades to an
 // inconclusive result instead of throwing; Playwright stays an optional
 // lazily-imported dependency and URLs/errors are redacted before returning.
+import { randomUUID } from "node:crypto";
 import { CAPTURE_INSTALL_HINT } from "./capture.js";
-import { redactUrlsInText } from "./public-net.js";
+import { redactCssUrls, redactUrlsInText } from "./public-net.js";
 import { installSnippetShims, type WaitStrategy } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
 
@@ -91,12 +92,18 @@ export interface VerifyFidelityOptions {
   timeoutMs?: number;
   maxBlocks?: number;
   includePixels?: boolean;
+  /** Shared scene3d guard loopback proxy; all fidelity browser traffic uses it. */
+  proxyServer?: string;
+  /** Client cancellation; an abort closes browser resources and returns inconclusive. */
+  signal?: AbortSignal;
 }
 
 export type VerifyFidelityFn = (args: VerifyFidelityOptions) => Promise<FidelityResult>;
 
 export const FIDELITY_LIMITS = {
-  defaultTimeoutMs: 60_000,
+  // Covers two worst-case 45s navigations plus settles, readiness waits and
+  // screenshots while staying well inside the hard maxTimeoutMs bound.
+  defaultTimeoutMs: 120_000,
   maxTimeoutMs: 600_000,
   closeGraceMs: 3_000,
   defaultMaxBlocks: 400,
@@ -104,6 +111,8 @@ export const FIDELITY_LIMITS = {
   scanLimit: 20_000,
   maxTextChars: 160,
   maxStyleChars: 120,
+  // Keep in sync with the in-page maxPayload literal in EXTRACT_BLOCKS_SNIPPET.
+  maxPayloadChars: 2_000_000,
   settleMs: 2_000,
   readyWaitMs: 1_500,
   gotoTimeoutMs: 45_000,
@@ -150,7 +159,9 @@ const LIMITATIONS = {
   evidenceOnly:
     "DOM+visual evidence only: fidelity metrics and deltas never change verify_build's legacy overall score or verdict.",
   blocks:
-    "Blocks are visible text-bearing elements and media elements capped at maxBlocks; text and style values are truncated; hidden and zero-size elements are skipped.",
+    "Blocks are visible text-bearing elements and media elements capped at maxBlocks; text and style values are truncated; elements hidden by display/visibility/opacity (own or up to 16 ancestors) and zero-size elements are skipped.",
+  offscreen:
+    "Elements hidden only by clipping/off-canvas positioning or occlusion by other elements are not filtered out: clipped and off-canvas content is still measured.",
   noAntiAlias:
     "Pixel diff has no anti-alias filter: text and shape anti-aliasing differences count as changed pixels.",
   fixedViewport:
@@ -639,8 +650,10 @@ function compareStyles(
 }
 
 function blockLabel(block: FidelityBlock): string {
-  const tag = String(block.tag || "node").toLowerCase().slice(0, 24);
+  const tag = redactUrlsInText(String(block.tag || "node")).toLowerCase().slice(0, 24) || "node";
   if (block.kind === "text" && block.text) {
+    // Redact the full text first, then cap: clipping before redaction can cut
+    // a credential URL before its '@' and leak the userinfo prefix.
     const redacted = redactUrlsInText(block.text);
     const text = redacted.length > 48 ? `${redacted.slice(0, 47)}…` : redacted;
     return `${tag} "${text}"`;
@@ -903,16 +916,167 @@ export interface FidelityExtraction {
 }
 
 /**
+ * Init script registered before any page script runs. Captures pristine
+ * intrinsics into a non-writable, non-configurable random-key closure property
+ * so a hostile page cannot tamper with Array.prototype.push, DOM probes or
+ * String/Number helpers used by the extraction/wait snippets.
+ */
+export function fidelityTamperGuardSource(key: string): string {
+  return `(function(key){try{var g=globalThis;var O=g.Object;var R=g.Reflect;var dp=g.Document&&g.Document.prototype;var ep=g.Element&&g.Element.prototype;var et=g.EventTarget&&g.EventTarget.prototype;var sp=g.String&&g.String.prototype;var guard={defineProperty:O.defineProperty,apply:R&&R.apply,querySelectorAll:(dp&&dp.querySelectorAll)||(ep&&ep.querySelectorAll)||null,closest:(ep&&ep.closest)||null,getBoundingClientRect:(ep&&ep.getBoundingClientRect)||null,getComputedStyle:g.getComputedStyle||null,setTimeout:g.setTimeout||null,addEventListener:(et&&et.addEventListener)||null,String:g.String,Number:g.Number,parseFloat:g.parseFloat,stringReplace:sp&&sp.replace,stringSlice:sp&&sp.slice,stringTrim:sp&&sp.trim,stringToLowerCase:sp&&sp.toLowerCase,stringSearch:sp&&sp.search,numberIsFinite:g.Number&&g.Number.isFinite,mathRound:g.Math&&g.Math.round,mathMin:g.Math&&g.Math.min,mathMax:g.Math&&g.Math.max,mathFloor:g.Math&&g.Math.floor};O.defineProperty(g,key,{value:guard,writable:false,configurable:false,enumerable:false});}catch(e){}})(${JSON.stringify(key)});`;
+}
+
+/**
  * Runs IN THE PAGE via page.evaluate(EXTRACT_BLOCKS_SNIPPET, {...}).
  * Self-contained (plain function + globalThis, no outer references); every
  * per-element probe is try/caught so a hostile page degrades to fewer blocks.
+ * Uses the tamper guard when present and never calls Array.prototype.push;
+ * output size is bounded by maxBlocks, text/style caps and a payload budget.
  */
 export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
   maxBlocks?: number;
   maxTextChars?: number;
   maxStyleChars?: number;
+  tamperGuardKey?: string;
 }): RawBlockExtraction {
   const g = globalThis as any;
+  const guard =
+    arg && typeof arg.tamperGuardKey === "string" && arg.tamperGuardKey
+      ? g[arg.tamperGuardKey]
+      : null;
+  const gApply = guard && typeof guard.apply === "function" ? guard.apply : null;
+  const call = function (fn: any, self: any, args: any[]): any {
+    if (typeof fn !== "function") return undefined;
+    if (gApply) return gApply(fn, self, args);
+    return fn.apply(self, args);
+  };
+  const Str: any = guard && typeof guard.String === "function" ? guard.String : String;
+  const Num: any = guard && typeof guard.Number === "function" ? guard.Number : Number;
+  const parseFloatFn: any =
+    guard && typeof guard.parseFloat === "function" ? guard.parseFloat : parseFloat;
+  const roundFn: any =
+    guard && typeof guard.mathRound === "function" ? guard.mathRound : Math.round;
+  const minFn: any = guard && typeof guard.mathMin === "function" ? guard.mathMin : Math.min;
+  const maxFn: any = guard && typeof guard.mathMax === "function" ? guard.mathMax : Math.max;
+  const finiteFn: any =
+    guard && typeof guard.numberIsFinite === "function" ? guard.numberIsFinite : Number.isFinite;
+  const sReplace = function (value: string, re: any, repl: any): string {
+    if (guard && typeof guard.stringReplace === "function") {
+      return call(guard.stringReplace, value, [re, repl]);
+    }
+    return value.replace(re, repl);
+  };
+  const sSlice = function (value: string, start: number, end?: number): string {
+    if (guard && typeof guard.stringSlice === "function") {
+      return call(guard.stringSlice, value, end === undefined ? [start] : [start, end]);
+    }
+    return end === undefined ? value.slice(start) : value.slice(start, end);
+  };
+  const sTrim = function (value: string): string {
+    if (guard && typeof guard.stringTrim === "function") return call(guard.stringTrim, value, []);
+    return value.trim();
+  };
+  const sLower = function (value: string): string {
+    if (guard && typeof guard.stringToLower === "function") {
+      return call(guard.stringToLower, value, []);
+    }
+    return value.toLowerCase();
+  };
+  const sSearch = function (value: string, re: any): number {
+    if (guard && typeof guard.stringSearch === "function") {
+      return call(guard.stringSearch, value, [re]);
+    }
+    return value.search(re);
+  };
+  const setItem = function (target: any, idx: number, value: any): void {
+    if (guard && typeof guard.defineProperty === "function" && gApply) {
+      gApply(guard.defineProperty, null, [
+        target,
+        Str(idx),
+        { value: value, writable: true, enumerable: true, configurable: true },
+      ]);
+      return;
+    }
+    target[idx] = value;
+  };
+  const scrubBare = function (value: string): string {
+    return sReplace(sReplace(value, /\/\/[^\s/]*@/g, "//"), /[?#][\s\S]*$/, "");
+  };
+  // Port of page-probe's scrubUrlValue: strip userinfo, query, hash and data
+  // payloads before any clipping so a truncated credential URL cannot leak.
+  const scrubUrlValue = function (value: any): string {
+    const raw = sTrim(
+      sReplace(
+        sReplace(Str(value == null ? "" : value), /^[\s\u0000-\u001f\u007f-\u009f"'`]+/, ""),
+        /[\s\u0000-\u001f\u007f-\u009f"'`]+$/,
+        "",
+      ),
+    );
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? sTrim(sLower(Str(match[1]))) : "";
+      mime = sSlice(
+        sReplace(sReplace(mime, /[\s\u0000-\u001f\u007f]/g, ""), /[@:].*$/, ""),
+        0,
+        120,
+      );
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = sLower(Str(opaque[1]));
+      const body = sReplace(Str(opaque[2] || ""), /^\s+/, "");
+      if (!body) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+        return scheme + ":" + scrubUrlValue(body);
+      }
+      const httpIndex = sSearch(body, /https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(sSlice(body, httpIndex));
+      return scheme + ":" + sReplace(scrubBare(body), /^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = sSlice(raw, prefix.length);
+      if (sSlice(rest, 0, 2) === "//") {
+        rest = sReplace(rest, /^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = sReplace(rest, /^[^/@\s]+@/, "");
+      }
+      rest = sReplace(rest, /[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBare(raw);
+  };
+  const scrubText = function (value: any): string {
+    let out = Str(value == null ? "" : value);
+    out = sReplace(out, /data:[^\s"'`<>)]*/gi, function (m: string): string {
+      return scrubUrlValue(m);
+    });
+    out = sReplace(
+      out,
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|\/\/)[^\s"'`<>)]*/gi,
+      function (m: string): string {
+        return scrubUrlValue(m);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(
+        out,
+      )
+    ) {
+      out = sReplace(
+        sReplace(
+          sReplace(out, /([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//"),
+          /(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g,
+          "$1",
+        ),
+        /[?#][\s\S]*$/,
+        "",
+      );
+    }
+    return out;
+  };
   const out: RawBlockExtraction = {
     blocks: [],
     truncated: false,
@@ -922,10 +1086,11 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
   };
   try {
     const doc = g.document;
-    if (!doc || typeof doc.querySelectorAll !== "function") return out;
-    const maxBlocks = Math.min(1000, Math.max(1, Number(arg && arg.maxBlocks) || 400));
-    const maxText = Math.min(400, Math.max(16, Number(arg && arg.maxTextChars) || 160));
-    const maxStyle = Math.min(300, Math.max(16, Number(arg && arg.maxStyleChars) || 120));
+    if (!doc) return out;
+    const maxBlocks = minFn(1000, maxFn(1, Num(arg && arg.maxBlocks) || 400));
+    const maxText = minFn(400, maxFn(16, Num(arg && arg.maxTextChars) || 160));
+    const maxStyle = minFn(300, maxFn(16, Num(arg && arg.maxStyleChars) || 120));
+    const maxPayload = 2_000_000;
     // Keep in sync with FIDELITY_STYLE_PROPS (pinned by tests).
     const styleKeys = [
       "color",
@@ -971,10 +1136,81 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
     };
     const mediaTags: Record<string, number> = { img: 1, svg: 1, canvas: 1, video: 1 };
     const scanLimit = 20000;
-    const scrollX = Number(g.scrollX) || 0;
-    const scrollY = Number(g.scrollY) || 0;
+    const scrollX = Num(g.scrollX) || 0;
+    const scrollY = Num(g.scrollY) || 0;
     const round2 = function (n: number): number {
-      return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+      const value = Num(n);
+      return roundFn((finiteFn(value) ? value : 0) * 100) / 100;
+    };
+    const queryAll = function (root: any, selector: string): any {
+      if (guard && typeof guard.querySelectorAll === "function") {
+        return call(guard.querySelectorAll, root, [selector]);
+      }
+      return root.querySelectorAll(selector);
+    };
+    const computedStyleOf = function (el: any): any {
+      if (guard && typeof guard.getComputedStyle === "function") {
+        return call(guard.getComputedStyle, g, [el]);
+      }
+      return g.getComputedStyle(el);
+    };
+    const rectOf = function (el: any): any {
+      if (guard && typeof guard.getBoundingClientRect === "function") {
+        return call(guard.getBoundingClientRect, el, []);
+      }
+      return el.getBoundingClientRect();
+    };
+    const closestOf = function (el: any, selector: string): any {
+      if (guard && typeof guard.closest === "function") {
+        return call(guard.closest, el, [selector]);
+      }
+      return el.closest(selector);
+    };
+    // Element.checkVisibility handles display:none, visibility overrides and the
+    // opacity chain; the bounded ancestor walk is the fallback for fake/old DOMs
+    // (up to 16 ancestors, cumulative opacity <= 0.05 counts as hidden).
+    const isHidden = function (el: any, ownOpacity: number): boolean {
+      try {
+        if (el && typeof el.checkVisibility === "function") {
+          const visible = call(el.checkVisibility, el, [
+            { checkOpacity: true, checkVisibilityCSS: true },
+          ]);
+          if (typeof visible === "boolean") return !visible;
+        }
+      } catch {
+        /* fall through to the bounded ancestor walk */
+      }
+      let cumulative = ownOpacity;
+      let parent: any = null;
+      try {
+        parent = el ? el.parentElement : null;
+      } catch {
+        parent = null;
+      }
+      let depth = 0;
+      while (parent && depth < 16) {
+        try {
+          const pcs = computedStyleOf(parent);
+          if (pcs) {
+            const pdisplay = Str(pcs.display || "");
+            if (pdisplay === "none") return true;
+            const pvisibility = Str(pcs.visibility || "");
+            if (pvisibility === "hidden" || pvisibility === "collapse") return true;
+            const popacity = parseFloatFn(Str(pcs.opacity || "1"));
+            if (finiteFn(popacity)) cumulative *= popacity;
+            if (cumulative <= 0.05) return true;
+          }
+        } catch {
+          /* unreadable ancestor style: keep walking */
+        }
+        try {
+          parent = parent.parentElement;
+        } catch {
+          parent = null;
+        }
+        depth++;
+      }
+      return cumulative <= 0.05;
     };
     const readStyles = function (cs: any): Record<string, string> {
       const styles: Record<string, string> = {};
@@ -983,27 +1219,48 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
         let value = "";
         try {
           const raw = cs ? cs[key] : "";
-          value = String(raw == null ? "" : raw).replace(/\s+/g, " ").trim();
+          const text = Str(raw == null ? "" : raw);
+          if (text.length > 200_000) {
+            out.styleTruncated = true;
+            continue;
+          }
+          value = sTrim(sReplace(text, /\s+/g, " "));
         } catch {
           value = "";
         }
         if (!value) continue;
+        value = sTrim(scrubText(value));
         if (value.length > maxStyle) {
           out.styleTruncated = true;
-          value = value.slice(0, maxStyle);
+          value = sSlice(value, 0, maxStyle);
         }
-        styles[key] = value;
+        if (value) styles[key] = value;
       }
       return styles;
     };
 
-    const all = doc.querySelectorAll("*");
-    let index = 0;
-    for (; index < all.length && index < scanLimit; index++) {
-      const el = all[index];
+    let all: any = null;
+    try {
+      all = queryAll(doc, "*");
+    } catch {
+      return out;
+    }
+    const rawTotal = Num(all && all.length) || 0;
+    if (rawTotal > scanLimit) out.truncated = true;
+    const total = minFn(rawTotal, scanLimit);
+    let blockCount = 0;
+    let payloadChars = 0;
+    for (let index = 0; index < total; index++) {
+      let el: any = null;
+      try {
+        el = all[index];
+      } catch {
+        continue;
+      }
+      if (!el) continue;
       let tag = "";
       try {
-        tag = String(el.tagName || "").toLowerCase();
+        tag = sSlice(sLower(Str(el.tagName || "")), 0, 24);
       } catch {
         continue;
       }
@@ -1012,19 +1269,32 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
       let text = "";
       if (!isMedia) {
         let parts = "";
+        let overflow = false;
         try {
           const nodes = el.childNodes || [];
-          for (let k = 0; k < nodes.length; k++) {
+          const nodeTotal = minFn(Num(nodes.length) || 0, 2000);
+          for (let k = 0; k < nodeTotal; k++) {
             const node = nodes[k];
-            if (node && node.nodeType === 3) parts += String(node.nodeValue || "") + " ";
+            if (node && node.nodeType === 3) {
+              parts += Str(node.nodeValue || "") + " ";
+              if (parts.length > 200_000) {
+                overflow = true;
+                break;
+              }
+            }
           }
         } catch {
           parts = "";
+          overflow = false;
         }
-        text = parts.replace(/\s+/g, " ").trim();
+        if (overflow) {
+          out.textTruncated = true;
+          continue;
+        }
+        text = sTrim(sReplace(scrubText(parts), /\s+/g, " "));
         if (!text) continue;
         try {
-          if (typeof el.closest === "function" && el.closest("svg")) continue;
+          if (closestOf(el, "svg")) continue;
         } catch {
           /* closest unavailable: keep the block */
         }
@@ -1032,42 +1302,56 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
       let cs: any = null;
       let rect: any = null;
       try {
-        cs = g.getComputedStyle(el);
+        cs = computedStyleOf(el);
         if (!cs) continue;
-        const display = String(cs.display || "");
-        const visibility = String(cs.visibility || "");
+        const display = Str(cs.display || "");
+        const visibility = Str(cs.visibility || "");
         if (display === "none" || visibility === "hidden" || visibility === "collapse") continue;
-        const opacity = parseFloat(String(cs.opacity || "1"));
-        if (Number.isFinite(opacity) && opacity <= 0.01) continue;
-        rect = el.getBoundingClientRect();
+        const opacity = parseFloatFn(Str(cs.opacity || "1"));
+        if (finiteFn(opacity) && opacity <= 0.05) continue;
+        if (isHidden(el, finiteFn(opacity) ? opacity : 1)) continue;
+        rect = rectOf(el);
       } catch {
         continue;
       }
-      if (!rect || !(rect.width > 0.5 && rect.height > 0.5)) continue;
-      if (out.blocks.length >= maxBlocks) {
+      if (!rect || !(Num(rect.width) > 0.5 && Num(rect.height) > 0.5)) continue;
+      if (blockCount >= maxBlocks) {
         out.truncated = true;
         break;
       }
       if (text.length > maxText) {
         out.textTruncated = true;
-        text = text.slice(0, maxText);
+        text = sSlice(text, 0, maxText);
       }
+      const styles = readStyles(cs);
+      let styleChars = 0;
+      for (let si = 0; si < styleKeys.length; si++) {
+        const styleKey = styleKeys[si]!;
+        const styleValue = styles[styleKey];
+        if (typeof styleValue === "string") styleChars += styleKey.length + styleValue.length + 4;
+      }
+      const blockChars = tag.length + text.length + styleChars + 96;
+      if (payloadChars + blockChars > maxPayload) {
+        out.truncated = true;
+        break;
+      }
+      payloadChars += blockChars;
       const block: RawBlockExtraction["blocks"][number] = {
         kind: isMedia ? "media" : "text",
         tag,
         rect: {
-          x: round2((Number(rect.left) || 0) + scrollX),
-          y: round2((Number(rect.top) || 0) + scrollY),
-          width: round2(Number(rect.width) || 0),
-          height: round2(Number(rect.height) || 0),
+          x: round2((Num(rect.left) || 0) + scrollX),
+          y: round2((Num(rect.top) || 0) + scrollY),
+          width: round2(Num(rect.width) || 0),
+          height: round2(Num(rect.height) || 0),
         },
-        styles: readStyles(cs),
+        styles,
       };
       if (!isMedia) block.text = text;
-      out.blocks.push(block);
+      setItem(out.blocks, blockCount, block);
+      blockCount++;
     }
-    if (index >= scanLimit && all.length > scanLimit) out.truncated = true;
-    out.scanned = Math.min(all.length, scanLimit);
+    out.scanned = total;
   } catch {
     return out;
   }
@@ -1077,16 +1361,57 @@ export const EXTRACT_BLOCKS_SNIPPET = function (arg: {
 /** Runs IN THE PAGE to wait (bounded) for fonts and incomplete images. */
 export const WAIT_READY_SNIPPET = async function (arg: {
   timeoutMs?: number;
+  tamperGuardKey?: string;
 }): Promise<boolean> {
   const g = globalThis as any;
   const doc = g.document;
-  const timeoutMs = Math.min(5000, Math.max(0, Number(arg && arg.timeoutMs) || 1500));
+  const guard =
+    arg && typeof arg.tamperGuardKey === "string" && arg.tamperGuardKey
+      ? g[arg.tamperGuardKey]
+      : null;
+  const gApply = guard && typeof guard.apply === "function" ? guard.apply : null;
+  const call = function (fn: any, self: any, args: any[]): any {
+    if (typeof fn !== "function") return undefined;
+    if (gApply) return gApply(fn, self, args);
+    return fn.apply(self, args);
+  };
+  const Str: any = guard && typeof guard.String === "function" ? guard.String : String;
+  const Num: any = guard && typeof guard.Number === "function" ? guard.Number : Number;
+  const finiteFn: any =
+    guard && typeof guard.numberIsFinite === "function" ? guard.numberIsFinite : Number.isFinite;
+  const minFn: any = guard && typeof guard.mathMin === "function" ? guard.mathMin : Math.min;
+  const maxFn: any = guard && typeof guard.mathMax === "function" ? guard.mathMax : Math.max;
+  const floorFn: any = guard && typeof guard.mathFloor === "function" ? guard.mathFloor : Math.floor;
+  const timeoutMs = minFn(5000, maxFn(0, Num(arg && arg.timeoutMs) || 1500));
+  const schedule = function (fn: () => void, ms: number): void {
+    if (guard && typeof guard.setTimeout === "function" && gApply) {
+      gApply(guard.setTimeout, g, [fn, ms]);
+      return;
+    }
+    g.setTimeout(fn, ms);
+  };
   const wait = function (ms: number): Promise<boolean> {
     return new Promise<boolean>(function (resolve) {
-      g.setTimeout(function () {
+      try {
+        schedule(function () {
+          resolve(false);
+        }, ms);
+      } catch {
         resolve(false);
-      }, ms);
+      }
     });
+  };
+  const pushSafe = function (target: any[], value: any): void {
+    const idx = target.length;
+    if (guard && typeof guard.defineProperty === "function" && gApply) {
+      gApply(guard.defineProperty, null, [
+        target,
+        Str(idx),
+        { value: value, writable: true, enumerable: true, configurable: true },
+      ]);
+      return;
+    }
+    target[idx] = value;
   };
   try {
     if (doc && doc.fonts && doc.fonts.ready) {
@@ -1097,34 +1422,68 @@ export const WAIT_READY_SNIPPET = async function (arg: {
         wait(timeoutMs),
       ]);
     }
-    const images = doc && doc.images ? Array.from(doc.images) : [];
-    const pending = images
-      .filter(function (img: any) {
-        return img && !img.complete;
-      })
-      .slice(0, 100);
+    // Cap the image count BEFORE indexing; never Array.from() a hostile
+    // document.images collection.
+    let images: any = null;
+    try {
+      images = doc && doc.images ? doc.images : null;
+    } catch {
+      images = null;
+    }
+    let imageCount = 0;
+    try {
+      const rawCount = Num(images && images.length);
+      imageCount = finiteFn(rawCount)
+        ? minFn(100, maxFn(0, floorFn(rawCount)))
+        : 0;
+    } catch {
+      imageCount = 0;
+    }
+    const pending: any[] = [];
+    for (let i = 0; i < imageCount; i++) {
+      let img: any = null;
+      try {
+        img = images[i];
+      } catch {
+        img = null;
+      }
+      if (!img) continue;
+      let complete = true;
+      try {
+        complete = !!img.complete;
+      } catch {
+        complete = true;
+      }
+      if (!complete) pushSafe(pending, img);
+    }
     if (pending.length > 0) {
-      await Promise.race([
-        Promise.all(
-          pending.map(function (img: any) {
-            return new Promise<void>(function (resolve) {
-              let done = false;
-              const finish = function (): void {
-                if (done) return;
-                done = true;
-                resolve();
-              };
-              try {
-                img.addEventListener("load", finish, { once: true });
-                img.addEventListener("error", finish, { once: true });
-              } catch {
-                finish();
-              }
-            });
-          }),
-        ),
-        wait(timeoutMs),
-      ]);
+      const waits: Array<Promise<void>> = [];
+      for (let i = 0; i < pending.length; i++) {
+        const img = pending[i];
+        const p = new Promise<void>(function (resolve) {
+          let done = false;
+          const finish = function (): void {
+            if (done) return;
+            done = true;
+            resolve();
+          };
+          try {
+            if (guard && typeof guard.addEventListener === "function" && gApply) {
+              gApply(guard.addEventListener, img, ["load", finish, { once: true }]);
+              gApply(guard.addEventListener, img, ["error", finish, { once: true }]);
+            } else if (typeof img.addEventListener === "function") {
+              img.addEventListener("load", finish, { once: true });
+              img.addEventListener("error", finish, { once: true });
+            } else {
+              finish();
+            }
+          } catch {
+            finish();
+          }
+        });
+        pushSafe(waits as any, p);
+      }
+      await Promise.race([Promise.all(waits), wait(timeoutMs)]);
     }
   } catch {
     /* readiness wait is best-effort */
@@ -1163,26 +1522,26 @@ export function sanitizeBlockExtraction(
     const width = finite(rectRaw.width);
     const height = finite(rectRaw.height);
     if (!(width > 0 && height > 0)) continue;
+    const tagRaw =
+      typeof rec.tag === "string" && rec.tag.trim() ? rec.tag.trim() : "node";
     const tag =
-      typeof rec.tag === "string" && rec.tag.trim()
-        ? rec.tag.trim().toLowerCase().slice(0, 24)
-        : "node";
+      redactUrlsInText(tagRaw).toLowerCase().slice(0, 24) || "node";
     const styles: Record<string, string> = {};
     if (rec.styles && typeof rec.styles === "object") {
       const styleSource = rec.styles as Record<string, unknown>;
       for (const prop of FIDELITY_STYLE_PROPS) {
         const value = styleSource[prop];
         if (typeof value !== "string") continue;
-        const trimmed = value.trim().slice(0, FIDELITY_LIMITS.maxStyleChars);
+        // Redact before clipping to keep truncated url(...) credentials out.
+        const trimmed = redactCssUrls(value.trim()).slice(0, FIDELITY_LIMITS.maxStyleChars);
         if (trimmed) styles[prop] = trimmed;
       }
     }
     const block: FidelityBlock = { kind, tag, rect: { x, y, width, height }, styles };
     if (kind === "text") {
-      const text =
-        typeof rec.text === "string"
-          ? rec.text.replace(/\s+/g, " ").trim().slice(0, FIDELITY_LIMITS.maxTextChars)
-          : "";
+      const rawText = typeof rec.text === "string" ? rec.text : "";
+      const normalized = rawText.replace(/\s+/g, " ").trim();
+      const text = redactUrlsInText(normalized).slice(0, FIDELITY_LIMITS.maxTextChars);
       if (!text) continue;
       block.text = text;
     }
@@ -1301,13 +1660,31 @@ function parsePixelResult(
 const messageOf = (err: unknown): string =>
   err instanceof Error ? err.message.replace(/\s+/g, " ").trim() : String(err);
 
-const settle = async (page: any, ms: number): Promise<void> => {
-  if (ms <= 0) return;
-  if (typeof page?.waitForTimeout === "function") {
-    await page.waitForTimeout(ms);
+const settle = async (page: any, ms: number, signal?: AbortSignal): Promise<void> => {
+  if (ms <= 0 || signal?.aborted) return;
+  const operation =
+    typeof page?.waitForTimeout === "function"
+      ? Promise.resolve().then(() => page.waitForTimeout(ms))
+      : new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          timer.unref?.();
+        });
+  if (!signal) {
+    await operation.catch(() => undefined);
     return;
   }
-  await new Promise((resolve) => setTimeout(resolve, ms));
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      operation.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
 };
 
 function normalizeTimeoutMs(value: unknown): number {
@@ -1358,7 +1735,11 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
     return inconclusive("fidelity verification requires referenceUrl and buildUrl.");
   }
 
+  const cancelReason = "fidelity verification was cancelled by the client.";
+  if (args.signal?.aborted) return inconclusive(cancelReason);
+
   const budget = normalizeTimeoutMs(args.timeoutMs);
+  const stopController = new AbortController();
   const closers: Array<{ close(): unknown }> = [];
   let disposed = false;
   let disposedReason = "";
@@ -1395,13 +1776,35 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
     resolveDeadline = resolve;
   });
   timer = setTimeout(() => {
+    if (disposed) return;
     disposed = true;
     disposedReason = `fidelity verification exceeded its ${budget}ms deadline; the run was abandoned and its browser resources were closed.`;
+    stopController.abort();
     resolveDeadline(inconclusive(disposedReason));
   }, budget);
   timer.unref?.();
 
-  const stopped = (): boolean => disposed;
+  // A client abort races like the deadline; the finally still owns closing
+  // the browser/contexts and the abort wakes any settle wait promptly.
+  let resolveCancelled!: (result: FidelityResult) => void;
+  const cancelledHit = new Promise<FidelityResult>((resolve) => {
+    resolveCancelled = resolve;
+  });
+  let onClientAbort: (() => void) | undefined;
+  if (args.signal) {
+    onClientAbort = () => {
+      if (disposed) return;
+      disposed = true;
+      disposedReason = cancelReason;
+      stopController.abort();
+      resolveCancelled(inconclusive(disposedReason));
+    };
+    args.signal.addEventListener("abort", onClientAbort, { once: true });
+  }
+  const stopped = (): boolean =>
+    disposed || stopController.signal.aborted || args.signal?.aborted === true;
+  const stopReason = (): string => disposedReason || cancelReason;
+  const abortError = (): Error => new Error(stopReason());
 
   const work = (async (): Promise<FidelityResult> => {
     try {
@@ -1412,17 +1815,21 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
       } catch {
         return inconclusive(CAPTURE_INSTALL_HINT);
       }
-      if (stopped()) return inconclusive(disposedReason);
+      if (stopped()) return inconclusive(stopReason());
 
       let browser: any;
       try {
-        browser = own(await chromium.launch());
+        browser = own(
+          await (args.proxyServer
+            ? chromium.launch({ proxy: { server: args.proxyServer, bypass: "<-loopback>" } })
+            : chromium.launch()),
+        );
       } catch (err) {
         return inconclusive(
           `could not launch Chromium for fidelity verification: ${messageOf(err)}`,
         );
       }
-      if (stopped()) return inconclusive(disposedReason);
+      if (stopped()) return inconclusive(stopReason());
 
       const profile = resolveViewport(args.viewport);
       const { width, height, ...contextOpts } = profile;
@@ -1435,6 +1842,7 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         FIDELITY_LIMITS.defaultMaxBlocks,
       );
       const includePixels = args.includePixels !== false;
+      const tamperGuardKey = `__awwwards_fidelity_guard_${randomUUID().replace(/-/g, "")}`;
 
       const capture = async (
         url: string,
@@ -1444,6 +1852,7 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         shot: any;
         shotError: string | null;
       }> => {
+        if (stopped()) throw abortError();
         const context = own(
           await browser.newContext({
             viewport,
@@ -1451,11 +1860,16 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
             serviceWorkers: "block",
           }),
         );
+        if (stopped()) throw abortError();
         const page = own(await context.newPage());
         if (typeof page?.setDefaultTimeout === "function") {
           page.setDefaultTimeout(15_000);
         }
         await installSnippetShims(page);
+        if (typeof page?.addInitScript === "function") {
+          await page.addInitScript(fidelityTamperGuardSource(tamperGuardKey));
+        }
+        if (stopped()) throw abortError();
         try {
           await page.goto(url, {
             waitUntil: waitStrategy,
@@ -1464,12 +1878,18 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         } catch (err) {
           throw new Error(`could not load the ${side} page: ${messageOf(err)}`);
         }
-        await settle(page, FIDELITY_LIMITS.settleMs);
+        if (stopped()) throw abortError();
+        await settle(page, FIDELITY_LIMITS.settleMs, stopController.signal);
+        if (stopped()) throw abortError();
         try {
-          await page.evaluate(WAIT_READY_SNIPPET, { timeoutMs: FIDELITY_LIMITS.readyWaitMs });
+          await page.evaluate(WAIT_READY_SNIPPET, {
+            timeoutMs: FIDELITY_LIMITS.readyWaitMs,
+            tamperGuardKey,
+          });
         } catch {
           /* readiness wait is best-effort */
         }
+        if (stopped()) throw abortError();
         let shot: any = null;
         let shotError: string | null = null;
         if (includePixels) {
@@ -1479,25 +1899,29 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
             shotError = sanitizeFidelityReason(messageOf(err));
           }
         }
+        if (stopped()) throw abortError();
         let raw: unknown;
         try {
           raw = await page.evaluate(EXTRACT_BLOCKS_SNIPPET, {
             maxBlocks,
             maxTextChars: FIDELITY_LIMITS.maxTextChars,
             maxStyleChars: FIDELITY_LIMITS.maxStyleChars,
+            tamperGuardKey,
           });
         } catch (err) {
+          if (stopped()) throw abortError();
           throw new Error(
             `could not extract DOM blocks from the ${side} page: ${messageOf(err)}`,
           );
         }
+        if (stopped()) throw abortError();
         return { raw, shot, shotError };
       };
 
       const refCapture = await capture(args.referenceUrl, "reference");
-      if (stopped()) return inconclusive(disposedReason);
+      if (stopped()) return inconclusive(stopReason());
       const buildCapture = await capture(args.buildUrl, "build");
-      if (stopped()) return inconclusive(disposedReason);
+      if (stopped()) return inconclusive(stopReason());
 
       const refExt = sanitizeBlockExtraction(refCapture.raw, maxBlocks);
       const buildExt = sanitizeBlockExtraction(buildCapture.raw, maxBlocks);
@@ -1515,7 +1939,12 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         truncated,
       });
 
-      const limitations = [LIMITATIONS.evidenceOnly, LIMITATIONS.blocks, ...comparison.limitations];
+      const limitations = [
+        LIMITATIONS.evidenceOnly,
+        LIMITATIONS.blocks,
+        LIMITATIONS.offscreen,
+        ...comparison.limitations,
+      ];
       if (refExt.textTruncated || buildExt.textTruncated) {
         limitations.push(
           `Some block text exceeded ${FIDELITY_LIMITS.maxTextChars} characters and was truncated.`,
@@ -1538,15 +1967,17 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         );
       } else {
         try {
+          if (stopped()) return inconclusive(stopReason());
           const comparatorContext = own(
             await browser.newContext({ serviceWorkers: "block" }),
           );
+          if (stopped()) return inconclusive(stopReason());
           const comparatorPage = own(await comparatorContext.newPage());
           if (typeof comparatorPage?.setDefaultTimeout === "function") {
             comparatorPage.setDefaultTimeout(15_000);
           }
           await comparatorPage.goto("about:blank", { waitUntil: "load", timeout: 10_000 });
-          if (stopped()) return inconclusive(disposedReason);
+          if (stopped()) return inconclusive(stopReason());
           const compareFn = new Function(`return (${pixelComparatorSource()});`)() as (
             arg: unknown,
           ) => unknown;
@@ -1555,7 +1986,7 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
             build: `data:image/png;base64,${Buffer.from(buildCapture.shot).toString("base64")}`,
             threshold: FIDELITY_LIMITS.pixelThreshold,
           });
-          if (stopped()) return inconclusive(disposedReason);
+          if (stopped()) return inconclusive(stopReason());
           const parsed = parsePixelResult(rawPixel, FIDELITY_LIMITS.pixelThreshold);
           if (parsed.pixel) {
             pixel = parsed.pixel;
@@ -1580,15 +2011,20 @@ export async function verifyFidelity(args: VerifyFidelityOptions): Promise<Fidel
         ...(comparison.error ? { error: comparison.error } : {}),
       };
     } catch (err) {
+      if (stopped()) return inconclusive(stopReason());
       return inconclusive(`fidelity verification failed: ${messageOf(err)}`);
     }
   })();
 
   try {
-    return await Promise.race([work, deadlineHit]);
+    return await Promise.race([work, deadlineHit, cancelledHit]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (args.signal && onClientAbort) {
+      args.signal.removeEventListener("abort", onClientAbort);
+    }
     disposed = true;
+    stopController.abort();
     await closeAll();
   }
 }

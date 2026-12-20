@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en" data-theme="night">
+<head>
+<meta charset="utf-8">
+<title>Theme cascade parity</title>
+<style>
+@layer base { :root { --layer-ink: rgb(10, 10, 10); } }
+@layer { :root { --anon-ink: rgb(70, 70, 70); } .c-0 .lead { outline: 1px solid var(--anon-ink); } }
+</style>
+<link rel="stylesheet" href="theme-cascade.css">
+<link rel="stylesheet" href="theme-layers.css">
+</head>
+<body>
+<section class="c-0"><p class="lead">Themed</p></section>
+</body>
+</html>

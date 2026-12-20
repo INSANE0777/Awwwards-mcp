@@ -21,6 +21,19 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { emitNext } from "./emit-next.js";
 import { buildMotionManifest, motionManifestJson, normalizeScrollCensus, type MotionEmitOptions, type NormalizedCensus } from "./motion-manifest.js";
 import { motionHasTriggers, webMotionSkeletons } from "./motion-skeletons.js";
+import { redactUrl, redactUrlsInText } from "./public-net.js";
+
+// Build/emit warnings are user-visible: URLs are redacted (credentials, query
+// and hash stripped) before length-capping so a token can never survive in a
+// truncated warning tail either. Bare relative refs with query/hash tails
+// (asset paths in warnings) go through redactUrl directly.
+export const MAX_WARNING_LENGTH = 500;
+export const sanitizeWarning = (message: string): string => {
+  const redacted = redactUrlsInText(message)
+    .replace(/\/\/[^\s"'<>`,;)]+/g, (url: string) => redactUrl(url))
+    .replace(/[^\s"'<>(),;?#]+[?#][^\s"'<>(),;]*/g, (token: string) => redactUrl(token));
+  return redacted.length > MAX_WARNING_LENGTH ? `${redacted.slice(0, MAX_WARNING_LENGTH - 3)}...` : redacted;
+};
 
 export interface RebuildSection {
   tag: string;
@@ -38,12 +51,13 @@ export interface ParsedSections {
 }
 
 export interface SplitStyles {
-  tokensCss: string; // :root block(s) in source order, enclosing @media/@supports/@layer wrappers preserved
+  tokensCss: string; // extracted :root view (source order, enclosing wrappers preserved; not emitted separately)
   headLinks: string[]; // verbatim <link rel=stylesheet> tags (font services ship; content urls never)
   perSection: Map<string, string>; // className -> rules mentioning it (organizational; not emitted: bucket order can invert cascade)
   sharedCss: string; // rules not attributed to a section (organizational; not emitted for rebuild targets)
-  siteCss: string; // every non-:root rule in original source order (cascade-safe stylesheet for all shapes)
+  siteCss: string; // every rule (including :root and @layer statements) in original source order (cascade-safe stylesheet for all shapes)
   hoistedImports: string[]; // @import rules that appeared after a rule and were moved to the top
+  warnings?: string[]; // split-local warnings (e.g. uncombinable media on a remote @import)
 }
 
 export type LoaderScript =
@@ -316,7 +330,224 @@ const parseRules = (css: string): string[] => {
 
 // @import must precede every rule; a captured file may have one after a rule
 // (invalid CSS) or an inline chunk may bring one in after earlier page rules.
-const CSS_IMPORT_AT = /@import\s+(?:url\(\s*(["']?)[^)"']+\1\s*\)|"[^"]*"|'[^']*')\s*[^;]*;/gi;
+// Detection is quote/comment-aware and only top-level: `content: "@import …"`
+// or an import-like string inside a block is data, never an import.
+interface CssImport {
+  raw: string;
+  start: number;
+  end: number;
+  ref: string;
+  condition: string;
+}
+// @import forms: string and url(), with an optional trailing condition.
+const CSS_IMPORT_ONE = /@import\s+(?:url\(\s*(["']?)([^)"']+)\1\s*\)|(["'])([^"']+)\3)\s*([^;]*);/gi;
+const CSS_IMPORT_STICKY = new RegExp(CSS_IMPORT_ONE.source, "iy");
+const findCssImports = (css: string): CssImport[] => {
+  const found: CssImport[] = [];
+  let quote = "";
+  let depth = 0;
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i] ?? "";
+    if (quote !== "") {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end === -1 ? css.length : end + 2;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (depth > 0) depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth === 0 && ch === "@") {
+      CSS_IMPORT_STICKY.lastIndex = i;
+      const m = CSS_IMPORT_STICKY.exec(css);
+      if (m && m.index === i) {
+        const raw = m[0];
+        found.push({
+          raw,
+          start: i,
+          end: i + raw.length,
+          ref: m[2] ?? m[4] ?? "",
+          condition: m[5] ?? "",
+        });
+        i += raw.length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return found;
+};
+
+const removeCssSpans = (css: string, imports: CssImport[]): string => {
+  if (imports.length === 0) return css;
+  let out = "";
+  let last = 0;
+  for (const imp of imports) {
+    out += css.slice(last, imp.start);
+    last = imp.end;
+  }
+  return out + css.slice(last);
+};
+
+const firstBraceOutsideStrings = (css: string): number => {
+  let quote = "";
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i] ?? "";
+    if (quote !== "") {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end === -1 ? css.length : end + 1;
+      continue;
+    }
+    if (ch === "{") return i;
+  }
+  return -1;
+};
+
+// @layer anywhere in a token wrapper (e.g. @media { @layer base { :root … } })
+// means extracted :root rules participate in layer ordering.
+const containsLayerAtRule = (css: string): boolean => {
+  let quote = "";
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i] ?? "";
+    if (quote !== "") {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end === -1 ? css.length : end + 1;
+      continue;
+    }
+    if (ch === "@" && /^@layer\b/i.test(css.slice(i, i + 7))) return true;
+  }
+  return false;
+};
+
+// Reads `name(...)` with balanced parens so nested conditions
+// (`supports(not (display: grid))`) survive intact.
+const readCssFunction = (input: string, name: string): { inner: string; rest: string } | null => {
+  const start = new RegExp(`^${name}\\s*\\(`, "i").exec(input);
+  if (!start) return null;
+  let depth = 1;
+  let i = start[0].length;
+  for (; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+  }
+  if (depth !== 0) return null;
+  return { inner: input.slice(start[0].length, i), rest: input.slice(i + 1) };
+};
+
+// Parses an @import trailing condition per CSS grammar: optional layer/layer()
+// and supports() prefix, then the media query list. Returns null for malformed
+// supports() syntax so callers can keep the original import and warn.
+interface ImportCondition {
+  layer: string; // "" or "layer" / "layer(name)"
+  supports: string | null; // inner supports() condition text
+  media: string;
+}
+const parseImportCondition = (condition: string): ImportCondition | null => {
+  let rest = condition.trim();
+  let layer = "";
+  const layerMatch = /^layer(?:\s*\([^)]*\))?(?=\s|$)/i.exec(rest);
+  if (layerMatch) {
+    layer = layerMatch[0].trim();
+    rest = rest.slice(layerMatch[0].length).trimStart();
+  }
+  let supports: string | null = null;
+  if (/^supports\b/i.test(rest)) {
+    const fn = readCssFunction(rest, "supports");
+    if (!fn) return null;
+    supports = fn.inner.trim();
+    rest = fn.rest.trimStart();
+  }
+  return { layer, supports, media: rest.trim() };
+};
+const formatImportCondition = (c: ImportCondition): string =>
+  [c.layer, c.supports !== null ? `supports(${c.supports})` : "", c.media].filter(Boolean).join(" ");
+// Combines a child import's own condition with its enclosing imported sheet's
+// condition. Returns null when the pair is not representable in @import grammar
+// (two different layer prefixes, conflicting media types, malformed supports).
+const combineImportConditions = (inner: ImportCondition, outer: ImportCondition): ImportCondition | null => {
+  if (inner.layer !== "" && outer.layer !== "" && inner.layer.toLowerCase() !== outer.layer.toLowerCase()) return null;
+  const layer = inner.layer || outer.layer;
+  let supports = inner.supports;
+  if (outer.supports !== null) {
+    if (supports === null) supports = outer.supports;
+    else if (supports !== outer.supports) supports = `(${supports}) and (${outer.supports})`;
+  }
+  let media = inner.media;
+  if (outer.media !== "") {
+    if (media === "") media = outer.media;
+    else {
+      const combined = combineMediaQueries(media, outer.media);
+      if (combined === null) return null;
+      media = combined;
+    }
+  }
+  return { layer, supports, media };
+};
+const mergeImportCondition = (raw: string, outerCondition: string): string | null => {
+  const m = new RegExp(CSS_IMPORT_ONE.source, "i").exec(raw);
+  if (!m) return null;
+  const existingRaw = m[5] ?? "";
+  const existing = parseImportCondition(existingRaw);
+  const outer = parseImportCondition(outerCondition);
+  if (!existing || !outer) return null;
+  const merged = combineImportConditions(existing, outer);
+  if (!merged) return null;
+  const urlPart = raw.slice(0, raw.length - 1 - existingRaw.length).trimEnd();
+  const cond = formatImportCondition(merged);
+  return `${urlPart}${cond ? ` ${cond}` : ""};`;
+};
 // Quote-aware: `content: "/* x */"` is data, not a comment. Backslash escapes
 // inside strings are preserved so an escaped quote cannot end the string early.
 // Title text is text, not markup: a captured title may contain ">", "<" or a
@@ -451,21 +682,32 @@ const combineMediaQueries = (a: string, b: string): string | null => {
   return [type, cond].filter(Boolean).join(" and ");
 };
 
-const appendImportMedia = (raw: string, media: string): string => {
+// Places the style element's media condition in the media slot of the @import
+// grammar (after layer()/supports()). When the two media conditions cannot be
+// combined (conflicting types, comma lists, `not`), the original import is kept
+// unchanged and reported so the outer condition is never silently dropped.
+const appendImportMedia = (raw: string, media: string): { css: string; warning: string } => {
   const m = new RegExp(CSS_IMPORT_ONE.source, "i").exec(raw);
-  if (!m) return raw;
+  if (!m) return { css: raw, warning: "" };
   const rawCondition = m[5] ?? "";
-  const existing = rawCondition.trim();
-  const combined =
-    existing === ""
-      ? media
-      : /\b(?:layer|supports)\b/i.test(existing) || existing.includes(",")
-        ? null
-        : combineMediaQueries(existing, media);
-  if (combined === null || combined === "") return raw;
-  const withoutSemicolon = raw.replace(/;\s*$/, "");
-  const base = (existing === "" ? withoutSemicolon : withoutSemicolon.slice(0, withoutSemicolon.length - rawCondition.length)).trimEnd();
-  return `${base} ${combined};`;
+  const parsed = parseImportCondition(rawCondition);
+  if (!parsed) {
+    return {
+      css: raw,
+      warning: `CSS @import media condition uncombined (kept original import): ${raw.trim()}`,
+    };
+  }
+  const existing = parsed.media;
+  const combined = existing === "" ? media : combineMediaQueries(existing, media);
+  if (combined === null) {
+    return {
+      css: raw,
+      warning: `CSS @import media condition uncombined (kept original import): ${raw.trim()}`,
+    };
+  }
+  if (combined === "") return { css: raw, warning: "" };
+  const urlPart = raw.slice(0, raw.length - 1 - rawCondition.length).trimEnd();
+  return { css: `${urlPart} ${formatImportCondition({ ...parsed, media: combined })};`, warning: "" };
 };
 
 const ruleSelector = (leaf: string): string => {
@@ -517,6 +759,38 @@ const extractRootRules = (
   return { css: kept.join("\n"), changed };
 };
 
+// Collects brace-less @layer order statements before the first layer block,
+// preserving any enclosing conditional wrapper so nested statements keep their
+// condition instead of being hoisted unconditionally.
+const scanLayerOrder = (
+  css: string,
+  wrappers: string[],
+  statements: string[],
+  state: { blocksSeen: boolean },
+): void => {
+  if (state.blocksSeen) return;
+  for (const rule of parseRules(css)) {
+    if (state.blocksSeen) return;
+    const t = rule.trim();
+    if (t === "") continue;
+    if (/^@layer\b/i.test(t)) {
+      if (t.includes("{")) {
+        state.blocksSeen = true;
+        return;
+      }
+      const wrapped = wrappers.reduceRight((acc, prelude) => `${prelude} { ${acc} }`, t);
+      if (!statements.includes(wrapped)) statements.push(wrapped);
+      continue;
+    }
+    const at = GROUP_AT_RULE.exec(t);
+    if (at && t.endsWith("}")) {
+      const prelude = (at[1] ?? "").trim();
+      const close = t.lastIndexOf("}");
+      scanLayerOrder(t.slice(at[0].length, close), [...wrappers, prelude], statements, state);
+    }
+  }
+};
+
 export function splitStyles(html: string, classNames: string[] = autoSectionClasses(html)): SplitStyles {
   const tokens: string[] = [];
   const imports: string[] = [];
@@ -525,10 +799,10 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   const buckets = new Map<string, string[]>();
   const siteRules: string[] = [];
   const layerStatements: string[] = [];
+  const styleWarnings: string[] = [];
   let layerBlocksSeen = false;
 
   const addRule = (wrapped: string, selector: string) => {
-    siteRules.push(wrapped);
     const owner = classNames.find((cls) => cls !== "" && mentions(selector, cls));
     if (owner) {
       const bucket = buckets.get(owner) ?? [];
@@ -544,28 +818,36 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     const media = styleMediaCondition(open);
     let css = stripCssComments(m[2] ?? "");
     // Layer order statements that precede every layer block establish the
-    // cascade order for extracted layered :root tokens too.
-    for (const rule of parseRules(css)) {
-      const t = rule.trim();
-      if (layerBlocksSeen || !/^@layer\b/i.test(t)) continue;
-      if (t.includes("{")) layerBlocksSeen = true;
-      else if (!layerStatements.includes(t)) layerStatements.push(t);
+    // cascade order for the extracted tokensCss API view too.
+    const layerState: { blocksSeen: boolean } = { blocksSeen: layerBlocksSeen };
+    scanLayerOrder(css, [], layerStatements, layerState);
+    layerBlocksSeen = layerState.blocksSeen;
+    const firstBrace = firstBraceOutsideStrings(css);
+    const foundImports = findCssImports(css);
+    for (const imp of foundImports) {
+      if (firstBrace !== -1 && imp.start > firstBrace) hoisted.push(imp.raw);
+      if (media !== "") {
+        const appended = appendImportMedia(imp.raw, media);
+        imports.push(appended.css);
+        if (appended.warning !== "") styleWarnings.push(sanitizeWarning(appended.warning));
+      } else {
+        imports.push(imp.raw);
+      }
     }
-    const firstBrace = css.indexOf("{");
-    css = css.replace(CSS_IMPORT_AT, (raw: string, offset: number) => {
-      if (firstBrace !== -1 && offset > firstBrace) hoisted.push(raw);
-      imports.push(media !== "" ? appendImportMedia(raw, media) : raw);
-      return "";
-    });
-    // Every :root rule (including conditioned ones) moves to tokens.css in
-    // source order with its enclosing wrappers preserved.
-    css = extractRootRules(css, media !== "" ? [`@media ${media}`] : [], tokens).css;
-    for (const rule of parseRules(css)) {
+    const sourceOrder = removeCssSpans(css, foundImports);
+    // Extracted :root rules remain an API view (tokensCss) only; emitted CSS
+    // keeps every rule in original source order in one stylesheet so equal-
+    // specificity selectors, @layer order statements and anonymous @layer
+    // blocks cannot be split or reordered across separate stylesheets.
+    const extraction = extractRootRules(sourceOrder, media !== "" ? [`@media ${media}`] : [], tokens);
+    const wrapMedia = (rule: string) => {
       const trimmed = rule.trim();
-      // Pre-existing conditional at-rules (and anonymous @layer) stay one
-      // unit in shared CSS, preserving the legacy bucket/order contract.
-      const wrapped = media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
-      addRule(wrapped, ruleSelector(trimmed));
+      return media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
+    };
+    for (const rule of parseRules(sourceOrder)) siteRules.push(wrapMedia(rule));
+    for (const rule of parseRules(extraction.css)) {
+      const trimmed = rule.trim();
+      addRule(wrapMedia(rule), ruleSelector(trimmed));
     }
   }
 
@@ -578,7 +860,7 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
   const perSection = new Map<string, string>();
   for (const [cls, bucket] of buckets) perSection.set(cls, bucket.join("\n"));
   const tokenParts =
-    tokens.some((t) => /^@layer\b/i.test(t)) && layerStatements.length > 0 ? [...layerStatements, ...tokens] : tokens;
+    tokens.some(containsLayerAtRule) && layerStatements.length > 0 ? [...layerStatements, ...tokens] : tokens;
   return {
     tokensCss: tokenParts.join("\n"),
     headLinks,
@@ -586,6 +868,7 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     sharedCss: [...imports, shared.join("\n")].filter(Boolean).join("\n"),
     siteCss: [...imports, ...siteRules].filter(Boolean).join("\n").trim(),
     hoistedImports: hoisted,
+    warnings: styleWarnings,
   };
 }
 
@@ -1251,7 +1534,7 @@ export const authoredScriptWarnings = (split: Split): string[] => {
   if (headInline.some((js) => Buffer.byteLength(js, "utf8") > MAX_SAFE_HEAD_INLINE || HEAD_LOGIC.test(js))) {
     warnings.push("kept head inline script that may be site logic — verify");
   }
-  return warnings;
+  return warnings.map(sanitizeWarning);
 };
 
 interface RehostContainer {
@@ -1637,6 +1920,7 @@ export function splitBuild(html: string): Split {
   if (styles.hoistedImports.length > 0) {
     warnings.push(`${styles.hoistedImports.length} late CSS @import rule(s) hoisted to the top of site.css`);
   }
+  warnings.push(...(styles.warnings ?? []).map(sanitizeWarning));
   return {
     html,
     sections,
@@ -1763,9 +2047,6 @@ export const cssTo = (css: string, base: string, fromDir = ""): string => {
   return out.endsWith("\n") ? out : out + "\n";
 };
 
-// @import forms: string and url(), with an optional media condition.
-const CSS_IMPORT_ONE = /@import\s+(?:url\(\s*(["']?)([^)"']+)\1\s*\)|(["'])([^"']+)\3)\s*([^;]*);/gi;
-
 // Resolves a local css ref against a project-relative directory. Returns null
 // when it is remote/absolute or would climb out of the project root — the same
 // policy copyAssets applies.
@@ -1791,25 +2072,6 @@ const resolveProjectRef = (fromDir: string, ref: string): string | null => {
 
 const escapeStyleClose = (css: string): string => css.replace(/<\/style/gi, "<\\/style");
 
-// Reads `name(...)` with balanced parens so nested conditions
-// (`supports(not (display: grid))`) survive intact.
-const readCssFunction = (input: string, name: string): { inner: string; rest: string } | null => {
-  const start = new RegExp(`^${name}\\s*\\(`, "i").exec(input);
-  if (!start) return null;
-  let depth = 1;
-  let i = start[0].length;
-  for (; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) break;
-    }
-  }
-  if (depth !== 0) return null;
-  return { inner: input.slice(start[0].length, i), rest: input.slice(i + 1) };
-};
-
 const wrapCssImport = (child: string, condition: string): string => {
   let rest = condition.trim();
   let out = child;
@@ -1831,8 +2093,15 @@ const wrapCssImport = (child: string, condition: string): string => {
 
 // Folds local @imports depth-first (max depth 3, cycle-guarded), rebases every
 // url() to the project root, and hoists late imports. Remote imports stay at
-// the top; missing/unsafe local imports are dropped with a warning.
-const foldCssText = async (
+// the top with a warning; missing/unsafe local imports are dropped with a
+// warning. A folded child's top-level remote imports inherit the enclosing
+// import condition in their @import prelude when representable; otherwise the
+// conditional block is kept intact with a warning.
+interface FoldedCss {
+  imports: string[]; // top-level @import rules (remote, condition-merged)
+  body: string; // rules and conditional blocks, in source order
+}
+const foldCss = async (
   source: string,
   rel: string,
   abs: string,
@@ -1840,24 +2109,27 @@ const foldCssText = async (
   seen: Set<string>,
   warnings: string[],
   root: string,
-): Promise<string> => {
+): Promise<FoldedCss> => {
   const clean = stripCssComments(source);
   const dir = dirname(rel);
-  const firstBrace = clean.indexOf("{");
-  const head: string[] = [];
-  for (const m of clean.matchAll(CSS_IMPORT_ONE)) {
-    const raw = m[0];
-    if (firstBrace !== -1 && (m.index ?? 0) > firstBrace) {
+  const firstBrace = firstBraceOutsideStrings(clean);
+  const imports = findCssImports(clean);
+  const outImports: string[] = [];
+  const foldedBlocks: string[] = [];
+  for (const imp of imports) {
+    const raw = imp.raw;
+    if (firstBrace !== -1 && imp.start > firstBrace) {
       warnings.push(`late CSS @import hoisted: ${raw.trim()} (from ${rel})`);
     }
-    const ref = m[2] ?? m[4] ?? "";
-    const condition = m[5] ?? "";
+    const ref = imp.ref;
+    const condition = imp.condition;
     if (ref.includes("\\")) {
       warnings.push(`CSS @import unsafe path dropped: ${ref} (from ${rel})`);
       continue;
     }
     if (!isLocalRef(ref)) {
-      head.push(raw);
+      warnings.push(`remote CSS @import retained: ${raw.trim()} (from ${rel})`);
+      outImports.push(raw);
       continue;
     }
     const target = resolveProjectRef(dir, ref);
@@ -1880,33 +2152,101 @@ const foldCssText = async (
       continue;
     }
     seen.add(childAbs);
-    const child = await foldCssText(childSource, target, childAbs, depth + 1, seen, warnings, root);
+    const child = await foldCss(childSource, target, childAbs, depth + 1, seen, warnings, root);
     seen.delete(childAbs);
-    head.push(wrapCssImport(child, condition));
+    if (condition.trim() === "") {
+      outImports.push(...child.imports);
+      if (child.body.trim() !== "") foldedBlocks.push(child.body.trim());
+      continue;
+    }
+    const merged: string[] = [];
+    let representable = true;
+    for (const childImport of child.imports) {
+      const conditioned = mergeImportCondition(childImport, condition);
+      if (conditioned === null) {
+        representable = false;
+        break;
+      }
+      merged.push(conditioned);
+    }
+    if (!representable) {
+      warnings.push(
+        `CSS @import condition kept as block (remote import condition not representable): ${ref} (from ${rel})`,
+      );
+      const intact = [...child.imports, child.body].filter(Boolean).join("\n");
+      if (intact.trim() !== "") foldedBlocks.push(wrapCssImport(intact, condition));
+      continue;
+    }
+    outImports.push(...merged);
+    if (child.body.trim() !== "") foldedBlocks.push(wrapCssImport(child.body.trim(), condition));
   }
-  const rest = rebaseCssUrls(clean.replace(CSS_IMPORT_ONE, ""), dir, "");
-  return [...head, rest].filter(Boolean).join("\n");
+  const rest = rebaseCssUrls(removeCssSpans(clean, imports), dir, "").trim();
+  return {
+    imports: outImports,
+    body: [...foldedBlocks, rest].filter((part) => part.trim() !== "").join("\n"),
+  };
+};
+const foldCssText = async (
+  source: string,
+  rel: string,
+  abs: string,
+  depth: number,
+  seen: Set<string>,
+  warnings: string[],
+  root: string,
+): Promise<string> => {
+  const folded = await foldCss(source, rel, abs, depth, seen, warnings, root);
+  return [...folded.imports, folded.body].filter(Boolean).join("\n");
 };
 
 // Rebuild + native rehost: local stylesheet links become inline <style> at
-// their exact source position, so tokens/site keep one order; the link is then
-// dropped. A standard non-all media attribute is preserved on the folded style
-// (conditional CSS is never silently made unconditional); an unsupported media
-// value keeps the original link verbatim. Remote stylesheets keep their link.
-// CSS urls/@imports are resolved before injection (file's directory is base).
+// their exact source position so tokens/site keep source order, and the link
+// is dropped. A standard non-all media attribute is preserved on the folded
+// style; an unsupported media value keeps the original link verbatim. Remote
+// stylesheets keep their link; all emitted CSS aggregates into site.css which
+// is loaded after the captured head links, so a local link followed by any
+// kept/remote stylesheet link is also kept verbatim (with a warning) instead
+// of silently moving its rules past the later link and inverting the cascade.
+// CSS urls/@imports are resolved before injection (file's directory is base);
+// @import detection is quote/comment-aware and top-level only. In a
+// media-tagged <style>, splitStyles appends the outer media in the @import
+// media slot (after layer()/supports()) or keeps the original import with a
+// warning when the two conditions cannot combine.
 const inlineLocalStyles = async (
   html: string,
   srcDir: string,
   root: string,
 ): Promise<{ html: string; folded: string[]; warnings: string[]; changed: boolean }> => {
+  interface LinkEntry {
+    start: number;
+    end: number;
+    tag: string;
+    href: string;
+    rel: string;
+    abs: string;
+    media: string;
+    source: string;
+    action: "fold" | "keep" | "drop";
+  }
   const folded: string[] = [];
   const warnings: string[] = [];
-  let changed = false;
-  const parts: string[] = [];
-  let last = 0;
+  const entries: LinkEntry[] = [];
   for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
     const tag = m[0];
+    const start = m.index ?? 0;
     if (!/\brel\s*=\s*["']?stylesheet/i.test(tag)) continue;
+    const entry: LinkEntry = {
+      start,
+      end: start + tag.length,
+      tag,
+      href: attr(tag, "href"),
+      rel: "",
+      abs: "",
+      media: "",
+      source: "",
+      action: "keep",
+    };
+    entries.push(entry);
     if (/\bdisabled\b/i.test(tag)) continue;
     const rawMedia = decodeHTMLAttribute(attr(tag, "media")).trim();
     const media =
@@ -1917,26 +2257,44 @@ const inlineLocalStyles = async (
           : null;
     // Unsupported media syntax keeps the link (and its condition) verbatim.
     if (media === null) continue;
-    const href = attr(tag, "href");
-    if (!isLocalRef(href)) continue;
-    if (href.includes("\\") || href.split(/[?#]/)[0]?.includes("..") === true) {
-      warnings.push(`stylesheet not folded (unsafe path): ${href}`);
-      parts.push(html.slice(last, m.index));
-      last = (m.index ?? 0) + tag.length;
-      changed = true;
+    if (!isLocalRef(entry.href)) continue;
+    if (entry.href.includes("\\") || entry.href.split(/[?#]/)[0]?.includes("..") === true) {
+      warnings.push(`stylesheet not folded (unsafe path): ${entry.href}`);
+      entry.action = "drop";
       continue;
     }
-    const rel = href.split(/[?#]/)[0] ?? "";
+    const rel = entry.href.split(/[?#]/)[0] ?? "";
     if (rel === "") continue;
     const abs = resolve(srcDir, rel);
     const source = await readContained(root, abs);
     if (source === null) continue; // copyAssets reports it missing; the link stays
-    const css = await foldCssText(source, rel, abs, 0, new Set([abs]), warnings, root);
-    const mediaAttr = media === "" ? "" : ` media="${escapeDocumentAttr(media)}"`;
-    parts.push(html.slice(last, m.index));
-    parts.push(`<style data-folded="${escapeDocumentAttr(rel)}"${mediaAttr}>\n${escapeStyleClose(css)}\n</style>`);
-    last = (m.index ?? 0) + tag.length;
-    folded.push(href);
+    entry.rel = rel;
+    entry.abs = abs;
+    entry.media = media;
+    entry.source = source;
+    entry.action = "fold";
+  }
+  // Folding moves rules into site.css, emitted after every remaining head
+  // stylesheet link. Only local links after the last kept link can fold safely.
+  const lastBarrier = entries.reduce((max, e) => (e.action === "keep" ? Math.max(max, e.start) : max), -1);
+  for (const e of entries) {
+    if (e.action !== "fold" || e.start > lastBarrier) continue;
+    e.action = "keep";
+    warnings.push(`stylesheet not folded to preserve cascade order: ${e.href}`);
+  }
+  let changed = false;
+  const parts: string[] = [];
+  let last = 0;
+  for (const e of entries) {
+    if (e.action === "keep") continue;
+    parts.push(html.slice(last, e.start));
+    if (e.action === "fold") {
+      const css = await foldCssText(e.source, e.rel, e.abs, 0, new Set([e.abs]), warnings, root);
+      const mediaAttr = e.media === "" ? "" : ` media="${escapeDocumentAttr(e.media)}"`;
+      parts.push(`<style data-folded="${escapeDocumentAttr(e.rel)}"${mediaAttr}>\n${escapeStyleClose(css)}\n</style>`);
+      folded.push(e.href);
+    }
+    last = e.end;
     changed = true;
   }
   let out = changed ? parts.join("") + html.slice(last) : html;
@@ -1950,8 +2308,7 @@ const inlineLocalStyles = async (
   for (const m of styles) {
     if (/\bdata-folded=/i.test(m[1] ?? "")) continue;
     const body = m[2] ?? "";
-    // New regex per test: the shared global would leak lastIndex between styles.
-    if (!new RegExp(CSS_IMPORT_ONE.source, "i").test(stripCssComments(body))) continue;
+    if (findCssImports(stripCssComments(body)).length === 0) continue;
     const css = await foldCssText(body, "inline.css", resolve(srcDir, "inline.css"), 0, new Set(), warnings, root);
     styleParts.push(out.slice(styleLast, m.index));
     styleParts.push(`<style${m[1] ?? ""}>${escapeStyleClose(css)}</style>`);
@@ -2166,10 +2523,6 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
   const rehost = split.rehost;
   if (rehost) {
     const imports: string[] = [];
-    if (split.styles.tokensCss) {
-      add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-      imports.push('import "../styles/tokens.css";');
-    }
     if (split.styles.siteCss) {
       add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
       imports.push('import "../styles/site.css";');
@@ -2203,17 +2556,13 @@ ${content}
 ${authored ? astroMotionScript(i) : ""}`,
       );
     });
-    return { files, warnings };
+    return { files, warnings: warnings.map(sanitizeWarning) };
   }
 
   const imports: string[] = [];
-  // Ordered tokens + site stylesheet for every shape: per-section buckets can
-  // invert cascade order against shared/conditional rules, so emitted CSS keeps
-  // one global source-ordered stylesheet (the split fields remain API-visible).
-  if (split.styles.tokensCss) {
-    add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-    imports.push('import "../styles/tokens.css";');
-  }
+  // One global source-ordered stylesheet (including :root and @layer rules)
+  // for every shape: separate tokens/site or per-section files could invert
+  // the cascade; the split's other fields remain API-visible only.
   if (split.styles.siteCss) {
     add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
     imports.push('import "../styles/site.css";');
@@ -2287,7 +2636,7 @@ ${content}
 ${blocks.length ? timelineScript(blocks) : ""}${authored ? astroMotionScript(i) : ""}`,
     );
   });
-  return { files, warnings };
+  return { files, warnings: warnings.map(sanitizeWarning) };
 }
 
 export function emitVite(split: Split, outDir: string, name: string, motion?: MotionEmitOptions): EmitResult {
@@ -2354,10 +2703,6 @@ export default {
     // project folders. The module entry is css-only; every page script keeps
     // its captured order in the html.
     const imports: string[] = [];
-    if (split.styles.tokensCss) {
-      add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-      imports.push('import "./styles/tokens.css";');
-    }
     if (split.styles.siteCss) {
       add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
       imports.push('import "./styles/site.css";');
@@ -2382,7 +2727,7 @@ export default {
         loader,
       ),
     );
-    return { files, warnings };
+    return { files, warnings: warnings.map(sanitizeWarning) };
   }
 
   // Generic rehost shape: the body already carries its own inline scripts,
@@ -2419,10 +2764,6 @@ ${bodyTags ? `${bodyTags}\n` : ""}<script type="module" src="/src/main.js"></scr
   );
 
   const imports: string[] = [];
-  if (split.styles.tokensCss) {
-    add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-    imports.push('import "./styles/tokens.css";');
-  }
   if (split.styles.siteCss) {
     add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
     imports.push('import "./styles/site.css";');
@@ -2436,7 +2777,7 @@ ${bodyTags ? `${bodyTags}\n` : ""}<script type="module" src="/src/main.js"></scr
   const motionMain = authored ? 'import { initAnimations } from "./animations/registry.js";\n\ninitAnimations();\n' : "";
   const js = imports.length || inline || motionMain ? `${imports.join("\n")}\n${inline}${motionMain}` : "";
   add("src/main.js", js);
-  return { files, warnings };
+  return { files, warnings: warnings.map(sanitizeWarning) };
 }
 
 export interface BuildProjectResult {
@@ -2581,6 +2922,6 @@ export async function buildProject(args: BuildProjectArgs): Promise<BuildProject
       ...censusWarnings,
       ...cssWarnings,
       ...[...new Set([...missing, ...missingScripts])].map((ref) => `asset not found: ${ref}`),
-    ],
+    ].map(sanitizeWarning),
   };
 }

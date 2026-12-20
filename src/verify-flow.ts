@@ -24,8 +24,8 @@ export const SETTLE_MS = 150;
 // MCP trust boundary; verifyFlow itself assumes validated args.
 const flowActionSchema = z.discriminatedUnion("action", [
   z.object({
-    action: z.literal("scroll").describe("Scroll to an absolute window Y position"),
-    y: z.number().int().min(0).max(100_000).describe("Absolute window scroll position in pixels (0-100000), not a relative delta"),
+    action: z.literal("scroll").describe("Scroll the detected active scroller to an absolute Y position: the inner element when an inner overflow scroller is detected (the document wins when it scrolls at least as far as the best inner candidate; detection scans at most 3000 DOM nodes), otherwise window/document"),
+    y: z.number().int().min(0).max(100_000).describe("Absolute scroll Y position in pixels (0-100000) applied to the detected active scroller (inner element when detected, else window/document), not a relative delta"),
   }),
   z.object({
     action: z.literal("click").describe("Click the element matching a CSS selector"),
@@ -78,9 +78,15 @@ export interface FlowState {
 }
 
 export interface FlowScrollInfo {
+  /**
+   * "element" when an inner overflow scroller (including body when html is
+   * overflow:hidden) is detected; hybrid document-footer + inner-main layouts
+   * pick the inner scroller when it scrolls farther than the document;
+   * "document" for window/document scrolling.
+   */
   scrollMode: "document" | "element";
   scrollRoot?: string;
-  /** True when the bounded scroll-root DOM scan hit its node cap. */
+  /** True when the bounded scroll-root DOM scan (up to MAX_SCROLL_ROOT_SCAN nodes) hit its node cap. */
   detectionTruncated: boolean;
 }
 
@@ -98,7 +104,14 @@ export interface FlowReport {
   referenceUrl: string;
   steps: FlowStep[];
   evidenceCoverage: EvidenceCoverage;
-  /** Per-side detected scroll root used by scroll actions and scrollY reads. */
+  /**
+   * Per-side detected scroll root used by scroll actions and scrollY reads.
+   * Inner element mode includes body-scroller layouts (html overflow:hidden,
+   * body overflow-y:auto) and hybrid document-footer + inner-main layouts.
+   * If a marked inner scroller disappears mid-run, the scroll action fails and
+   * the step is reported unknown ("scroll root disappeared") instead of
+   * silently falling back to the window.
+   */
   scroll?: {
     build: FlowScrollInfo;
     reference: FlowScrollInfo;
@@ -198,10 +211,12 @@ export function stateFromRaw(raw: FlowRawState): FlowState {
   };
 }
 
-// Runs IN THE PAGE via page.evaluate(SCROLL_ROOT_SNIPPET, { scanLimit }). Mirrors
-// page-probe/structure's inner-scroller heuristic: when the document itself
-// does not scroll, pick the largest visible overflow-y:auto|scroll element whose
-// content overflows. Bounded to scanLimit scanned elements and flags truncation.
+// Runs IN THE PAGE via page.evaluate(SCROLL_ROOT_SNIPPET, { scanLimit }).
+// Decides from actual root scrollability (html overflow propagation) and scans
+// every candidate overflow-y:auto|scroll|overlay element, including body, so
+// body-scroller layouts and hybrid document-footer + inner-main layouts are
+// detected. The viewport wins only when it scrolls at least as far as the best
+// inner candidate. Bounded to scanLimit scanned elements and flags truncation.
 // Plain function expression, zero outer references (page.evaluate re-serializes).
 export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
   mode: "document" | "element";
@@ -215,64 +230,152 @@ export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
   const vw = Number(g.innerWidth || (de && de.clientWidth) || 0);
   const vh = Number(g.innerHeight || (de && de.clientHeight) || 0);
   const scanLimit = Math.max(0, Math.floor(Number(arg && arg.scanLimit) || 0));
+  const scrubBare = function (value: string): string {
+    return String(value == null ? "" : value)
+      .replace(/\/\/[^\s/]*@/g, "//")
+      .replace(/[?#][\s\S]*$/, "");
+  };
+  const scrubUrlValue = function (value: any): string {
+    const raw = String(value == null ? "" : value)
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+    if (!raw) return "";
+    if (/^data:/i.test(raw)) {
+      const match = /^data:([^;,#?]*)/i.exec(raw);
+      let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
+      mime = mime
+        .replace(/[\s\u0000-\u001f\u007f]/g, "")
+        .replace(/[@:].*$/, "")
+        .slice(0, 120);
+      return mime ? "data:" + mime : "data:";
+    }
+    const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
+    if (opaque) {
+      const scheme = opaque[1].toLowerCase();
+      const rest = String(opaque[2] || "").replace(/^\s+/, "");
+      if (!rest) return scheme + ":";
+      if (/^(?:blob|view-source|filesystem|data):/i.test(rest)) {
+        return scheme + ":" + scrubUrlValue(rest);
+      }
+      const httpIndex = rest.search(/https?:\/\//i);
+      if (httpIndex !== -1) return scheme + ":" + scrubUrlValue(rest.slice(httpIndex));
+      return scheme + ":" + scrubBare(rest).replace(/^[^/@\s]+@/, "");
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+      const prefix = scheme[1] + ":";
+      let rest = raw.slice(prefix.length);
+      if (rest.slice(0, 2) === "//") {
+        rest = rest.replace(/^\/\/[^\s/]*@/, "//");
+      } else {
+        rest = rest.replace(/^[^/@\s]+@/, "");
+      }
+      rest = rest.replace(/[?#][\s\S]*$/, "");
+      return prefix + rest;
+    }
+    return scrubBare(raw);
+  };
+  const scrubLabel = function (value: any): string {
+    let out = String(value == null ? "" : value);
+    out = out.replace(/data:[^\s"'`<>)]*/gi, function (m: string): string {
+      return scrubUrlValue(m);
+    });
+    out = out.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|\/\/)[^\s"'`<>)]*/gi,
+      function (m: string): string {
+        return scrubUrlValue(m);
+      },
+    );
+    if (
+      /(?:[?&][^=\s&#]+=)|(?:\/\/[^\s"']*@)|(?:(?:^|[\s"'(=,])(?:\/|\.{1,2}\/)[^\s]*[?#])/.test(out)
+    ) {
+      out = out
+        .replace(/([a-z][a-z0-9+.-]*:)?\/\/[^\s"'<>/]*@/gi, "$1//")
+        .replace(/(^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/g, "$1")
+        .replace(/[?#][\s\S]*$/, "");
+    }
+    return out;
+  };
   let truncated = false;
   let scroller: any = null;
   let bestArea = 0;
+  let bestRange = 0;
+  let rootRange = 0;
   try {
-    const bodyHeight = body ? Number(body.scrollHeight || 0) : 0;
-    const docHeight = Math.max(
-      Number(de && de.scrollHeight) || 0,
-      bodyHeight,
-      vh,
-    );
-    if (!(docHeight > vh + 100)) {
-      const all = doc.querySelectorAll("*");
-      const total = Number(all && all.length) || 0;
-      if (total > scanLimit) truncated = true;
-      for (let i = 0; i < total && i < scanLimit; i++) {
-        const el = all[i];
-        if (!el || el === body || el === de) continue;
-        let sh = 0;
-        let ch = 0;
-        try {
-          sh = Number(el.scrollHeight) || 0;
-          ch = Number(el.clientHeight) || 0;
-        } catch {
-          continue;
-        }
-        if (!(sh > ch + 100)) continue;
-        let s: any = null;
-        try {
-          s = g.getComputedStyle(el);
-        } catch {
-          continue;
-        }
-        if (!s) continue;
-        const oy = String(s.overflowY);
-        if (oy !== "auto" && oy !== "scroll") continue;
-        if (String(s.display) === "none" || String(s.visibility) === "hidden") continue;
-        let r: any = null;
-        try {
-          r = el.getBoundingClientRect();
-        } catch {
-          continue;
-        }
-        const w = Number(r && r.width) || 0;
-        const h = Number(r && r.height) || 0;
-        if (w <= 0 || h <= 0) continue;
-        const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
-        const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
-        const visibleW = Math.max(0, Math.min(left + w, vw) - Math.max(left, 0));
-        const visibleH = Math.max(0, Math.min(top + h, vh) - Math.max(top, 0));
-        if (visibleW <= 0 || visibleH <= 0) continue;
-        const area = visibleW * visibleH;
-        if (area > bestArea) {
-          bestArea = area;
-          scroller = el;
-        }
+    let rootOverflow = "visible";
+    try {
+      const deStyle = de ? g.getComputedStyle(de) : null;
+      const deOy = deStyle && deStyle.overflowY ? String(deStyle.overflowY) : "";
+      if (deOy && deOy !== "visible") rootOverflow = deOy;
+      else if (body) {
+        const bodyStyle = g.getComputedStyle(body);
+        const bodyOy = bodyStyle && bodyStyle.overflowY ? String(bodyStyle.overflowY) : "";
+        if (bodyOy && bodyOy !== "visible") rootOverflow = bodyOy;
+      }
+    } catch {}
+    const rootAllowsScroll = rootOverflow !== "hidden" && rootOverflow !== "clip";
+    if (rootAllowsScroll) {
+      const rootHeight = Math.max(Number(de && de.scrollHeight) || 0, vh);
+      rootRange = Math.max(0, rootHeight - vh);
+    }
+    const all = doc.querySelectorAll("*");
+    const rawTotal = Number(all && all.length) || 0;
+    if (rawTotal > scanLimit) truncated = true;
+    const total = Math.min(rawTotal, scanLimit);
+    for (let i = 0; i < total; i++) {
+      const el = all[i];
+      if (!el || el === de) continue;
+      // body is a candidate too: overflow-hidden html + height:100% body with
+      // overflow-y:auto scrolls body, while documentElement.scrollHeight still
+      // reports the body's content height.
+      let sh = 0;
+      let ch = 0;
+      try {
+        sh = Number(el.scrollHeight) || 0;
+        ch = Number(el.clientHeight) || 0;
+      } catch {
+        continue;
+      }
+      if (!(sh > ch + 100)) continue;
+      let s: any = null;
+      try {
+        s = g.getComputedStyle(el);
+      } catch {
+        continue;
+      }
+      if (!s) continue;
+      const oy = String(s.overflowY);
+      if (oy !== "auto" && oy !== "scroll" && oy !== "overlay") continue;
+      if (String(s.display) === "none" || String(s.visibility) === "hidden") continue;
+      let r: any = null;
+      try {
+        r = el.getBoundingClientRect();
+      } catch {
+        continue;
+      }
+      const w = Number(r && r.width) || 0;
+      const h = Number(r && r.height) || 0;
+      if (w <= 0 || h <= 0) continue;
+      const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
+      const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
+      const visibleW = Math.max(0, Math.min(left + w, vw) - Math.max(left, 0));
+      const visibleH = Math.max(0, Math.min(top + h, vh) - Math.max(top, 0));
+      if (visibleW <= 0 || visibleH <= 0) continue;
+      const area = visibleW * visibleH;
+      const range = sh - ch;
+      if (range > bestRange || (range === bestRange && area > bestArea)) {
+        bestRange = range;
+        bestArea = area;
+        scroller = el;
       }
     }
   } catch {}
+  // The viewport document root wins only when it actually scrolls at least as
+  // far as the best inner candidate (hybrid footer + inner main picks main).
+  if (scroller) {
+    const rootScrolls = rootRange > 1;
+    if (rootScrolls && bestRange <= rootRange) scroller = null;
+  }
   const marker = "data-__verify_flow_scrollroot";
   try {
     const stale = doc.querySelectorAll("[" + marker + "]");
@@ -287,18 +390,35 @@ export const SCROLL_ROOT_SNIPPET = function (arg: { scanLimit: number }): {
       scroller.setAttribute(marker, "1");
     } catch {}
     let label = String(scroller.tagName || "").toLowerCase() || "element";
-    if (scroller.id) label += "#" + String(scroller.id).slice(0, 60);
+    try {
+      if (scroller.id) label += "#" + scrubLabel(String(scroller.id)).slice(0, 60);
+    } catch {}
     try {
       const cl = scroller.classList;
-      if (cl && cl.length) label += "." + String(cl[0]).slice(0, 60);
+      if (cl && cl.length) label += "." + scrubLabel(String(cl[0])).slice(0, 60);
     } catch {}
     return {
       mode: "element",
-      scrollRoot: label.slice(0, 120),
+      scrollRoot: scrubLabel(label).slice(0, 120),
       truncated,
     };
   }
   return { mode: "document", truncated };
+};
+
+/** Removes the transient scroll-root marker attribute after a flow run. */
+export const CLEAR_SCROLL_ROOT_MARKERS_SNIPPET = function (): void {
+  const g = globalThis as any;
+  const doc = g.document;
+  if (!doc || typeof doc.querySelectorAll !== "function") return;
+  try {
+    const stale = doc.querySelectorAll("[data-__verify_flow_scrollroot]");
+    for (let i = 0; i < stale.length && i < 25; i++) {
+      try {
+        stale[i].removeAttribute("data-__verify_flow_scrollroot");
+      } catch {}
+    }
+  } catch {}
 };
 
 // Runs IN THE PAGE via page.evaluate(SCROLL_TO_SNIPPET, { y, mode }). Scrolls
@@ -313,6 +433,11 @@ export const SCROLL_TO_SNIPPET = function (arg: { y: number; mode?: string }): n
     try {
       scroller = doc ? doc.querySelector("[data-__verify_flow_scrollroot]") : null;
     } catch {}
+    if (!scroller) {
+      throw new Error(
+        "scroll root disappeared: the marked inner scroller is no longer in the DOM",
+      );
+    }
   }
   if (scroller) {
     let style: any = null;
@@ -336,28 +461,31 @@ export const SCROLL_TO_SNIPPET = function (arg: { y: number; mode?: string }): n
       style = null;
     }
     try {
-      if (typeof scroller.scrollTo === "function") {
-        try {
-          scroller.scrollTo({ left: 0, top: y, behavior: "instant" });
-        } catch {
+      try {
+        if (typeof scroller.scrollTo === "function") {
           try {
-            scroller.scrollTo(0, y);
+            scroller.scrollTo({ left: 0, top: y, behavior: "instant" });
           } catch {
-            scroller.scrollTop = y;
+            try {
+              scroller.scrollTo(0, y);
+            } catch {
+              scroller.scrollTop = y;
+            }
+          }
+        } else {
+          scroller.scrollTop = y;
+        }
+      } catch {}
+    } finally {
+      try {
+        if (style && typeof style.setProperty === "function") {
+          if (prevBehavior) style.setProperty("scroll-behavior", prevBehavior, prevPriority);
+          else if (typeof style.removeProperty === "function") {
+            style.removeProperty("scroll-behavior");
           }
         }
-      } else {
-        scroller.scrollTop = y;
-      }
-    } catch {}
-    try {
-      if (style && typeof style.setProperty === "function") {
-        if (prevBehavior) style.setProperty("scroll-behavior", prevBehavior, prevPriority);
-        else if (typeof style.removeProperty === "function") {
-          style.removeProperty("scroll-behavior");
-        }
-      }
-    } catch {}
+      } catch {}
+    }
     try {
       const top = Number(scroller.scrollTop);
       return Number.isFinite(top) ? top : y;
@@ -408,7 +536,7 @@ const READ_STATE_SNIPPET = function (
     const element = nodes[i];
     const id = element.id ? "#" + element.id : "";
     const cls = element.classList.length > 0 ? "." + element.classList[0] : "";
-    skeleton.push(element.tagName.toLowerCase() + id + cls);
+    skeleton[i] = element.tagName.toLowerCase() + id + cls;
   }
   let scrollY = Number(g.window && g.window.scrollY) || 0;
   let scrollMode: "document" | "element" = "document";
@@ -470,6 +598,13 @@ export async function readPageState(
       : MAX_SKELETON_ELEMENTS,
   )) as FlowRawState;
   const state = stateFromRaw(raw);
+  if (elementMode && state.scrollMode !== "element") {
+    return {
+      ...state,
+      complete: false,
+      error: "scroll root disappeared: the marked inner scroller is no longer in the DOM",
+    };
+  }
   if (elementMode && state.scrollMode === "element" && scrollInfo?.scrollRoot && !state.scrollRoot) {
     state.scrollRoot = scrollInfo.scrollRoot;
   }
@@ -506,8 +641,11 @@ async function openWithPlaywright(
   }
 }
 
-const message = (err: unknown): string =>
-  redactUrlsInText(err instanceof Error ? err.message : String(err)).slice(0, 500);
+const message = (err: unknown, secret?: string): string => {
+  let text = redactUrlsInText(err instanceof Error ? err.message : String(err));
+  if (secret) text = text.split(secret).join("[redacted]");
+  return text.slice(0, 500);
+};
 
 function errorState(error: string): FlowState {
   return {
@@ -529,11 +667,13 @@ function withError(state: FlowState, error: string): FlowState {
 
 function actionLabel(step: FlowAction): string {
   if (step.action === "scroll") return `scroll y=${step.y}`;
-  if (step.action === "click") return `click ${step.selector}`;
-  if (step.action === "hover") return `hover ${step.selector}`;
-  if (step.action === "focus") return `focus ${step.selector}`;
-  if (step.action === "type") return `type ${step.selector} ${JSON.stringify(step.text)}`;
-  return `wait ${step.ms}ms`;
+  if (step.action === "wait") return `wait ${step.ms}ms`;
+  const selector = redactUrlsInText(step.selector);
+  if (step.action === "click") return `click ${selector}`;
+  if (step.action === "hover") return `hover ${selector}`;
+  if (step.action === "focus") return `focus ${selector}`;
+  // Typed text may be a password/token: never include it in report labels.
+  return `type ${selector} [redacted, ${step.text.length} chars]`;
 }
 
 function compareStates(
@@ -549,7 +689,16 @@ function compareStates(
     referenceBaseline.complete;
 
   // Without both baselines the scroll delta is not evidence; stay unknown.
-  if (!complete) return { status: "unknown", differences: [] };
+  if (!complete) {
+    const differences: string[] = [];
+    if (
+      String(build.error ?? "").includes("scroll root disappeared") ||
+      String(reference.error ?? "").includes("scroll root disappeared")
+    ) {
+      differences.push("scroll root disappeared");
+    }
+    return { status: "unknown", differences };
+  }
 
   const buildDelta = build.scrollY - buildBaseline.scrollY;
   const referenceDelta = reference.scrollY - referenceBaseline.scrollY;
@@ -645,11 +794,11 @@ export async function verifyFlow(
     return info;
   };
 
-  const capture = async (page: any): Promise<FlowState> => {
+  const capture = async (page: any, secret?: string): Promise<FlowState> => {
     try {
       return await readState(page);
     } catch (err) {
-      return errorState(message(err));
+      return errorState(message(err, secret));
     }
   };
 
@@ -675,7 +824,7 @@ export async function verifyFlow(
       }
       return null;
     } catch (err) {
-      return message(err);
+      return message(err, step.action === "type" ? step.text : undefined);
     }
   };
 
@@ -713,14 +862,46 @@ export async function verifyFlow(
     }
 
     const steps: FlowStep[] = [];
+    let buildBefore = buildBaseline;
+    let referenceBefore = referenceBaseline;
     for (const [offset, step] of args.steps.entries()) {
       const buildActionError = await runAction(buildOpened.page, step);
       const referenceActionError = await runAction(referenceOpened.page, step);
 
-      let buildState = await capture(buildOpened.page);
-      let referenceState = await capture(referenceOpened.page);
+      const stepSecret = step.action === "type" ? step.text : undefined;
+      let buildState = await capture(buildOpened.page, stepSecret);
+      let referenceState = await capture(referenceOpened.page, stepSecret);
       if (buildActionError) buildState = withError(buildState, buildActionError);
       if (referenceActionError) referenceState = withError(referenceState, referenceActionError);
+
+      // A scroll step must actually move its target; an unresponsive scroller
+      // on both sides is unknown evidence, never a false "same".
+      if (
+        step.action === "scroll" &&
+        !buildActionError &&
+        buildState.complete &&
+        buildBefore.complete &&
+        step.y !== buildBefore.scrollY &&
+        buildState.scrollY === buildBefore.scrollY
+      ) {
+        buildState = withError(
+          buildState,
+          `scroll action did not move the build scroll position (requested y=${step.y}, actual ${buildState.scrollY})`,
+        );
+      }
+      if (
+        step.action === "scroll" &&
+        !referenceActionError &&
+        referenceState.complete &&
+        referenceBefore.complete &&
+        step.y !== referenceBefore.scrollY &&
+        referenceState.scrollY === referenceBefore.scrollY
+      ) {
+        referenceState = withError(
+          referenceState,
+          `scroll action did not move the reference scroll position (requested y=${step.y}, actual ${referenceState.scrollY})`,
+        );
+      }
 
       steps.push({
         index: offset + 1,
@@ -729,6 +910,8 @@ export async function verifyFlow(
         reference: referenceState,
         ...compareStates(buildState, referenceState, buildBaseline, referenceBaseline),
       });
+      buildBefore = buildState;
+      referenceBefore = referenceState;
     }
 
     const unknown = steps.filter((step) => step.status === "unknown").length;
@@ -775,6 +958,17 @@ export async function verifyFlow(
       }),
     };
   } finally {
+    const clearMarkers = async (page: any): Promise<void> => {
+      try {
+        if (page && typeof page.evaluate === "function") {
+          await page.evaluate(CLEAR_SCROLL_ROOT_MARKERS_SNIPPET);
+        }
+      } catch {
+        /* page already gone or fake evaluate unavailable */
+      }
+    };
+    await clearMarkers(buildOpened.page);
+    await clearMarkers(referenceOpened.page);
     await buildOpened.close().catch(() => {});
     await referenceOpened.close().catch(() => {});
   }

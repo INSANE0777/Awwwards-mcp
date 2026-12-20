@@ -94,7 +94,7 @@ describe("install documentation", () => {
     expect(text).toContain("element corpus is partial after the gallery-crawl retirement");
     expect(text).toContain('category: "uncategorized"');
     expect(text).toContain("free-text `query`");
-    expect(text).toContain("`verify_build` scores structure and motion, not visual fidelity");
+    expect(text).toContain("`verify_build`'s legacy score measures structure and motion, not visual fidelity");
     expect(text).toContain("default 40, smallest bands merged");
     expect(text).toContain("landmark splitting can then add sub-bands up to its own limit of 60");
     expect(text).toContain("Capture timing can move the score");
@@ -486,5 +486,46 @@ describe("3D dossier documentation claims", () => {
     expect(dossier).toContain("no completion claim");
     expect(dossier).not.toContain("class verdict");
     expect(dossier).not.toContain("f9");
+  });
+});
+
+
+describe("rebuild precision documentation", () => {
+  it("REFERENCE documents fidelity, conversion fidelity and interaction-flow behavior", () => {
+    const text = flatten(README);
+    for (const claim of [
+      "fidelity is opt-in evidence, not a verdict",
+      "`blockMatch` is a Dice-style area score",
+      "`position` is mean `1 - centerDistance / viewportDiagonal`",
+      "Hidden content is excluded",
+      "ONE source-ordered stylesheet",
+      "no `tokens.css`/`shared.css`/`section-N.css` files are emitted",
+      "strict HTML/SVG syntax",
+      "detected active scroller",
+      "typed text is never echoed in the report",
+      "remote CSS @import retained",
+      "preserve cascade order",
+      "Next head tags and sections rewrite local",
+      "warnings are URL/token-redacted and capped at 500 chars",
+      "Vite/Astro markup keeps its captured relative paths",
+    ]) {
+      expect(text, claim).toContain(claim);
+    }
+  });
+
+  it("CHANGELOG Unreleased documents the rebuild-precision changes", () => {
+    const section = CHANGELOG.slice(0, CHANGELOG.indexOf("## v1.24.0"));
+    expect(section).toContain("### Rebuild precision");
+    for (const token of [
+      "fidelity: true",
+      "ONE source-ordered stylesheet",
+      "typed text is never echoed in the report",
+      "strict HTML/SVG syntax",
+      "detected active scroller",
+      "remote CSS @import retained",
+      "root-absolute",
+    ]) {
+      expect(section, token).toContain(token);
+    }
   });
 });

@@ -3,12 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  MAX_SCROLL_ROOT_LABEL,
   MAX_SCROLL_ROOT_SCAN,
   MAX_SELECTOR_CHARS,
   MAX_SKELETON_ELEMENTS,
   MAX_TYPE_CHARS,
   SCROLL_ROOT_SNIPPET,
   SETTLE_MS,
+  detectScrollRoot,
   readPageState,
   skeletonHash,
   stateFromRaw,
@@ -70,58 +72,117 @@ function makeFakeDom(opts: {
     className?: string;
     scrollHeight: number;
     clientHeight: number;
+    overflowY?: string;
+    scrollToThrows?: boolean;
   };
+  bodyScroller?: {
+    id?: string;
+    className?: string;
+    scrollHeight: number;
+    clientHeight: number;
+    overflowY?: string;
+  };
+  documentOverflow?: string;
   allNodes?: number;
 }) {
-  let marked = false;
+  const markedEls = new Set<any>();
+  const makeStyle = () => ({
+    props: new Map<string, string>(),
+    getPropertyValue(name: string) {
+      return this.props.get(name) ?? "";
+    },
+    getPropertyPriority() {
+      return "";
+    },
+    setProperty(name: string, value: string) {
+      this.props.set(name, value);
+    },
+    removeProperty(name: string) {
+      this.props.delete(name);
+    },
+  });
+  const makeScrollable = (cfg: {
+    tagName: string;
+    id: string;
+    className?: string;
+    scrollHeight: number;
+    clientHeight: number;
+    scrollToThrows?: boolean;
+  }) => {
+    const el: any = {
+      tagName: cfg.tagName,
+      id: cfg.id,
+      classList: cfg.className ? [cfg.className] : [],
+      scrollHeight: cfg.scrollHeight,
+      clientHeight: cfg.clientHeight,
+      scrollTop: 0,
+      style: makeStyle(),
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 1200, height: cfg.clientHeight };
+      },
+      setAttribute(name: string) {
+        if (name === "data-__verify_flow_scrollroot") markedEls.add(el);
+      },
+      removeAttribute(name: string) {
+        if (name === "data-__verify_flow_scrollroot") markedEls.delete(el);
+      },
+      scrollTo(arg: any, y?: number) {
+        if (cfg.scrollToThrows) throw new Error("scroll blocked");
+        if (arg && typeof arg === "object") this.scrollTop = Number(arg.top) || 0;
+        else if (y !== undefined) this.scrollTop = Number(y) || 0;
+        else this.scrollTop = Number(arg) || 0;
+      },
+    };
+    return el;
+  };
   const scroller = opts.scroller
-    ? {
+    ? makeScrollable({
         tagName: "DIV",
         id: opts.scroller.id,
-        classList: opts.scroller.className ? [opts.scroller.className] : [],
+        className: opts.scroller.className,
         scrollHeight: opts.scroller.scrollHeight,
         clientHeight: opts.scroller.clientHeight,
-        scrollTop: 0,
-        style: {
-          props: new Map<string, string>(),
-          getPropertyValue(name: string) {
-            return this.props.get(name) ?? "";
-          },
-          getPropertyPriority() {
-            return "";
-          },
-          setProperty(name: string, value: string) {
-            this.props.set(name, value);
-          },
-          removeProperty(name: string) {
-            this.props.delete(name);
+        scrollToThrows: opts.scroller.scrollToThrows,
+      })
+    : null;
+  const bodyNodes = [{ id: "app", classList: ["root"], tagName: "DIV" }];
+  const body = opts.bodyScroller
+    ? Object.assign(
+        makeScrollable({
+          tagName: "BODY",
+          id: opts.bodyScroller.id ?? "",
+          className: opts.bodyScroller.className,
+          scrollHeight: opts.bodyScroller.scrollHeight,
+          clientHeight: opts.bodyScroller.clientHeight,
+        }),
+        {
+          innerText: "hello world",
+          querySelectorAll(sel: string) {
+            return sel === "*" ? bodyNodes : [];
           },
         },
+      )
+    : {
+        tagName: "BODY",
+        id: "",
+        classList: [],
+        clientHeight: 500,
+        scrollHeight: opts.docHeight ?? 500,
+        innerText: "hello world",
         getBoundingClientRect() {
           return { left: 0, top: 0, width: 1200, height: 500 };
         },
-        setAttribute(name: string) {
-          if (name === "data-__verify_flow_scrollroot") marked = true;
+        setAttribute() {},
+        removeAttribute() {},
+        querySelectorAll(sel: string) {
+          return sel === "*" ? bodyNodes : [];
         },
-        removeAttribute(name: string) {
-          if (name === "data-__verify_flow_scrollroot") marked = false;
-        },
-        scrollTo(arg: any, y?: number) {
-          if (arg && typeof arg === "object") this.scrollTop = Number(arg.top) || 0;
-          else if (y !== undefined) this.scrollTop = Number(y) || 0;
-          else this.scrollTop = Number(arg) || 0;
-        },
-      }
-    : null;
-  const bodyNodes = [{ id: "app", classList: ["root"], tagName: "DIV" }];
-  const body = {
+      };
+  const documentElement = {
+    tagName: "HTML",
     scrollHeight: opts.docHeight ?? 500,
-    innerText: "hello world",
-    querySelectorAll(sel: string) {
-      return sel === "*" ? bodyNodes : [];
-    },
+    clientHeight: 500,
   };
-  const documentElement = { scrollHeight: opts.docHeight ?? 500, clientHeight: 500 };
   const all: any[] = [body, documentElement];
   if (scroller) all.push(scroller);
   const document = {
@@ -137,11 +198,14 @@ function makeFakeDom(opts: {
         }
         return all;
       }
-      if (sel === "[data-__verify_flow_scrollroot]") return scroller && marked ? [scroller] : [];
+      if (sel === "[data-__verify_flow_scrollroot]") return Array.from(markedEls);
       return [];
     },
     querySelector(sel: string) {
-      if (sel === "[data-__verify_flow_scrollroot]") return scroller && marked ? scroller : null;
+      if (sel === "[data-__verify_flow_scrollroot]") {
+        const first = Array.from(markedEls)[0];
+        return first ?? null;
+      }
       return null;
     },
   };
@@ -154,7 +218,24 @@ function makeFakeDom(opts: {
     },
   };
   const location = { pathname: "/flow", search: "?x=1" };
-  return { document, window: win, location, scroller, bodyNodes };
+  return {
+    document,
+    window: win,
+    location,
+    scroller,
+    body,
+    bodyNodes,
+    documentOverflow: opts.documentOverflow ?? "visible",
+    bodyOverflow: opts.bodyScroller ? opts.bodyScroller.overflowY ?? "auto" : "visible",
+    scrollerOverflow: opts.scroller?.overflowY ?? "auto",
+    marked: () => Array.from(markedEls),
+    removeScroller() {
+      if (!scroller) return;
+      const i = all.indexOf(scroller);
+      if (i >= 0) all.splice(i, 1);
+      scroller.removeAttribute("data-__verify_flow_scrollroot");
+    },
+  };
 }
 
 // Fake Playwright page whose evaluate runs the snippet synchronously against a
@@ -175,10 +256,13 @@ function makeScrollPage(url: string, dom: ReturnType<typeof makeFakeDom>) {
     g.location = dom.location;
     g.innerWidth = 1200;
     g.innerHeight = 500;
-    g.getComputedStyle = (el: any) =>
-      el === dom.scroller
-        ? { overflowY: "auto", display: "block", visibility: "visible" }
-        : { overflowY: "visible", display: "block", visibility: "visible" };
+    g.getComputedStyle = (el: any) => {
+      let overflowY = "visible";
+      if (el === dom.document.documentElement) overflowY = dom.documentOverflow;
+      else if (el === dom.body) overflowY = dom.bodyOverflow;
+      else if (el === dom.scroller) overflowY = dom.scrollerOverflow;
+      return { overflowY, display: "block", visibility: "visible", opacity: "1" };
+    };
     try {
       return await fn(arg);
     } finally {
@@ -411,7 +495,7 @@ describe("verifyFlow", () => {
     expect(report.steps.map((step) => step.action)).toEqual([
       "hover .menu",
       "focus #q",
-      'type #q "hello"',
+      "type #q [redacted, 5 chars]",
     ]);
     expect(report.steps.map((step) => step.status)).toEqual(["same", "same", "same"]);
     expect(report.evidenceCoverage.status).toBe("partial");
@@ -481,7 +565,7 @@ describe("verifyFlow", () => {
     expect(report.steps.map((step) => step.action)).toEqual([
       "hover .menu",
       "focus #q",
-      'type #q "shoes"',
+      "type #q [redacted, 5 chars]",
     ]);
     expect(report.steps.every((step) => step.status === "same")).toBe(true);
     for (const url of [buildUrl, referenceUrl]) {
@@ -636,6 +720,52 @@ describe("verifyFlow", () => {
     expect(buildPage.waitForTimeout).toHaveBeenCalledWith(SETTLE_MS);
   });
 
+  it("marks a scroll step unknown when the marked inner scroller disappears before the scroll", async () => {
+    const buildDom = makeFakeDom({
+      docHeight: 500,
+      scroller: { id: "scroller", className: "page", scrollHeight: 2000, clientHeight: 500 },
+    });
+    const referenceDom = makeFakeDom({
+      docHeight: 500,
+      scroller: { id: "scroller", className: "page", scrollHeight: 2000, clientHeight: 500 },
+    });
+    const buildPage = makeScrollPage(buildUrl, buildDom);
+    const referencePage = makeScrollPage(referenceUrl, referenceDom);
+    const openFn = vi.fn(async (url: string) => ({
+      page: url === buildUrl ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+    const clickFn = vi.fn(async (page: any) => {
+      if (page === buildPage) buildDom.removeScroller();
+      if (page === referencePage) referenceDom.removeScroller();
+    });
+
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [
+          { action: "click", selector: "#rerender" },
+          { action: "scroll", y: 700 },
+        ],
+      },
+      { openFn, clickFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(report.steps[1].status).toBe("unknown");
+    expect(report.steps[1].status).not.toBe("same");
+    expect(report.steps[1].differences).toContain("scroll root disappeared");
+    expect(report.steps[1].build.complete).toBe(false);
+    expect(report.steps[1].build.error).toContain("scroll root disappeared");
+    expect(report.steps[1].reference.error).toContain("scroll root disappeared");
+    // Never silently falls back to window scrolling when the marked root is gone.
+    expect(buildDom.window.scrollY).toBe(0);
+    expect(referenceDom.window.scrollY).toBe(0);
+    expect(buildDom.marked()).toEqual([]);
+    expect(referenceDom.marked()).toEqual([]);
+  });
+
   it("keeps window scrolling on document-scrolling pages", async () => {
     const buildDom = makeFakeDom({ docHeight: 3000 });
     const referenceDom = makeFakeDom({ docHeight: 3000 });
@@ -758,6 +888,253 @@ describe("verifyFlow", () => {
     if (!("error" in report)) throw new Error("expected the reference-open error");
     expect(report.error).toContain("reference page could not be opened");
     expect(buildClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("redacts typed text from the serialized report", async () => {
+    const deps = scriptedStates({
+      [buildUrl]: [state(), state()],
+      [referenceUrl]: [state(), state()],
+    });
+    const secret = "hunter2-super-secret-token";
+    const report = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#password", text: secret }],
+      },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+    expect(deps.typeFn).toHaveBeenCalledWith(expect.anything(), "#password", secret);
+    expect(report.steps[0].action).toBe(
+      `type #password [redacted, ${secret.length} chars]`,
+    );
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("hunter2");
+
+    const failing = scriptedStates({
+      [buildUrl]: [state(), state()],
+      [referenceUrl]: [state(), state()],
+    });
+    failing.typeFn.mockImplementation(async () => {
+      throw new Error(`fill failed for ${secret} at https://user:pass@example.test/x?token=abc123`);
+    });
+    const failedReport = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#password", text: secret }],
+      },
+      failing,
+    );
+    if ("error" in failedReport) throw new Error(failedReport.error);
+    const failedSerialized = JSON.stringify(failedReport);
+    expect(failedSerialized).not.toContain(secret);
+    expect(failedSerialized).not.toContain("token=abc123");
+    expect(failedReport.steps[0]!.build.error).toContain("[redacted]");
+
+    const captureFailing = scriptedStates({
+      [buildUrl]: [state(), state()],
+      [referenceUrl]: [state(), state()],
+    });
+    const seen = new Map<string, number>();
+    captureFailing.stateFn.mockImplementation(async (page: { url: string }) => {
+      const n = (seen.get(page.url) ?? 0) + 1;
+      seen.set(page.url, n);
+      if (page.url === buildUrl && n === 2) {
+        throw new Error(`capture leaked ${secret} at https://user:pass@example.test/x?token=abc123`);
+      }
+      return state();
+    });
+    const captureReport = await verifyFlow(
+      {
+        buildUrl,
+        referenceUrl,
+        steps: [{ action: "type", selector: "#password", text: secret }],
+      },
+      captureFailing,
+    );
+    if ("error" in captureReport) throw new Error(captureReport.error);
+    const captureSerialized = JSON.stringify(captureReport);
+    expect(captureSerialized).not.toContain(secret);
+    expect(captureSerialized).not.toContain("token=abc123");
+    expect(captureReport.steps[0]!.build.error).toContain("[redacted]");
+    expect(captureReport.steps[0]!.status).toBe("unknown");
+  });
+
+  it("marks no-op scroll steps unknown instead of same", async () => {
+    const deps = scriptedStates({
+      [buildUrl]: [state({ scrollY: 0 }), state({ scrollY: 0 })],
+      [referenceUrl]: [state({ scrollY: 0 }), state({ scrollY: 0 })],
+    });
+    const report = await verifyFlow(
+      { buildUrl, referenceUrl, steps: [{ action: "scroll", y: 500 }] },
+      deps,
+    );
+    if ("error" in report) throw new Error(report.error);
+    expect(report.steps[0].status).toBe("unknown");
+    expect(report.steps[0].build.error).toContain("did not move the build scroll position");
+    expect(report.steps[0].reference.error).toContain(
+      "did not move the reference scroll position",
+    );
+    expect(report.steps[0].differences).toEqual([]);
+    expect(report.evidenceCoverage.status).toBe("unknown");
+  });
+
+  it("detects a body scroll root when html is overflow:hidden and reads/scolls body", async () => {
+    const buildDom = makeFakeDom({
+      docHeight: 3000,
+      documentOverflow: "hidden",
+      bodyScroller: {
+        id: "app-body",
+        className: "shell",
+        scrollHeight: 3000,
+        clientHeight: 500,
+      },
+    });
+    const referenceDom = makeFakeDom({
+      docHeight: 3000,
+      documentOverflow: "hidden",
+      bodyScroller: {
+        id: "app-body",
+        className: "shell",
+        scrollHeight: 3000,
+        clientHeight: 500,
+      },
+    });
+    const buildPage = makeScrollPage(buildUrl, buildDom);
+    const referencePage = makeScrollPage(referenceUrl, referenceDom);
+    const openFn = vi.fn(async (url: string) => ({
+      page: url === buildUrl ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+
+    const report = await verifyFlow(
+      { buildUrl, referenceUrl, steps: [{ action: "scroll", y: 700 }] },
+      { openFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(buildDom.body.scrollTop).toBe(700);
+    expect(referenceDom.body.scrollTop).toBe(700);
+    expect(buildDom.window.scrollY).toBe(0);
+    expect(report.scroll).toEqual({
+      build: { scrollMode: "element", scrollRoot: "body#app-body.shell", detectionTruncated: false },
+      reference: {
+        scrollMode: "element",
+        scrollRoot: "body#app-body.shell",
+        detectionTruncated: false,
+      },
+    });
+    expect(report.steps[0].status).toBe("same");
+    expect(report.steps[0].build).toMatchObject({
+      scrollY: 700,
+      scrollMode: "element",
+      scrollRoot: "body#app-body.shell",
+    });
+    expect(buildDom.marked()).toEqual([]);
+    expect(referenceDom.marked()).toEqual([]);
+  });
+
+  it("prefers an inner scroller over a short document footer in hybrid layouts", async () => {
+    const buildDom = makeFakeDom({
+      docHeight: 700,
+      scroller: { id: "main", className: "content", scrollHeight: 3000, clientHeight: 500 },
+    });
+    const referenceDom = makeFakeDom({
+      docHeight: 700,
+      scroller: { id: "main", className: "content", scrollHeight: 3000, clientHeight: 500 },
+    });
+    const buildPage = makeScrollPage(buildUrl, buildDom);
+    const referencePage = makeScrollPage(referenceUrl, referenceDom);
+    const openFn = vi.fn(async (url: string) => ({
+      page: url === buildUrl ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+
+    const report = await verifyFlow(
+      { buildUrl, referenceUrl, steps: [{ action: "scroll", y: 700 }] },
+      { openFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(buildDom.scroller!.scrollTop).toBe(700);
+    expect(referenceDom.scroller!.scrollTop).toBe(700);
+    expect(buildDom.window.scrollY).toBe(0);
+    expect(report.scroll).toEqual({
+      build: { scrollMode: "element", scrollRoot: "div#main.content", detectionTruncated: false },
+      reference: {
+        scrollMode: "element",
+        scrollRoot: "div#main.content",
+        detectionTruncated: false,
+      },
+    });
+    expect(report.steps[0].status).toBe("same");
+    expect(buildDom.marked()).toEqual([]);
+    expect(referenceDom.marked()).toEqual([]);
+  });
+
+  it("keeps document scrolling when an inner scroller has less range than the document", async () => {
+    const buildDom = makeFakeDom({
+      docHeight: 5000,
+      scroller: { id: "side", scrollHeight: 2000, clientHeight: 500 },
+    });
+    const referenceDom = makeFakeDom({
+      docHeight: 5000,
+      scroller: { id: "side", scrollHeight: 2000, clientHeight: 500 },
+    });
+    const buildPage = makeScrollPage(buildUrl, buildDom);
+    const referencePage = makeScrollPage(referenceUrl, referenceDom);
+    const openFn = vi.fn(async (url: string) => ({
+      page: url === buildUrl ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+
+    const report = await verifyFlow(
+      { buildUrl, referenceUrl, steps: [{ action: "scroll", y: 700 }] },
+      { openFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(buildDom.window.scrollY).toBe(700);
+    expect(buildDom.scroller!.scrollTop).toBe(0);
+    expect(report.scroll.build).toEqual({ scrollMode: "document", detectionTruncated: false });
+    expect(report.steps[0].status).toBe("same");
+  });
+
+  it("restores scroll-behavior in finally even when the inner scrollTo throws", async () => {
+    const buildDom = makeFakeDom({
+      docHeight: 500,
+      scroller: {
+        id: "bad",
+        scrollHeight: 2000,
+        clientHeight: 500,
+        scrollToThrows: true,
+      },
+    });
+    const referenceDom = makeFakeDom({
+      docHeight: 500,
+      scroller: { id: "ok", scrollHeight: 2000, clientHeight: 500 },
+    });
+    buildDom.scroller!.style.props.set("scroll-behavior", "smooth");
+    const buildPage = makeScrollPage(buildUrl, buildDom);
+    const referencePage = makeScrollPage(referenceUrl, referenceDom);
+    const openFn = vi.fn(async (url: string) => ({
+      page: url === buildUrl ? buildPage : referencePage,
+      close: vi.fn(async () => {}),
+    }));
+
+    const report = await verifyFlow(
+      { buildUrl, referenceUrl, steps: [{ action: "scroll", y: 600 }] },
+      { openFn },
+    );
+    if ("error" in report) throw new Error(report.error);
+
+    expect(buildDom.scroller!.style.props.get("scroll-behavior")).toBe("smooth");
+    expect(referenceDom.scroller!.style.props.has("scroll-behavior")).toBe(false);
+    expect(buildDom.marked()).toEqual([]);
+    expect(referenceDom.marked()).toEqual([]);
   });
 
   it("surfaces baseline capture failures in limitations and marks every step unknown", async () => {
@@ -922,6 +1299,24 @@ describe("stateFromRaw", () => {
       .not.toBe(stateFromRaw({ ...raw, skeleton: ["div.decade"] }).skeletonHash);
   });
 
+  it("redacts credential scrollRoot URLs before capping the label", () => {
+    const base = rawState(2);
+    const secretUrl =
+      "https://s3cr3t" + "u".repeat(150) + "@host.test/path?token=abc123#frag";
+    const result = stateFromRaw({
+      ...base,
+      scrollMode: "element",
+      scrollRoot: secretUrl,
+    });
+    expect(result.scrollRoot).toBeDefined();
+    expect(result.scrollRoot!.length).toBeLessThanOrEqual(MAX_SCROLL_ROOT_LABEL);
+    expect(result.scrollRoot).toContain("https://host.test/path");
+    expect(result.scrollRoot).not.toContain("s3cr3t");
+    expect(result.scrollRoot).not.toContain("token");
+    expect(result.scrollRoot).not.toContain("abc123");
+    expect(result.scrollRoot).not.toContain("frag");
+  });
+
   it("carries additive scroll info without changing hashes", () => {
     const base = rawState(2);
     const plain = stateFromRaw(base);
@@ -973,6 +1368,22 @@ describe("readPageState", () => {
     }
   });
 
+  it("marks readPageState incomplete when element mode's marked scroller is missing", async () => {
+    const dom = makeFakeDom({
+      docHeight: 500,
+      scroller: { id: "scroller", className: "page", scrollHeight: 2000, clientHeight: 500 },
+    });
+    dom.window.scrollY = 321;
+    const page = makeScrollPage("/flow?x=1", dom);
+    const result = await readPageState(page, {
+      scrollMode: "element",
+      scrollRoot: "div#scroller.page",
+      detectionTruncated: false,
+    });
+    expect(result.complete).toBe(false);
+    expect(result.error).toContain("scroll root disappeared");
+  });
+
   it("reads scrollTop from the marked inner scroller in element mode", async () => {
     const dom = makeFakeDom({
       docHeight: 500,
@@ -996,6 +1407,32 @@ describe("readPageState", () => {
     expect(result.scrollY).toBe(123);
     expect(result.scrollMode).toBe("element");
     expect(result.scrollRoot).toBe("div#scroller.page");
+  });
+
+  it("scrubs credential URLs in scroll-root id/label before slicing", async () => {
+    const secretId =
+      "https://s3cr3t" + "u".repeat(90) + "@host.test/path?token=abc123#frag";
+    const dom = makeFakeDom({
+      docHeight: 500,
+      scroller: { id: secretId, className: "pane", scrollHeight: 2000, clientHeight: 500 },
+    });
+    const page = makeScrollPage("/flow", dom);
+    const raw = await page.evaluate(SCROLL_ROOT_SNIPPET, {
+      scanLimit: MAX_SCROLL_ROOT_SCAN,
+    });
+    expect(raw.mode).toBe("element");
+    expect(raw.scrollRoot).toContain("host.test/path");
+    expect(raw.scrollRoot).not.toContain("s3cr3t");
+    expect(raw.scrollRoot).not.toContain("token");
+    expect(raw.scrollRoot).not.toContain("abc123");
+    expect(raw.scrollRoot).not.toContain("frag");
+    expect(raw.scrollRoot.length).toBeLessThanOrEqual(MAX_SCROLL_ROOT_LABEL);
+
+    const info = await detectScrollRoot(page);
+    expect(info.scrollMode).toBe("element");
+    expect(info.scrollRoot).toContain("host.test/path");
+    expect(info.scrollRoot).not.toContain("s3cr3t");
+    expect(info.scrollRoot).not.toContain("token");
   });
 
   it("flags scroll-root detection as truncated when the bounded DOM scan hits its cap", () => {

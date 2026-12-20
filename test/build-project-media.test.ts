@@ -137,7 +137,9 @@ describe("S1 conditional CSS: <style media>", () => {
     const unconditional = styles.tokensCss.indexOf(":root { --ink: red; }");
     expect(conditional).toBeGreaterThanOrEqual(0);
     expect(unconditional).toBeGreaterThan(conditional);
-    expect(styles.siteCss).not.toContain(":root");
+    expect(styles.siteCss).toBe(
+      "@media (max-width: 600px) { :root { --ink: blue; } }\n:root { --ink: red; }",
+    );
   });
 
   it("keeps enclosing @media/@supports/@layer wrappers on conditioned :root rules in source order", () => {
@@ -163,7 +165,8 @@ describe("S1 conditional CSS: <style media>", () => {
       "@layer base { :root { --layer: rgb(5, 6, 7); } }",
     ]);
     expect(positions.every((p, i) => p >= 0 && (i === 0 || p > (positions[i - 1] ?? -1)))).toBe(true);
-    expect(styles.siteCss).not.toContain(":root");
+    expect(styles.siteCss).toContain(":root { --ink: rgb(1, 2, 3); }");
+    expect(styles.siteCss).toContain("@layer base { :root { --layer: rgb(5, 6, 7); } }");
     // Conditional-before-unconditional source order stays intact.
     const ordered = splitStyles(
       '<style>@supports (display: grid) { :root { --x: rgb(1, 2, 3); } } :root { --x: rgb(4, 5, 6); }</style>',
@@ -267,5 +270,126 @@ describe("S1 conditional CSS: <style media>", () => {
     const styles = splitStyles('<style media="screen; } body { display: none">.x { color: red; }</style>');
     expect(styles.siteCss).toBe(".x { color: red; }");
     expect(styles.siteCss).not.toContain("body { display: none");
+  });
+});
+
+describe("S1b layered tokens, import conditions, string-safe imports", () => {
+  it("prepends @layer order statements for layered :root tokens nested under conditions", () => {
+    const styles = splitStyles(
+      "<style>@layer base, theme; @media (min-width: 700px) { @supports (display: grid) { @layer theme { :root { --x: rgb(1, 2, 3); } } } }</style>",
+    );
+    expect(styles.tokensCss.startsWith("@layer base, theme;")).toBe(true);
+    expect(styles.tokensCss).toContain(
+      "@media (min-width: 700px) { @supports (display: grid) { @layer theme { :root { --x: rgb(1, 2, 3); } } } }",
+    );
+    expect(styles.siteCss).toContain(
+      "@media (min-width: 700px) { @supports (display: grid) { @layer theme { :root { --x: rgb(1, 2, 3); } } } }",
+    );
+    const nestedOrder = splitStyles(
+      "<style>@media (min-width: 700px) { @layer base, theme; @layer base { :root { --y: rgb(2, 3, 4); } } }</style>",
+    );
+    expect(nestedOrder.tokensCss.startsWith("@media (min-width: 700px) { @layer base, theme; }")).toBe(true);
+    expect(nestedOrder.tokensCss).toContain(
+      "@media (min-width: 700px) { @layer base { :root { --y: rgb(2, 3, 4); } } }",
+    );
+  });
+
+  it("places outer media after @import layer()/supports() prefixes per CSS grammar", () => {
+    const layer = splitStyles(
+      '<style media="(min-width: 700px)">@import url("https://cdn.test/a.css") layer(base) print; .x { color: red; }</style>',
+    );
+    expect(layer.warnings).toEqual([]);
+    expect(layer.siteCss).toContain(
+      '@import url("https://cdn.test/a.css") layer(base) print and (min-width: 700px);',
+    );
+    const supports = splitStyles(
+      '<style media="(max-width: 600px)">@import "https://cdn.test/b.css" supports(display: grid) screen; .x { color: red; }</style>',
+    );
+    expect(supports.warnings).toEqual([]);
+    expect(supports.siteCss).toContain(
+      '@import "https://cdn.test/b.css" supports(display: grid) screen and (max-width: 600px);',
+    );
+    const prefixOnly = splitStyles(
+      '<style media="screen">@import "https://cdn.test/c.css" layer(base) supports(display: grid);</style>',
+    );
+    expect(prefixOnly.warnings).toEqual([]);
+    expect(prefixOnly.siteCss).toContain(
+      '@import "https://cdn.test/c.css" layer(base) supports(display: grid) screen;',
+    );
+  });
+
+  it("keeps the original import and warns when media-tagged import conditions cannot combine", () => {
+    for (const inner of ["print", "print, tv", "not print"]) {
+      const styles = splitStyles(
+        `<style media="screen">@import "https://user:pass@cdn.test/x.css?token=secret" ${inner}; .x { color: red; }</style>`,
+      );
+      expect(styles.warnings?.some((w) => w.includes("uncombined"))).toBe(true);
+      expect(styles.siteCss).toContain(
+        `@import "https://user:pass@cdn.test/x.css?token=secret" ${inner};`,
+      );
+      const warnings = styles.warnings?.join(" ") ?? "";
+      expect(warnings).not.toContain("user:pass");
+      expect(warnings).not.toContain("token=secret");
+      expect(warnings).toContain("https://cdn.test/x.css");
+    }
+    const split = splitBuild(
+      '<style media="screen">@import "https://user:pass@cdn.test/x.css?token=secret" print;</style>',
+    );
+    expect(split.warnings.some((w) => w.includes("uncombined"))).toBe(true);
+    expect(split.warnings.join(" ")).not.toContain("token=secret");
+  });
+
+  it("does not treat @import inside quoted strings as a stylesheet import", () => {
+    const styles = splitStyles(
+      `<style>.a::before { content: "@import 'x.css';"; color: red; } @import "real.css" screen; .b { content: "{ @import 'y.css'; }"; }</style>`,
+    );
+    expect(styles.siteCss).toContain(`.a::before { content: "@import 'x.css';"; color: red; }`);
+    expect(styles.siteCss).toContain(`.b { content: "{ @import 'y.css'; }"; }`);
+    expect(styles.siteCss).toContain('@import "real.css" screen;');
+    expect(styles.siteCss.indexOf('@import "real.css" screen;')).toBe(0);
+  });
+});
+
+describe("S1c single source-ordered stylesheet instead of split tokens.css", () => {
+  const html = `<!doctype html><html data-theme="night"><head><title>x</title><style>
+[data-theme] { --bg: rgb(200, 10, 10); }
+:root { --bg: rgb(10, 20, 200); }
+@media (min-width: 700px) { @layer base, theme; }
+@layer { :root { --anon: rgb(70, 70, 70); } .c-0 .lead { color: var(--bg); } }
+</style></head><body><section class="c-7"><p class="lead">x</p></section></body></html>`;
+
+  it("keeps equal-specificity selectors before :root, nested layer order statements and anonymous @layer blocks in place", () => {
+    const styles = splitStyles(html);
+    const theme = styles.siteCss.indexOf("[data-theme] { --bg: rgb(200, 10, 10); }");
+    const root = styles.siteCss.indexOf(":root { --bg: rgb(10, 20, 200); }");
+    expect(theme).toBeGreaterThan(-1);
+    expect(root).toBeGreaterThan(theme);
+    expect(styles.siteCss).toContain("@media (min-width: 700px) { @layer base, theme; }");
+    expect(styles.siteCss).toContain(
+      "@layer { :root { --anon: rgb(70, 70, 70); } .c-0 .lead { color: var(--bg); } }",
+    );
+    // API view still exposes the extracted :root rules in source order.
+    expect(styles.tokensCss).toContain(":root { --bg: rgb(10, 20, 200); }");
+  });
+
+  it("emits one site/global stylesheet per target with no separate tokens.css", () => {
+    const split = splitBuild(html);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    for (const f of [vite, astro, next]) {
+      expect(Object.keys(f).some((p) => p.endsWith("tokens.css"))).toBe(false);
+    }
+    for (const path of ["src/styles/site.css", "app/globals.css"]) {
+      const css = path === "src/styles/site.css" ? vite[path] ?? "" : next[path] ?? "";
+      expect(css.indexOf("[data-theme]")).toBeLessThan(css.indexOf(":root { --bg: rgb(10, 20, 200); }"));
+      expect(css).toContain("@media (min-width: 700px) { @layer base, theme; }");
+      expect(css).toContain("@layer { :root { --anon: rgb(70, 70, 70); } .c-0 .lead { color: var(--bg); } }");
+    }
+    expect(vite["src/main.js"]).toContain('import "./styles/site.css";');
+    expect(vite["src/main.js"]).not.toContain("tokens.css");
+    expect(astro["src/pages/index.astro"]).toContain('import "../styles/site.css";');
+    expect(astro["src/pages/index.astro"]).not.toContain("tokens.css");
+    expect(next["app/layout.tsx"]).toContain('import "./globals.css";');
   });
 });

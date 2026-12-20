@@ -1,6 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Browser, Page } from "playwright";
 import { buildProject } from "../src/build-project.js";
@@ -170,6 +171,89 @@ if (!browser && REQUIRED) {
         } finally {
           await page.close();
         }
+      }
+    });
+
+    it("theme-cascade-rebuild fixture: equal-specificity before :root and linked @layer order keep parity", { timeout: 60_000 }, async () => {
+      const sourcePath = join(FIXTURES, "theme-cascade-rebuild.html");
+      const generated = await builtViteHtml(sourcePath);
+      expect(generated).toContain("[data-theme] { --bg: rgb(200, 10, 10); }");
+      const theme = generated.indexOf("[data-theme] { --bg: rgb(200, 10, 10); }");
+      const root = generated.indexOf(":root { --bg: rgb(10, 20, 200); }");
+      expect(theme).toBeGreaterThan(-1);
+      expect(root).toBeGreaterThan(theme);
+      const baseBlock = generated.indexOf("@layer base { :root { --layer-ink: rgb(10, 10, 10); } }");
+      const orderStmt = generated.indexOf("@layer theme, base;");
+      const themeBlock = generated.indexOf("@layer theme { :root { --layer-ink: rgb(99, 0, 0); } }");
+      expect(baseBlock).toBeGreaterThan(-1);
+      expect(orderStmt).toBeGreaterThan(baseBlock);
+      expect(themeBlock).toBeGreaterThan(orderStmt);
+      expect(generated).not.toContain("tokens.css");
+      const state = (page: Page) =>
+        page.evaluate(() => {
+          const root = getComputedStyle(document.documentElement);
+          const lead = document.querySelector(".lead");
+          if (!lead) throw new Error("fixture element missing");
+          const style = getComputedStyle(lead);
+          return {
+            bg: root.getPropertyValue("--bg").trim(),
+            layerInk: root.getPropertyValue("--layer-ink").trim(),
+            anonInk: root.getPropertyValue("--anon-ink").trim(),
+            color: style.color,
+            background: style.backgroundColor,
+            outline: style.outlineColor,
+          };
+        });
+      const page = await browser!.newPage({ viewport: { width: 800, height: 600 } });
+      try {
+        await page.goto(pathToFileURL(sourcePath).href, { waitUntil: "load", timeout: 30_000 });
+        const reference = await state(page);
+        await load(page, generated);
+        const rebuilt = await state(page);
+        expect(rebuilt).toEqual(reference);
+        expect(rebuilt).toEqual({
+          bg: "rgb(10, 20, 200)",
+          layerInk: "rgb(99, 0, 0)",
+          anonInk: "rgb(70, 70, 70)",
+          color: "rgb(10, 20, 200)",
+          background: "rgb(1, 2, 3)",
+          outline: "rgb(70, 70, 70)",
+        });
+      } finally {
+        await page.close();
+      }
+    });
+
+    it("mixed local+remote stylesheet link order keeps cascade parity after build", { timeout: 60_000 }, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-media-order-"));
+      try {
+        writeFileSync(join(dir, "local.css"), ".hero { color: rgb(1, 2, 3); }\n");
+        const remoteCss = "data:text/css," + encodeURIComponent(".hero { color: rgb(9, 8, 7); }");
+        const source = `<!doctype html><html><head><title>order</title>
+<link rel="stylesheet" href="local.css">
+<link rel="stylesheet" href="${remoteCss}">
+</head><body><section class="c-0"><p class="hero">H</p></section></body></html>`;
+        const sourcePath = join(dir, "index.html");
+        writeFileSync(sourcePath, source);
+        const res = await buildProject({ html: sourcePath, target: "vite", out: join(dir, "out") });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings.some((w) => w.includes("preserve cascade order") && w.includes("local.css"))).toBe(true);
+        const page = await browser!.newPage({ viewport: { width: 800, height: 600 } });
+        try {
+          for (const file of [sourcePath, join(dir, "out", "index.html")]) {
+            await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 30_000 });
+            const color = await page.evaluate(() => {
+              const hero = document.querySelector(".hero");
+              if (!hero) throw new Error("fixture element missing");
+              return getComputedStyle(hero).color;
+            });
+            expect(color).toBe("rgb(9, 8, 7)");
+          }
+        } finally {
+          await page.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     });
   });

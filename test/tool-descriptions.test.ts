@@ -119,9 +119,9 @@ describe("audit metadata", () => {
     const branches: any[] = schemaFor("verify_flow").properties.steps.items.oneOf;
     const expected: Record<string, { action: string; field: string; words: string[] }> = {
       scroll: {
-        action: "Scroll to an absolute window Y position",
+        action: "Scroll the detected active scroller to an absolute Y position: the inner element when an inner overflow scroller is detected (the document wins when it scrolls at least as far as the best inner candidate; detection scans at most 3000 DOM nodes), otherwise window/document",
         field: "y",
-        words: ["not a relative delta"],
+        words: ["not a relative delta", "detected active scroller"],
       },
       click: {
         action: "Click the element matching a CSS selector",

@@ -718,12 +718,12 @@ describe("emitNext: section JSX hardening", () => {
     expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
   });
 
-  it("converts srcSet/poster in JSX and rewrites local imagesrcset candidates in Next head links", () => {
+  it("converts srcSet/poster in JSX and rewrites local candidates in Next sections and head links", () => {
     const rebuild = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><img src="./assets/small.png" srcset="./assets/small.png 1x, ./assets/large.png 2x" alt=""><video poster="./assets/poster.jpg"></video></section></body></html>`;
     const rf = byPath(nextByName(rebuild));
     const s1 = rf["components/Section01.tsx"] ?? "";
-    expect(s1).toContain('srcSet="./assets/small.png 1x, ./assets/large.png 2x"');
-    expect(s1).toContain('poster="./assets/poster.jpg"');
+    expect(s1).toContain('srcSet="/assets/small.png 1x, /assets/large.png 2x"');
+    expect(s1).toContain('poster="/assets/poster.jpg"');
     expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
 
     const rehost = `<!doctype html><html><head><title>x</title><link rel="preload" as="image" href="./assets/hero.jpg" imagesrcset="./assets/hero.jpg 1x, ./assets/hero@2x.jpg 2x, https://cdn.test/hero.jpg 3x" imagesizes="100vw"></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`;
@@ -732,5 +732,187 @@ describe("emitNext: section JSX hardening", () => {
     expect(layout).toContain('href="/assets/hero.jpg"');
     expect(layout).toContain('imageSrcSet="/assets/hero.jpg 1x, /assets/hero@2x.jpg 2x, https://cdn.test/hero.jpg 3x"');
     expect(transpileErrors(layout)).toEqual([]);
+  });
+
+  it("classifies unquoted section script src and type attributes", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0">
+<script src=./assets/app.js></script>
+<script type=module>window.__unquotedModule = 1;</script>
+<script type="module">window.__quotedModule = 2;</script>
+</section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('<script src="/assets/app.js"></script>');
+    expect(s1).not.toContain('__html: ""');
+    expect(s1).toContain(
+      '<script type="module" dangerouslySetInnerHTML={{ __html: "window.__unquotedModule = 1;" }} />',
+    );
+    expect(s1).toContain(
+      '<script type="module" dangerouslySetInnerHTML={{ __html: "window.__quotedModule = 2;" }} />',
+    );
+    expect(s1).not.toContain("dangerouslySetInnerHTML={{ __html: \"\" }}");
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
+  it("rebase edge cases: ../ untouched, data/http/protocol/root refs unchanged, query/hash preserved", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0">
+<img src="./assets/plain.png" srcset="../escape.png 1x, data:image/png;base64,AAAA 2x, https://cdn.test/remote.png 3x, //cdn.test/proto.png 4x, /root.png 5x, ./assets/local.png?v=2#frag 6x" alt="">
+<img srcset=./assets/unquoted.png?x=1#f alt="">
+<video poster="../poster.jpg?x=token#f"></video>
+<video poster="./motion/poster.jpg?x=1#top"></video>
+</section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('src="./assets/plain.png"');
+    expect(s1).toContain(
+      'srcSet="../escape.png 1x, data:image/png;base64,AAAA 2x, https://cdn.test/remote.png 3x, //cdn.test/proto.png 4x, /root.png 5x, /assets/local.png?v=2#frag 6x"',
+    );
+    expect(s1).toContain('srcSet="/assets/unquoted.png?x=1#f"');
+    expect(s1).toContain('poster="../poster.jpg?x=token#f"');
+    expect(s1).toContain('poster="/motion/poster.jpg?x=1#top"');
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+
+    const rehost = `<!doctype html><html><head><title>x</title><link rel="preload" as="image" href="./assets/hero.jpg?v=1#h" imagesrcset="../up.png 1x, data:image/png;base64,AAAA 2x, https://cdn.test/a.png 3x, ./assets/b.png?x=1#h 4x"></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`;
+    const layout = byPath(nextByName(rehost))["app/layout.tsx"] ?? "";
+    expect(layout).toContain('href="/assets/hero.jpg?v=1#h"');
+    expect(layout).toContain(
+      'imageSrcSet="../up.png 1x, data:image/png;base64,AAAA 2x, https://cdn.test/a.png 3x, /assets/b.png?x=1#h 4x"',
+    );
+    expect(transpileErrors(layout)).toEqual([]);
+  });
+
+  it("opaque section rewrite keeps ref edge cases and redacts/caps handler warnings", () => {
+    const opaqueHtml = (source: string): string => {
+      const m = /__html: ("(?:[^"\\]|\\.)*")/.exec(source);
+      if (!m) throw new Error("expected opaque dangerouslySetInnerHTML payload");
+      return JSON.parse(m[1]!) as string;
+    };
+    const generic = `<!doctype html><html><head><title>x</title></head><body>
+<section class="x"><button onclick="x" onfoo?token=secret=1>Go</button>
+<img srcset="../up.png?x=1 1x, data:image/png;base64,AAAA 2x, https://cdn.test/r.png 3x, ./assets/ok.png?x=1#h 4x" alt="">
+<img srcset=./assets/unquoted.png?q=2#h alt="">
+<video poster=../p.jpg?q=1></video>
+<video poster="./motion/p.jpg?q=1#h"></video>
+</section></body></html>`;
+    const emitted = emitNext(splitBuild(generic), "unused", "x");
+    const gs = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    const gHtml = opaqueHtml(gs);
+    expect(gHtml).toContain(
+      'srcset="../up.png?x=1 1x, data:image/png;base64,AAAA 2x, https://cdn.test/r.png 3x, /assets/ok.png?x=1#h 4x"',
+    );
+    expect(gHtml).toContain('srcset="/assets/unquoted.png?q=2#h"');
+    expect(gHtml).toContain("poster=../p.jpg?q=1");
+    expect(gHtml).toContain('poster="/motion/p.jpg?q=1#h"');
+    const handler = emitted.warnings.find((w) => w.includes("dropped inline event handler onfoo"));
+    expect(handler).toBeDefined();
+    expect(handler).not.toContain("secret");
+    expect(handler).not.toContain("?token");
+    expect(handler!.length).toBeLessThanOrEqual(500);
+    expect(transpileErrors(gs, "Section01.tsx")).toEqual([]);
+  });
+
+  it("opaque Next section paths (legacy generic raw + rehost fallback) strip handlers, keep script text, and rebase refs", () => {
+    const opaqueHtml = (source: string): string => {
+      const m = /__html: ("(?:[^"\\]|\\.)*")/.exec(source);
+      if (!m) throw new Error("expected opaque dangerouslySetInnerHTML payload");
+      return JSON.parse(m[1]!) as string;
+    };
+    const generic = `<!doctype html><html><head><title>x</title></head><body>
+<section class="x"><button onclick="window.__pwned=1" class="go">Go</button><img src="./assets/a.png" srcset="./assets/a.png 1x, ./assets/b.png 2x" alt=""><video poster="./assets/p.jpg"></video>
+<script>const tpl = '<button onclick="not-a-real-attr">';</script>
+<style>.x::after { content: "onclick=1"; }</style>
+</section></body></html>`;
+    const emittedGeneric = emitNext(splitBuild(generic), "unused", "x");
+    const gs = byPath(emittedGeneric.files)["components/Section01.tsx"] ?? "";
+    expect(gs).toContain("dangerouslySetInnerHTML");
+    const gHtml = opaqueHtml(gs);
+    expect(gHtml).not.toContain("window.__pwned");
+    expect(gHtml).toContain('<button class="go">Go</button>');
+    expect(gHtml).toContain(`<script>const tpl = '<button onclick="not-a-real-attr">';</script>`);
+    expect(gHtml).toContain(`<style>.x::after { content: "onclick=1"; }</style>`);
+    expect(gHtml).toContain('srcset="/assets/a.png 1x, /assets/b.png 2x"');
+    expect(gHtml).toContain('poster="/assets/p.jpg"');
+    expect(emittedGeneric.warnings.filter((w) => w.includes("dropped inline event handler")).length).toBe(1);
+    expect(emittedGeneric.warnings.some((w) => w.includes("dropped inline event handler onclick"))).toBe(true);
+    expect(transpileErrors(gs, "Section01.tsx")).toEqual([]);
+
+    const template = `<!doctype html><html><head><title>x</title></head><body><main id="main">
+<section id="a"><div onclick="window.__pwned=1">{{ title }}{% if x %}ok{% endif %}</div><img srcset="./assets/x.png 1x" alt=""><video poster="./assets/p.jpg"></video></section>
+<section id="b">B</section></main></body></html>`;
+    const emittedTemplate = emitNext(splitBuild(template), "unused", "x");
+    const fs = byPath(emittedTemplate.files);
+    const tsx = fs["components/Section01.tsx"] ?? "";
+    expect(tsx).toContain("dangerouslySetInnerHTML");
+    const tHtml = opaqueHtml(tsx);
+    expect(tHtml).not.toContain("window.__pwned");
+    expect(tHtml).toContain("<div>{{ title }}{% if x %}ok{% endif %}</div>");
+    expect(tHtml).toContain('srcset="/assets/x.png 1x"');
+    expect(tHtml).toContain('poster="/assets/p.jpg"');
+    expect(emittedTemplate.warnings.some((w) => w.includes("dropped inline event handler onclick"))).toBe(true);
+    expect(emittedTemplate.warnings.some((w) => w.includes("mustache"))).toBe(true);
+    expect(transpileErrors(tsx, "Section01.tsx")).toEqual([]);
+  });
+});
+
+describe("htmlToJsx hardening: hostile tag names, whitespace frames, warning caps", () => {
+  it("escapes invalid tag names as text and never emits JSX expression syntax", () => {
+    const cases = [
+      "<div{...{onClick:globalThis.pwn=1}}>x</div>",
+      '<div{...{onClick:"a>globalThis.pwn=1"}}>x</div>',
+      "<div;process.exit(1)>x</div>",
+      '<div("a")>x</div>',
+      "</div{...{onClick:process.exit(1)}}>",
+      "</div;process.exit(1)>",
+    ];
+    for (const input of cases) {
+      const out = htmlToJsx(input);
+      for (const bad of ["onClick", "globalThis", "process.exit", "pwn"]) {
+        expect(out).not.toContain(bad);
+      }
+      expect(out).toContain("&#x3c;");
+      expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+      const js = ts.transpileModule(`const a = <div>${out}</div>;`, {
+        compilerOptions: { jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.ESNext },
+        fileName: "x.tsx",
+      }).outputText;
+      expect(js).not.toContain("globalThis");
+      expect(js).not.toContain("process.exit");
+    }
+    const emitted = emitNext(
+      splitBuild(`<!doctype html><html><body><section class="c-0"><div{...{onClick:globalThis.pwn=1}}>x</div><div;process.exit(1)>y</div></section></body></html>`),
+      "unused",
+      "x",
+    );
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    for (const bad of ["onClick", "globalThis", "process.exit", "pwn"]) expect(s1).not.toContain(bad);
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
+  it("preserves whitespace through nested same-tag markup", () => {
+    expect(htmlToJsx('<div style="white-space: pre"><div>x</div>  tail  </div>')).toBe(
+      '<div style={{ "whiteSpace": "pre" }}><div>{"x"}</div>{"  tail  "}</div>',
+    );
+    expect(htmlToJsx('<div style="white-space: pre"><div><span>a</span></div>\n b</div>')).toBe(
+      '<div style={{ "whiteSpace": "pre" }}><div><span>{"a"}</span></div>{"\\n b"}</div>',
+    );
+    expect(htmlToJsx("<pre>a<pre>b</pre>  c  </pre>")).toBe('<pre>{"a"}<pre>{"b"}</pre>{"  c  "}</pre>');
+    expect(transpileErrors(`const a = ${htmlToJsx('<div style="white-space: pre"><div>x</div>  tail  </div>')};`, "x.tsx")).toEqual([]);
+  });
+
+  it("redacts query tokens and caps oversized inline-handler warnings", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><button onclick="x" onfoo?token=secret=1>Go</button><button onclick="y" on${"a".repeat(900)}="z">Long</button></section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const handlerWarnings = emitted.warnings.filter((w) => w.includes("dropped inline event handler"));
+    expect(handlerWarnings.some((w) => w.includes("onfoo") && !w.includes("secret") && !w.includes("?token"))).toBe(true);
+    expect(handlerWarnings.some((w) => w.length <= 500 && w.endsWith("..."))).toBe(true);
+    for (const w of emitted.warnings) {
+      expect(w).not.toContain("secret");
+      expect(w.length).toBeLessThanOrEqual(500);
+    }
+    const direct: string[] = [];
+    htmlToJsx('<button onclick="x" onfoo?token=secret=1>Go</button>', (m) => direct.push(m));
+    expect(direct).toHaveLength(2);
+    expect(direct.join(" ")).not.toContain("secret");
+    expect(direct.some((w) => w.includes("onfoo"))).toBe(true);
   });
 });
