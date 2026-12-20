@@ -374,8 +374,98 @@ function scrubTextRelative(value: string): string {
   return out;
 }
 
+const SECRET_KEY_SOURCE =
+  "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+const AUTHORIZATION_RE =
+  /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+const BEARER_RE =
+  /\b(Bearer)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]{6,}=*)/gi;
+const BASIC_RE =
+  /\b(Basic)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]{6,}=*)/gi;
+const SECRET_PROSE_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    SECRET_KEY_SOURCE +
+    ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+  "gi",
+);
+const SECRET_KV_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    SECRET_KEY_SOURCE +
+    ")\\2(\\s*[:=]\\s*)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+  "gi",
+);
+
+function redactSecretValueToken(value: string): string {
+  if (!value) return value;
+  const first = value.charAt(0);
+  if (first === '"' || first === "'") {
+    if (value.length >= 2 && value.charAt(value.length - 1) === first) {
+      return first + "[redacted]" + first;
+    }
+    return "[redacted]";
+  }
+  let end = value.length;
+  while (end > 0 && /[.,:;!?]/.test(value.charAt(end - 1))) end--;
+  return "[redacted]" + value.slice(end);
+}
+
+function scrubSecretPatterns(value: string): string {
+  let text = value;
+  try {
+    text = text.replace(AUTHORIZATION_RE, (_match, key: string, sep: string) => `${key}${sep}[redacted]`);
+  } catch {}
+  try {
+    text = text.replace(BEARER_RE, (_match, scheme: string) => `${scheme} [redacted]`);
+  } catch {}
+  try {
+    text = text.replace(BASIC_RE, (_match, scheme: string) => `${scheme} [redacted]`);
+  } catch {}
+  try {
+    text = text.replace(
+      SECRET_PROSE_RE,
+      (_match, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
+        prefix + quote + key + quote + sep + redactSecretValueToken(secretValue),
+    );
+  } catch {}
+  try {
+    text = text.replace(
+      SECRET_KV_RE,
+      (_match, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
+        prefix + quote + key + quote + sep + redactSecretValueToken(secretValue),
+    );
+  } catch {}
+  return text;
+}
+
+function scrubOpaqueSchemes(value: string): string {
+  let text = value;
+  try {
+    text = text.replace(
+      /\bdata:([^;,\s"'<>`?#]*)[^\s"'<>`]*/gi,
+      (_match, mime: string) => {
+        const clean = String(mime ?? "")
+          .trim()
+          .toLowerCase()
+          .replace(/[\s\u0000-\u001f\u007f]/g, "")
+          .slice(0, 120);
+        return clean ? `data:${clean}` : "data:";
+      },
+    );
+  } catch {}
+  try {
+    text = text.replace(
+      /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`]*/gi,
+      (_match, scheme: string) => `${String(scheme).toLowerCase()}:`,
+    );
+  } catch {}
+  return text;
+}
+
 function redactTextInternal(value: unknown, max: number, onCut?: () => void): string {
-  const text = scrubTextRelative(redactUrlsInText(toText(value))).trim();
+  const scrubbed = scrubSecretPatterns(
+    scrubOpaqueSchemes(redactUrlsInText(toText(value))),
+  );
+  const text = scrubTextRelative(scrubbed).trim();
   if (text.length <= max) return text;
   onCut?.();
   return text.slice(0, max);

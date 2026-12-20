@@ -1,28 +1,280 @@
 import { describe, expect, it } from "vitest";
-import { inferTextAnimations, inferVisualTracks, segmentScenes } from "../src/motion-macro.js";
+import { redactMotionText } from "../src/motion-evidence.js";
+import {
+  captureMacroMotion,
+  inferTextAnimations,
+  inferVisualTracks,
+  segmentScenes,
+} from "../src/motion-macro.js";
 import type { FilmstripFrame } from "../src/motion-macro.js";
 
-const sig = (n: number) => Array.from({ length: 16 }, (_, i) => Math.sin(i * 0.3 + n));
-const frame = (atMs: number, n: number): FilmstripFrame => ({ atMs, scrollY: 0, shotHash: `h${n}`, signature: sig(n), changedFraction: 0, rects: [{ selector: "canvas:nth-of-type(1)", x: 10, y: 10, width: 100, height: 100 }] });
+const sig = (n: number) => Array.from({ length: 16 }, (_, i) => Math.cos(i * 0.3 + n));
+const makeFrame = (atMs: number, n: number): FilmstripFrame => ({
+  atMs,
+  scrollY: 0,
+  shotHash: `h${n}`,
+  signature: sig(n),
+  changedFraction: 0,
+  rects: [{ selector: "canvas:nth-of-type(1)", x: 10, y: 10, width: 100, height: 100 }],
+});
 
 it("segments stable/motion/stable filmstrip into scenes and tracks opaque visuals", () => {
-  const frames = Array.from({ length: 33 }, (_, i) => frame(i * 100, i < 16 ? 0 : i < 24 ? 1 : 2));
+  const frames = Array.from({ length: 33 }, (_, i) => makeFrame(i * 100, i < 16 ? 0 : i < 24 ? 1 : 2));
   const scenes = segmentScenes(frames, { windowMs: 200, settleDelta: 0.02, minSceneMs: 120 });
   expect(scenes.length).toBeGreaterThanOrEqual(2);
   expect(scenes[0]!.startMs).toBe(0);
   expect(scenes[scenes.length - 1]!.endMs).toBe(3200);
-  const tracks = inferVisualTracks(frames, [{ selector: "canvas:nth-of-type(1)", renderer: "canvas-2d", roi: { x: 10, y: 10, width: 100, height: 100 } }]);
+  const tracks = inferVisualTracks(frames, [
+    { selector: "canvas:nth-of-type(1)", renderer: "canvas-2d", roi: { x: 10, y: 10, width: 100, height: 100 } },
+  ]);
   expect(tracks[0]).toMatchObject({ opaque: true, provenance: "visual-inference", renderer: "canvas-2d" });
   expect(tracks[0]!.gaps).toContain("opaque-renderer");
   expect(tracks[0]!.frames.length).toBeLessThanOrEqual(24);
 });
 
-it("infers counter/typewriter/scramble text, redacts URLs before clipping, and distinguishes substitution", () => {
-  const kind = (texts: string[]) => inferTextAnimations(texts.map((text, i) => ({ selector: "#t", atMs: i * 100, text })))[0]!.kind;
+it("compares scene boundary signatures for near-identical merging", () => {
+  const x = new Array(16).fill(0.2);
+  const z = new Array(16).fill(0.8);
+  const frames: FilmstripFrame[] = [x, x, z, z, x, x].map((signature, i) => ({
+    atMs: i * 100,
+    scrollY: 0,
+    shotHash: `f${i}`,
+    signature,
+    changedFraction: 0,
+  }));
+  const scenes = segmentScenes(frames, { windowMs: 100, settleDelta: 0.02, minSceneMs: 120 });
+  expect(scenes).toHaveLength(1);
+});
+
+it("caps scenes at 40 while preserving first/last coverage", () => {
+  const frames: FilmstripFrame[] = [];
+  for (let block = 0; block < 45; block++) {
+    for (let j = 0; j < 5; j++) {
+      const i = block * 5 + j;
+      frames.push({
+        atMs: i * 100,
+        scrollY: 0,
+        shotHash: `s${block}-${j}`,
+        signature: sig(block),
+        changedFraction: 0,
+      });
+    }
+  }
+  const scenes = segmentScenes(frames, { windowMs: 100, settleDelta: 0.02, minSceneMs: 120 });
+  expect(scenes.length).toBeLessThanOrEqual(40);
+  expect(scenes[0]!.startMs).toBe(0);
+  expect(scenes[scenes.length - 1]!.endMs).toBe(frames[frames.length - 1]!.atMs);
+});
+
+it("infers counter/typewriter/scramble/fragmentation text, redacts before clipping, and distinguishes substitution", () => {
+  const kind = (texts: string[]) =>
+    inferTextAnimations(texts.map((text, i) => ({ selector: "#t", atMs: i * 100, text })))[0]!.kind;
   expect(kind(["0", "5", "10"])).toBe("counter");
   expect(kind(["A", "AB", "ABC"])).toBe("typewriter");
   expect(kind(["x#q", "ab#q", "abcd"])).toBe("scramble");
+  expect(kind(["a", "b", "ab"])).toBe("fragmentation");
+  expect(kind(["Span", "Two Spans", "Two Spans Here"])).toBe("fragmentation");
   expect(kind(["Hello", "World", "Hello"])).toBe("substitution");
-  const redacted = inferTextAnimations([{ selector: "#t", atMs: 0, text: "https://u:p@x.test/a?token=secret" }, { selector: "#t", atMs: 100, text: "safe" }])[0]!;
+  const redacted = inferTextAnimations([
+    { selector: "#t", atMs: 0, text: "https://u:p@x.test/a?token=secret" },
+    { selector: "#t", atMs: 100, text: "safe" },
+  ])[0]!;
   expect(JSON.stringify(redacted)).not.toMatch(/u:p@|token=secret/);
 });
+
+it("scrubs headers, bearer/basic, prose, key/value, JSON pairs and opaque schemes", () => {
+  const auth = redactMotionText("Authorization: Bearer sk-live-SECRET123");
+  expect(auth).not.toContain("sk-live-SECRET123");
+  expect(auth).toContain("[redacted]");
+  expect(redactMotionText("Bearer sk-live-SECRET123")).not.toContain("sk-live-SECRET123");
+  expect(redactMotionText("Basic dXNlcjpwYXNz")).not.toContain("dXNlcjpwYXNz");
+  expect(redactMotionText("password is hunter2")).not.toContain("hunter2");
+  const apiKey = redactMotionText('apiKey="SECRET";hello');
+  expect(apiKey).not.toContain("SECRET");
+  expect(apiKey).toContain('apiKey="[redacted]";hello');
+  const json = redactMotionText('{"token":"JSONSECRET","name":"ok"}');
+  expect(json).not.toContain("JSONSECRET");
+  expect(json).toContain('"name":"ok"');
+  expect(() => JSON.parse(json)).not.toThrow();
+  for (const opaque of [
+    "blob:https://u:p@host/a?token=TOPSECRET",
+    "filesystem:https://host/TOPSECRET",
+    "view-source:https://host/TOPSECRET",
+  ]) {
+    const out = redactMotionText(`see ${opaque} now`);
+    expect(out).not.toMatch(/TOPSECRET|u:p@|token=/);
+  }
+  const data = redactMotionText("see data:text/plain,DATASECRET now");
+  expect(data).toContain("data:text/plain");
+  expect(data).not.toContain("DATASECRET");
+
+  const animations = inferTextAnimations([
+    { selector: "#t", atMs: 0, text: "Authorization: Bearer sk-live-SECRET123" },
+    { selector: "#t", atMs: 100, text: "password is hunter2" },
+    { selector: "#t", atMs: 200, text: 'apiKey="SECRET";hello' },
+    { selector: "#t", atMs: 300, text: '{"token":"JSONSECRET","name":"ok"}' },
+  ]);
+  const blob = JSON.stringify(animations);
+  expect(blob).not.toMatch(/sk-live-SECRET123|hunter2|SECRET"|JSONSECRET/);
+  expect(animations[0]!.kind).toBe("substitution");
+});
+
+it("restricts visual delta and hashes to cells intersecting the renderer ROI", () => {
+  const base = new Array(64).fill(0.5);
+  const changed = base.slice();
+  changed[0] = 1;
+  const frames: FilmstripFrame[] = [
+    {
+      atMs: 0,
+      scrollY: 0,
+      shotHash: "a",
+      signature: base,
+      changedFraction: 0,
+      viewport: { width: 800, height: 600 },
+    },
+    {
+      atMs: 100,
+      scrollY: 0,
+      shotHash: "b",
+      signature: changed,
+      changedFraction: 0.01,
+      viewport: { width: 800, height: 600 },
+    },
+  ];
+  const tracks = inferVisualTracks(frames, [
+    { selector: "canvas.left", renderer: "canvas-2d", roi: { x: 0, y: 0, width: 200, height: 200 } },
+    { selector: "canvas.right", renderer: "canvas-2d", roi: { x: 400, y: 300, width: 200, height: 200 } },
+  ]);
+  const left = tracks.find((track) => track.selector === "canvas.left")!;
+  const right = tracks.find((track) => track.selector === "canvas.right")!;
+  expect(left.frames[1]!.meanDelta).toBeGreaterThan(0);
+  expect(left.frames[1]!.shotHash).not.toBe(left.frames[0]!.shotHash);
+  expect(right.frames[1]!.meanDelta).toBe(0);
+  expect(right.frames[1]!.shotHash).toBe(right.frames[0]!.shotHash);
+});
+
+it("marks budget-truncated gaps when text and visual records hit caps", () => {
+  const counter = Array.from({ length: 34 }, (_, i) => ({
+    selector: "#count",
+    atMs: i * 50,
+    text: String(i * 3),
+  }));
+  const text = inferTextAnimations(counter);
+  expect(text).toHaveLength(1);
+  expect(text[0]!.samples.length).toBeLessThanOrEqual(24);
+  expect(text[0]!.gaps).toContain("budget-truncated");
+
+  const many = inferTextAnimations(
+    Array.from({ length: 45 }, (_, i) => [
+      { selector: `#t${i}`, atMs: 0, text: "a" },
+      { selector: `#t${i}`, atMs: 100, text: "b" },
+    ]).flat(),
+  );
+  expect(many.length).toBeLessThanOrEqual(40);
+  expect(many.some((animation) => animation.gaps.includes("budget-truncated"))).toBe(true);
+
+  const frames = Array.from({ length: 54 }, (_, i) => makeFrame(i * 20, i));
+  const tracks = inferVisualTracks(
+    frames,
+    Array.from({ length: 25 }, (_, i) => ({
+      selector: `canvas:nth-of-type(${i + 1})`,
+      renderer: "canvas-2d" as const,
+      roi: { x: 0, y: 0, width: 100, height: 100 },
+    })),
+  );
+  expect(tracks.length).toBeLessThanOrEqual(20);
+  expect(tracks[0]!.frames.length).toBeLessThanOrEqual(24);
+  expect(tracks[0]!.gaps).toContain("budget-truncated");
+});
+
+it("marks unexpected setup failures partial and closes the browser", async () => {
+  let closed = false;
+  const loader = async () => ({
+    chromium: {
+      launch: async () => ({
+        newPage: async () => {
+          throw new Error("newPage boom");
+        },
+        close: async () => {
+          closed = true;
+        },
+      }),
+    },
+  });
+  const { macro, graph } = await captureMacroMotion("http://example.invalid", {
+    loader,
+    durationMs: 50,
+    timeoutMs: 1000,
+  });
+  expect(closed).toBe(true);
+  expect(macro.truncated).toBe(true);
+  expect(macro.limitations.some((item) => item.includes("newPage boom"))).toBe(true);
+  expect(graph.truncated).toBe(true);
+  expect(graph.gaps).toContain("budget-truncated");
+  expect(graph.limitations.some((item) => item.includes("newPage boom"))).toBe(true);
+});
+
+it("returns in bounded time and closes the browser when cleanup calls hang", async () => {
+  let closed = false;
+  let evaluateCalls = 0;
+  const never = () => new Promise(() => {});
+  const fakePage = {
+    context: () => ({
+      newCDPSession: async () => ({
+        on: () => {},
+        off: () => {},
+        send: async (method: string) => {
+          if (method === "Page.stopScreencast") return never();
+          return undefined;
+        },
+        detach: async () => {},
+      }),
+    }),
+    addInitScript: async () => {},
+    evaluate: () => {
+      evaluateCalls++;
+      if (evaluateCalls <= 3) {
+        if (evaluateCalls === 2) {
+          return Promise.resolve({
+            textSamples: [],
+            svgSamples: [],
+            snapshots: [],
+            candidates: [],
+            svgFallbacks: [],
+            timeOrigin: null,
+            truncated: false,
+            limitations: [],
+          });
+        }
+        return Promise.resolve({});
+      }
+      return never();
+    },
+    goto: async () => {},
+    close: () => never(),
+  };
+  const fakeBrowser = {
+    newPage: async () => fakePage,
+    close: async () => {
+      closed = true;
+    },
+  };
+  const loader = async () => ({
+    chromium: {
+      launch: async () => fakeBrowser,
+    },
+  });
+  const started = Date.now();
+  const { macro, graph } = await captureMacroMotion("http://example.invalid", {
+    loader,
+    durationMs: 80,
+    timeoutMs: 1000,
+  });
+  const elapsed = Date.now() - started;
+  expect(elapsed).toBeLessThan(9000);
+  expect(closed).toBe(true);
+  expect(macro.truncated).toBe(true);
+  expect(macro.limitations.some((item) => /cleanup timed out/.test(item))).toBe(true);
+  expect(graph.truncated).toBe(true);
+  expect(graph.gaps).toContain("budget-truncated");
+}, 20_000);

@@ -6,8 +6,11 @@ import {
   redactMotionText,
   type MotionEvidenceGraph,
   type MotionGapCode,
+  type MotionPropertyChannel,
   type MotionScene,
   type MotionTextAnimation,
+  type MotionTiming,
+  type MotionTrackEvidence,
   type MotionVisualTrack,
 } from "./motion-evidence.js";
 import { buildMotionEvidenceGraph } from "./motion-graph.js";
@@ -37,13 +40,21 @@ export interface FilmstripFrame {
   signature: number[];
   changedFraction: number;
   rects?: { selector: string; x: number; y: number; width: number; height: number }[];
+  viewport?: { width: number; height: number };
 }
 
 export interface MacroRawCapture {
   durationMs: number;
   frames: FilmstripFrame[];
   textSamples: { selector: string; atMs: number; text: string }[];
-  svgSamples: { selector: string; atMs: number; strokeDashoffset: string | null; dHash: string | null }[];
+  svgSamples: {
+    selector: string;
+    atMs: number;
+    strokeDashoffset: string | null;
+    strokeDasharray?: string | null;
+    dHash: string | null;
+    dTruncated?: boolean;
+  }[];
   scenes: MotionScene[];
   textAnimations: MotionTextAnimation[];
   visualTracks: MotionVisualTrack[];
@@ -100,43 +111,71 @@ function meanAbsDiff(a: number[], b: number[]): number {
   return sum / len;
 }
 
-function hashSignature(signature: number[]): string {
+function hashSignature(signature: number[], cells?: number[] | null): string {
   let h = 2166136261;
-  for (let i = 0; i < signature.length; i++) {
-    const value = Math.round(clamp01(finiteNumber(signature[i]) ?? 0) * 255) & 255;
-    h ^= value;
-    h = Math.imul(h, 16777619) >>> 0;
+  const indices = cells && cells.length > 0 ? cells : null;
+  if (indices) {
+    for (let k = 0; k < indices.length; k++) {
+      const idx = indices[k]!;
+      const value = Math.round(clamp01(finiteNumber(signature[idx]) ?? 0) * 255) & 255;
+      h ^= value;
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+  } else if (cells && cells.length === 0) {
+    // ROI exists but intersects no grid cell; keep a stable empty hash.
+  } else {
+    for (let i = 0; i < signature.length; i++) {
+      const value = Math.round(clamp01(finiteNumber(signature[i]) ?? 0) * 255) & 255;
+      h ^= value;
+      h = Math.imul(h, 16777619) >>> 0;
+    }
   }
   return h.toString(16).padStart(8, "0");
 }
 
-function meanSignature(
-  frames: { atMs: number; signature: number[] }[],
-  startIdx: number,
-  endIdx: number,
-): number[] {
-  const len = 64;
-  const out = new Array<number>(len).fill(0);
-  let count = 0;
-  for (let i = startIdx; i <= endIdx; i++) {
-    const sig = frames[i]?.signature;
-    if (!Array.isArray(sig)) continue;
-    const n = Math.min(len, sig.length);
-    for (let j = 0; j < n; j++) out[j] = (out[j] ?? 0) + (finiteNumber(sig[j]) ?? 0);
-    count++;
+function meanAbsDiffCells(a: number[], b: number[], cells: number[] | null): number {
+  if (cells && cells.length === 0) return 0;
+  if (!cells) return meanAbsDiff(a, b);
+  let sum = 0;
+  for (let k = 0; k < cells.length; k++) {
+    const idx = cells[k]!;
+    const av = finiteNumber(a[idx]) ?? 0;
+    const bv = finiteNumber(b[idx]) ?? 0;
+    sum += Math.abs(av - bv);
   }
-  if (count > 0) {
-    for (let j = 0; j < len; j++) out[j] = (out[j] ?? 0) / count;
-  }
-  return out;
+  return cells.length > 0 ? sum / cells.length : 0;
 }
 
-export function segmentScenes(
+function boundarySignatureDiff(
+  frames: { atMs: number; signature: number[] }[],
+  boundaryMs: number,
+): number {
+  if (frames.length === 0) return 0;
+  if (frames.length === 1) return 0;
+  let leftIdx = 0;
+  for (let i = 0; i < frames.length; i++) {
+    if (frames[i]!.atMs < boundaryMs) leftIdx = i;
+    else break;
+  }
+  let rightIdx = leftIdx + 1;
+  for (let i = 0; i < frames.length; i++) {
+    if (frames[i]!.atMs >= boundaryMs) {
+      rightIdx = i;
+      break;
+    }
+  }
+  if (rightIdx <= leftIdx) rightIdx = Math.min(frames.length - 1, leftIdx + 1);
+  if (rightIdx === leftIdx) rightIdx = Math.max(0, leftIdx - 1);
+  if (rightIdx === leftIdx) return 0;
+  return meanAbsDiff(frames[leftIdx]!.signature, frames[rightIdx]!.signature);
+}
+
+function segmentScenesInternal(
   frames: FilmstripFrame[],
   opts?: { windowMs?: number; settleDelta?: number; minSceneMs?: number },
-): MotionScene[] {
+): { scenes: MotionScene[]; truncated: boolean } {
   try {
-    if (!Array.isArray(frames) || frames.length === 0) return [];
+    if (!Array.isArray(frames) || frames.length === 0) return { scenes: [], truncated: false };
     const windowMs = clampNumber(opts?.windowMs, 0, 60_000, 200);
     const settleDelta = clampNumber(opts?.settleDelta, 0, 1, 0.02);
     const minSceneMs = clampNumber(opts?.minSceneMs, 0, 600_000, MACRO_LIMITS.minSceneMs);
@@ -153,135 +192,137 @@ export function segmentScenes(
         order: i,
       });
     }
-    if (list.length === 0) return [];
+    if (list.length === 0) return { scenes: [], truncated: false };
     list.sort((a, b) => a.atMs - b.atMs || a.order - b.order);
-    const lastAt = list[list.length - 1]!.atMs;
+    const lastAt = Math.max(0, list[list.length - 1]!.atMs);
     const n = list.length;
 
-    // Window similarity: 1 - mean(abs diff) over frames within +/- windowMs.
-    const motionFlags: boolean[] = new Array(n).fill(false);
-    for (let i = 0; i < n; i++) {
-      let sum = 0;
-      let count = 0;
-      const ti = list[i]!.atMs;
-      for (let j = 0; j < n; j++) {
-        if (j === i) continue;
-        if (Math.abs(list[j]!.atMs - ti) <= windowMs) {
-          sum += meanAbsDiff(list[i]!.signature, list[j]!.signature);
-          count++;
-        }
-      }
-      const meanDiff = count > 0 ? sum / count : 0;
-      motionFlags[i] = meanDiff > settleDelta;
-    }
+    const makeScene = (startMs: number, endMs: number, index: number): MotionScene => ({
+      id: `scene-${index + 1}`,
+      label: "load",
+      startPx: 0,
+      endPx: 0,
+      startMs: Math.max(0, Math.round(startMs)),
+      endMs: Math.max(0, Math.round(endMs)),
+      triggerIds: [],
+      trackIds: [],
+      routeTransition: false,
+    });
 
-    interface Seg {
-      startIdx: number;
-      endIdx: number;
-    }
-    const segs: Seg[] = [];
-    for (let i = 0; i < n; i++) {
-      const last = segs[segs.length - 1];
-      if (last && motionFlags[last.endIdx] === motionFlags[i]) {
-        last.endIdx = i;
-      } else {
-        segs.push({ startIdx: i, endIdx: i });
+    const buildScenes = (boundaries: number[]): MotionScene[] => {
+      const count = boundaries.length + 1;
+      const out: MotionScene[] = [];
+      for (let k = 0; k < count; k++) {
+        const startMs = k === 0 ? 0 : boundaries[k - 1]!;
+        const endMs = k === count - 1 ? lastAt : boundaries[k]!;
+        out.push(makeScene(startMs, Math.max(startMs, endMs), k));
       }
-    }
-
-    const computeTimes = (ranges: Seg[]): { startMs: number; endMs: number }[] => {
-      const boundaries: number[] = [];
-      for (let k = 0; k < ranges.length - 1; k++) {
-        const left = list[ranges[k]!.endIdx]!;
-        const right = list[ranges[k + 1]!.startIdx]!;
-        let boundary = Math.round((left.atMs + right.atMs) / 2);
-        if (!Number.isFinite(boundary)) boundary = right.atMs;
-        if (boundaries.length > 0 && boundary < boundaries[boundaries.length - 1]!) {
-          boundary = boundaries[boundaries.length - 1]!;
-        }
-        boundary = Math.min(lastAt, Math.max(0, boundary));
-        boundaries.push(boundary);
-      }
-      return ranges.map((_, k) => ({
-        startMs: k === 0 ? 0 : boundaries[k - 1]!,
-        endMs: k === ranges.length - 1 ? lastAt : boundaries[k]!,
-      }));
+      return out;
     };
 
-    // Drop/merge scenes shorter than minSceneMs.
-    let guard = 0;
-    while (segs.length > 1 && guard++ < 10_000) {
-      const times = computeTimes(segs);
-      let shortIdx = -1;
-      for (let k = 0; k < segs.length; k++) {
-        if (times[k]!.endMs - times[k]!.startMs < minSceneMs) {
-          shortIdx = k;
-          break;
+    let boundaries: number[] = [];
+    let truncated = false;
+
+    if (n > 1) {
+      // Window similarity: 1 - mean(abs diff) over frames within +/- windowMs.
+      const motionFlags: boolean[] = new Array(n).fill(false);
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        let count = 0;
+        const ti = list[i]!.atMs;
+        for (let j = 0; j < n; j++) {
+          if (j === i) continue;
+          if (Math.abs(list[j]!.atMs - ti) <= windowMs) {
+            sum += meanAbsDiff(list[i]!.signature, list[j]!.signature);
+            count++;
+          }
+        }
+        const meanDiff = count > 0 ? sum / count : 0;
+        motionFlags[i] = meanDiff > settleDelta;
+      }
+
+      // Stable plateaus are the scenes; motion valleys separate them.
+      const stableRuns: { startIdx: number; endIdx: number }[] = [];
+      for (let i = 0; i < n; i++) {
+        if (motionFlags[i]) continue;
+        const last = stableRuns[stableRuns.length - 1];
+        if (last && last.endIdx === i - 1) last.endIdx = i;
+        else stableRuns.push({ startIdx: i, endIdx: i });
+      }
+      if (stableRuns.length >= 2) {
+        for (let k = 0; k < stableRuns.length - 1; k++) {
+          const left = list[stableRuns[k]!.endIdx]!;
+          const right = list[stableRuns[k + 1]!.startIdx]!;
+          let boundary = Math.round((left.atMs + right.atMs) / 2);
+          if (!Number.isFinite(boundary)) boundary = right.atMs;
+          if (boundaries.length > 0 && boundary < boundaries[boundaries.length - 1]!) {
+            boundary = boundaries[boundaries.length - 1]!;
+          }
+          boundary = Math.min(lastAt, Math.max(0, boundary));
+          boundaries.push(boundary);
         }
       }
-      if (shortIdx === -1) break;
-      const mergeIdx = shortIdx > 0 ? shortIdx - 1 : 0;
-      const a = segs[mergeIdx]!;
-      const b = segs[mergeIdx + 1]!;
-      segs.splice(mergeIdx, 2, { startIdx: a.startIdx, endIdx: b.endIdx });
-    }
 
-    // Merge adjacent near-identical states.
-    guard = 0;
-    while (segs.length > 1 && guard++ < 10_000) {
-      let merged = false;
-      for (let k = 0; k < segs.length - 1; k++) {
-        const leftSig = meanSignature(list, segs[k]!.startIdx, segs[k]!.endIdx);
-        const rightSig = meanSignature(list, segs[k + 1]!.startIdx, segs[k + 1]!.endIdx);
-        if (meanAbsDiff(leftSig, rightSig) <= NEAR_IDENTICAL) {
-          const a = segs[k]!;
-          const b = segs[k + 1]!;
-          segs.splice(k, 2, { startIdx: a.startIdx, endIdx: b.endIdx });
-          merged = true;
-          break;
+      let guard = 0;
+      // Merge scenes shorter than minSceneMs.
+      while (boundaries.length > 0 && guard++ < 100_000) {
+        const scenesNow = buildScenes(boundaries);
+        let shortIdx = -1;
+        for (let k = 0; k < scenesNow.length; k++) {
+          if ((scenesNow[k]!.endMs ?? 0) - (scenesNow[k]!.startMs ?? 0) < minSceneMs) {
+            shortIdx = k;
+            break;
+          }
         }
+        if (shortIdx === -1) break;
+        const removeBoundary = shortIdx > 0 ? shortIdx - 1 : 0;
+        boundaries.splice(removeBoundary, 1);
       }
-      if (!merged) break;
-    }
 
-    // Cap scenes at MACRO_LIMITS.maxScenes by merging the closest adjacent pair.
-    while (segs.length > MACRO_LIMITS.maxScenes) {
-      let bestIdx = 0;
-      let bestDiff = Number.POSITIVE_INFINITY;
-      for (let k = 0; k < segs.length - 1; k++) {
-        const leftSig = meanSignature(list, segs[k]!.startIdx, segs[k]!.endIdx);
-        const rightSig = meanSignature(list, segs[k + 1]!.startIdx, segs[k + 1]!.endIdx);
-        const diff = meanAbsDiff(leftSig, rightSig);
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          bestIdx = k;
+      // Merge adjacent states only when their boundary frame signatures are near-identical.
+      guard = 0;
+      while (boundaries.length > 0 && guard++ < 100_000) {
+        let merged = false;
+        for (let k = 0; k < boundaries.length; k++) {
+          const diff = boundarySignatureDiff(list, boundaries[k]!);
+          if (diff <= NEAR_IDENTICAL) {
+            boundaries.splice(k, 1);
+            merged = true;
+            break;
+          }
         }
+        if (!merged) break;
       }
-      const a = segs[bestIdx]!;
-      const b = segs[bestIdx + 1]!;
-      segs.splice(bestIdx, 2, { startIdx: a.startIdx, endIdx: b.endIdx });
+
+      // Cap scenes at MACRO_LIMITS.maxScenes by merging the closest boundary pair.
+      while (boundaries.length + 1 > MACRO_LIMITS.maxScenes) {
+        let bestIdx = 0;
+        let bestDiff = Number.POSITIVE_INFINITY;
+        for (let k = 0; k < boundaries.length; k++) {
+          const diff = boundarySignatureDiff(list, boundaries[k]!);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = k;
+          }
+        }
+        boundaries.splice(bestIdx, 1);
+        truncated = true;
+      }
     }
 
-    const times = computeTimes(segs);
-    return segs.map((_, k) => {
-      const startMs = k === 0 ? 0 : Math.max(0, Math.round(times[k]!.startMs));
-      const endMs =
-        k === segs.length - 1 ? Math.max(startMs, Math.round(lastAt)) : Math.max(startMs, Math.round(times[k]!.endMs));
-      return {
-        id: `scene-${k + 1}`,
-        label: "load",
-        startPx: 0,
-        endPx: 0,
-        startMs,
-        endMs,
-        triggerIds: [],
-        trackIds: [],
-        routeTransition: false,
-      } satisfies MotionScene;
-    });
+    const scenes = buildScenes(boundaries);
+    if (scenes.length === 0) return { scenes: [makeScene(0, lastAt, 0)], truncated };
+    return { scenes, truncated };
   } catch {
-    return [];
+    return { scenes: [], truncated: false };
   }
+}
+
+export function segmentScenes(
+  frames: FilmstripFrame[],
+  opts?: { windowMs?: number; settleDelta?: number; minSceneMs?: number },
+): MotionScene[] {
+  return segmentScenesInternal(frames, opts).scenes;
 }
 
 function parseCounterNumber(text: string): number | null {
@@ -379,8 +420,8 @@ function isFragmentationTexts(texts: string[]): boolean {
 function classifyTextAnimation(texts: string[]): MotionTextAnimation["kind"] {
   if (isCounterTexts(texts)) return "counter";
   if (isTypewriterTexts(texts)) return "typewriter";
-  if (isScrambleTexts(texts)) return "scramble";
   if (isFragmentationTexts(texts)) return "fragmentation";
+  if (isScrambleTexts(texts)) return "scramble";
   return "substitution";
 }
 
@@ -391,6 +432,7 @@ export function inferTextAnimations(
     if (!Array.isArray(samples) || samples.length === 0) return [];
     const groups = new Map<string, { selector: string; atMs: number; text: string; order: number }[]>();
     let order = 0;
+    let globalTruncated = false;
     for (const raw of samples) {
       if (!isObject(raw)) continue;
       const selector = redactMotionLabel(raw.selector, MOTION_EVIDENCE_LIMITS.maxSelectorChars).trim();
@@ -401,7 +443,10 @@ export function inferTextAnimations(
       const text = redactMotionText(raw.text, MACRO_LIMITS.maxTextChars);
       let rows = groups.get(selector);
       if (!rows) {
-        if (groups.size >= MOTION_EVIDENCE_LIMITS.maxTextAnimations) continue;
+        if (groups.size >= MOTION_EVIDENCE_LIMITS.maxTextAnimations) {
+          globalTruncated = true;
+          continue;
+        }
         rows = [];
         groups.set(selector, rows);
       }
@@ -409,10 +454,15 @@ export function inferTextAnimations(
     }
     const out: MotionTextAnimation[] = [];
     for (const [selector, rows] of groups) {
-      if (out.length >= MOTION_EVIDENCE_LIMITS.maxTextAnimations) break;
+      if (out.length >= MOTION_EVIDENCE_LIMITS.maxTextAnimations) {
+        globalTruncated = true;
+        break;
+      }
       rows.sort((a, b) => a.atMs - b.atMs || a.order - b.order);
       let sampled = rows;
+      let samplesTruncated = false;
       if (rows.length > MACRO_LIMITS.maxTextSamples) {
+        samplesTruncated = true;
         const picked: typeof rows = [];
         const seen = new Set<number>();
         for (let i = 0; i < MACRO_LIMITS.maxTextSamples; i++) {
@@ -438,6 +488,7 @@ export function inferTextAnimations(
       }));
       const gaps: MotionGapCode[] = [];
       if (sampled.length <= 3 || kind === "fragmentation") gaps.push("unmeasured-text");
+      if (samplesTruncated || globalTruncated) gaps.push("budget-truncated");
       const confidence = sampled.length <= 3 ? 0.6 : 0.7;
       out.push({
         id: `text-${out.length + 1}`,
@@ -465,43 +516,134 @@ const RENDERER_SET = new Set<MotionVisualTrack["renderer"]>([
   "unknown",
 ]);
 
+interface FrameGeometry {
+  atMs: number;
+  signature: number[];
+  rects: { selector: string; x: number; y: number; width: number; height: number }[];
+  viewport: { width: number; height: number } | null;
+}
+
+function sanitizeViewport(raw: unknown): { width: number; height: number } | null {
+  if (!isObject(raw)) return null;
+  const width = finiteNumber(raw.width);
+  const height = finiteNumber(raw.height);
+  if (width === null || height === null || width <= 0 || height <= 0) return null;
+  return { width, height };
+}
+
+function roiCellIndices(
+  frame: FrameGeometry,
+  selector: string,
+  fallbackRoi: { x: number; y: number; width: number; height: number },
+  globalViewport: { width: number; height: number } | null,
+): number[] | null {
+  const viewport = frame.viewport ?? globalViewport;
+  if (!viewport) return null;
+  let roi: { x: number; y: number; width: number; height: number } | null = null;
+  if (fallbackRoi.width > 0 && fallbackRoi.height > 0) {
+    roi = fallbackRoi;
+  } else {
+    for (const rect of frame.rects) {
+      if (rect.selector === selector && rect.width > 0 && rect.height > 0) {
+        roi = rect;
+        break;
+      }
+    }
+  }
+  if (!roi) return null;
+  const cells: number[] = [];
+  const cw = viewport.width / 8;
+  const ch = viewport.height / 8;
+  const rx0 = roi.x;
+  const ry0 = roi.y;
+  const rx1 = roi.x + roi.width;
+  const ry1 = roi.y + roi.height;
+  for (let row = 0; row < 8; row++) {
+    const y0 = row * ch;
+    const y1 = (row + 1) * ch;
+    if (!(y0 < ry1 && y1 > ry0)) continue;
+    for (let col = 0; col < 8; col++) {
+      const x0 = col * cw;
+      const x1 = (col + 1) * cw;
+      if (x0 < rx1 && x1 > rx0) cells.push(row * 8 + col);
+    }
+  }
+  return cells;
+}
+
+function deriveViewportFromRects(frames: FrameGeometry[]): { width: number; height: number } | null {
+  let maxRight = 0;
+  let maxBottom = 0;
+  for (const frame of frames) {
+    for (const rect of frame.rects) {
+      if (rect.width > 0 && rect.x + rect.width > maxRight) maxRight = rect.x + rect.width;
+      if (rect.height > 0 && rect.y + rect.height > maxBottom) maxBottom = rect.y + rect.height;
+    }
+  }
+  if (maxRight > 0 && maxBottom > 0) return { width: maxRight, height: maxBottom };
+  return null;
+}
+
 export function inferVisualTracks(
   frames: FilmstripFrame[],
   renderers: { selector: string; renderer: MotionVisualTrack["renderer"]; roi: { x: number; y: number; width: number; height: number } }[],
 ): MotionVisualTrack[] {
   try {
     if (!Array.isArray(renderers) || renderers.length === 0) return [];
-    const list: { atMs: number; shotHash: string; signature: number[]; order: number }[] = [];
+    const geometry: FrameGeometry[] = [];
     if (Array.isArray(frames)) {
       for (let i = 0; i < frames.length; i++) {
         const frame = frames[i];
         if (!isObject(frame)) continue;
         const atMs = finiteNumber(frame.atMs);
         if (atMs === null) continue;
-        list.push({
+        const rects: FrameGeometry["rects"] = [];
+        if (Array.isArray(frame.rects)) {
+          for (const rawRect of frame.rects) {
+            if (!isObject(rawRect)) continue;
+            const selector = typeof rawRect.selector === "string" ? rawRect.selector : "";
+            const x = finiteNumber(rawRect.x);
+            const y = finiteNumber(rawRect.y);
+            const width = finiteNumber(rawRect.width);
+            const height = finiteNumber(rawRect.height);
+            if (!selector || x === null || y === null || width === null || height === null) continue;
+            rects.push({ selector, x, y, width: Math.max(0, width), height: Math.max(0, height) });
+          }
+        }
+        geometry.push({
           atMs: Math.max(0, atMs),
-          shotHash: typeof frame.shotHash === "string" ? frame.shotHash : "",
           signature: sanitizeSignature(frame.signature),
-          order: i,
+          rects,
+          viewport: sanitizeViewport(frame.viewport),
         });
       }
     }
-    list.sort((a, b) => a.atMs - b.atMs || a.order - b.order);
+    geometry.sort((a, b) => a.atMs - b.atMs);
+    let globalViewport: { width: number; height: number } | null = null;
+    for (const frame of geometry) {
+      if (frame.viewport) {
+        globalViewport = frame.viewport;
+        break;
+      }
+    }
+    if (!globalViewport) globalViewport = deriveViewportFromRects(geometry);
     const maxFrames = MOTION_EVIDENCE_LIMITS.maxVisualFrames;
-    let sampled = list;
-    if (list.length > maxFrames) {
-      const picked: typeof list = [];
+    let sampled = geometry;
+    if (geometry.length > maxFrames) {
+      const picked: FrameGeometry[] = [];
       const seen = new Set<number>();
       for (let i = 0; i < maxFrames; i++) {
-        const idx = maxFrames <= 1 ? 0 : Math.round((i * (list.length - 1)) / (maxFrames - 1));
+        const idx = maxFrames <= 1 ? 0 : Math.round((i * (geometry.length - 1)) / (maxFrames - 1));
         if (seen.has(idx)) continue;
         seen.add(idx);
-        picked.push(list[idx]!);
+        picked.push(geometry[idx]!);
       }
       sampled = picked;
     }
     const out: MotionVisualTrack[] = [];
     const seenSelectors = new Set<string>();
+    const framesTruncated = geometry.length > maxFrames;
+    const renderersTruncated = renderers.length > MOTION_EVIDENCE_LIMITS.maxVisualTracks;
     for (const raw of renderers) {
       if (out.length >= MOTION_EVIDENCE_LIMITS.maxVisualTracks) break;
       if (!isObject(raw)) continue;
@@ -522,17 +664,18 @@ export function inferVisualTracks(
       const trackFrames: MotionVisualTrack["frames"] = [];
       let prevSig: number[] | null = null;
       for (const frame of sampled) {
-        const hash = frame.shotHash.trim()
-          ? redactMotionLabel(frame.shotHash, MOTION_EVIDENCE_LIMITS.maxValueChars)
-          : hashSignature(frame.signature);
-        const delta = prevSig ? meanAbsDiff(prevSig, frame.signature) : 0;
+        const cells = roiCellIndices(frame, selector, roi, globalViewport);
+        const hash = hashSignature(frame.signature, cells);
+        const delta = prevSig ? meanAbsDiffCells(prevSig, frame.signature, cells) : 0;
         trackFrames.push({
           atMs: Math.max(0, roundTo(frame.atMs, 2)),
-          shotHash: hash || hashSignature(frame.signature),
+          shotHash: hash,
           meanDelta: roundTo(Math.max(0, delta), 6),
         });
         prevSig = frame.signature;
       }
+      const gaps: MotionGapCode[] = ["opaque-renderer"];
+      if (framesTruncated || renderersTruncated) gaps.push("budget-truncated");
       out.push({
         id: `visual-${out.length + 1}`,
         selector,
@@ -542,7 +685,7 @@ export function inferVisualTracks(
         frames: trackFrames.slice(0, maxFrames),
         provenance: "visual-inference",
         confidence: 0.3,
-        gaps: ["opaque-renderer"],
+        gaps,
       });
       seenSelectors.add(selector);
     }
@@ -589,7 +732,22 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
     } catch {
       return;
     }
-    const t0Wall = Number(arg.t0Wall) || Date.now();
+    const dateNowFn = typeof Date.now === "function" ? Date.now.bind(Date) : null;
+    const perf = g.performance;
+    const perfNowFn = perf && typeof perf.now === "function" ? perf.now.bind(perf) : null;
+    let perfOrigin: number | null =
+      perf && typeof perf.timeOrigin === "number" && isFinite(perf.timeOrigin) && perf.timeOrigin > 0
+        ? perf.timeOrigin
+        : null;
+    if (perfOrigin === null) {
+      try {
+        perfOrigin = dateNowFn ? Number(dateNowFn()) : 0;
+      } catch {
+        perfOrigin = 0;
+      }
+    }
+    const t0Arg = Number(arg.t0Wall);
+    const t0Wall = isFinite(t0Arg) && t0Arg > 0 ? t0Arg : perfOrigin;
     const durationMs = Math.max(0, Number(arg.durationMs) || 0);
     const maxTextChars = Math.max(16, Math.min(120, Number(arg.maxTextChars) || 120));
     const maxCandidates = Math.max(1, Math.min(40, Number(arg.maxCandidates) || 40));
@@ -598,14 +756,17 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
     const maxTextSelectors = 40;
     const maxSvgSelectors = 40;
     const maxSnapshots = 480;
+    const SAMPLE_INTERVAL_MS = 33;
     const state: any = {
       t0Wall: t0Wall,
-      stopAtWall: t0Wall + durationMs + 2000,
+      timeOrigin: perfOrigin,
+      stopAtWall: t0Wall + durationMs + 50,
       stopped: false,
       text: [],
       svg: [],
       snapshots: [],
       candidates: [],
+      svgFallbacks: [],
       truncated: false,
       limitations: [],
       _textEls: [],
@@ -616,9 +777,14 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       _svgSels: [],
       _svgCounts: [],
       _svgLastKeys: [],
+      _svgLastRawD: [],
+      _svgDHash: [],
+      _svgDTruncated: [],
       _rectEls: [],
       _rectSels: [],
       _scanned: false,
+      _mo: null,
+      _mutationQueue: [],
     };
     try {
       Object.defineProperty(g, key, {
@@ -629,6 +795,31 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       });
     } catch {
       g[key] = state;
+    }
+
+    function nowEpoch(): number {
+      try {
+        if (perfNowFn) {
+          const n = Number(perfNowFn());
+          if (isFinite(n)) return (perfOrigin as number) + n;
+        }
+      } catch {}
+      try {
+        if (dateNowFn) {
+          const n = Number(dateNowFn());
+          if (isFinite(n)) return n;
+        }
+      } catch {}
+      return perfOrigin as number;
+    }
+
+    function markTruncatedLocal(message: string): void {
+      try {
+        state.truncated = true;
+        if (state.limitations.indexOf(message) !== -1) return;
+        if (state.limitations.length >= 30) return;
+        state.limitations.push(message);
+      } catch {}
     }
 
     function selPath(el: any, maxChars: number): string {
@@ -669,6 +860,77 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       }
     }
 
+    const SECRET_KEY_SOURCE =
+      "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+    const AUTHORIZATION_RE =
+      /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+    const BEARER_RE =
+      /\b(Bearer)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]{6,}=*)/gi;
+    const BASIC_RE =
+      /\b(Basic)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]{6,}=*)/gi;
+    const SECRET_PROSE_RE = new RegExp(
+      "(^|[^A-Za-z0-9_$])([\"']?)(" +
+        SECRET_KEY_SOURCE +
+        ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+      "gi",
+    );
+    const SECRET_KV_RE = new RegExp(
+      "(^|[^A-Za-z0-9_$])([\"']?)(" +
+        SECRET_KEY_SOURCE +
+        ")\\2(\\s*[:=]\\s*)((?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+      "gi",
+    );
+
+    function redactSecretValueTokenLocal(value: string): string {
+      if (!value) return value;
+      const first = value.charAt(0);
+      if (first === '"' || first === "'") {
+        if (value.length >= 2 && value.charAt(value.length - 1) === first) {
+          return first + "[redacted]" + first;
+        }
+        return "[redacted]";
+      }
+      let end = value.length;
+      while (end > 0 && /[.,:;!?]/.test(value.charAt(end - 1))) end--;
+      return "[redacted]" + value.slice(end);
+    }
+
+    function scrubSecretPatternsLocal(value: string): string {
+      let text = value;
+      try {
+        text = text.replace(AUTHORIZATION_RE, function (_m: string, k: string, sep: string) {
+          return k + sep + "[redacted]";
+        });
+      } catch {}
+      try {
+        text = text.replace(BEARER_RE, function (_m: string, scheme: string) {
+          return scheme + " [redacted]";
+        });
+      } catch {}
+      try {
+        text = text.replace(BASIC_RE, function (_m: string, scheme: string) {
+          return scheme + " [redacted]";
+        });
+      } catch {}
+      try {
+        text = text.replace(
+          SECRET_PROSE_RE,
+          function (_m: string, prefix: string, quote: string, k: string, sep: string, v: string) {
+            return prefix + quote + k + quote + sep + redactSecretValueTokenLocal(v);
+          },
+        );
+      } catch {}
+      try {
+        text = text.replace(
+          SECRET_KV_RE,
+          function (_m: string, prefix: string, quote: string, k: string, sep: string, v: string) {
+            return prefix + quote + k + quote + sep + redactSecretValueTokenLocal(v);
+          },
+        );
+      } catch {}
+      return text;
+    }
+
     function redactSampleText(value: any): string {
       let text = "";
       try {
@@ -676,6 +938,19 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       } catch {
         text = "";
       }
+      try {
+        text = text.replace(
+          /\bdata:([^;,\s"'<>`?#]*)[^\s"'<>`]*/gi,
+          function (_match: string, mime: string) {
+            const clean = String(mime || "")
+              .trim()
+              .toLowerCase()
+              .replace(/[\s\u0000-\u001f\u007f]/g, "")
+              .slice(0, 120);
+            return clean ? "data:" + clean : "data:";
+          },
+        );
+      } catch {}
       try {
         text = text.replace(/\b(https?):\/\/[^\s"'<>`]+/gi, function (match: string, scheme: string) {
           let host = match.slice(scheme.length + 3);
@@ -688,10 +963,9 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       } catch {}
       try {
         text = text.replace(
-          /\b(?:blob|filesystem|view-source|data|javascript|vbscript|mailto|tel|urn):[^\s"'<>`]*/gi,
-          function (match: string) {
-            const idx = match.indexOf(":");
-            return idx >= 0 ? match.slice(0, idx + 1) : match;
+          /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`]*/gi,
+          function (_match: string, scheme: string) {
+            return String(scheme).toLowerCase() + ":";
           },
         );
       } catch {}
@@ -712,12 +986,7 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         });
       } catch {}
       try {
-        text = text.replace(
-          /\b(token|secret|password|passwd|pwd|api[_-]?key|access[_-]?token|authorization|bearer|key)\s*[=:]\s*[^\s]+/gi,
-          function (_match: string, keyName: string) {
-            return keyName + "=[redacted]";
-          },
-        );
+        text = scrubSecretPatternsLocal(text);
       } catch {}
       try {
         text = text.replace(/\s+/g, " ").trim();
@@ -725,31 +994,198 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       return text.length > maxTextChars ? text.slice(0, maxTextChars) : text;
     }
 
-    function isSensitiveElement(el: any): boolean {
+    const SENSITIVE_TAGS: Record<string, number> = {
+      INPUT: 1,
+      TEXTAREA: 1,
+      SELECT: 1,
+      OPTION: 1,
+      SCRIPT: 1,
+      STYLE: 1,
+      NOSCRIPT: 1,
+      TEMPLATE: 1,
+    };
+    const SENSITIVE_QUERY =
+      "input, textarea, select, option, script, style, noscript, template, [contenteditable]";
+
+    function isSensitiveNode(el: any): boolean {
       try {
-        const tag = String(el.tagName || "").toLowerCase();
-        if (
-          tag === "input" ||
-          tag === "textarea" ||
-          tag === "select" ||
-          tag === "option" ||
-          tag === "script" ||
-          tag === "style" ||
-          tag === "noscript" ||
-          tag === "template"
-        ) {
-          return true;
-        }
+        if (!el || el.nodeType !== 1) return false;
+        const tag = String(el.tagName || "").toUpperCase();
+        if (SENSITIVE_TAGS[tag]) return true;
         if (el.isContentEditable === true) return true;
-        if (typeof el.closest === "function") {
-          if (el.closest("[contenteditable]:not([contenteditable='false'])")) return true;
-        }
         if (typeof el.getAttribute === "function") {
+          const ce = el.getAttribute("contenteditable");
+          if (ce !== null && String(ce).toLowerCase() !== "false") return true;
           const type = String(el.getAttribute("type") || "").toLowerCase();
-          if (type === "password") return true;
+          if (tag === "INPUT" && type === "password") return true;
         }
       } catch {}
       return false;
+    }
+
+    function containsSensitive(el: any): boolean {
+      try {
+        if (!el || el.nodeType !== 1) return false;
+        if (isSensitiveNode(el)) return true;
+        if (typeof el.querySelector === "function" && el.querySelector(SENSITIVE_QUERY)) return true;
+        return false;
+      } catch {
+        return true;
+      }
+    }
+
+    function extractAllowedText(el: any): string {
+      try {
+        if (!el || el.nodeType !== 1) return "";
+        if (isSensitiveNode(el)) return "";
+        if (el.isContentEditable === true) return "";
+        const stack: any[] = [el];
+        let nodes = 0;
+        let out = "";
+        while (stack.length > 0 && nodes < 256 && out.length < 1024) {
+          const node = stack.pop();
+          nodes++;
+          if (!node) continue;
+          if (node.nodeType === 3) {
+            const value = String(node.nodeValue || "");
+            if (value) out += value;
+            continue;
+          }
+          if (node.nodeType !== 1) continue;
+          if (node !== el && isSensitiveNode(node)) continue;
+          const children = node.childNodes;
+          if (!children) continue;
+          const total = Math.min(128, Number(children.length) || 0);
+          for (let i = total - 1; i >= 0; i--) stack.push(children[i]);
+        }
+        return out;
+      } catch {
+        return "";
+      }
+    }
+
+    function installObserver(): void {
+      try {
+        if (state._mo) return;
+        const MO = g.MutationObserver;
+        if (typeof MO !== "function" || !doc.documentElement) return;
+        const mo = new MO(function (records: any) {
+          try {
+            const list = Array.isArray(records) ? records : [];
+            const limit = Math.min(list.length, 200);
+            for (let i = 0; i < limit; i++) {
+              const rec = list[i];
+              if (!rec) continue;
+              if (rec.type !== "childList" && rec.type !== "characterData") continue;
+              const targets: any[] = [];
+              if (rec.type === "characterData") {
+                let t = rec.target && rec.target.nodeType === 3 ? rec.target.parentElement : rec.target;
+                if (t) targets.push(t);
+              } else {
+                if (rec.addedNodes && rec.addedNodes.length) {
+                  const addedLimit = Math.min(rec.addedNodes.length, 20);
+                  for (let j = 0; j < addedLimit; j++) {
+                    const n = rec.addedNodes[j];
+                    if (n && n.nodeType === 1) targets.push(n);
+                  }
+                }
+                let t = rec.target && rec.target.nodeType === 1 ? rec.target : rec.target && rec.target.parentElement;
+                if (t) targets.push(t);
+              }
+              for (let t = 0; t < targets.length; t++) {
+                const target = targets[t];
+                if (!target) continue;
+                if (state._mutationQueue.indexOf(target) !== -1) continue;
+                if (state._mutationQueue.length >= 100) {
+                  markTruncatedLocal("mutation queue capped at 100");
+                  break;
+                }
+                state._mutationQueue.push(target);
+              }
+            }
+          } catch {}
+        });
+        mo.observe(doc.documentElement, { childList: true, characterData: true, subtree: true });
+        state._mo = mo;
+      } catch {
+        try {
+          if (state.limitations.indexOf("mutation observer unavailable") === -1) {
+            state.limitations.push("mutation observer unavailable");
+          }
+        } catch {}
+      }
+    }
+
+    function addRectEl(el: any, rectEls: any[], rectSels: string[]): void {
+      if (rectEls.length >= maxCandidates) return;
+      if (!el || el.nodeType !== 1) return;
+      const sel = selPath(el, 200);
+      if (!sel || rectSels.indexOf(sel) !== -1) return;
+      rectEls.push(el);
+      rectSels.push(sel);
+    }
+
+    function addTextEl(el: any): boolean {
+      if (state._textEls.length >= maxTextSelectors) return false;
+      if (!el || el.nodeType !== 1) return false;
+      if (containsSensitive(el)) return false;
+      const tag = String(el.tagName || "").toLowerCase();
+      if (tag === "html" || tag === "body" || tag === "head" || tag === "svg" || tag === "path") return false;
+      const raw = extractAllowedText(el);
+      if (!raw.replace(/\s+/g, " ").trim()) return false;
+      const text = redactSampleText(raw);
+      if (!text) return false;
+      const sel = selPath(el, 200);
+      if (!sel || state._textSels.indexOf(sel) !== -1) return false;
+      state._textEls.push(el);
+      state._textSels.push(sel);
+      state._textCounts.push(0);
+      state._textLastKeys.push("");
+      return true;
+    }
+
+    function addSvgEl(el: any): boolean {
+      if (state._svgEls.length >= maxSvgSelectors) return false;
+      if (!el || el.nodeType !== 1) return false;
+      const sel = selPath(el, 200);
+      if (!sel || state._svgSels.indexOf(sel) !== -1) return false;
+      state._svgEls.push(el);
+      state._svgSels.push(sel);
+      state._svgCounts.push(0);
+      state._svgLastKeys.push("");
+      state._svgLastRawD.push(undefined);
+      state._svgDHash.push(null);
+      state._svgDTruncated.push(false);
+      return true;
+    }
+
+    function addSvgFallback(sel: string): void {
+      if (!sel) return;
+      if (state.svgFallbacks.indexOf(sel) !== -1) return;
+      if (state.svgFallbacks.length >= 40) {
+        markTruncatedLocal("svg fallback selectors capped at 40");
+        return;
+      }
+      state.svgFallbacks.push(sel);
+    }
+
+    function scanSmil(): void {
+      try {
+        const nodes = doc.querySelectorAll("svg animate, svg animateTransform, svg animateMotion, svg set");
+        const total = Math.min(40, Number(nodes.length) || 0);
+        for (let i = 0; i < total; i++) {
+          const el = nodes[i];
+          if (!el) continue;
+          let host: any = null;
+          try {
+            host = typeof el.closest === "function" ? el.closest("svg") : null;
+          } catch {
+            host = null;
+          }
+          const sel = selPath(host || el, 200);
+          if (sel) addSvgFallback(sel);
+        }
+      } catch {}
     }
 
     function scanDom(): void {
@@ -760,37 +1196,9 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         if (doc.readyState === "loading" && body.children && body.children.length === 0) return;
         if (state._scanned) return;
         state._scanned = true;
+        installObserver();
         const rectEls: any[] = [];
         const rectSels: string[] = [];
-        const addRect = function (el: any) {
-          if (rectEls.length >= maxCandidates) return;
-          if (!el || el.nodeType !== 1) return;
-          const sel = selPath(el, 200);
-          if (!sel || rectSels.indexOf(sel) !== -1) return;
-          rectEls.push(el);
-          rectSels.push(sel);
-        };
-        const addText = function (el: any) {
-          if (state._textEls.length >= maxTextSelectors) return;
-          if (!el || el.nodeType !== 1) return;
-          if (isSensitiveElement(el)) return;
-          const tag = String(el.tagName || "").toLowerCase();
-          if (tag === "html" || tag === "body" || tag === "head" || tag === "svg" || tag === "path") return;
-          let text = "";
-          try {
-            text = String(el.textContent || "");
-          } catch {
-            text = "";
-          }
-          text = text.replace(/\s+/g, " ").trim();
-          if (!text || text.length > 500) return;
-          const sel = selPath(el, 200);
-          if (!sel || state._textSels.indexOf(sel) !== -1) return;
-          state._textEls.push(el);
-          state._textSels.push(sel);
-          state._textCounts.push(0);
-          state._textLastKeys.push("");
-        };
 
         let idNodes: any = null;
         try {
@@ -800,8 +1208,8 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         }
         if (idNodes) {
           const total = Math.min(4096, Number(idNodes.length) || 0);
-          for (let i = 0; i < total && rectEls.length < maxCandidates; i++) addRect(idNodes[i]);
-          for (let i = 0; i < total && state._textEls.length < maxTextSelectors; i++) addText(idNodes[i]);
+          for (let i = 0; i < total && rectEls.length < maxCandidates; i++) addRectEl(idNodes[i], rectEls, rectSels);
+          for (let i = 0; i < total && state._textEls.length < maxTextSelectors; i++) addTextEl(idNodes[i]);
         }
         let all: any = null;
         try {
@@ -830,10 +1238,10 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
                   if (!hasDirectText) continue;
                 }
               } catch {}
-              addText(el);
+              addTextEl(el);
             }
             for (let i = 0; i < total && state._textEls.length < maxTextSelectors; i++) {
-              addText(all[i]);
+              addTextEl(all[i]);
             }
           }
           if (rectEls.length < maxCandidates) {
@@ -851,9 +1259,12 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
               ) {
                 continue;
               }
-              addRect(el);
+              addRectEl(el, rectEls, rectSels);
             }
           }
+        }
+        if (state._textEls.length >= maxTextSelectors) {
+          markTruncatedLocal("text candidates capped at 40");
         }
 
         let svgNodes: any = null;
@@ -867,15 +1278,15 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         if (svgNodes) {
           const total = Math.min(4000, Number(svgNodes.length) || 0);
           for (let i = 0; i < total && state._svgEls.length < maxSvgSelectors; i++) {
-            const el = svgNodes[i];
-            if (!el || el.nodeType !== 1) continue;
-            const sel = selPath(el, 200);
-            if (!sel || state._svgSels.indexOf(sel) !== -1) continue;
-            state._svgEls.push(el);
-            state._svgSels.push(sel);
-            state._svgCounts.push(0);
-            state._svgLastKeys.push("");
+            addSvgEl(svgNodes[i]);
           }
+        }
+        if (state._svgEls.length >= maxSvgSelectors) {
+          markTruncatedLocal("svg candidates capped at 40");
+        }
+        scanSmil();
+        if (rectSels.length >= maxCandidates) {
+          markTruncatedLocal("dom candidates capped at 40");
         }
         state._rectEls = rectEls;
         state._rectSels = rectSels;
@@ -889,16 +1300,54 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       }
     }
 
+    function drainMutations(): void {
+      try {
+        if (!state._mutationQueue.length) return;
+        const batch = state._mutationQueue.splice(0, 100);
+        for (let i = 0; i < batch.length; i++) {
+          const el = batch[i];
+          if (!el || el.nodeType !== 1) continue;
+          if (containsSensitive(el)) continue;
+          if (state._textEls.length < maxTextSelectors) addTextEl(el);
+          if (state._svgEls.length < maxSvgSelectors) {
+            try {
+              const tag = String(el.tagName || "").toLowerCase();
+              if (tag === "svg" || tag === "path" || tag === "circle" || tag === "line" || tag === "rect") {
+                addSvgEl(el);
+              }
+            } catch {}
+          }
+          try {
+            if (typeof el.querySelector === "function") {
+              const smil = el.querySelector("animate, animateTransform, animateMotion, set");
+              if (smil) {
+                let host: any = null;
+                try {
+                  host = typeof smil.closest === "function" ? smil.closest("svg") : null;
+                } catch {
+                  host = null;
+                }
+                const sel = selPath(host || el, 200);
+                if (sel) addSvgFallback(sel);
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
     function sample(): void {
       try {
         if (!state._scanned) scanDom();
-        const atMs = Math.max(0, Math.round(Date.now() - t0Wall));
+        drainMutations();
+        const atMs = Math.max(0, Math.round(nowEpoch() - t0Wall));
 
         for (let i = 0; i < state._textEls.length; i++) {
           const el = state._textEls[i];
+          if (!el || el.nodeType !== 1 || isSensitiveNode(el)) continue;
           let text = "";
           try {
-            text = redactSampleText(el.textContent || "");
+            text = redactSampleText(extractAllowedText(el));
           } catch {
             text = "";
           }
@@ -911,6 +1360,7 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
             state.text.push({ selector: sel, atMs: atMs, text: text });
             state._textCounts[i] = count + 1;
           } else {
+            markTruncatedLocal("text samples capped at " + maxPerSelector + " per selector");
             for (let k = state.text.length - 1; k >= 0; k--) {
               const row = state.text[k];
               if (row && row.selector === sel) {
@@ -925,7 +1375,9 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         for (let i = 0; i < state._svgEls.length; i++) {
           const el = state._svgEls[i];
           let dash: string | null = null;
+          let dashArray: string | null = null;
           let dHash: string | null = null;
+          let dTruncated = false;
           try {
             let cs: any = null;
             try {
@@ -933,63 +1385,120 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
             } catch {
               cs = null;
             }
-            let val = "";
+            let rawDash = "";
+            let rawDashArray = "";
             if (cs && typeof cs.getPropertyValue === "function") {
               try {
-                val = String(cs.getPropertyValue("stroke-dashoffset") || "");
+                rawDash = String(cs.getPropertyValue("stroke-dashoffset") || "");
               } catch {
-                val = "";
+                rawDash = "";
+              }
+              try {
+                rawDashArray = String(cs.getPropertyValue("stroke-dasharray") || "");
+              } catch {
+                rawDashArray = "";
               }
             }
-            if (!val && typeof el.getAttribute === "function") {
+            if (!rawDash && typeof el.getAttribute === "function") {
               try {
-                val = String(el.getAttribute("stroke-dashoffset") || "");
+                rawDash = String(el.getAttribute("stroke-dashoffset") || "");
               } catch {
-                val = "";
+                rawDash = "";
               }
             }
-            val = val.trim();
-            if (val) {
+            if (!rawDashArray && typeof el.getAttribute === "function") {
               try {
-                val = val.replace(/\?[^\s]*/g, "");
+                rawDashArray = String(el.getAttribute("stroke-dasharray") || "");
+              } catch {
+                rawDashArray = "";
+              }
+            }
+            rawDash = rawDash.trim();
+            if (rawDash) {
+              try {
+                rawDash = rawDash.replace(/[?#][^\s]*/g, "");
               } catch {}
-              dash = val.slice(0, 120);
+              try {
+                rawDash = scrubSecretPatternsLocal(rawDash);
+              } catch {}
+              dash = rawDash.slice(0, 120) || null;
+            }
+            rawDashArray = rawDashArray.trim();
+            if (rawDashArray && rawDashArray !== "none") {
+              try {
+                rawDashArray = rawDashArray.replace(/[?#][^\s]*/g, "");
+              } catch {}
+              try {
+                rawDashArray = scrubSecretPatternsLocal(rawDashArray);
+              } catch {}
+              dashArray = rawDashArray.slice(0, 120) || null;
             }
           } catch {
             dash = null;
+            dashArray = null;
           }
           try {
             const tag = String(el.tagName || "").toLowerCase();
             if (tag === "path" && typeof el.getAttribute === "function") {
-              const d = String(el.getAttribute("d") || "");
-              if (d) {
-                let h = 2166136261;
-                const limit = Math.min(d.length, 20000);
-                for (let k = 0; k < limit; k++) {
-                  h ^= d.charCodeAt(k);
-                  h = Math.imul(h, 16777619) >>> 0;
+              let rawD = "";
+              try {
+                rawD = String(el.getAttribute("d") || "");
+              } catch {
+                rawD = "";
+              }
+              if (state._svgLastRawD[i] !== rawD) {
+                state._svgLastRawD[i] = rawD;
+                if (!rawD) {
+                  dHash = null;
+                  dTruncated = false;
+                } else {
+                  const truncated = rawD.length > 20000;
+                  if (truncated) markTruncatedLocal("svg path data truncated at 20000 chars");
+                  let h = 2166136261;
+                  const limit = Math.min(rawD.length, 20000);
+                  for (let k = 0; k < limit; k++) {
+                    h ^= rawD.charCodeAt(k);
+                    h = Math.imul(h, 16777619) >>> 0;
+                  }
+                  dHash = h.toString(16).padStart(8, "0");
+                  dTruncated = truncated;
                 }
-                dHash = h.toString(16).padStart(8, "0");
+                state._svgDHash[i] = dHash;
+                state._svgDTruncated[i] = dTruncated;
+              } else {
+                dHash = state._svgDHash[i] || null;
+                dTruncated = state._svgDTruncated[i] === true;
               }
             }
           } catch {
             dHash = null;
+            dTruncated = false;
           }
-          const key = String(dash) + "|" + String(dHash);
+          const key = String(dash) + "|" + String(dashArray) + "|" + String(dHash) + "|" + String(dTruncated);
           if (key === state._svgLastKeys[i]) continue;
           state._svgLastKeys[i] = key;
           const sel = state._svgSels[i];
           const count = state._svgCounts[i] || 0;
           if (count < maxSvgPer) {
-            state.svg.push({ selector: sel, atMs: atMs, strokeDashoffset: dash, dHash: dHash });
+            state.svg.push({
+              selector: sel,
+              atMs: atMs,
+              strokeDashoffset: dash,
+              strokeDasharray: dashArray,
+              dHash: dHash,
+              dTruncated: dTruncated,
+            });
             state._svgCounts[i] = count + 1;
           } else {
+            markTruncatedLocal("svg samples capped at " + maxSvgPer + " per selector");
             for (let k = state.svg.length - 1; k >= 0; k--) {
               const row = state.svg[k];
               if (row && row.selector === sel) {
                 row.atMs = atMs;
                 row.strokeDashoffset = dash;
+                row.strokeDasharray = dashArray;
                 row.dHash = dHash;
+                row.dTruncated = dTruncated;
                 break;
               }
             }
@@ -1030,37 +1539,44 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
           if (!isFinite(scrollY)) scrollY = 0;
           state.snapshots.push({ atMs: atMs, scrollY: scrollY, rects: rects });
         } else {
-          state.truncated = true;
-          if (state.limitations.indexOf("dom snapshot cap reached") === -1) {
-            state.limitations.push("dom snapshot cap reached");
-          }
+          markTruncatedLocal("dom snapshot cap reached");
         }
       } catch {}
     }
 
-    let lastSampleWall = 0;
-    function loop(): void {
+    let lastSampleRaf = -1e9;
+    function loop(rafTs?: number): void {
       try {
         if (state.stopped) return;
-        const wall = Date.now();
-        if (wall >= state.stopAtWall) {
+        if (nowEpoch() >= state.stopAtWall) {
           state.stopped = true;
           return;
         }
-        if (wall - lastSampleWall >= 30) {
-          lastSampleWall = wall;
+        let ts = typeof rafTs === "number" && isFinite(rafTs) ? rafTs : NaN;
+        if (!isFinite(ts)) {
+          try {
+            ts = perfNowFn ? Number(perfNowFn()) : 0;
+          } catch {
+            ts = 0;
+          }
+        }
+        if (ts - lastSampleRaf >= SAMPLE_INTERVAL_MS) {
+          lastSampleRaf = ts;
           sample();
         }
         if (typeof g.requestAnimationFrame === "function") {
           g.requestAnimationFrame(loop);
         } else {
-          g.setTimeout(loop, 33);
+          g.setTimeout(function () {
+            loop(ts + 34);
+          }, 34);
         }
       } catch {}
     }
     try {
+      installObserver();
       if (typeof g.requestAnimationFrame === "function") g.requestAnimationFrame(loop);
-      else g.setTimeout(loop, 33);
+      else g.setTimeout(function () { loop(0); }, 34);
     } catch {}
   } catch {}
 };
@@ -1087,6 +1603,8 @@ const MACRO_SAMPLER_READ = function macroSamplerRead(arg: { key: string }): any 
     svgSamples: [],
     snapshots: [],
     candidates: [],
+    svgFallbacks: [],
+    timeOrigin: null,
     truncated: false,
     limitations: [],
   };
@@ -1097,7 +1615,11 @@ const MACRO_SAMPLER_READ = function macroSamplerRead(arg: { key: string }): any 
     try {
       state.stopped = true;
     } catch {}
+    try {
+      if (state._mo && typeof state._mo.disconnect === "function") state._mo.disconnect();
+    } catch {}
     out.truncated = state.truncated === true;
+    if (typeof state.timeOrigin === "number" && isFinite(state.timeOrigin)) out.timeOrigin = state.timeOrigin;
     if (Array.isArray(state.limitations)) {
       for (let i = 0; i < state.limitations.length && out.limitations.length < 30; i++) {
         const item = state.limitations[i];
@@ -1108,6 +1630,12 @@ const MACRO_SAMPLER_READ = function macroSamplerRead(arg: { key: string }): any 
       for (let i = 0; i < state.candidates.length && out.candidates.length < 40; i++) {
         const item = state.candidates[i];
         if (typeof item === "string") out.candidates.push(item.slice(0, 200));
+      }
+    }
+    if (Array.isArray(state.svgFallbacks)) {
+      for (let i = 0; i < state.svgFallbacks.length && out.svgFallbacks.length < 40; i++) {
+        const item = state.svgFallbacks[i];
+        if (typeof item === "string") out.svgFallbacks.push(item.slice(0, 200));
       }
     }
     if (Array.isArray(state.text)) {
@@ -1140,7 +1668,10 @@ const MACRO_SAMPLER_READ = function macroSamplerRead(arg: { key: string }): any 
           atMs: Math.max(0, Math.round(row.atMs)),
           strokeDashoffset:
             typeof row.strokeDashoffset === "string" ? row.strokeDashoffset.slice(0, 120) : null,
+          strokeDasharray:
+            typeof row.strokeDasharray === "string" ? row.strokeDasharray.slice(0, 120) : null,
           dHash: typeof row.dHash === "string" ? row.dHash.slice(0, 64) : null,
+          dTruncated: row.dTruncated === true,
         });
       }
     }
@@ -1362,28 +1893,48 @@ interface SamplerSnapshot {
   rects: { selector: string; x: number; y: number; width: number; height: number }[];
 }
 
+interface SanitizedSvgSample {
+  selector: string;
+  atMs: number;
+  strokeDashoffset: string | null;
+  strokeDasharray: string | null;
+  dHash: string | null;
+  dTruncated: boolean;
+}
+
 function sanitizeSamplerOutput(raw: unknown): {
   textSamples: { selector: string; atMs: number; text: string }[];
-  svgSamples: { selector: string; atMs: number; strokeDashoffset: string | null; dHash: string | null }[];
+  svgSamples: SanitizedSvgSample[];
   snapshots: SamplerSnapshot[];
+  svgFallbacks: string[];
+  timeOrigin: number | null;
   truncated: boolean;
   limitations: string[];
 } {
   const out = {
     textSamples: [] as { selector: string; atMs: number; text: string }[],
-    svgSamples: [] as {
-      selector: string;
-      atMs: number;
-      strokeDashoffset: string | null;
-      dHash: string | null;
-    }[],
+    svgSamples: [] as SanitizedSvgSample[],
     snapshots: [] as SamplerSnapshot[],
+    svgFallbacks: [] as string[],
+    timeOrigin: null as number | null,
     truncated: false,
     limitations: [] as string[],
   };
   try {
     if (!isObject(raw)) return out;
     out.truncated = raw.truncated === true;
+    const rawOrigin = finiteNumber(raw.timeOrigin);
+    if (rawOrigin !== null && rawOrigin > 0) out.timeOrigin = rawOrigin;
+    if (Array.isArray(raw.svgFallbacks)) {
+      for (const item of raw.svgFallbacks) {
+        if (out.svgFallbacks.length >= 40) {
+          out.truncated = true;
+          break;
+        }
+        const sel = sanitizeStructuralSelector(item, MOTION_EVIDENCE_LIMITS.maxSelectorChars);
+        if (sel && !out.svgFallbacks.includes(sel)) out.svgFallbacks.push(sel);
+      }
+    }
     if (Array.isArray(raw.limitations)) {
       for (const item of raw.limitations) {
         if (typeof item !== "string") continue;
@@ -1433,11 +1984,23 @@ function sanitizeSamplerOutput(raw: unknown): {
           const cleaned = redactMotionStyle(row.strokeDashoffset, 120);
           strokeDashoffset = cleaned || null;
         }
+        let strokeDasharray: string | null = null;
+        if (typeof row.strokeDasharray === "string" && row.strokeDasharray.trim()) {
+          const cleaned = redactMotionStyle(row.strokeDasharray, 120);
+          strokeDasharray = cleaned || null;
+        }
         let dHash: string | null = null;
         if (typeof row.dHash === "string" && /^[a-f0-9]{1,64}$/i.test(row.dHash)) {
           dHash = row.dHash.toLowerCase();
         }
-        out.svgSamples.push({ selector, atMs: Math.max(0, atMs), strokeDashoffset, dHash });
+        out.svgSamples.push({
+          selector,
+          atMs: Math.max(0, atMs),
+          strokeDashoffset,
+          strokeDasharray,
+          dHash,
+          dTruncated: row.dTruncated === true,
+        });
       }
     }
     if (Array.isArray(raw.snapshots)) {
@@ -1507,6 +2070,289 @@ function emptyGraph(): MotionEvidenceGraph {
   }
 }
 
+interface MacroRouteEvent {
+  atMs: number;
+  kind: "route-change" | "view-transition";
+  label: string;
+  detail: string;
+}
+
+function extractRouteEvents(runtime: RawRuntimeCapture | null, offsetMs: number): MacroRouteEvent[] {
+  const events: MacroRouteEvent[] = [];
+  try {
+    if (!runtime) return events;
+    const offset = Number.isFinite(offsetMs) ? offsetMs : 0;
+    if (Array.isArray(runtime.routeChanges)) {
+      for (const row of runtime.routeChanges.slice(0, 40)) {
+        if (!isObject(row)) continue;
+        const atMs = finiteNumber(row.atMs);
+        if (atMs === null) continue;
+        const from = redactMotionText(typeof row.from === "string" ? row.from : "", 200);
+        const to = redactMotionText(typeof row.to === "string" ? row.to : "", 200);
+        events.push({
+          atMs: Math.max(0, Math.round(atMs + offset)),
+          kind: "route-change",
+          label: "route-transition",
+          detail: `route change from ${from || "unknown"} to ${to || "unknown"}; old/new state metadata captured without screenshots`,
+        });
+      }
+    }
+    if (Array.isArray(runtime.viewTransitions)) {
+      for (const row of runtime.viewTransitions.slice(0, 40)) {
+        if (!isObject(row)) continue;
+        const atMs = finiteNumber(row.atMs);
+        if (atMs === null) continue;
+        const kind = redactMotionLabel(typeof row.kind === "string" ? row.kind : "view-transition", 60) || "view-transition";
+        const selector = redactMotionLabel(typeof row.selector === "string" ? row.selector : "", 200);
+        events.push({
+          atMs: Math.max(0, Math.round(atMs + offset)),
+          kind: "view-transition",
+          label: "view-transition",
+          detail: `view transition ${kind}${selector ? " on " + selector : ""}; old/new state metadata captured without screenshots`,
+        });
+      }
+    }
+  } catch {}
+  events.sort((a, b) => a.atMs - b.atMs);
+  return events;
+}
+
+function applyRouteTransitions(
+  inputScenes: MotionScene[],
+  events: MacroRouteEvent[],
+  opts: { minSceneMs: number; maxScenes: number },
+): { scenes: MotionScene[]; truncated: boolean } {
+  try {
+    let list = Array.isArray(inputScenes) ? inputScenes.map((scene) => ({ ...scene })) : [];
+    if (!Array.isArray(events) || events.length === 0) return { scenes: list, truncated: false };
+    let truncated = false;
+    let lastEnd = 0;
+    for (const scene of list) {
+      const end = finiteNumber(scene.endMs);
+      if (end !== null && end > lastEnd) lastEnd = end;
+    }
+    if (lastEnd <= 0) {
+      for (const ev of events) lastEnd = Math.max(lastEnd, ev.atMs);
+    }
+    const sorted = events.slice().sort((a, b) => a.atMs - b.atMs);
+    for (const ev of sorted) {
+      if (list.length === 0) {
+        const t = Math.max(0, Math.min(lastEnd, Math.round(ev.atMs)));
+        list.push({
+          id: "scene-1",
+          label: ev.label,
+          startPx: 0,
+          endPx: 0,
+          startMs: 0,
+          endMs: t,
+          triggerIds: [],
+          trackIds: [],
+          routeTransition: true,
+        });
+        continue;
+      }
+      const t = Math.max(0, Math.min(lastEnd, Math.round(ev.atMs)));
+      let idx = list.length - 1;
+      for (let i = 0; i < list.length; i++) {
+        const start = finiteNumber(list[i]!.startMs) ?? 0;
+        const end = finiteNumber(list[i]!.endMs) ?? lastEnd;
+        if (t >= start && (t < end || i === list.length - 1)) {
+          idx = i;
+          break;
+        }
+      }
+      const scene = list[idx]!;
+      const start = finiteNumber(scene.startMs) ?? 0;
+      const end = finiteNumber(scene.endMs) ?? lastEnd;
+      if (t > start && t < end) {
+        const pre: MotionScene = {
+          ...scene,
+          endMs: t,
+        };
+        const post: MotionScene = {
+          ...scene,
+          startMs: t,
+          label: ev.label,
+          routeTransition: true,
+        };
+        list.splice(idx, 1, pre, post);
+      } else {
+        list[idx] = { ...scene, label: ev.label, routeTransition: true };
+      }
+    }
+    while (list.length > opts.maxScenes) {
+      let bestIdx = 0;
+      let bestDur = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < list.length - 1; i++) {
+        const start = finiteNumber(list[i]!.startMs) ?? 0;
+        const end = finiteNumber(list[i + 1]!.endMs) ?? lastEnd;
+        const dur = end - start;
+        if (dur < bestDur) {
+          bestDur = dur;
+          bestIdx = i;
+        }
+      }
+      const a = list[bestIdx]!;
+      const b = list[bestIdx + 1]!;
+      const merged: MotionScene = {
+        ...a,
+        endMs: b.endMs ?? lastEnd,
+        ...(a.routeTransition || b.routeTransition
+          ? { routeTransition: true, label: a.routeTransition ? a.label : b.label }
+          : {}),
+      };
+      list.splice(bestIdx, 2, merged);
+      truncated = true;
+    }
+    const totalEnd = lastEnd > 0 ? lastEnd : (finiteNumber(list[list.length - 1]!.endMs) ?? 0);
+    list = list.map((scene, i) => ({
+      ...scene,
+      id: `scene-${i + 1}`,
+      startMs: Math.max(0, Math.round(i === 0 ? 0 : finiteNumber(scene.startMs) ?? 0)),
+      endMs: Math.max(0, Math.round(i === list.length - 1 ? totalEnd : finiteNumber(scene.endMs) ?? totalEnd)),
+    }));
+    return { scenes: list, truncated };
+  } catch {
+    return { scenes: inputScenes, truncated: false };
+  }
+}
+
+function parseSvgNumber(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const match = /[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/i.exec(value);
+  if (!match) return null;
+  const n = Number(match[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function svgSamplesToTracks(samples: SanitizedSvgSample[]): {
+  tracks: MotionTrackEvidence[];
+  morphSelectors: string[];
+  truncated: boolean;
+} {
+  const tracks: MotionTrackEvidence[] = [];
+  const morphSelectors: string[] = [];
+  let truncated = false;
+  try {
+    if (!Array.isArray(samples) || samples.length === 0) return { tracks, morphSelectors, truncated };
+    const groups = new Map<string, SanitizedSvgSample[]>();
+    for (const row of samples) {
+      if (!isObject(row) || typeof row.selector !== "string" || !row.selector) continue;
+      const list = groups.get(row.selector);
+      if (list) list.push(row);
+      else groups.set(row.selector, [row]);
+    }
+    const maxKeyframes = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
+    for (const [selector, rows] of groups) {
+      if (rows.length === 0) continue;
+      rows.sort((a, b) => a.atMs - b.atMs);
+      const dHashes = new Set<string>();
+      for (const row of rows) {
+        if (row.dHash) dHashes.add(row.dHash);
+      }
+      if (dHashes.size >= 2) morphSelectors.push(selector);
+      const channels: MotionPropertyChannel[] = [];
+      let trackTruncated = false;
+      const buildSeries = (property: string, pick: (row: SanitizedSvgSample) => string | null): void => {
+        const points: { atMs: number; value: number }[] = [];
+        for (const row of rows) {
+          const value = parseSvgNumber(pick(row));
+          if (value === null) continue;
+          points.push({ atMs: row.atMs, value });
+        }
+        if (points.length < 2) return;
+        const distinct = new Set(points.map((p) => Math.round(p.value * 1e6) / 1e6));
+        if (distinct.size < 2) return;
+        let capped = false;
+        let selected = points;
+        if (points.length > maxKeyframes) {
+          capped = true;
+          selected = [];
+          const seen = new Set<number>();
+          for (let i = 0; i < maxKeyframes; i++) {
+            const idx = maxKeyframes <= 1 ? 0 : Math.round((i * (points.length - 1)) / (maxKeyframes - 1));
+            if (seen.has(idx)) continue;
+            seen.add(idx);
+            selected.push(points[idx]!);
+          }
+          trackTruncated = true;
+          truncated = true;
+        }
+        const firstAt = selected[0]!.atMs;
+        const lastAt = selected[selected.length - 1]!.atMs;
+        const span = lastAt - firstAt;
+        const keyframes = selected.map((point) => ({
+          offset: span > 0 ? roundTo(clamp01((point.atMs - firstAt) / span), 6) : 0,
+          value: roundTo(point.value, 4),
+        }));
+        const gaps: MotionGapCode[] = ["unmeasured-easing"];
+        if (capped) gaps.push("budget-truncated");
+        channels.push({
+          property,
+          keyframes,
+          provenance: "observed-time-series",
+          confidence: 0.6,
+          gaps,
+        });
+      };
+      buildSeries("stroke-dashoffset", (row) => row.strokeDashoffset);
+      buildSeries("stroke-dasharray", (row) => row.strokeDasharray);
+      if (channels.length === 0) continue;
+      if (tracks.length >= MOTION_EVIDENCE_LIMITS.maxTracks) {
+        truncated = true;
+        break;
+      }
+      const firstAt = rows[0]!.atMs;
+      const lastAt = rows[rows.length - 1]!.atMs;
+      const span = lastAt - firstAt;
+      const timing: MotionTiming = {
+        durationMs: span > 0 ? Math.round(span) : null,
+        delayMs: null,
+        staggerMs: null,
+        iterations: null,
+        direction: null,
+        fill: null,
+        easing: { raw: null, normalized: null, source: "unknown", fitError: null },
+      };
+      const trackGaps: MotionGapCode[] = ["unmeasured-easing"];
+      if (trackTruncated) trackGaps.push("budget-truncated");
+      tracks.push({
+        id: `svg-${tracks.length + 1}`,
+        selector,
+        channels: channels.slice(0, MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack),
+        timing,
+        provenance: "observed-time-series",
+        confidence: 0.6,
+        gaps: trackGaps,
+      });
+    }
+  } catch {}
+  return { tracks, morphSelectors, truncated };
+}
+
+function runBoundedCleanup(fn: () => any, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), ms);
+    try {
+      Promise.resolve()
+        .then(fn)
+        .then(
+          () => done(true),
+          () => done(true),
+        );
+    } catch {
+      done(true);
+    }
+  });
+}
+
 export async function captureMacroMotion(
   url: string,
   opts?: MacroCaptureOptions,
@@ -1514,6 +2360,7 @@ export async function captureMacroMotion(
   const durationMs = clampNumber(opts?.durationMs, 0, MACRO_LIMITS.maxDurationMs, MACRO_LIMITS.defaultDurationMs);
   const fps: 30 | 60 = opts?.fps === 60 ? 60 : 30;
   const timeoutMs = clampNumber(opts?.timeoutMs, 1_000, 300_000, 45_000);
+  const viewportProfile = resolveViewport(opts?.viewport ?? "desktop");
   const macro: MacroRawCapture = {
     durationMs,
     frames: [],
@@ -1530,8 +2377,15 @@ export async function captureMacroMotion(
   let recorder: MotionRecorderSession | null = null;
   let browser: any = null;
   let cdp: any = null;
-  let screencastStarted = false;
   let page: any = null;
+  let screencastStarted = false;
+  let rawFrames: { atMs: number; data: string; bytes: number }[] = [];
+  let samplerRaw: unknown = null;
+  let decodeRaw: unknown = null;
+  let t0Wall = 0;
+  let frameEventHandler: ((params: any) => void) | null = null;
+  let svgTracks: MotionTrackEvidence[] = [];
+  let svgFallbackGapNeeded = false;
 
   const addLimitation = (message: unknown): void => {
     try {
@@ -1548,7 +2402,54 @@ export async function captureMacroMotion(
     macro.truncated = true;
     addLimitation(message);
   };
+  const copyCdpEvents = (): void => {
+    try {
+      const events = recorder && recorder.cdp ? recorder.cdp.events : [];
+      if (Array.isArray(events)) cdpEvents = events.map((event) => ({ ...event }));
+    } catch {}
+  };
+  const cleanup = async (): Promise<void> => {
+    const tasks: Promise<boolean>[] = [];
+    let timedOut = false;
+    try {
+      if (screencastStarted && cdp && typeof cdp.send === "function") {
+        screencastStarted = false;
+        tasks.push(runBoundedCleanup(() => cdp.send("Page.stopScreencast"), 1500));
+      }
+      if (cdp && typeof cdp.detach === "function") {
+        tasks.push(runBoundedCleanup(() => cdp.detach(), 1500));
+      }
+      if (recorder && typeof recorder.dispose === "function") {
+        tasks.push(runBoundedCleanup(() => recorder!.dispose(), 1500));
+      }
+    } catch {}
+    try {
+      const results = await Promise.all(tasks);
+      if (results.some((ok) => !ok)) timedOut = true;
+    } catch {
+    } finally {
+      try {
+        if (cdp && typeof cdp.off === "function" && frameEventHandler) {
+          cdp.off("Page.screencastFrame", frameEventHandler);
+        }
+      } catch {}
+      try {
+        if (page && typeof page.close === "function") {
+          const ok = await runBoundedCleanup(() => page.close(), 1500);
+          if (!ok) timedOut = true;
+        }
+      } catch {}
+      try {
+        if (browser && typeof browser.close === "function") {
+          const ok = await runBoundedCleanup(() => browser.close(), 2000);
+          if (!ok) timedOut = true;
+        }
+      } catch {}
+    }
+    if (timedOut) markTruncated("cleanup timed out; resources closed best-effort");
+  };
 
+  // Collection phase.
   try {
     const loader = opts?.loader ?? (() => import("playwright" as string));
     let chromium: any;
@@ -1574,20 +2475,15 @@ export async function captureMacroMotion(
     }
 
     let navError: string | null = null;
-    let rawFrames: { atMs: number; data: string; bytes: number }[] = [];
-    let samplerRaw: unknown = null;
-    let decodeRaw: unknown = null;
     let lastAcceptedAtMs: number | null = null;
     let totalBytes = 0;
     let collecting = false;
     let capReached = false;
-    const t0Wall = Date.now();
     const samplerKey = "__aww_macro_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-    const minFrameIntervalMs = Math.max(0, Math.floor(1000 / fps) - 5);
+    const minFrameIntervalMs = Math.ceil(1000 / fps);
 
     try {
-      const viewport = resolveViewport(opts?.viewport ?? "desktop");
-      const { width, height, ...contextOpts } = viewport;
+      const { width, height, ...contextOpts } = viewportProfile;
       page = await browser.newPage({
         viewport: { width, height },
         ...contextOpts,
@@ -1604,14 +2500,12 @@ export async function captureMacroMotion(
       try {
         const context = page.context();
         cdp = await context.newCDPSession(page);
-        cdp.on("Page.screencastFrame", (params: any) => {
+        frameEventHandler = (params: any) => {
           try {
             const sid = params && params.sessionId;
             if (sid !== undefined && cdp) {
               try {
-                Promise.resolve(
-                  cdp.send("Page.screencastFrameAck", { sessionId: sid }),
-                ).catch(() => {});
+                Promise.resolve(cdp.send("Page.screencastFrameAck", { sessionId: sid })).catch(() => {});
               } catch {}
             }
             if (!collecting || capReached) return;
@@ -1646,7 +2540,8 @@ export async function captureMacroMotion(
             totalBytes += bytes;
             lastAcceptedAtMs = atMs;
           } catch {}
-        });
+        };
+        cdp.on("Page.screencastFrame", frameEventHandler);
         try {
           await cdp.send("Page.enable");
         } catch {}
@@ -1660,9 +2555,10 @@ export async function captureMacroMotion(
         screencastStarted = true;
       } catch (err) {
         addLimitation("screencast unavailable: " + errorText(err));
-        cdp = cdp ?? null;
       }
 
+      // Start the shared clock immediately before navigation, after all setup.
+      t0Wall = Date.now();
       try {
         await page.addInitScript(MACRO_SAMPLER_INIT, {
           key: samplerKey,
@@ -1684,83 +2580,84 @@ export async function captureMacroMotion(
       );
       const deadline = t0Wall + durationMs;
       while (Date.now() < deadline && !capReached) {
-        await sleepMs(25);
+        await sleepMs(20);
       }
       collecting = false;
       if (screencastStarted && cdp) {
         try {
-          await cdp.send("Page.stopScreencast");
+          await withTimeout(Promise.resolve(cdp.send("Page.stopScreencast")), 1500, "stop screencast");
         } catch {}
         screencastStarted = false;
       }
-      const navResult = await Promise.race([gotoPromise, sleepMs(200).then(() => "__timeout__" )]);
+      const navResult = await Promise.race([
+        gotoPromise,
+        sleepMs(200).then(() => "__timeout__"),
+      ]);
       if (typeof navResult === "string" && navResult !== "__timeout__") navError = navResult;
-      if (navError) addLimitation("navigation failed: " + navError);
+      if (navError) markTruncated("navigation failed: " + navError);
 
+      let pageUnresponsive = false;
       if (page && typeof page.evaluate === "function") {
         try {
-          const raw = await withTimeout(
+          samplerRaw = await withTimeout(
             Promise.resolve(page.evaluate(MACRO_SAMPLER_READ, { key: samplerKey })),
-            5000,
+            2000,
             "dom sampler read",
           );
-          samplerRaw = raw;
         } catch (err) {
-          markTruncated("dom sampler read failed: " + errorText(err));
+          const msg = errorText(err);
+          markTruncated("dom sampler read failed: " + msg);
+          if (/timed out/i.test(msg)) pageUnresponsive = true;
         }
       }
 
       if (recorder) {
-        try {
-          const capture = await withTimeout(Promise.resolve(recorder.read()), 8000, "recorder read");
-          if (isObject(capture)) runtime = capture as unknown as RawRuntimeCapture;
-        } catch (err) {
-          markTruncated("recorder read failed: " + errorText(err));
-        }
-        try {
-          const events = recorder.cdp ? recorder.cdp.events : [];
-          if (Array.isArray(events)) cdpEvents = events.map((event) => ({ ...event }));
-        } catch {
-          cdpEvents = [];
+        copyCdpEvents();
+        if (pageUnresponsive) {
+          markTruncated("recorder read skipped: page unresponsive");
+        } else {
+          try {
+            const capture = await withTimeout(Promise.resolve(recorder.read()), 2500, "recorder read");
+            if (isObject(capture)) runtime = capture as unknown as RawRuntimeCapture;
+          } catch (err) {
+            markTruncated("recorder read failed: " + errorText(err));
+          }
+          copyCdpEvents();
         }
       }
       if (!runtime) runtime = emptyRuntimeCapture();
 
-      if (rawFrames.length > 0 && page && typeof page.evaluate === "function") {
+      if (!pageUnresponsive && rawFrames.length > 0 && page && typeof page.evaluate === "function") {
         try {
-          const decoded = await withTimeout(
+          decodeRaw = await withTimeout(
             Promise.resolve(
               page.evaluate(MACRO_DECODE_SNIPPET, {
                 frames: rawFrames.map((frame, index) => ({ index, data: frame.data })),
               }),
             ),
-            9000,
+            5000,
             "frame decode",
           );
-          decodeRaw = decoded;
         } catch (err) {
           markTruncated("frame decode failed: " + errorText(err));
         }
       }
     } finally {
-      try {
-        if (screencastStarted && cdp) await cdp.send("Page.stopScreencast");
-      } catch {}
-      try {
-        if (cdp && typeof cdp.detach === "function") await cdp.detach();
-      } catch {}
-      try {
-        if (recorder) await recorder.dispose();
-      } catch {}
-      try {
-        if (page && typeof page.close === "function") await page.close();
-      } catch {}
-      try {
-        if (browser && typeof browser.close === "function") await browser.close();
-      } catch {}
+      copyCdpEvents();
+      await cleanup();
     }
+  } catch (err) {
+    markTruncated("macro capture failed: " + errorText(err));
+  }
 
-    // Decode results -> filmstrip frames.
+  // Analysis phase: always process whatever was collected.
+  const sampler = sanitizeSamplerOutput(samplerRaw);
+  macro.textSamples = sampler.textSamples;
+  macro.svgSamples = sampler.svgSamples;
+  if (sampler.truncated) markTruncated("dom sampler truncated");
+  for (const item of sampler.limitations) addLimitation(item);
+
+  try {
     const decodedByIndex = new Map<number, { signature: number[]; changedFraction: number }>();
     if (isObject(decodeRaw)) {
       if (decodeRaw.truncated === true) markTruncated("frame decode truncated");
@@ -1780,12 +2677,6 @@ export async function captureMacroMotion(
         }
       }
     }
-    const sampler = sanitizeSamplerOutput(samplerRaw);
-    macro.textSamples = sampler.textSamples;
-    macro.svgSamples = sampler.svgSamples;
-    if (sampler.truncated) markTruncated("dom sampler truncated");
-    for (const item of sampler.limitations) addLimitation(item);
-
     const nearestSnapshot = (atMs: number): SamplerSnapshot | null => {
       if (sampler.snapshots.length === 0) return null;
       let best = sampler.snapshots[0]!;
@@ -1800,7 +2691,6 @@ export async function captureMacroMotion(
       }
       return best;
     };
-
     const frames: FilmstripFrame[] = rawFrames.map((raw, index) => {
       const decoded = decodedByIndex.get(index);
       const signature = decoded ? decoded.signature : new Array<number>(64).fill(0);
@@ -1812,53 +2702,204 @@ export async function captureMacroMotion(
         shotHash: hashSignature(signature),
         signature,
         changedFraction,
+        viewport: { width: viewportProfile.width, height: viewportProfile.height },
       };
       if (snap && snap.rects.length > 0) frame.rects = snap.rects;
       return frame;
     });
     frames.sort((a, b) => a.atMs - b.atMs);
     macro.frames = frames;
-    macro.scenes = segmentScenes(frames, {
+  } catch (err) {
+    markTruncated("frame analysis failed: " + errorText(err));
+  }
+
+  try {
+    const segResult = segmentScenesInternal(macro.frames, {
       windowMs: 200,
       settleDelta: 0.02,
       minSceneMs: MACRO_LIMITS.minSceneMs,
     });
-    macro.textAnimations = inferTextAnimations(sampler.textSamples.map((row) => ({ ...row })));
-    const renderers = runtime.renderers ?? [];
-    macro.visualTracks = inferVisualTracks(frames, renderers);
-    for (const track of macro.visualTracks) {
-      if (track.renderer === "webgl") {
-        addLimitation(
-          `webgl renderer ${track.selector} is opaque; motion inferred from filmstrip only`,
-        );
+    let scenes = segResult.scenes;
+    if (segResult.truncated) markTruncated(`scenes capped at ${MACRO_LIMITS.maxScenes}`);
+    const routeOffset =
+      sampler.timeOrigin !== null && sampler.timeOrigin > 0 && t0Wall > 0
+        ? Math.max(0, sampler.timeOrigin - t0Wall)
+        : 0;
+    const routeEvents = extractRouteEvents(runtime, routeOffset);
+    if (routeEvents.length > 0) {
+      const applied = applyRouteTransitions(scenes, routeEvents, {
+        minSceneMs: MACRO_LIMITS.minSceneMs,
+        maxScenes: MACRO_LIMITS.maxScenes,
+      });
+      scenes = applied.scenes;
+      if (applied.truncated) markTruncated(`scenes capped at ${MACRO_LIMITS.maxScenes}`);
+      for (const ev of routeEvents) {
+        addLimitation(`${ev.detail} (${Math.round(ev.atMs)}ms)`);
       }
     }
-    if (runtime.truncated) {
+    macro.scenes = scenes;
+  } catch (err) {
+    markTruncated("scene analysis failed: " + errorText(err));
+  }
+
+  try {
+    macro.textAnimations = inferTextAnimations(sampler.textSamples.map((row) => ({ ...row })));
+    const textSampleCapHit = sampler.limitations.some((item) => /text samples capped at/i.test(item));
+    if (textSampleCapHit) {
+      for (const anim of macro.textAnimations) {
+        let count = 0;
+        for (const sample of macro.textSamples) {
+          if (sample.selector === anim.selector) count++;
+        }
+        if (count >= MACRO_LIMITS.maxTextSamples && !anim.gaps.includes("budget-truncated")) {
+          anim.gaps.push("budget-truncated");
+        }
+      }
+    }
+    if (macro.textAnimations.some((anim) => anim.gaps.includes("budget-truncated"))) {
+      markTruncated("text animations capped");
+    }
+  } catch (err) {
+    markTruncated("text analysis failed: " + errorText(err));
+  }
+
+  try {
+    const renderers = runtime && Array.isArray(runtime.renderers) ? runtime.renderers : [];
+    macro.visualTracks = inferVisualTracks(macro.frames, renderers);
+    if (renderers.length > MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
+      markTruncated(`visual tracks capped at ${MOTION_EVIDENCE_LIMITS.maxVisualTracks} renderers`);
+    }
+    if (macro.visualTracks.some((track) => track.gaps.includes("budget-truncated"))) {
+      markTruncated("visual tracks truncated");
+    }
+    if (macro.frames.length > MOTION_EVIDENCE_LIMITS.maxVisualFrames) {
+      markTruncated(`visual frames capped at ${MOTION_EVIDENCE_LIMITS.maxVisualFrames} per track`);
+    }
+    for (const track of macro.visualTracks) {
+      if (track.renderer === "webgl") {
+        addLimitation(`webgl renderer ${track.selector} is opaque; motion inferred from filmstrip only`);
+      }
+    }
+    const svgResult = svgSamplesToTracks(sampler.svgSamples);
+    svgTracks = svgResult.tracks;
+    const svgSampleCapHit = sampler.limitations.some((item) => /svg samples capped at/i.test(item));
+    if (svgSampleCapHit) {
+      for (const track of svgTracks) {
+        let count = 0;
+        for (const sample of sampler.svgSamples) {
+          if (sample.selector === track.selector) count++;
+        }
+        if (count >= MACRO_LIMITS.maxTextSamples && !track.gaps.includes("budget-truncated")) {
+          track.gaps.push("budget-truncated");
+        }
+      }
+    }
+    if (svgResult.truncated) markTruncated("svg stroke samples truncated");
+    for (const row of sampler.svgSamples) {
+      if (row.dTruncated) {
+        markTruncated("svg path data truncated at 20000 chars");
+        break;
+      }
+    }
+    const fallbackSelectors: string[] = [];
+    for (const sel of [...svgResult.morphSelectors, ...sampler.svgFallbacks]) {
+      if (sel && !fallbackSelectors.includes(sel)) fallbackSelectors.push(sel);
+    }
+    for (const sel of fallbackSelectors) {
+      addLimitation(`unparseable svg morph/smil animation on ${sel}; using visual fallback`);
+      svgFallbackGapNeeded = true;
+      if (macro.visualTracks.some((track) => track.selector === sel)) continue;
+      if (macro.visualTracks.length >= MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
+        markTruncated(`visual tracks capped at ${MOTION_EVIDENCE_LIMITS.maxVisualTracks} renderers`);
+        continue;
+      }
+      let roi = { x: 0, y: 0, width: 0, height: 0 };
+      for (const frame of macro.frames) {
+        const rect = frame.rects ? frame.rects.find((item) => item.selector === sel) : undefined;
+        if (rect) {
+          roi = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+          break;
+        }
+      }
+      const fallback = inferVisualTracks(macro.frames, [{ selector: sel, renderer: "unknown", roi }]);
+      if (fallback[0]) macro.visualTracks.push(fallback[0]);
+    }
+    macro.visualTracks = macro.visualTracks.map((track, index) => ({
+      ...track,
+      id: `visual-${index + 1}`,
+    }));
+    if (runtime && runtime.truncated) {
       markTruncated("runtime recorder truncated");
     }
-  } catch {
-    // capture failures return partial evidence; never throw
+  } catch (err) {
+    markTruncated("visual analysis failed: " + errorText(err));
   }
 
   let graph: MotionEvidenceGraph;
   try {
+    const graphRuntime: RawRuntimeCapture | undefined = runtime
+      ? { ...runtime, renderers: [] }
+      : undefined;
     const built = buildMotionEvidenceGraph({
       macro: {
         scenes: macro.scenes,
         textAnimations: macro.textAnimations,
         visualTracks: macro.visualTracks,
       },
-      ...(runtime ? { runtime } : {}),
+      ...(graphRuntime ? { runtime: graphRuntime } : {}),
       cdp: cdpEvents,
     });
     graph = built.graph;
     if (Array.isArray(built.warnings)) {
       for (const warning of built.warnings.slice(0, 5)) addLimitation(warning);
     }
-  } catch {
-    markTruncated("motion evidence graph build failed; partial graph preserved");
+    for (const track of svgTracks) {
+      if (graph.tracks.length >= MOTION_EVIDENCE_LIMITS.maxTracks) {
+        markTruncated(`motion tracks capped at ${MOTION_EVIDENCE_LIMITS.maxTracks}`);
+        break;
+      }
+      graph.tracks.push(track);
+    }
+  } catch (err) {
+    markTruncated("motion evidence graph build failed: " + errorText(err));
     graph = emptyGraph();
   }
+
+  const syncMacroToGraph = (): void => {
+    try {
+      const addGraphGap = (gap: MotionGapCode): void => {
+        if (!graph.gaps.includes(gap)) graph.gaps.push(gap);
+      };
+      for (const anim of macro.textAnimations) {
+        for (const gap of anim.gaps) addGraphGap(gap);
+      }
+      for (const track of macro.visualTracks) {
+        for (const gap of track.gaps) addGraphGap(gap);
+      }
+      for (const track of svgTracks) {
+        for (const gap of track.gaps) addGraphGap(gap);
+        for (const channel of track.channels) {
+          for (const gap of channel.gaps) addGraphGap(gap);
+        }
+      }
+      if (svgFallbackGapNeeded) addGraphGap("opaque-renderer");
+      if (macro.truncated) {
+        graph.truncated = true;
+        addGraphGap("budget-truncated");
+      }
+      for (const limitation of macro.limitations) {
+        const clean = redactMotionText(limitation, MOTION_EVIDENCE_LIMITS.maxFreeTextChars).trim();
+        if (!clean || graph.limitations.includes(clean)) continue;
+        if (graph.limitations.length >= MOTION_EVIDENCE_LIMITS.maxLimitations) {
+          graph.truncated = true;
+          addGraphGap("budget-truncated");
+          break;
+        }
+        graph.limitations.push(clean);
+      }
+    } catch {}
+  };
+  syncMacroToGraph();
 
   // Bound the combined serialized payload.
   try {
@@ -1942,5 +2983,6 @@ export async function captureMacroMotion(
     }
   } catch {}
 
+  syncMacroToGraph();
   return { macro, graph };
 }
