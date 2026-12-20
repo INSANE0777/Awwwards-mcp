@@ -3,7 +3,13 @@
 // wires them; no legacy page script is imported here.
 
 import type { MotionManifest, MotionTrigger, SectionMotion } from "./motion-manifest.js";
-import { synthesizeTimelineCode } from "./motion-synthesis.js";
+import { synthesizeTimelineCode, synthesizeTimelineGroupCode } from "./motion-synthesis.js";
+import {
+  chooseScrollSynthesisTarget,
+  renderCssScrollAnimation,
+  renderInitialStateCss,
+  renderReducedMotionCss,
+} from "./motion-emit.js";
 
 export interface SkeletonFile {
   path: string;
@@ -67,11 +73,39 @@ const partitionTriggers = (
 ): { code: string; placeholders: MotionTrigger[] } => {
   const code: string[] = [];
   const placeholders: MotionTrigger[] = [];
+  type PartitionEntry =
+    | { kind: "single"; trigger: MotionTrigger }
+    | { kind: "group"; triggers: MotionTrigger[] };
+  const ordered: PartitionEntry[] = [];
+  const groups = new Map<string, { kind: "group"; triggers: MotionTrigger[] }>();
   for (const trigger of triggers) {
     const effective = remapSelector ? remapNextTrigger(trigger, remapSelector) : trigger;
-    const generated = synthesizeTimelineCode(effective, indent);
+    if (chooseScrollSynthesisTarget(effective) === "css-scroll") continue;
+    const timelineId = typeof effective.timelineId === "string" ? effective.timelineId.trim() : "";
+    const staggerGroup = typeof effective.staggerGroup === "string" ? effective.staggerGroup.trim() : "";
+    const key = timelineId || staggerGroup;
+    if (!key) {
+      ordered.push({ kind: "single", trigger: effective });
+      continue;
+    }
+    let group = groups.get(key);
+    if (!group) {
+      group = { kind: "group", triggers: [] };
+      groups.set(key, group);
+      ordered.push(group);
+    }
+    group.triggers.push(effective);
+  }
+  for (const entry of ordered) {
+    if (entry.kind === "group") {
+      const generated = synthesizeTimelineGroupCode(entry.triggers, indent);
+      if (generated) code.push(generated);
+      else placeholders.push(...entry.triggers);
+      continue;
+    }
+    const generated = synthesizeTimelineCode(entry.trigger, indent);
     if (generated) code.push(generated);
-    else placeholders.push(effective);
+    else placeholders.push(entry.trigger);
   }
   return { code: code.join("\n"), placeholders };
 };
@@ -170,14 +204,82 @@ ${synth ? `${synth}\n` : ""}${todo}      void PAGE_SELECTORS;
 `;
 };
 
-const nextMotionRoot = (sections: SectionMotion[]): string => {
+const allTriggersOf = (manifest: MotionManifest): MotionTrigger[] => [
+  ...manifest.sections.flatMap((section) => section.triggers),
+  ...manifest.pageTriggers,
+];
+
+const hasEvidenceCss = (manifest: MotionManifest): boolean =>
+  Boolean(manifest.evidence) ||
+  allTriggersOf(manifest).some(
+    (trigger) => trigger && (trigger.channels !== undefined || trigger.mechanism !== undefined),
+  );
+
+const remapMotionManifest = (
+  manifest: MotionManifest,
+  remap: (selector: string) => string,
+): MotionManifest => {
+  const remapTrigger = (trigger: MotionTrigger): MotionTrigger => ({
+    ...trigger,
+    selector: remap(trigger.selector),
+    ...(trigger.scrollRoot ? { scrollRoot: remap(trigger.scrollRoot) } : {}),
+  });
+  const evidence = manifest.evidence
+    ? {
+        ...manifest.evidence,
+        triggers: manifest.evidence.triggers.map((trigger) => ({
+          ...trigger,
+          selector: remap(trigger.selector),
+          ...(trigger.range?.scrollRoot
+            ? { range: { ...trigger.range, scrollRoot: remap(trigger.range.scrollRoot) } }
+            : {}),
+        })),
+        tracks: manifest.evidence.tracks.map((track) => ({
+          ...track,
+          selector: remap(track.selector),
+        })),
+      }
+    : undefined;
+  return {
+    ...manifest,
+    sections: manifest.sections.map((section) => ({
+      ...section,
+      triggers: section.triggers.map(remapTrigger),
+      animatedSelectors: section.animatedSelectors.map(remap),
+    })),
+    pageTriggers: manifest.pageTriggers.map(remapTrigger),
+    pageAnimatedSelectors: manifest.pageAnimatedSelectors.map(remap),
+    ...(evidence ? { evidence } : {}),
+  };
+};
+
+const motionCssContent = (
+  manifest: MotionManifest,
+  remap?: (selector: string) => string,
+): string => {
+  const cssManifest = remap ? remapMotionManifest(manifest, remap) : manifest;
+  const parts: string[] = [];
+  const initial = renderInitialStateCss(cssManifest);
+  if (initial) parts.push(initial);
+  for (const trigger of allTriggersOf(cssManifest)) {
+    if (chooseScrollSynthesisTarget(trigger) !== "css-scroll") continue;
+    const rendered = renderCssScrollAnimation(trigger);
+    if (rendered?.css) parts.push(rendered.css);
+  }
+  const reduced = renderReducedMotionCss(cssManifest);
+  if (reduced) parts.push(reduced);
+  return parts.length ? `${parts.join("\n\n")}\n` : "";
+};
+
+const nextMotionRoot = (sections: SectionMotion[], includeCssImport = false): string => {
   const imports = sections
     .map((s) => `import { useSection${sectionNN(s)}Motion } from "../hooks/useSection${sectionNN(s)}Motion";`)
     .join("\n");
   const calls = ["  usePageMotion();", ...sections.map((s) => `  useSection${sectionNN(s)}Motion();`)].join("\n");
+  const cssImport = includeCssImport ? 'import "./motion.initial.css";\n' : "";
   return `"use client";
 
-import { usePageMotion } from "../hooks/usePageMotion";
+${cssImport}import { usePageMotion } from "../hooks/usePageMotion";
 ${imports}
 
 // Page motion mounts before the measured section hooks; each hook owns one
@@ -194,6 +296,7 @@ export function nextMotionSkeletons(
   options?: NextMotionSkeletonOptions,
 ): SkeletonFile[] {
   const remap = options?.wrapInMain === false ? undefined : remapNextSelector;
+  const includeCss = hasEvidenceCss(manifest);
   const files: SkeletonFile[] = [
     { path: "hooks/useSectionMotion.ts", content: nextGuardHook() },
     { path: "hooks/usePageMotion.ts", content: nextPageHook(manifest, remap) },
@@ -207,8 +310,17 @@ export function nextMotionSkeletons(
     });
   }
   const sections = wired(manifest);
-  if (sections.length > 0 || manifest.pageTriggers.length > 0) {
-    files.push({ path: "components/MotionRoot.tsx", content: nextMotionRoot(sections) });
+  if (sections.length > 0 || manifest.pageTriggers.length > 0 || includeCss) {
+    files.push({
+      path: "components/MotionRoot.tsx",
+      content: nextMotionRoot(sections, includeCss),
+    });
+  }
+  if (includeCss) {
+    files.push({
+      path: "components/motion.initial.css",
+      content: motionCssContent(manifest, remap),
+    });
   }
   return files;
 }
@@ -287,13 +399,14 @@ ${synth ? `${synth}\n` : ""}${todo}    void PAGE_SELECTORS;
 `;
 };
 
-const webRegistry = (sections: SectionMotion[]): string => {
+const webRegistry = (sections: SectionMotion[], includeCssImport = false): string => {
   const imports = sections
     .map((s) => `import { init${s.component} } from "./section${sectionNN(s)}.js";`)
     .join("\n");
   const inits = sections.map((s) => `init${s.component}`).join(", ");
+  const cssImport = includeCssImport ? 'import "./motion.initial.css";\n' : "";
   return `// Ordered registry: page motion first, then sections in document order; each returns a cleanup.
-import { initPageMotion } from "./page.js";
+${cssImport}import { initPageMotion } from "./page.js";
 ${imports}
 
 const SECTIONS = [initPageMotion${inits ? `, ${inits}` : ""}];
@@ -306,6 +419,7 @@ export function initAnimations() {
 };
 
 export function webMotionSkeletons(manifest: MotionManifest): SkeletonFile[] {
+  const includeCss = hasEvidenceCss(manifest);
   const files: SkeletonFile[] = [
     { path: "src/animations/page.js", content: webPageModule(manifest) },
     ...manifest.sections.map((section) => ({
@@ -313,7 +427,13 @@ export function webMotionSkeletons(manifest: MotionManifest): SkeletonFile[] {
       content: webSectionModule(section),
     })),
   ];
-  files.push({ path: "src/animations/registry.js", content: webRegistry(manifest.sections) });
+  if (includeCss) {
+    files.push({ path: "src/animations/motion.initial.css", content: motionCssContent(manifest) });
+  }
+  files.push({
+    path: "src/animations/registry.js",
+    content: webRegistry(manifest.sections, includeCss),
+  });
   return files;
 }
 
