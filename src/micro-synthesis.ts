@@ -19,6 +19,7 @@ import {
   type GsapScalar,
   type GsapVars,
 } from "./motion-synthesis.js";
+import { MOTION_CURVE_LIMITS } from "./motion-curves.js";
 
 export type MicroSynthesisTarget = "css" | "waapi" | "gsap";
 
@@ -41,15 +42,69 @@ const MAX_CHANNELS_SCAN = MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack;
 const MAX_REDUCED_SELECTORS = MOTION_EVIDENCE_LIMITS.maxInteractions * 2;
 const MAX_DURATION_MS = 1_000_000;
 const MAX_DELAY_MS = 1_000_000;
+const MAX_ITERATIONS = 1_000_000;
 const MAX_INDENT = 40;
 const SAFE_CSS_PROP_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
 const SAFE_ATTR_RE = /^[A-Za-z][A-Za-z0-9_.:-]*$/;
+const SAFE_MUTABLE_ATTR_RE = /^(?:class|hidden|open|disabled|checked|selected|readonly|required|multiple|role|tabindex|inert|aria-[a-z0-9-]+|data-[a-z0-9-]+)$/;
 const SAFE_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const SAFE_WAAPI_KEY_RE = /^(?:[A-Za-z_$][A-Za-z0-9_$]*|--[A-Za-z0-9_-]+)$/;
+const SAFE_VIEW_TRANSITION_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const NUM_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 const CSS_EASE_KEYWORD_RE = /^(?:linear|ease|ease-in|ease-out|ease-in-out|step-start|step-end)$/i;
 const CSS_EASE_FN_RE = /^(cubic-bezier|steps|linear)\(([^()]*)\)$/i;
 const GSAP_EASE_RE = /^(?:power[1-4]?|sine|expo|circ|back|elastic|bounce)\.(?:in|out|inOut)(?:\([^()]*\))?$/;
+const GSAP_RESERVED_EXACT = new Set([
+  "ease",
+  "duration",
+  "delay",
+  "stagger",
+  "immediaterender",
+  "callbackscope",
+  "overwrite",
+  "paused",
+  "reversed",
+  "data",
+  "defaults",
+  "inherit",
+  "keyframes",
+  "timeline",
+  "scrolltrigger",
+  "runbackwards",
+  "startat",
+  "lazy",
+  "scrub",
+  "snap",
+  "repeat",
+  "repeatdelay",
+  "repeatrefresh",
+  "yoyo",
+  "yoyoease",
+]);
+const TRANSFORM_SUBPROP: Record<string, { key: string; fn: string; unit: string }> = {
+  "transform.x": { key: "x", fn: "translateX", unit: "px" },
+  "transform.y": { key: "y", fn: "translateY", unit: "px" },
+  "transform.z": { key: "z", fn: "translateZ", unit: "px" },
+  "transform.scaleX": { key: "scaleX", fn: "scaleX", unit: "" },
+  "transform.scaleY": { key: "scaleY", fn: "scaleY", unit: "" },
+  "transform.scale": { key: "scale", fn: "scale", unit: "" },
+  "transform.rotate": { key: "rotate", fn: "rotate", unit: "deg" },
+  "transform.rotation": { key: "rotate", fn: "rotate", unit: "deg" },
+  "transform.skewX": { key: "skewX", fn: "skewX", unit: "deg" },
+  "transform.skewY": { key: "skewY", fn: "skewY", unit: "deg" },
+};
+const TRANSFORM_PART_ORDER = ["x", "y", "z", "scaleX", "scaleY", "scale", "rotate", "skewX", "skewY"];
+const GSAP_TRANSFORM_KEYS: Record<string, string> = {
+  x: "x",
+  y: "y",
+  z: "z",
+  scaleX: "scaleX",
+  scaleY: "scaleY",
+  scale: "scale",
+  rotate: "rotation",
+  skewX: "skewX",
+  skewY: "skewY",
+};
 
 const roundNumber = (value: number, digits = 4): number => {
   if (!Number.isFinite(value)) return 0;
@@ -58,14 +113,34 @@ const roundNumber = (value: number, digits = 4): number => {
   return Object.is(rounded, -0) ? 0 : rounded;
 };
 
-const clampMs = (value: unknown): number | null => {
+const clampMs = (value: unknown, col?: SynthesisCollector): number | null => {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
-  return roundNumber(Math.min(value, MAX_DURATION_MS), 2);
+  if (value > MAX_DURATION_MS) {
+    col?.addGap("budget-truncated");
+    col?.warn("duration exceeded cap; clamped");
+    return MAX_DURATION_MS;
+  }
+  return roundNumber(value, 2);
 };
 
-const clampDelayMs = (value: unknown): number => {
+const clampDelayMs = (value: unknown, col?: SynthesisCollector): number => {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return 0;
-  return roundNumber(Math.min(value, MAX_DELAY_MS), 2);
+  if (value > MAX_DELAY_MS) {
+    col?.addGap("budget-truncated");
+    col?.warn("delay exceeded cap; clamped");
+    return MAX_DELAY_MS;
+  }
+  return roundNumber(value, 2);
+};
+
+const clampStaggerMs = (value: unknown, col?: SynthesisCollector): number | null => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  if (value > MAX_DURATION_MS) {
+    col?.addGap("budget-truncated");
+    col?.warn("stagger exceeded cap; clamped");
+    return MAX_DURATION_MS;
+  }
+  return roundNumber(value, 2);
 };
 
 const formatMs = (ms: number): string => `${roundNumber(ms, 2)}ms`;
@@ -97,17 +172,77 @@ const createCollector = (): SynthesisCollector => {
   };
 };
 
+const isReservedGsapKey = (key: string): boolean => {
+  if (typeof key !== "string" || !key) return false;
+  if (/^on[A-Z]/.test(key) || key.toLowerCase() === "on") return true;
+  const lower = key.toLowerCase();
+  if (GSAP_RESERVED_EXACT.has(lower)) return true;
+  return (
+    lower.startsWith("repeat") ||
+    lower.startsWith("yoyo") ||
+    lower.startsWith("stagger")
+  );
+};
+
+const parseNumericValue = (value: unknown): number | null => {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (NUM_TOKEN_RE.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isFinite(num) ? num : null;
+    }
+  }
+  return null;
+};
+
 // ---------------------------------------------------------------------------
 // Selectors and state helpers
 // ---------------------------------------------------------------------------
 
-const hasBalancedSyntax = (value: string, allowAttributeQuotes: boolean): boolean => {
+const consumeCssEscape = (value: string, start: number): { next: number } | null => {
+  if (start + 1 >= value.length) return null;
+  let i = start + 1;
+  const first = value.charAt(i);
+  if (first === "\n" || first === "\r" || first === "\f") return null;
+  if (/^[0-9a-fA-F]$/.test(first)) {
+    let hex = "";
+    while (i < value.length && hex.length < 6 && /^[0-9a-fA-F]$/.test(value.charAt(i))) {
+      hex += value.charAt(i);
+      i++;
+    }
+    if (i < value.length && /\s/.test(value.charAt(i))) i++;
+    const code = parseInt(hex, 16);
+    if (!Number.isFinite(code) || code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+      return null;
+    }
+    const decoded = String.fromCodePoint(code);
+    if (/[{;}@<>\\"'`\u0000-\u001f\u007f\u2028\u2029]/.test(decoded)) return null;
+    return { next: i };
+  }
+  const code = first.codePointAt(0) ?? 0;
+  if (code < 0x20 || code === 0x7f || /\s/.test(first)) return null;
+  if (/[{;}@<>\\"']/.test(first)) return null;
+  return { next: i + 1 };
+};
+
+const hasBalancedSyntax = (
+  value: string,
+  allowAttributeQuotes: boolean,
+  allowEscapes = false,
+): boolean => {
   let quote = "";
   let bracketDepth = 0;
   const stack: string[] = [];
   for (let i = 0; i < value.length; i++) {
     const ch = value.charAt(i);
-    if (ch === "\\") return false;
+    if (ch === "\\") {
+      if (!allowEscapes) return false;
+      const escaped = consumeCssEscape(value, i);
+      if (!escaped) return false;
+      i = escaped.next - 1;
+      continue;
+    }
     if (quote) {
       if (ch === quote) quote = "";
       continue;
@@ -137,17 +272,85 @@ const sanitizeSelector = (raw: unknown, max: number = MAX_SELECTOR): string | nu
   if (!trimmed) return null;
   const redacted = redactMotionLabel(trimmed, max);
   if (!redacted) return null;
+  if (/[\u2028\u2029\r\n\f]/.test(redacted)) return null;
   const cleaned = redacted
-    .replace(/[\u2028\u2029\r\n\f\t]+/g, " ")
+    .replace(/[\t]+/g, " ")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned || cleaned.length > max) return null;
-  if (/[{};@\\<!]/.test(cleaned)) return null;
+  if (/[{};@<!]/.test(cleaned)) return null;
   if (/\/\*|\*\//.test(cleaned)) return null;
   if (/url\s*\(/i.test(cleaned)) return null;
-  if (!hasBalancedSyntax(cleaned, true)) return null;
+  if (!hasBalancedSyntax(cleaned, true, true)) return null;
   return cleaned;
+};
+
+const isSafeMutableAttr = (name: unknown): name is string => {
+  if (typeof name !== "string") return false;
+  if (!name || name.length > MAX_LABEL) return false;
+  const lower = name.toLowerCase();
+  if (lower.includes(":") || lower.includes(".")) return false;
+  if (lower.startsWith("on")) return false;
+  return SAFE_MUTABLE_ATTR_RE.test(lower);
+};
+
+const sanitizeAttrValue = (raw: string): string =>
+  redactMotionText(raw, MAX_VALUE)
+    .replace(/[\u2028\u2029\r\n\f\t]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .trim();
+
+interface AttrChange {
+  name: string;
+  rest: string | undefined;
+  settled: string | undefined;
+}
+
+interface AttrDiff {
+  changes: AttrChange[];
+  dropped: number;
+  truncated: boolean;
+}
+
+const buildAttrDiff = (
+  restAttrs: Record<string, string>,
+  settledAttrs: Record<string, string>,
+  col: SynthesisCollector,
+): AttrDiff => {
+  const keys = Array.from(new Set([...Object.keys(restAttrs), ...Object.keys(settledAttrs)])).sort();
+  const changes: AttrChange[] = [];
+  let dropped = 0;
+  let truncated = keys.length > MAX_STATE_SCAN;
+  for (const key of keys.slice(0, MAX_STATE_SCAN)) {
+    const rawRest = restAttrs[key];
+    const rawSettled = settledAttrs[key];
+    if (rawRest === rawSettled) continue;
+    if (rawRest === undefined && rawSettled === undefined) continue;
+    if (!isSafeMutableAttr(key)) {
+      dropped++;
+      continue;
+    }
+    const name = key.toLowerCase();
+    const restValue = rawRest === undefined ? undefined : sanitizeAttrValue(rawRest);
+    const settledValue = rawSettled === undefined ? undefined : sanitizeAttrValue(rawSettled);
+    if (restValue === settledValue) continue;
+    if (changes.some((entry) => entry.name === name)) continue;
+    if (changes.length >= MAX_PROPS) {
+      truncated = true;
+      continue;
+    }
+    changes.push({ name, rest: restValue, settled: settledValue });
+  }
+  if (dropped > 0) {
+    col.addGap("unsupported-css");
+    col.warn("unsafe DOM attribute dropped");
+  }
+  if (truncated) {
+    col.addGap("budget-truncated");
+    col.warn("attribute state cap reached; extra attributes dropped");
+  }
+  return { changes, dropped, truncated };
 };
 
 const sanitizePseudo = (raw: unknown): string => (raw === "::before" || raw === "::after" ? raw : "");
@@ -443,9 +646,13 @@ const buildStyleDiff = (
   const animatableProps: string[] = [];
   for (const entry of props) {
     if (entry.restValue !== undefined) restDecls.push({ prop: entry.prop, value: entry.restValue });
-    if (entry.settledValue !== undefined) settledDecls.push({ prop: entry.prop, value: entry.settledValue });
+    if (entry.settledValue !== undefined) {
+      settledDecls.push({ prop: entry.prop, value: entry.settledValue });
+    } else if (entry.restValue !== undefined) {
+      settledDecls.push({ prop: entry.prop, value: "revert" });
+    }
     if (
-      entry.settledValue !== undefined &&
+      (entry.settledValue !== undefined || entry.restValue !== undefined) &&
       entry.prop !== "display" &&
       entry.prop !== "visibility"
     ) {
@@ -471,7 +678,12 @@ const hasAnimatableStyleDiff = (rest: NormalizedState, settled: NormalizedState)
     if (rawRest === rawSettled) continue;
     const prop = normalizeCssProp(key);
     if (!prop || prop === "display" || prop === "visibility") continue;
-    if (typeof rawSettled === "string" && rawSettled.trim()) return true;
+    const restValue = typeof rawRest === "string" && rawRest.trim() ? sanitizeCssValue(rawRest) : undefined;
+    const settledValue =
+      typeof rawSettled === "string" && rawSettled.trim() ? sanitizeCssValue(rawSettled) : undefined;
+    if (restValue === undefined && settledValue === undefined) continue;
+    if (restValue === settledValue) continue;
+    return true;
   }
   return false;
 };
@@ -554,7 +766,7 @@ const resolveCssEasing = (evidence: MotionEasingEvidence | null | undefined): Re
     info.source === "fitted" &&
     typeof evidence?.fitError === "number" &&
     Number.isFinite(evidence.fitError) &&
-    evidence.fitError > 0.01
+    evidence.fitError > MOTION_CURVE_LIMITS.maxEasingFitRms
   ) {
     return { value: "linear", unmeasured: true, approximated: false };
   }
@@ -570,11 +782,14 @@ const resolveGsapEasing = (evidence: MotionEasingEvidence | null | undefined): R
   const cssSafe = sanitizeCssEasing(info.value);
   const gsapToken = GSAP_EASE_RE.test(info.value.replace(/\s+/g, ""));
   if (!cssSafe && !gsapToken) return { value: "none", unmeasured: true, approximated: false };
+  const rawFitError =
+    typeof evidence?.fitError === "number" && Number.isFinite(evidence.fitError) ? evidence.fitError : 0;
+  const fittedWithin = info.source !== "fitted" || rawFitError <= MOTION_CURVE_LIMITS.maxEasingFitRms;
   const result = gsapEaseFromEvidence({
     raw: info.value,
     normalized: cssSafe ?? info.value,
     source: info.source === "fitted" ? "fitted" : "exact",
-    fitError: typeof evidence?.fitError === "number" && Number.isFinite(evidence.fitError) ? evidence.fitError : 0,
+    fitError: fittedWithin ? 0 : rawFitError,
   });
   const ease = typeof result?.ease === "string" && result.ease ? result.ease : "none";
   if (result.approximate) return { value: ease, unmeasured: true, approximated: true };
@@ -599,13 +814,13 @@ const resolveTiming = (
   mode: "css" | "waapi" | "gsap",
 ): TimingPlan => {
   const timing = isRecord(rawTiming) ? (rawTiming as unknown as MotionTiming) : null;
-  const durationMs = clampMs(timing?.durationMs);
+  const durationMs = clampMs(timing?.durationMs, col);
   const durationUnmeasured = durationMs === null;
   if (durationUnmeasured) {
     col.addGap("unmeasured-duration");
     col.warn("duration unmeasured; emitting an instant state change");
   }
-  const delayMs = clampDelayMs(timing?.delayMs);
+  const delayMs = clampDelayMs(timing?.delayMs, col);
   const easingEvidence = isRecord(timing?.easing) ? (timing.easing as unknown as MotionEasingEvidence) : null;
   const easing = mode === "gsap" ? resolveGsapEasing(easingEvidence) : resolveCssEasing(easingEvidence);
   if (easing.unmeasured) {
@@ -617,10 +832,16 @@ const resolveTiming = (
     }
   }
   const rawIterations = timing?.iterations;
-  const iterations =
-    typeof rawIterations === "number" && Number.isFinite(rawIterations) && rawIterations > 0
-      ? roundNumber(Math.min(rawIterations, 1_000_000), 4)
-      : null;
+  let iterations: number | null = null;
+  if (typeof rawIterations === "number" && Number.isFinite(rawIterations) && rawIterations > 0) {
+    if (rawIterations > MAX_ITERATIONS) {
+      col.addGap("budget-truncated");
+      col.warn("iterations exceeded cap; clamped");
+      iterations = MAX_ITERATIONS;
+    } else {
+      iterations = roundNumber(rawIterations, 4);
+    }
+  }
   const rawDirection = timing?.direction;
   const direction =
     typeof rawDirection === "string" &&
@@ -673,7 +894,22 @@ const hasComplexChannels = (interaction: MotionInteraction): boolean => {
     const property = typeof channel.property === "string" ? channel.property : "";
     if (/spring|elastic|bounce|oscillat|sequence/i.test(property)) return true;
     const keyframes = Array.isArray(channel.keyframes) ? channel.keyframes : [];
-    if (keyframes.length > 2) return true;
+    let previousSign = 0;
+    let previousValue: number | null = null;
+    for (const kf of keyframes.slice(0, MAX_INPUT_STATES)) {
+      if (!isRecord(kf)) continue;
+      const value = parseNumericValue(kf.value);
+      if (value === null) continue;
+      if (previousValue !== null) {
+        const delta = value - previousValue;
+        if (delta !== 0) {
+          const sign = delta > 0 ? 1 : -1;
+          if (previousSign !== 0 && sign !== previousSign) return true;
+          previousSign = sign;
+        }
+      }
+      previousValue = value;
+    }
   }
   return false;
 };
@@ -709,7 +945,6 @@ const isWaapiEligible = (
 ): boolean => {
   const mechanism = interaction.mechanism;
   if (mechanism !== "waapi" && mechanism !== "js-raf" && mechanism !== "gsap-tween") return false;
-  if (!ex.isSimpleTwoState) return false;
   if (hasComplexChannels(interaction)) return false;
   if (!hasAnimatableStyleDiff(ex.rest, ex.settled)) return false;
   return true;
@@ -819,6 +1054,7 @@ const buildGapComments = (
   reverse: TimingPlan | null,
   selectorRejected: boolean,
   prefix: "/*" | "//",
+  extraNotes: string[] = [],
 ): string[] => {
   const out: string[] = [];
   const suffix = prefix === "/*" ? " */" : "";
@@ -846,6 +1082,9 @@ const buildGapComments = (
     );
   }
   if (selectorRejected) add("interaction-unreachable: unsafe or non-representable selector rejected");
+  for (const note of extraNotes) {
+    if (typeof note === "string" && note) add(note);
+  }
   return out;
 };
 
@@ -881,11 +1120,12 @@ const formatScalar = (value: GsapScalar): string => {
   return jsString(value);
 };
 
-const formatGsapVars = (vars: GsapVars): string => {
+const formatGsapVarsParts = (vars: GsapVars, allowControlKeys = false): string[] => {
   const parts: string[] = [];
   for (const key of Object.keys(vars)) {
     const rawValue = vars[key];
     if (rawValue === undefined) continue;
+    if (!allowControlKeys && isReservedGsapKey(key)) continue;
     const formattedKey = SAFE_JS_IDENT_RE.test(key) ? key : jsString(key);
     if (typeof rawValue === "number" || typeof rawValue === "string") {
       if (typeof rawValue === "number" && !Number.isFinite(rawValue)) continue;
@@ -903,6 +1143,27 @@ const formatGsapVars = (vars: GsapVars): string => {
       if (nested.length > 0) parts.push(`${formattedKey}: { ${nested.join(", ")} }`);
     }
   }
+  return parts;
+};
+
+const formatGsapVars = (vars: GsapVars): string => {
+  const parts = formatGsapVarsParts(vars, false);
+  return parts.length > 0 ? `{ ${parts.join(", ")} }` : "{}";
+};
+
+interface GsapTweenOptions {
+  duration?: number;
+  delay?: number;
+  ease?: string;
+  stagger?: number;
+}
+
+const formatGsapTweenVars = (vars: GsapVars, opts: GsapTweenOptions): string => {
+  const parts = formatGsapVarsParts(vars, false);
+  if (opts.duration !== undefined) parts.push(`duration: ${roundNumber(opts.duration, 4)}`);
+  if (opts.delay !== undefined) parts.push(`delay: ${roundNumber(opts.delay, 4)}`);
+  if (opts.ease !== undefined) parts.push(`ease: ${jsString(opts.ease)}`);
+  if (opts.stagger !== undefined) parts.push(`stagger: ${roundNumber(opts.stagger, 4)}`);
   return parts.length > 0 ? `{ ${parts.join(", ")} }` : "{}";
 };
 
@@ -921,32 +1182,197 @@ const displaySwitches = (diff: StyleDiff): StateSwitch[] =>
       settledValue: entry.settledValue,
     }));
 
-const buildSetStateLines = (switches: StateSwitch[]): string[] => {
-  if (switches.length === 0) return [];
-  const lines: string[] = ["const setState = (on) => {"];
-  for (const sw of switches) {
-    const prop = jsString(sw.prop);
-    lines.push("  if (on) {");
-    lines.push(
-      sw.settledValue !== undefined
-        ? `    el.style.setProperty(${prop}, ${jsString(sw.settledValue)});`
-        : `    el.style.removeProperty(${prop});`,
-    );
-    lines.push("  } else {");
-    lines.push(
-      sw.restValue !== undefined
-        ? `    el.style.setProperty(${prop}, ${jsString(sw.restValue)});`
-        : `    el.style.removeProperty(${prop});`,
-    );
-    lines.push("  }");
+const buildDomMutatorLines = (switches: StateSwitch[], attrChanges: AttrChange[]): string[] => {
+  const lines: string[] = [];
+  if (switches.length > 0) {
+    lines.push("const setState = (el, on) => {");
+    for (const sw of switches) {
+      const prop = jsString(sw.prop);
+      lines.push("  if (on) {");
+      lines.push(
+        sw.settledValue !== undefined
+          ? `    el.style.setProperty(${prop}, ${jsString(sw.settledValue)});`
+          : `    el.style.removeProperty(${prop});`,
+      );
+      lines.push("  } else {");
+      lines.push(
+        sw.restValue !== undefined
+          ? `    el.style.setProperty(${prop}, ${jsString(sw.restValue)});`
+          : `    el.style.removeProperty(${prop});`,
+      );
+      lines.push("  }");
+    }
+    lines.push("};");
   }
-  lines.push("};");
+  if (attrChanges.length > 0) {
+    lines.push("const setAttrs = (el, on) => {");
+    for (const change of attrChanges) {
+      const name = jsString(change.name);
+      lines.push("  if (on) {");
+      lines.push(
+        change.settled !== undefined
+          ? `    el.setAttribute(${name}, ${jsString(change.settled)});`
+          : `    el.removeAttribute(${name});`,
+      );
+      lines.push("  } else {");
+      lines.push(
+        change.rest !== undefined
+          ? `    el.setAttribute(${name}, ${jsString(change.rest)});`
+          : `    el.removeAttribute(${name});`,
+      );
+      lines.push("  }");
+    }
+    lines.push("};");
+  }
   return lines;
 };
 
 // ---------------------------------------------------------------------------
 // CSS synthesis
 // ---------------------------------------------------------------------------
+
+const hashCssName = (value: string): string => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+};
+
+interface CssKeyframe {
+  offset: number;
+  decls: CssDecl[];
+}
+
+const buildCssAnimationFrames = (
+  interaction: MotionInteraction,
+  diff: StyleDiff,
+  col: SynthesisCollector,
+): CssKeyframe[] | null => {
+  const channels = Array.isArray(interaction.channels)
+    ? interaction.channels.slice(0, MAX_CHANNELS_SCAN)
+    : [];
+  const rawFrames = new Map<
+    number,
+    { decls: Map<string, string>; transformParts: Map<string, string> }
+  >();
+  let dropped = 0;
+  const getFrame = (offset: number) => {
+    let entry = rawFrames.get(offset);
+    if (!entry) {
+      entry = { decls: new Map(), transformParts: new Map() };
+      rawFrames.set(offset, entry);
+    }
+    return entry;
+  };
+  for (const channel of channels) {
+    if (!isRecord(channel)) continue;
+    const rawProp = typeof channel.property === "string" ? channel.property.trim() : "";
+    if (!rawProp) continue;
+    const keyframes = Array.isArray(channel.keyframes)
+      ? channel.keyframes.slice(0, MAX_INPUT_STATES)
+      : [];
+    const sub = TRANSFORM_SUBPROP[rawProp];
+    for (const kf of keyframes) {
+      if (!isRecord(kf)) continue;
+      const offsetRaw =
+        typeof kf.offset === "number" && Number.isFinite(kf.offset)
+          ? Math.min(1, Math.max(0, kf.offset))
+          : null;
+      if (offsetRaw === null) continue;
+      const offset = roundNumber(offsetRaw, 4);
+      if (sub) {
+        const num = parseNumericValue(kf.value);
+        if (num === null) {
+          dropped++;
+          continue;
+        }
+        getFrame(offset).transformParts.set(sub.key, `${sub.fn}(${roundNumber(num, 4)}${sub.unit})`);
+        continue;
+      }
+      if (rawProp === "transform") {
+        const raw =
+          typeof kf.value === "string"
+            ? kf.value
+            : typeof kf.value === "number" && Number.isFinite(kf.value)
+              ? String(kf.value)
+              : null;
+        const safe = raw === null ? null : sanitizeCssValue(raw);
+        if (!safe) {
+          dropped++;
+          continue;
+        }
+        getFrame(offset).decls.set("transform", safe);
+        continue;
+      }
+      const prop = normalizeCssProp(rawProp);
+      if (!prop) {
+        dropped++;
+        continue;
+      }
+      if (prop === "display" || prop === "visibility") continue;
+      let safe: string | null = null;
+      if (typeof kf.value === "number" && Number.isFinite(kf.value)) {
+        safe = String(roundNumber(kf.value, 4));
+      } else if (typeof kf.value === "string") {
+        safe = sanitizeCssValue(kf.value);
+      }
+      if (!safe) {
+        dropped++;
+        continue;
+      }
+      getFrame(offset).decls.set(prop, safe);
+    }
+  }
+  if (dropped > 0) {
+    col.addGap("unsupported-css");
+    col.warn("unsupported channel keyframe value dropped");
+  }
+  const restMap = new Map(diff.restDecls.map((decl) => [decl.prop, decl.value]));
+  const settledMap = new Map(diff.settledDecls.map((decl) => [decl.prop, decl.value]));
+  if (rawFrames.size > 0) {
+    if (!rawFrames.has(0) && restMap.size > 0) getFrame(0);
+    if (!rawFrames.has(1) && settledMap.size > 0) getFrame(1);
+  }
+  const frames: CssKeyframe[] = [];
+  for (const offset of Array.from(rawFrames.keys()).sort((a, b) => a - b)) {
+    const entry = rawFrames.get(offset)!;
+    const decls = new Map(entry.decls);
+    if (entry.transformParts.size > 0) {
+      const parts = TRANSFORM_PART_ORDER.flatMap((key) => {
+        const part = entry.transformParts.get(key);
+        return part ? [part] : [];
+      });
+      if (parts.length > 0) {
+        const existing = decls.get("transform");
+        decls.set("transform", existing ? `${existing} ${parts.join(" ")}` : parts.join(" "));
+      }
+    }
+    if (offset === 0) {
+      for (const [prop, value] of restMap) if (!decls.has(prop)) decls.set(prop, value);
+    }
+    if (offset === 1) {
+      for (const [prop, value] of settledMap) if (!decls.has(prop)) decls.set(prop, value);
+    }
+    if (decls.size === 0) continue;
+    frames.push({
+      offset,
+      decls: Array.from(decls, ([prop, value]) => ({ prop, value })),
+    });
+  }
+  if (frames.length >= 2 && frames[0]!.offset < frames[frames.length - 1]!.offset) {
+    return frames;
+  }
+  const fallback: CssKeyframe[] = [];
+  if (diff.restDecls.length > 0) fallback.push({ offset: 0, decls: diff.restDecls });
+  if (diff.settledDecls.length > 0) fallback.push({ offset: 1, decls: diff.settledDecls });
+  if (fallback.length > 0) return fallback;
+  return null;
+};
+
+const formatKeyframePercent = (offset: number): string =>
+  `${roundNumber(Math.min(1, Math.max(0, offset)) * 100, 4)}%`;
 
 const synthesizeCssOutput = (
   interaction: MotionInteraction,
@@ -956,7 +1382,8 @@ const synthesizeCssOutput = (
 ): MicroSynthesisOutput => {
   const diff = buildStyleDiff(ex.rest, ex.settled, col);
   const forward = resolveTiming(interaction.timing, col, "css");
-  const reverse = resolveReverseTiming(interaction, forward, col, "css");
+  const isAnimation = interaction.mechanism === "css-animation";
+  const reverse = isAnimation ? null : resolveReverseTiming(interaction, forward, col, "css");
 
   const triggerSelector = sanitizeSelector(interaction.triggerSelector);
   const targetSelector = sanitizeSelector(interaction.targetSelector);
@@ -987,31 +1414,89 @@ const synthesizeCssOutput = (
     col.warn("interaction selector rejected or not representable in CSS");
   }
 
-  const canAnimate = diff.animatableProps.length > 0;
-  const forwardTransition =
-    canAnimate && forward.durationMs !== null
-      ? formatTransition(diff.animatableProps, forward.durationMs, forward.easing, forward.delayMs)
-      : null;
-  const reverseTransition =
-    reverse !== null && canAnimate && reverse.durationMs !== null
-      ? formatTransition(diff.animatableProps, reverse.durationMs, reverse.easing, reverse.delayMs)
-      : null;
-
+  const extraNotes: string[] = [];
   const mediaBody: string[] = [];
-  if (restSelector) {
-    mediaBody.push(`  ${restSelector} {`);
-    for (const decl of diff.restDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
-    if (reverseTransition) mediaBody.push(`    ${reverseTransition}`);
-    mediaBody.push("  }");
-  }
-  if (stateSelector) {
-    mediaBody.push(`  ${stateSelector} {`);
-    for (const decl of diff.settledDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
-    if (forwardTransition) mediaBody.push(`    ${forwardTransition}`);
-    mediaBody.push("  }");
+  if (isAnimation) {
+    const frames = forward.durationMs !== null ? buildCssAnimationFrames(interaction, diff, col) : null;
+    let animationLine: string | null = null;
+    if (forward.durationMs !== null && frames && frames.length > 0) {
+      const name = `aww-micro-${hashCssName(
+        `${interaction.id}|${interaction.triggerSelector}|${interaction.targetSelector}|${diff.animatableProps.join(",")}`,
+      )}`;
+      animationLine = `animation: ${name} ${formatMs(forward.durationMs)} ${forward.easing} ${formatMs(forward.delayMs)} ${forward.iterations ?? 1} ${forward.direction ?? "normal"} ${forward.fill};`;
+      if (restSelector) {
+        mediaBody.push(`  ${restSelector} {`);
+        for (const decl of diff.restDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
+        mediaBody.push("  }");
+      }
+      if (stateSelector) {
+        mediaBody.push(`  ${stateSelector} {`);
+        for (const decl of diff.settledDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
+        mediaBody.push(`    ${animationLine}`);
+        mediaBody.push("  }");
+      }
+      mediaBody.push(`  @keyframes ${name} {`);
+      for (const frame of frames) {
+        mediaBody.push(`    ${formatKeyframePercent(frame.offset)} {`);
+        for (const decl of frame.decls) mediaBody.push(`      ${decl.prop}: ${decl.value};`);
+        mediaBody.push("    }");
+      }
+      mediaBody.push("  }");
+    } else {
+      if (forward.durationMs === null) {
+        extraNotes.push("unmeasured-duration: css-animation timing omitted");
+      } else {
+        col.addGap("unsupported-css");
+        col.warn("css animation frames unavailable; emitted state switch");
+        extraNotes.push("unsupported-css: animation frames unavailable");
+      }
+      if (restSelector) {
+        mediaBody.push(`  ${restSelector} {`);
+        for (const decl of diff.restDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
+        mediaBody.push("  }");
+      }
+      if (stateSelector) {
+        mediaBody.push(`  ${stateSelector} {`);
+        for (const decl of diff.settledDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
+        mediaBody.push("  }");
+      }
+    }
+    void animationLine;
+  } else {
+    if (forward.iterations !== null && forward.iterations !== 1) {
+      col.addGap("unsupported-css");
+      col.warn("css-transition cannot represent looping iterations; emitted single transition");
+      extraNotes.push("unsupported-css: looping iterations not representable by css-transition");
+    }
+    if (forward.direction !== null && forward.direction !== "normal") {
+      col.addGap("unsupported-css");
+      col.warn("css-transition cannot represent animation direction; emitted single transition");
+      extraNotes.push("unsupported-css: animation direction not representable by css-transition");
+    }
+    const canAnimate = diff.animatableProps.length > 0;
+    const forwardTransition =
+      canAnimate && forward.durationMs !== null
+        ? formatTransition(diff.animatableProps, forward.durationMs, forward.easing, forward.delayMs)
+        : null;
+    const reverseTransition =
+      reverse !== null && canAnimate && reverse.durationMs !== null
+        ? formatTransition(diff.animatableProps, reverse.durationMs, reverse.easing, reverse.delayMs)
+        : null;
+    if (restSelector) {
+      mediaBody.push(`  ${restSelector} {`);
+      for (const decl of diff.restDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
+      if (reverseTransition) mediaBody.push(`    ${reverseTransition}`);
+      mediaBody.push("  }");
+    }
+    if (stateSelector) {
+      mediaBody.push(`  ${stateSelector} {`);
+      for (const decl of diff.settledDecls) mediaBody.push(`    ${decl.prop}: ${decl.value};`);
+      if (forwardTransition) mediaBody.push(`    ${forwardTransition}`);
+      mediaBody.push("  }");
+    }
   }
 
-  const lines: string[] = buildGapComments(diff, forward, reverse, selectorRejected, "/*");
+  const lines: string[] = buildGapComments(diff, forward, reverse, selectorRejected, "/*", extraNotes);
   if (mediaBody.length > 0) {
     lines.push("@media (prefers-reduced-motion: no-preference) {");
     lines.push(...mediaBody);
@@ -1045,6 +1530,192 @@ const formatWaapiTiming = (plan: TimingPlan): string => {
   return `{ ${parts.join(", ")} }`;
 };
 
+interface WaapiFrame {
+  offset: number;
+  props: Record<string, string>;
+  easing?: string;
+}
+
+const waapiKeyForProp = (prop: string): string | null => {
+  const key = prop.startsWith("--")
+    ? prop
+    : prop.replace(/-+([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
+  return SAFE_WAAPI_KEY_RE.test(key) ? key : null;
+};
+
+const buildWaapiFallbackFrames = (diff: StyleDiff): WaapiFrame[] => {
+  const fromFrame: Record<string, string> = {};
+  const toFrame: Record<string, string> = {};
+  for (const entry of diff.props) {
+    if (entry.prop === "display" || entry.prop === "visibility") continue;
+    const key = waapiKeyForProp(entry.prop);
+    if (!key) continue;
+    if (entry.restValue !== undefined) fromFrame[key] = entry.restValue;
+    const settled = entry.settledValue ?? (entry.restValue !== undefined ? "revert" : undefined);
+    if (settled !== undefined) toFrame[key] = settled;
+  }
+  const frames: WaapiFrame[] = [];
+  if (Object.keys(fromFrame).length > 0) frames.push({ offset: 0, props: fromFrame });
+  if (Object.keys(toFrame).length > 0) frames.push({ offset: 1, props: toFrame });
+  return frames;
+};
+
+const buildWaapiChannelFrames = (
+  interaction: MotionInteraction,
+  diff: StyleDiff,
+  col: SynthesisCollector,
+  fromFrame: Record<string, string>,
+  toFrame: Record<string, string>,
+): WaapiFrame[] | null => {
+  const channels = Array.isArray(interaction.channels)
+    ? interaction.channels.slice(0, MAX_CHANNELS_SCAN)
+    : [];
+  if (channels.length === 0) return null;
+  const rawFrames = new Map<
+    number,
+    { props: Record<string, string>; transformParts: Map<string, string>; easing?: string }
+  >();
+  let dropped = 0;
+  let usable = false;
+  const getFrame = (offset: number) => {
+    let entry = rawFrames.get(offset);
+    if (!entry) {
+      entry = { props: {}, transformParts: new Map() };
+      rawFrames.set(offset, entry);
+    }
+    return entry;
+  };
+  for (const channel of channels) {
+    if (!isRecord(channel)) continue;
+    const rawProp = typeof channel.property === "string" ? channel.property.trim() : "";
+    if (!rawProp) continue;
+    const keyframes = Array.isArray(channel.keyframes)
+      ? channel.keyframes.slice(0, MAX_INPUT_STATES)
+      : [];
+    const sub = TRANSFORM_SUBPROP[rawProp];
+    for (const kf of keyframes) {
+      if (!isRecord(kf)) continue;
+      const offsetRaw =
+        typeof kf.offset === "number" && Number.isFinite(kf.offset)
+          ? Math.min(1, Math.max(0, kf.offset))
+          : null;
+      if (offsetRaw === null) continue;
+      const offset = roundNumber(offsetRaw, 4);
+      const easing = typeof kf.easing === "string" ? sanitizeCssEasing(kf.easing) : null;
+      if (sub) {
+        const num = parseNumericValue(kf.value);
+        if (num === null) {
+          dropped++;
+          continue;
+        }
+        const entry = getFrame(offset);
+        entry.transformParts.set(sub.key, `${sub.fn}(${roundNumber(num, 4)}${sub.unit})`);
+        if (easing && !entry.easing) entry.easing = easing;
+        usable = true;
+        continue;
+      }
+      if (rawProp === "transform") {
+        const raw =
+          typeof kf.value === "string"
+            ? kf.value
+            : typeof kf.value === "number" && Number.isFinite(kf.value)
+              ? String(kf.value)
+              : null;
+        const safe = raw === null ? null : sanitizeCssValue(raw);
+        if (!safe) {
+          dropped++;
+          continue;
+        }
+        const entry = getFrame(offset);
+        entry.props["transform"] = safe;
+        if (easing && !entry.easing) entry.easing = easing;
+        usable = true;
+        continue;
+      }
+      const prop = normalizeCssProp(rawProp);
+      if (!prop) {
+        dropped++;
+        continue;
+      }
+      if (prop === "display" || prop === "visibility") continue;
+      const key = waapiKeyForProp(prop);
+      if (!key) {
+        dropped++;
+        continue;
+      }
+      let safe: string | null = null;
+      if (typeof kf.value === "number" && Number.isFinite(kf.value)) {
+        safe = String(roundNumber(kf.value, 4));
+      } else if (typeof kf.value === "string") {
+        safe = sanitizeCssValue(kf.value);
+      }
+      if (!safe) {
+        dropped++;
+        continue;
+      }
+      const entry = getFrame(offset);
+      entry.props[key] = safe;
+      if (easing && !entry.easing) entry.easing = easing;
+      usable = true;
+    }
+  }
+  if (dropped > 0) {
+    col.addGap("unsupported-css");
+    col.warn("unsupported channel keyframe value dropped");
+  }
+  if (!usable || rawFrames.size === 0) return null;
+  if (!rawFrames.has(0) && Object.keys(fromFrame).length > 0) getFrame(0);
+  if (!rawFrames.has(1) && Object.keys(toFrame).length > 0) getFrame(1);
+  const frames: WaapiFrame[] = [];
+  for (const offset of Array.from(rawFrames.keys()).sort((a, b) => a - b)) {
+    const entry = rawFrames.get(offset)!;
+    const props: Record<string, string> = { ...entry.props };
+    if (entry.transformParts.size > 0) {
+      const parts = TRANSFORM_PART_ORDER.flatMap((key) => {
+        const part = entry.transformParts.get(key);
+        return part ? [part] : [];
+      });
+      if (parts.length > 0) {
+        const existing = props["transform"];
+        props["transform"] = existing ? `${existing} ${parts.join(" ")}` : parts.join(" ");
+      }
+    }
+    if (offset === 0) {
+      for (const [key, value] of Object.entries(fromFrame)) {
+        if (!(key in props)) props[key] = value;
+      }
+    }
+    if (offset === 1) {
+      for (const [key, value] of Object.entries(toFrame)) {
+        if (!(key in props)) props[key] = value;
+      }
+    }
+    if (Object.keys(props).length === 0) continue;
+    frames.push({
+      offset,
+      props,
+      ...(entry.easing ? { easing: entry.easing } : {}),
+    });
+  }
+  if (frames.length < 2 || frames[0]!.offset >= frames[frames.length - 1]!.offset) return null;
+  void diff;
+  return frames;
+};
+
+const formatWaapiFrames = (frames: WaapiFrame[]): string[] => {
+  const lines: string[] = [];
+  for (const frame of frames) {
+    const parts: string[] = [`offset: ${frame.offset}`];
+    for (const key of Object.keys(frame.props)) {
+      parts.push(`${jsString(key)}: ${jsString(frame.props[key] as string)}`);
+    }
+    if (frame.easing) parts.push(`easing: ${jsString(frame.easing)}`);
+    lines.push(`  { ${parts.join(", ")} },`);
+  }
+  lines[lines.length - 1] = lines[lines.length - 1]!.replace(/,$/, "");
+  return lines;
+};
+
 const synthesizeWaapiOutput = (
   interaction: MotionInteraction,
   ex: ExtractedInteraction,
@@ -1053,10 +1724,14 @@ const synthesizeWaapiOutput = (
 ): MicroSynthesisOutput => {
   const css = renderMicroReducedMotionCss([interaction]);
   const diff = buildStyleDiff(ex.rest, ex.settled, col);
+  const attrDiff = buildAttrDiff(ex.rest.attrs, ex.settled.attrs, col);
   const forward = resolveTiming(interaction.timing, col, "waapi");
   const reverse = resolveReverseTiming(interaction, forward, col, "waapi");
   const targetSelector = sanitizeSelector(interaction.targetSelector);
-  const comments = buildGapComments(diff, forward, reverse, false, "//");
+  const extraNotes: string[] = [];
+  if (attrDiff.dropped > 0) extraNotes.push("unsupported-css: unsafe DOM attribute dropped");
+  if (attrDiff.truncated) extraNotes.push("budget-truncated: attribute state cap reached");
+  const comments = buildGapComments(diff, forward, reverse, false, "//", extraNotes);
   if (!targetSelector) {
     col.addGap("interaction-unreachable");
     col.warn("interaction selector rejected");
@@ -1069,18 +1744,16 @@ const synthesizeWaapiOutput = (
     };
   }
 
+  const fallbackFrames = buildWaapiFallbackFrames(diff);
   const fromFrame: Record<string, string> = {};
   const toFrame: Record<string, string> = {};
-  for (const entry of diff.props) {
-    if (entry.prop === "display" || entry.prop === "visibility") continue;
-    const key = entry.prop.startsWith("--")
-      ? entry.prop
-      : entry.prop.replace(/-+([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
-    if (!SAFE_WAAPI_KEY_RE.test(key)) continue;
-    if (entry.restValue !== undefined) fromFrame[key] = entry.restValue;
-    if (entry.settledValue !== undefined) toFrame[key] = entry.settledValue;
+  for (const frame of fallbackFrames) {
+    if (frame.offset === 0) Object.assign(fromFrame, frame.props);
+    if (frame.offset === 1) Object.assign(toFrame, frame.props);
   }
-  if (Object.keys(fromFrame).length === 0 && Object.keys(toFrame).length === 0) {
+  const channelFrames = buildWaapiChannelFrames(interaction, diff, col, fromFrame, toFrame);
+  const frames = channelFrames ?? fallbackFrames;
+  if (frames.length < 2) {
     col.addGap("unsupported-css");
     col.warn("no animatable CSS declarations available");
     return {
@@ -1099,27 +1772,29 @@ const synthesizeWaapiOutput = (
     'if (!el || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
   );
   body.push("const frames = [");
-  body.push(`  ${formatStringObject(fromFrame)},`);
-  body.push(`  ${formatStringObject(toFrame)}`);
+  body.push(...formatWaapiFrames(frames));
   body.push("];");
   body.push(`const timing = ${formatWaapiTiming(forward)};`);
   body.push(`const reverseTiming = ${formatWaapiTiming(reverse ?? forward)};`);
   body.push("let anim = null;");
   body.push("let active = false;");
-  const setStateLines = buildSetStateLines(switches);
-  body.push(...setStateLines);
+  body.push(...buildDomMutatorLines(switches, attrDiff.changes));
+  const hasSwitches = switches.length > 0;
+  const hasAttrs = attrDiff.changes.length > 0;
   body.push("const playForward = () => {");
-  if (switches.length > 0) body.push("  setState(true);");
+  if (hasSwitches) body.push("  setState(el, true);");
+  if (hasAttrs) body.push("  setAttrs(el, true);");
   body.push("  active = true;");
   body.push("  if (anim) anim.cancel();");
   body.push("  anim = el.animate(frames, timing);");
   body.push("};");
   body.push("const playBackward = () => {");
-  if (switches.length > 0) body.push("  setState(false);");
+  if (hasSwitches) body.push("  setState(el, false);");
+  if (hasAttrs) body.push("  setAttrs(el, false);");
   body.push("  active = false;");
   body.push("  if (anim) anim.cancel();");
   if (interaction.reverse === true) {
-    body.push("  anim = el.animate([frames[1], frames[0]], reverseTiming);");
+    body.push("  anim = el.animate(frames.slice().reverse(), reverseTiming);");
   } else {
     body.push("  anim = null;");
   }
@@ -1131,7 +1806,14 @@ const synthesizeWaapiOutput = (
     listeners.push({ event: "mouseenter", handler: "playForward" });
     listeners.push({ event: "mouseleave", handler: "playBackward" });
   } else if (action === "focus-visible") {
-    listeners.push({ event: "focus", handler: "playForward" });
+    body.push("const onFocus = (event) => {");
+    body.push('  const node = event && event.currentTarget;');
+    body.push(
+      '  if (node && typeof node.matches === "function" && !node.matches(":focus-visible")) return;',
+    );
+    body.push("  playForward();");
+    body.push("};");
+    listeners.push({ event: "focus", handler: "onFocus" });
     listeners.push({ event: "blur", handler: "playBackward" });
   } else if (action === "active" || action === "press") {
     listeners.push({ event: "pointerdown", handler: "playForward" });
@@ -1168,15 +1850,205 @@ const synthesizeWaapiOutput = (
 // GSAP synthesis
 // ---------------------------------------------------------------------------
 
-const buildGsapVarsFromDiff = (diff: StyleDiff): { fromVars: GsapVars; toVars: GsapVars } => {
+const gsapKeyForCssProp = (prop: string): string | null => {
+  if (prop.startsWith("--")) return null;
+  return prop.replace(/-+([A-Za-z0-9])/g, (_, ch: string) => ch.toUpperCase());
+};
+
+const buildGsapVarsFromDiff = (
+  diff: StyleDiff,
+  col: SynthesisCollector,
+): { fromVars: GsapVars; toVars: GsapVars; droppedReserved: number } => {
   const restStyles: Record<string, string> = {};
   const settledStyles: Record<string, string> = {};
+  let droppedReserved = 0;
   for (const entry of diff.props) {
     if (entry.prop === "display" || entry.prop === "visibility") continue;
+    if (!entry.prop.startsWith("--")) {
+      const key = gsapKeyForCssProp(entry.prop);
+      if (!key || isReservedGsapKey(key) || isReservedGsapKey(entry.prop)) {
+        droppedReserved++;
+        continue;
+      }
+    }
     if (entry.restValue !== undefined) restStyles[entry.prop] = entry.restValue;
-    if (entry.settledValue !== undefined) settledStyles[entry.prop] = entry.settledValue;
+    const settled = entry.settledValue ?? (entry.restValue !== undefined ? "revert" : undefined);
+    if (settled !== undefined) settledStyles[entry.prop] = settled;
   }
-  return { fromVars: stylesToGsapVars(restStyles), toVars: stylesToGsapVars(settledStyles) };
+  if (droppedReserved > 0) {
+    col.addGap("unsupported-css");
+    col.warn("reserved GSAP option key dropped");
+  }
+  const filterVars = (vars: GsapVars): GsapVars => {
+    const out: GsapVars = {};
+    for (const [key, value] of Object.entries(vars)) {
+      if (isReservedGsapKey(key)) continue;
+      out[key] = value;
+    }
+    return out;
+  };
+  return {
+    fromVars: filterVars(stylesToGsapVars(restStyles)),
+    toVars: filterVars(stylesToGsapVars(settledStyles)),
+    droppedReserved,
+  };
+};
+
+const buildChannelKeyframeVars = (rawProp: string, rawValue: unknown): GsapVars | null => {
+  const sub = TRANSFORM_SUBPROP[rawProp];
+  if (sub) {
+    const num = parseNumericValue(rawValue);
+    if (num === null) return null;
+    return { [GSAP_TRANSFORM_KEYS[sub.key] ?? sub.key]: roundNumber(num, 4) };
+  }
+  if (rawProp === "transform") {
+    const raw =
+      typeof rawValue === "string"
+        ? rawValue
+        : typeof rawValue === "number" && Number.isFinite(rawValue)
+          ? String(rawValue)
+          : null;
+    const safe = raw === null ? null : sanitizeCssValue(raw);
+    if (!safe) return null;
+    const vars = stylesToGsapVars({ transform: safe });
+    const out: GsapVars = {};
+    for (const [key, value] of Object.entries(vars)) {
+      if (!isReservedGsapKey(key)) out[key] = value;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+  const prop = normalizeCssProp(rawProp);
+  if (!prop || prop === "display" || prop === "visibility") return null;
+  if (!prop.startsWith("--")) {
+    const key = gsapKeyForCssProp(prop);
+    if (!key || isReservedGsapKey(key) || isReservedGsapKey(prop)) return null;
+  }
+  let valueText: string | null = null;
+  if (typeof rawValue === "number" && Number.isFinite(rawValue)) {
+    valueText = String(roundNumber(rawValue, 4));
+  } else if (typeof rawValue === "string") {
+    valueText = sanitizeCssValue(rawValue);
+  }
+  if (valueText === null) return null;
+  const vars = stylesToGsapVars({ [prop]: valueText });
+  const out: GsapVars = {};
+  for (const [key, value] of Object.entries(vars)) {
+    if (!isReservedGsapKey(key)) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+};
+
+const resolveChannelSegmentEase = (
+  rawEase: unknown,
+  fallback: TimingPlan,
+  col: SynthesisCollector,
+): string => {
+  if (typeof rawEase !== "string" || !rawEase.trim()) return fallback.easing;
+  const info = resolveGsapEasing({ raw: rawEase, normalized: rawEase, source: "exact", fitError: 0 });
+  if (info.unmeasured) {
+    col.addGap("unmeasured-easing");
+    col.warn(
+      info.approximated
+        ? `easing approximated as ${info.value}`
+        : "easing is uncertain or unsupported; using linear fallback",
+    );
+    return info.approximated ? info.value : fallback.easing;
+  }
+  return info.value;
+};
+
+interface GsapChannelSegment {
+  fromVars: GsapVars;
+  toVars: GsapVars;
+  duration: number;
+  ease: string;
+  position: number;
+  first: boolean;
+}
+
+const buildGsapChannelSegments = (
+  interaction: MotionInteraction,
+  forward: TimingPlan,
+  col: SynthesisCollector,
+): GsapChannelSegment[] | null => {
+  const channels = Array.isArray(interaction.channels)
+    ? interaction.channels.slice(0, MAX_CHANNELS_SCAN)
+    : [];
+  if (channels.length === 0) return null;
+  const totalDuration = seconds(forward.durationMs);
+  const segments: GsapChannelSegment[] = [];
+  let dropped = 0;
+  for (const channel of channels) {
+    if (!isRecord(channel)) continue;
+    const rawProp = typeof channel.property === "string" ? channel.property.trim() : "";
+    if (!rawProp) continue;
+    const keyframes = Array.isArray(channel.keyframes)
+      ? channel.keyframes.slice(0, MAX_INPUT_STATES)
+      : [];
+    const byOffset = new Map<number, { offset: number; vars: GsapVars; easing?: string }>();
+    for (const kf of keyframes) {
+      if (!isRecord(kf)) continue;
+      const offsetRaw =
+        typeof kf.offset === "number" && Number.isFinite(kf.offset)
+          ? Math.min(1, Math.max(0, kf.offset))
+          : null;
+      if (offsetRaw === null) continue;
+      const vars = buildChannelKeyframeVars(rawProp, kf.value);
+      if (!vars) {
+        dropped++;
+        continue;
+      }
+      const offset = roundNumber(offsetRaw, 4);
+      const easing =
+        typeof kf.easing === "string" && kf.easing.trim() ? kf.easing.trim() : undefined;
+      byOffset.set(offset, { offset, vars, ...(easing ? { easing } : {}) });
+    }
+    const frames = Array.from(byOffset.values()).sort((a, b) => a.offset - b.offset);
+    if (frames.length < 2) continue;
+    for (let i = 0; i < frames.length - 1; i++) {
+      const a = frames[i]!;
+      const b = frames[i + 1]!;
+      const span = b.offset - a.offset;
+      if (!(span > 0)) continue;
+      segments.push({
+        fromVars: a.vars,
+        toVars: b.vars,
+        duration: roundNumber(totalDuration * span, 4),
+        ease: resolveChannelSegmentEase(a.easing, forward, col),
+        position: roundNumber(totalDuration * a.offset, 4),
+        first: i === 0,
+      });
+    }
+  }
+  if (dropped > 0) {
+    col.addGap("unsupported-css");
+    col.warn("unsupported channel keyframe value dropped");
+  }
+  return segments.length > 0 ? segments : null;
+};
+
+const buildGsapLoop = (
+  plan: TimingPlan,
+  col: SynthesisCollector,
+  extraNotes: string[],
+): string[] => {
+  const parts: string[] = [];
+  if (plan.iterations !== null && plan.iterations > 1) {
+    parts.push(`repeat: ${roundNumber(plan.iterations - 1, 4)}`);
+  }
+  if (plan.direction === "alternate") {
+    parts.push("yoyo: true");
+  } else if (plan.direction === "alternate-reverse") {
+    parts.push("yoyo: true");
+    col.addGap("unsupported-css");
+    col.warn("alternate-reverse direction approximated with yoyo in GSAP timeline");
+    extraNotes.push("unsupported-css: alternate-reverse direction approximated with yoyo");
+  } else if (plan.direction === "reverse") {
+    col.addGap("unsupported-css");
+    col.warn("reverse animation direction not exactly representable in GSAP timeline");
+    extraNotes.push("unsupported-css: reverse animation direction approximated");
+  }
+  return parts;
 };
 
 const actionEventName = (action: MotionInteraction["action"]): string => {
@@ -1196,6 +2068,8 @@ const actionEventName = (action: MotionInteraction["action"]): string => {
 const synthesizePointerPathOutput = (
   interaction: MotionInteraction,
   diff: StyleDiff,
+  attrDiff: AttrDiff,
+  fromVars: GsapVars,
   forward: TimingPlan,
   reverse: TimingPlan | null,
   targetSelector: string,
@@ -1204,7 +2078,6 @@ const synthesizePointerPathOutput = (
   col: SynthesisCollector,
   comments: string[],
 ): MicroSynthesisOutput => {
-  const { fromVars } = buildGsapVarsFromDiff(diff);
   const restX =
     typeof fromVars.x === "number" && Number.isFinite(fromVars.x) ? roundNumber(fromVars.x, 4) : 0;
   const restY =
@@ -1219,56 +2092,76 @@ const synthesizePointerPathOutput = (
     reverse !== null &&
     reverse.durationMs !== null &&
     reverse.durationMs > 0;
+  const switches = displaySwitches(diff);
+  const attrChanges = attrDiff.changes;
+  const hasSwitches = switches.length > 0;
+  const hasAttrs = attrChanges.length > 0;
 
   const body: string[] = [...comments];
-  body.push(`const el = document.querySelector(${jsString(targetSelector)});`);
+  body.push(`const els = Array.from(document.querySelectorAll(${jsString(targetSelector)}));`);
   body.push(
-    'if (!el || typeof gsap === "undefined" || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
+    'if (!els.length || typeof gsap === "undefined" || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
   );
-  body.push("let raf = 0;");
-  body.push("let tx = 0;");
-  body.push("let ty = 0;");
   body.push(`const restX = ${restX};`);
   body.push(`const restY = ${restY};`);
+  body.push(...buildDomMutatorLines(switches, attrChanges));
+  body.push("const cleanups = [];");
+  body.push("for (const el of els) {");
+  body.push("  let raf = 0;");
+  body.push("  let tx = 0;");
+  body.push("  let ty = 0;");
+  body.push("  let active = false;");
   if (canTween) {
     body.push(
-      `const xTo = gsap.quickTo(el, "x", { duration: ${forwardDuration}, ease: ${jsString(forwardEase)} });`,
+      `  const xTo = gsap.quickTo(el, "x", { duration: ${forwardDuration}, ease: ${jsString(forwardEase)} });`,
     );
     body.push(
-      `const yTo = gsap.quickTo(el, "y", { duration: ${forwardDuration}, ease: ${jsString(forwardEase)} });`,
+      `  const yTo = gsap.quickTo(el, "y", { duration: ${forwardDuration}, ease: ${jsString(forwardEase)} });`,
     );
   } else {
-    body.push("const xTo = null;");
-    body.push("const yTo = null;");
+    body.push("  const xTo = null;");
+    body.push("  const yTo = null;");
   }
-  body.push("const move = (event) => {");
-  body.push("  const rect = el.getBoundingClientRect();");
-  body.push("  tx = event.clientX - (rect.left + rect.width / 2);");
-  body.push("  ty = event.clientY - (rect.top + rect.height / 2);");
-  body.push("  if (raf) return;");
-  body.push("  raf = window.requestAnimationFrame(() => {");
-  body.push("    raf = 0;");
-  body.push("    if (xTo && yTo) { xTo(tx); yTo(ty); }");
-  body.push("    else { gsap.set(el, { x: tx, y: ty }); }");
-  body.push("  });");
-  body.push("};");
-  body.push("const leave = () => {");
-  body.push("  if (raf) { window.cancelAnimationFrame(raf); raf = 0; }");
+  body.push("  const move = (event) => {");
+  body.push("    if (!active) {");
+  body.push("      active = true;");
+  if (hasSwitches) body.push("      setState(el, true);");
+  if (hasAttrs) body.push("      setAttrs(el, true);");
+  body.push("    }");
+  body.push("    const rect = el.getBoundingClientRect();");
+  body.push("    tx = event.clientX - (rect.left + rect.width / 2);");
+  body.push("    ty = event.clientY - (rect.top + rect.height / 2);");
+  body.push("    if (raf) return;");
+  body.push("    raf = window.requestAnimationFrame(() => {");
+  body.push("      raf = 0;");
+  body.push("      if (xTo && yTo) { xTo(tx); yTo(ty); }");
+  body.push("      else { gsap.set(el, { x: tx, y: ty }); }");
+  body.push("    });");
+  body.push("  };");
+  body.push("  const leave = () => {");
+  body.push("    active = false;");
+  if (hasSwitches) body.push("    setState(el, false);");
+  if (hasAttrs) body.push("    setAttrs(el, false);");
+  body.push("    if (raf) { window.cancelAnimationFrame(raf); raf = 0; }");
   if (canReverseTween) {
     body.push(
-      `  gsap.to(el, { x: restX, y: restY, duration: ${reverseDuration}, ease: ${jsString(reverseEase)} });`,
+      `    gsap.to(el, { x: restX, y: restY, duration: ${reverseDuration}, ease: ${jsString(reverseEase)} });`,
     );
   } else {
-    body.push("  gsap.set(el, { x: restX, y: restY });");
+    body.push("    gsap.set(el, { x: restX, y: restY });");
   }
-  body.push("};");
-  body.push('el.addEventListener("pointermove", move);');
-  body.push('el.addEventListener("pointerleave", leave);');
+  body.push("  };");
+  body.push('  el.addEventListener("pointermove", move);');
+  body.push('  el.addEventListener("pointerleave", leave);');
+  body.push("  cleanups.push(() => {");
+  body.push('    el.removeEventListener("pointermove", move);');
+  body.push('    el.removeEventListener("pointerleave", leave);');
+  body.push("    if (raf) { window.cancelAnimationFrame(raf); raf = 0; }");
+  body.push("  });");
+  body.push("}");
   body.push("const cleanup = () => {");
-  body.push('  el.removeEventListener("pointermove", move);');
-  body.push('  el.removeEventListener("pointerleave", leave);');
+  body.push("  for (const fn of cleanups) fn();");
   body.push('  window.removeEventListener("pagehide", cleanup);');
-  body.push("  if (raf) { window.cancelAnimationFrame(raf); raf = 0; }");
   body.push("};");
   body.push('window.addEventListener("pagehide", cleanup);');
 
@@ -1284,53 +2177,92 @@ const synthesizePointerPathOutput = (
 const synthesizeGsapEventsOutput = (
   interaction: MotionInteraction,
   diff: StyleDiff,
+  attrDiff: AttrDiff,
+  fromVars: GsapVars,
+  toVars: GsapVars,
+  segments: GsapChannelSegment[] | null,
   forward: TimingPlan,
   reverse: TimingPlan | null,
+  forwardLoopParts: string[],
+  reverseLoopParts: string[],
+  staggerSec: number | undefined,
   targetSelector: string,
+  triggerSelector: string,
   css: string,
   indent: string,
   col: SynthesisCollector,
   comments: string[],
 ): MicroSynthesisOutput => {
-  const { fromVars, toVars } = buildGsapVarsFromDiff(diff);
-  const forwardVars: GsapVars = {
-    ...toVars,
-    duration: seconds(forward.durationMs),
-    delay: seconds(forward.delayMs),
-    ease: forward.easing,
-  };
-  const backwardVars: GsapVars = reverse
-    ? {
-        ...fromVars,
-        duration: seconds(reverse.durationMs),
-        delay: seconds(reverse.delayMs),
-        ease: reverse.easing,
-      }
-    : { ...fromVars };
   const switches = displaySwitches(diff);
+  const attrChanges = attrDiff.changes;
+  const hasSwitches = switches.length > 0;
+  const hasAttrs = attrChanges.length > 0;
+  const forwardCfg = forwardLoopParts.length > 0 ? `{ ${forwardLoopParts.join(", ")} }` : "{}";
+  const reverseCfg = reverseLoopParts.length > 0 ? `{ ${reverseLoopParts.join(", ")} }` : "{}";
+  const staggerOpt = staggerSec !== undefined ? { stagger: staggerSec } : {};
 
   const body: string[] = [...comments];
-  body.push(`const el = document.querySelector(${jsString(targetSelector)});`);
+  body.push(`const els = Array.from(document.querySelectorAll(${jsString(targetSelector)}));`);
+  body.push(`const triggers = Array.from(document.querySelectorAll(${jsString(triggerSelector)}));`);
   body.push(
-    'if (!el || typeof gsap === "undefined" || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
+    'if (!els.length || !triggers.length || typeof gsap === "undefined" || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
   );
   body.push(`const fromVars = ${formatGsapVars(fromVars)};`);
-  body.push(`const toVars = ${formatGsapVars(forwardVars)};`);
-  body.push(`const backVars = ${formatGsapVars(backwardVars)};`);
+  body.push(...buildDomMutatorLines(switches, attrChanges));
   body.push("let active = false;");
-  body.push(...buildSetStateLines(switches));
+  body.push("let activeTl = null;");
   body.push("const playForward = () => {");
-  if (switches.length > 0) body.push("  setState(true);");
   body.push("  active = true;");
-  body.push("  gsap.fromTo(el, fromVars, toVars);");
+  body.push("  for (const el of els) {");
+  if (hasSwitches) body.push("    setState(el, true);");
+  if (hasAttrs) body.push("    setAttrs(el, true);");
+  body.push("  }");
+  body.push("  if (activeTl) activeTl.kill();");
+  body.push(`  activeTl = gsap.timeline(${forwardCfg});`);
+  if (segments && segments.length > 0) {
+    for (const segment of segments) {
+      const tweenVars = formatGsapTweenVars(segment.toVars, {
+        duration: segment.duration,
+        ease: segment.ease,
+        ...staggerOpt,
+      });
+      if (segment.first) {
+        body.push(
+          `  activeTl.fromTo(els, ${formatGsapVars(segment.fromVars)}, ${tweenVars}, ${segment.position});`,
+        );
+      } else {
+        body.push(`  activeTl.to(els, ${tweenVars}, ${segment.position});`);
+      }
+    }
+  } else {
+    const tweenVars = formatGsapTweenVars(toVars, {
+      duration: seconds(forward.durationMs),
+      delay: seconds(forward.delayMs),
+      ease: forward.easing,
+      ...staggerOpt,
+    });
+    body.push(`  activeTl.fromTo(els, ${formatGsapVars(fromVars)}, ${tweenVars}, 0);`);
+  }
   body.push("};");
   body.push("const playBackward = () => {");
-  if (switches.length > 0) body.push("  setState(false);");
   body.push("  active = false;");
-  if (interaction.reverse === true) {
-    body.push("  gsap.to(el, backVars);");
+  body.push("  for (const el of els) {");
+  if (hasSwitches) body.push("    setState(el, false);");
+  if (hasAttrs) body.push("    setAttrs(el, false);");
+  body.push("  }");
+  body.push("  if (activeTl) activeTl.kill();");
+  if (interaction.reverse === true && reverse) {
+    body.push(`  activeTl = gsap.timeline(${reverseCfg});`);
+    const backTweenVars = formatGsapTweenVars(fromVars, {
+      duration: seconds(reverse.durationMs),
+      delay: seconds(reverse.delayMs),
+      ease: reverse.easing,
+      ...staggerOpt,
+    });
+    body.push(`  activeTl.to(els, ${backTweenVars}, 0);`);
   } else {
-    body.push("  gsap.set(el, fromVars);");
+    body.push("  gsap.set(els, fromVars);");
+    body.push("  activeTl = null;");
   }
   body.push("};");
 
@@ -1340,7 +2272,14 @@ const synthesizeGsapEventsOutput = (
     listeners.push({ event: "mouseenter", handler: "playForward" });
     listeners.push({ event: "mouseleave", handler: "playBackward" });
   } else if (action === "focus-visible") {
-    listeners.push({ event: "focus", handler: "playForward" });
+    body.push("const onFocus = (event) => {");
+    body.push("  const node = event && event.currentTarget;");
+    body.push(
+      '  if (node && typeof node.matches === "function" && !node.matches(":focus-visible")) return;',
+    );
+    body.push("  playForward();");
+    body.push("};");
+    listeners.push({ event: "focus", handler: "onFocus" });
     listeners.push({ event: "blur", handler: "playBackward" });
   } else if (action === "active" || action === "press") {
     listeners.push({ event: "pointerdown", handler: "playForward" });
@@ -1354,12 +2293,17 @@ const synthesizeGsapEventsOutput = (
     listeners.push({ event: "click", handler: "onClick" });
   }
   for (const entry of listeners) {
-    body.push(`el.addEventListener(${jsString(entry.event)}, ${entry.handler});`);
+    body.push(
+      `for (const trig of triggers) trig.addEventListener(${jsString(entry.event)}, ${entry.handler});`,
+    );
   }
   body.push("const cleanup = () => {");
   for (const entry of listeners) {
-    body.push(`  el.removeEventListener(${jsString(entry.event)}, ${entry.handler});`);
+    body.push(
+      `  for (const trig of triggers) trig.removeEventListener(${jsString(entry.event)}, ${entry.handler});`,
+    );
   }
+  body.push("  if (activeTl) activeTl.kill();");
   body.push('  window.removeEventListener("pagehide", cleanup);');
   body.push("};");
   body.push('window.addEventListener("pagehide", cleanup, { once: true });');
@@ -1373,32 +2317,87 @@ const synthesizeGsapEventsOutput = (
   };
 };
 
-const sanitizeAttrValue = (raw: string): string =>
-  redactMotionText(raw, MAX_VALUE)
-    .replace(/[\u2028\u2029\r\n\f\t]+/g, " ")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .trim();
+const buildViewTransitionCss = (
+  forward: TimingPlan,
+  reverse: TimingPlan | null,
+  name: string,
+  comments: string[],
+): string => {
+  const lines: string[] = [...comments];
+  const rulesFor = (selector: string, plan: TimingPlan): string[] => {
+    if (plan.durationMs === null) return [];
+    const rule: string[] = [`  ${selector} {`];
+    rule.push(`    animation-duration: ${formatMs(plan.durationMs)};`);
+    rule.push(`    animation-timing-function: ${plan.easing};`);
+    rule.push(`    animation-delay: ${formatMs(plan.delayMs)};`);
+    rule.push(`    animation-fill-mode: ${plan.fill};`);
+    if (plan.iterations !== null) rule.push(`    animation-iteration-count: ${plan.iterations};`);
+    if (plan.direction !== null) rule.push(`    animation-direction: ${plan.direction};`);
+    rule.push("  }");
+    return rule;
+  };
+  const forwardRules = [
+    ...rulesFor(`::view-transition-group(${name})`, forward),
+    ...rulesFor(`::view-transition-new(${name})`, forward),
+  ];
+  const oldPlan = reverse ?? forward;
+  const reverseRules = rulesFor(`::view-transition-old(${name})`, oldPlan);
+  if (forwardRules.length + reverseRules.length > 0) {
+    lines.push("@media (prefers-reduced-motion: no-preference) {");
+    lines.push(...forwardRules, ...reverseRules);
+    lines.push("}");
+  }
+  lines.push("@media (prefers-reduced-motion: reduce) {");
+  lines.push(`  ::view-transition-group(${name}),`);
+  lines.push(`  ::view-transition-old(${name}),`);
+  lines.push(`  ::view-transition-new(${name}) {`);
+  lines.push("    animation: none !important;");
+  lines.push("    animation-duration: 0s !important;");
+  lines.push("    animation-delay: 0s !important;");
+  lines.push("  }");
+  lines.push("}");
+  return lines.join("\n");
+};
 
 const synthesizeViewTransitionOutput = (
   interaction: MotionInteraction,
   ex: ExtractedInteraction,
   diff: StyleDiff,
-  css: string,
+  baseCss: string,
   indent: string,
   col: SynthesisCollector,
 ): MicroSynthesisOutput => {
   const forward = resolveTiming(interaction.timing, col, "css");
   const reverse = resolveReverseTiming(interaction, forward, col, "css");
+  const attrDiff = buildAttrDiff(ex.rest.attrs, ex.settled.attrs, col);
   const targetSelector = sanitizeSelector(interaction.targetSelector);
   const triggerSelector = sanitizeSelector(interaction.triggerSelector) ?? targetSelector;
-  const comments = buildGapComments(diff, forward, reverse, false, "//");
-  if (!targetSelector || !triggerSelector) {
+  const extraNotes: string[] = [];
+  if (attrDiff.dropped > 0) extraNotes.push("unsupported-css: unsafe DOM attribute dropped");
+  if (attrDiff.truncated) extraNotes.push("budget-truncated: attribute state cap reached");
+  if (forward.durationMs === null) {
+    extraNotes.push("unmeasured-duration: view transition timing css omitted");
+  }
+  if (reverse && reverse !== forward && reverse.durationMs === null) {
+    extraNotes.push("unmeasured-duration: reverse view transition timing css omitted");
+  }
+  const hasSelector = Boolean(targetSelector && triggerSelector);
+  const cssComments = buildGapComments(diff, forward, reverse, !hasSelector, "/*", extraNotes);
+  const jsComments = buildGapComments(diff, forward, reverse, false, "//", extraNotes);
+  const rawName = (interaction as unknown as { viewTransitionName?: unknown }).viewTransitionName;
+  const vtName =
+    typeof rawName === "string" && SAFE_VIEW_TRANSITION_NAME_RE.test(rawName.trim())
+      ? rawName.trim()
+      : "root";
+  const vtCss = buildViewTransitionCss(forward, reverse, vtName, cssComments);
+  const css = applyIndent([vtCss, baseCss].filter(Boolean).join("\n"), indent);
+  if (!hasSelector) {
     col.addGap("interaction-unreachable");
     col.warn("interaction selector rejected");
     return {
       target: "gsap",
       css,
-      js: noopJs(indent, [...comments, "// interaction-unreachable: unsafe selector rejected"]),
+      js: noopJs(indent, [...jsComments, "// interaction-unreachable: unsafe selector rejected"]),
       warnings: col.warnings.slice(),
       gaps: col.gaps.slice(),
     };
@@ -1407,39 +2406,23 @@ const synthesizeViewTransitionOutput = (
   const restStyles: Record<string, string | null> = {};
   const settledStyles: Record<string, string | null> = {};
   for (const entry of diff.props) {
-    restStyles[entry.prop] = entry.restValue ?? null;
-    settledStyles[entry.prop] = entry.settledValue ?? null;
+    restStyles[entry.prop] = entry.restValue ?? "revert";
+    settledStyles[entry.prop] = entry.settledValue ?? "revert";
   }
   const restAttrs: Record<string, string | null> = {};
   const settledAttrs: Record<string, string | null> = {};
-  const attrKeys = Array.from(
-    new Set([...Object.keys(ex.rest.attrs), ...Object.keys(ex.settled.attrs)]),
-  ).sort();
-  let attrTruncated = attrKeys.length > MAX_PROPS;
-  let usedAttrs = 0;
-  for (const key of attrKeys) {
-    if (ex.rest.attrs[key] === ex.settled.attrs[key]) continue;
-    if (!SAFE_ATTR_RE.test(key) || key.length > MAX_LABEL) continue;
-    if (usedAttrs >= MAX_PROPS) {
-      attrTruncated = true;
-      break;
-    }
-    const restRaw = ex.rest.attrs[key];
-    const settledRaw = ex.settled.attrs[key];
-    restAttrs[key] = restRaw === undefined ? null : sanitizeAttrValue(restRaw);
-    settledAttrs[key] = settledRaw === undefined ? null : sanitizeAttrValue(settledRaw);
-    usedAttrs++;
-  }
-  if (attrTruncated) {
-    col.addGap("budget-truncated");
-    col.warn("attribute state cap reached; extra attributes dropped");
+  for (const change of attrDiff.changes) {
+    restAttrs[change.name] = change.rest ?? null;
+    settledAttrs[change.name] = change.settled ?? null;
   }
 
-  const body: string[] = [...comments];
-  body.push(`const el = document.querySelector(${jsString(targetSelector)});`);
-  body.push(`const trigger = document.querySelector(${jsString(triggerSelector)});`);
+  const body: string[] = [...jsComments];
+  body.push(`const els = Array.from(document.querySelectorAll(${jsString(targetSelector!)}));`);
   body.push(
-    'if (!el || !trigger || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
+    `const triggers = Array.from(document.querySelectorAll(${jsString(triggerSelector!)}));`,
+  );
+  body.push(
+    'if (!els.length || !triggers.length || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;',
   );
   body.push(
     `const rest = { styles: ${formatNullableStringObject(restStyles)}, attrs: ${formatNullableStringObject(restAttrs)} };`,
@@ -1448,15 +2431,17 @@ const synthesizeViewTransitionOutput = (
     `const settled = { styles: ${formatNullableStringObject(settledStyles)}, attrs: ${formatNullableStringObject(settledAttrs)} };`,
   );
   body.push("const apply = (state) => {");
-  body.push("  for (const key of Object.keys(state.styles)) {");
-  body.push("    const value = state.styles[key];");
-  body.push("    if (value === null) el.style.removeProperty(key);");
-  body.push("    else el.style.setProperty(key, value);");
-  body.push("  }");
-  body.push("  for (const key of Object.keys(state.attrs)) {");
-  body.push("    const value = state.attrs[key];");
-  body.push("    if (value === null) el.removeAttribute(key);");
-  body.push("    else el.setAttribute(key, value);");
+  body.push("  for (const el of els) {");
+  body.push("    for (const key of Object.keys(state.styles)) {");
+  body.push("      const value = state.styles[key];");
+  body.push("      if (value === null) el.style.removeProperty(key);");
+  body.push("      else el.style.setProperty(key, value);");
+  body.push("    }");
+  body.push("    for (const key of Object.keys(state.attrs)) {");
+  body.push("      const value = state.attrs[key];");
+  body.push("      if (value === null) el.removeAttribute(key);");
+  body.push("      else el.setAttribute(key, value);");
+  body.push("    }");
   body.push("  }");
   body.push("};");
   body.push("let active = false;");
@@ -1471,9 +2456,28 @@ const synthesizeViewTransitionOutput = (
   body.push("  }");
   body.push("};");
   const eventName = actionEventName(interaction.action);
-  body.push(`trigger.addEventListener(${jsString(eventName)}, run);`);
-  body.push("const cleanup = () => {");
-  body.push(`  trigger.removeEventListener(${jsString(eventName)}, run);`);
+  if (interaction.action === "focus-visible") {
+    body.push("const onEvent = (event) => {");
+    body.push("  const node = event && event.currentTarget;");
+    body.push(
+      '  if (node && typeof node.matches === "function" && !node.matches(":focus-visible")) return;',
+    );
+    body.push("  run();");
+    body.push("};");
+    body.push(
+      `for (const trig of triggers) trig.addEventListener(${jsString(eventName)}, onEvent);`,
+    );
+    body.push("const cleanup = () => {");
+    body.push(
+      `  for (const trig of triggers) trig.removeEventListener(${jsString(eventName)}, onEvent);`,
+    );
+  } else {
+    body.push(`for (const trig of triggers) trig.addEventListener(${jsString(eventName)}, run);`);
+    body.push("const cleanup = () => {");
+    body.push(
+      `  for (const trig of triggers) trig.removeEventListener(${jsString(eventName)}, run);`,
+    );
+  }
   body.push('  window.removeEventListener("pagehide", cleanup);');
   body.push("};");
   body.push('window.addEventListener("pagehide", cleanup, { once: true });');
@@ -1498,11 +2502,74 @@ const synthesizeGsapOutput = (
   if (interaction.mechanism === "view-transition") {
     return synthesizeViewTransitionOutput(interaction, ex, diff, css, indent, col);
   }
+  const attrDiff = buildAttrDiff(ex.rest.attrs, ex.settled.attrs, col);
   const forward = resolveTiming(interaction.timing, col, "gsap");
   const reverse = resolveReverseTiming(interaction, forward, col, "gsap");
+  const vars = buildGsapVarsFromDiff(diff, col);
   const targetSelector = sanitizeSelector(interaction.targetSelector);
-  const comments = buildGapComments(diff, forward, reverse, false, "//");
-  if (!targetSelector) {
+  const triggerSelector = sanitizeSelector(interaction.triggerSelector) ?? targetSelector;
+  const extraNotes: string[] = [];
+  if (attrDiff.dropped > 0) extraNotes.push("unsupported-css: unsafe DOM attribute dropped");
+  if (attrDiff.truncated) extraNotes.push("budget-truncated: attribute state cap reached");
+  if (vars.droppedReserved > 0) extraNotes.push("unsupported-css: reserved GSAP option key dropped");
+
+  if (interaction.action === "pointer-path") {
+    const pointerTiming = isRecord(interaction.timing)
+      ? (interaction.timing as unknown as MotionTiming)
+      : null;
+    if (clampStaggerMs(pointerTiming?.staggerMs, col) !== null) {
+      col.addGap("unsupported-css");
+      col.warn("pointer-path stagger is not representable; ignored");
+      extraNotes.push("unsupported-css: pointer-path stagger ignored");
+    }
+    if (forward.iterations !== null && forward.iterations !== 1) {
+      col.addGap("unsupported-css");
+      col.warn("pointer-path iterations are not representable; ignored");
+      extraNotes.push("unsupported-css: pointer-path iterations ignored");
+    }
+    if (forward.direction !== null && forward.direction !== "normal") {
+      col.addGap("unsupported-css");
+      col.warn("pointer-path animation direction is not representable; ignored");
+      extraNotes.push("unsupported-css: pointer-path animation direction ignored");
+    }
+    const comments = buildGapComments(diff, forward, reverse, false, "//", extraNotes);
+    if (!targetSelector || !triggerSelector) {
+      col.addGap("interaction-unreachable");
+      col.warn("interaction selector rejected");
+      return {
+        target: "gsap",
+        css,
+        js: noopJs(indent, [...comments, "// interaction-unreachable: unsafe selector rejected"]),
+        warnings: col.warnings.slice(),
+        gaps: col.gaps.slice(),
+      };
+    }
+    return synthesizePointerPathOutput(
+      interaction,
+      diff,
+      attrDiff,
+      vars.fromVars,
+      forward,
+      reverse,
+      targetSelector,
+      css,
+      indent,
+      col,
+      comments,
+    );
+  }
+
+  const forwardLoopParts = buildGsapLoop(forward, col, extraNotes);
+  const reverseLoopParts =
+    reverse && reverse !== forward ? buildGsapLoop(reverse, col, extraNotes) : forwardLoopParts;
+  const timing = isRecord(interaction.timing)
+    ? (interaction.timing as unknown as MotionTiming)
+    : null;
+  const staggerMs = clampStaggerMs(timing?.staggerMs, col);
+  const staggerSec = staggerMs !== null ? seconds(staggerMs) : undefined;
+  const segments = buildGsapChannelSegments(interaction, forward, col);
+  const comments = buildGapComments(diff, forward, reverse, false, "//", extraNotes);
+  if (!targetSelector || !triggerSelector) {
     col.addGap("interaction-unreachable");
     col.warn("interaction selector rejected");
     return {
@@ -1513,25 +2580,20 @@ const synthesizeGsapOutput = (
       gaps: col.gaps.slice(),
     };
   }
-  if (interaction.action === "pointer-path") {
-    return synthesizePointerPathOutput(
-      interaction,
-      diff,
-      forward,
-      reverse,
-      targetSelector,
-      css,
-      indent,
-      col,
-      comments,
-    );
-  }
   return synthesizeGsapEventsOutput(
     interaction,
     diff,
+    attrDiff,
+    vars.fromVars,
+    vars.toVars,
+    segments,
     forward,
     reverse,
+    forwardLoopParts,
+    reverseLoopParts,
+    staggerSec,
     targetSelector,
+    triggerSelector,
     css,
     indent,
     col,
