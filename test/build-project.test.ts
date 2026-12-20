@@ -17,9 +17,12 @@ import {
   parseRebuildSections,
   readDocumentAttrs,
   splitBuild,
+  splitRehost,
   splitStyles,
+  stripExecutableScripts,
 } from "../src/build-project.js";
 import { emitNext } from "../src/emit-next.js";
+import { JS_SCRIPT_TYPES } from "../src/html-parse.js";
 import { buildMotionManifest } from "../src/motion-manifest.js";
 
 const FIXTURES = join(__dirname, "fixtures", "build-project");
@@ -178,6 +181,95 @@ describe("extractScripts", () => {
       </head></html>`,
     );
     expect(scripts.inlineJs).toBe("window.__page = 1;");
+  });
+});
+
+describe("WHATWG JavaScript MIME type classification", () => {
+  const WHATWG_JS_TYPES = [
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+  ];
+
+  it("shared set contains the complete WHATWG JavaScript MIME list", () => {
+    for (const type of WHATWG_JS_TYPES) expect(JS_SCRIPT_TYPES.has(type), type).toBe(true);
+    expect(JS_SCRIPT_TYPES.has("")).toBe(true);
+    expect(JS_SCRIPT_TYPES.has("module")).toBe(true);
+    for (const type of ["importmap", "text/template", "application/ld+json", "text/plain", "application/json"]) {
+      expect(JS_SCRIPT_TYPES.has(type), type).toBe(false);
+    }
+  });
+
+  it("extractScripts classifies every JavaScript MIME type as page JS, not data", () => {
+    const body = WHATWG_JS_TYPES.map((type, i) => `<script type="${type}">window.__js${i} = 1;</script>`).join("");
+    const scripts = extractScripts(
+      `<html><head><script type="text/jscript">window.__headJs = 1;</script></head><body>${body}<script type="application/ld+json">{}</script></body></html>`,
+    );
+    expect(scripts.inlineJs).toContain("window.__headJs = 1;");
+    for (let i = 0; i < WHATWG_JS_TYPES.length; i += 1) {
+      expect(scripts.inlineJs).toContain(`window.__js${i} = 1;`);
+    }
+    expect(scripts.inlineJs).not.toContain("{}");
+    expect(scripts.bodyScripts.filter((b) => b.kind === "inline")).toHaveLength(WHATWG_JS_TYPES.length);
+    expect(scripts.bodyScripts.filter((b) => b.kind === "raw")).toHaveLength(1);
+  });
+
+  it("rehost moves text/jscript and variant scripts into the loader, out of the shell", () => {
+    const html = `<!doctype html><html><head><script type="text/jscript">window.__headJs = 1;</script></head><body><main id="main"><section id="a"><script type="application/x-javascript">window.__bodyJs = 1;</script>A</section><section id="b">B</section></main></body></html>`;
+    const rehost = splitRehost(html);
+    expect(rehost).not.toBeNull();
+    expect(rehost!.headScripts.map((s) => (s.kind === "inline" ? s.js : s.src))).toContain("window.__headJs = 1;");
+    expect(rehost!.scripts.map((s) => (s.kind === "inline" ? s.js : s.src))).toContain("window.__bodyJs = 1;");
+    expect(rehost!.shell).not.toContain("window.__headJs");
+    expect(rehost!.shell).not.toContain("window.__bodyJs");
+    const split = splitBuild(html);
+    expect(split.scripts.inlineJs).toContain("window.__headJs = 1;");
+    expect(split.scripts.inlineJs).toContain("window.__bodyJs = 1;");
+    const next = Object.fromEntries(emitNext(split, "unused", "x").files.map((f) => [f.path, f.content]));
+    expect(next["app/layout.tsx"]).toContain("window.__headJs = 1;");
+    expect(next["components/SiteScripts.tsx"]).toContain("window.__bodyJs = 1;");
+    expect(next["app/layout.tsx"]).not.toContain('<script type="text/jscript">window.__headJs');
+  });
+
+  it("authored mode and stripExecutableScripts drop executable legacy-MIME scripts", () => {
+    for (const type of [
+      "text/jscript",
+      "application/x-javascript",
+      "text/livescript",
+      "text/javascript1.5",
+      "text/x-javascript",
+      "application/x-ecmascript",
+    ]) {
+      expect(
+        stripExecutableScripts(`<div><script type="${type}">x</script><script type="application/ld+json">{}</script></div>`),
+      ).toBe(`<div><script type="application/ld+json">{}</script></div>`);
+      const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><p>x</p><script type="${type}">window.__pwn = 1;</script><script type="application/ld+json">{"keep":1}</script></section><script type="${type}">window.__tail = 2;</script></body></html>`;
+      const split = splitBuild(html);
+      expect(split.scripts.inlineJs).toContain("window.__pwn = 1;");
+      const motion = { manifest: buildMotionManifest(split), authored: true };
+      for (const files of [
+        emitNext(split, "", "x", motion).files,
+        emitVite(split, "", "x", motion).files,
+        emitAstro(split, "", "x", motion).files,
+      ]) {
+        const text = JSON.stringify(files);
+        expect(text, type).not.toContain("__pwn");
+        expect(text, type).not.toContain("__tail");
+      }
+    }
   });
 });
 

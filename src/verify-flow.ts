@@ -213,17 +213,27 @@ const hexCasePattern = (encoded: string): string =>
     return out;
   });
 
+// Every character matches its literal form and its percent-encoded UTF-8 bytes
+// (including unreserved characters such as "a" -> %61); spaces also match the
+// application/x-www-form-urlencoded "+" form.
 const secretPattern = (secret: string): string => {
   let pattern = "";
   for (const char of Array.from(secret)) {
-    const literal = escapeRegexChar(char);
+    const alternatives = [escapeRegexChar(char)];
     let encoded = char;
     try {
       encoded = encodeURIComponent(char);
     } catch {
       encoded = char;
     }
-    pattern += encoded !== char ? `(?:${hexCasePattern(encoded)}|${literal})` : literal;
+    if (encoded !== char) {
+      alternatives.push(hexCasePattern(encoded));
+    } else if (char.charCodeAt(0) <= 0x7f) {
+      const hex = char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
+      alternatives.push(hexCasePattern(`%${hex}`));
+    }
+    if (char === " ") alternatives.push("\\+");
+    pattern += alternatives.length > 1 ? `(?:${alternatives.join("|")})` : alternatives[0];
   }
   return pattern;
 };

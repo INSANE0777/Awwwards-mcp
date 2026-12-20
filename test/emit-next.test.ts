@@ -1246,3 +1246,82 @@ describe("htmlToJsx comments stay tokenized in data state only", () => {
     expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
   });
 });
+
+describe("htmlToJsx spec-parser classification (parse5 tree)", () => {
+  it("bogus comments, DOCTYPE and processing instructions never become live scripts", () => {
+    for (const input of [
+      "<!x <script>window.__hits=1</script>>",
+      "<?x <script>window.__hits=1</script>>",
+      "<!DOCTYPE <script>window.__hits=1</script>>",
+    ]) {
+      const out = htmlToJsx(input);
+      expect(out).not.toMatch(/<\s*\/?\s*script\b/i);
+      expect(out).not.toContain("__hits=1</script>");
+      expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+    }
+  });
+
+  it("foreign CDATA is emitted as escaped text, not live script markup", () => {
+    for (const input of [
+      "<svg><![CDATA[<script>window.__hits=1</script>]]></svg>",
+      "<math><![CDATA[<script>window.__hits=1</script>]]></math>",
+    ]) {
+      const out = htmlToJsx(input);
+      expect(out).not.toMatch(/<\s*\/?\s*script\b/i);
+      expect(out).toContain("&lt;script&gt;");
+      expect(transpileErrors(`const a = <div>${out}</div>;`, "x.tsx")).toEqual([]);
+    }
+  });
+
+  it("section, head and rehost conversions escape non-element script text", () => {
+    const payload = "<!x <script>window.__hits=1</script>>";
+    for (const shape of ["rebuild", "rehost", "opaque"]) {
+      const html =
+        shape === "rebuild"
+          ? `<!doctype html><html><head><title>x</title></head><body><section class="c-0">${payload}</section></body></html>`
+          : shape === "rehost"
+            ? `<!doctype html><html><head><title>x</title></head><body><main id="main"><section id="a">${payload}</section><section id="b">B</section></main></body></html>`
+            : `<!doctype html><html><head><title>x</title></head><body><section class="x">${payload}</section><section class="y">y</section></body></html>`;
+      const files = byPath(nextByName(html));
+      for (const [path, content] of Object.entries(files)) {
+        expect(content, `${shape}:${path}`).not.toMatch(/<\s*script\b[^>]*>[^<]*__hits/);
+        expect(content, `${shape}:${path}`).not.toContain("__hits=1</script>");
+        if (path.endsWith(".tsx")) expect(transpileErrors(content, path.split("/").pop() ?? "x.tsx")).toEqual([]);
+      }
+    }
+
+    const rehost = `<!doctype html><html><head><title>${payload}</title></head><body><main id="main"><section id="a">A</section><section id="b">B</section></main>${payload}</body></html>`;
+    const rf = byPath(nextByName(rehost));
+    expect(rf["app/layout.tsx"]).toContain("&lt;script&gt;window.__hits=1&lt;/script&gt;");
+    expect(rf["app/layout.tsx"]).not.toMatch(/<script[^>]*>[^<]*__hits/);
+    expect(rf["app/page.tsx"]).toContain("window.__hits=1&gt;");
+    expect(rf["app/page.tsx"]).not.toMatch(/<script\b/);
+  });
+
+  it("abrupt/bang-closed comments cannot synthesize a marker and re-inject a style", () => {
+    for (const comment of ["<!-->", "<!--->", "<!--x--!>"]) {
+      const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><style>.x{color:red}</style><p>@@A${comment}W_STYLE_0@@ --></p></section></body></html>`;
+      const s1 = byPath(nextByName(html))["components/Section01.tsx"] ?? "";
+      expect(s1.match(/<style\b/g) ?? [], comment).toHaveLength(1);
+      expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+    }
+  });
+
+  it("classifies legacy JavaScript MIME types as executable section scripts", () => {
+    for (const type of [
+      "text/jscript",
+      "application/x-javascript",
+      "text/livescript",
+      "text/javascript1.5",
+      "text/x-javascript",
+      "application/x-ecmascript",
+    ]) {
+      const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><p>x</p><script type="${type}">window.__legacyJs=1;</script></section></body></html>`;
+      const s1 = byPath(nextByName(html))["components/Section01.tsx"] ?? "";
+      expect(s1, type).toContain("dangerouslySetInnerHTML");
+      expect(s1, type).toContain("window.__legacyJs=1;");
+      expect(s1, type).not.toContain(`type="${type}"`);
+      expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+    }
+  });
+});

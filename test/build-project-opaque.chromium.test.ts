@@ -124,6 +124,12 @@ if (!browser && REQUIRED) {
       ["S3 foreign root unquoted trailing slash", `<svg foo=bar/><script><img src=x onerror="window.__hits=1"></script>`],
       // S4: CDATA in foreign content is text, not an HTML tag opener.
       ["S4 foreign CDATA then breakout", `<svg><![CDATA[x></svg>]]><script><img onerror="window.__hits=1"></script></svg>`],
+      ["bogus comment embedded script", `<!x <script>window.__hits=1</script>>`],
+      ["DOCTYPE embedded script", `<!DOCTYPE <script>window.__hits=1</script>>`],
+      ["processing-instruction embedded script", `<?x <script>window.__hits=1</script>>`],
+      ["foreign CDATA embedded script", `<svg><![CDATA[<script>window.__hits=1</script>]]></svg>`],
+      ["marker abrupt comment <!-->", `<style>.x{color:red}</style><p>@@A<!-->W_STYLE_0@@ --></p><img src=x onerror="window.__hits=1">`],
+      ["marker bang comment --!>", `<style>.x{color:red}</style><p>@@A<!--x--!>W_STYLE_0@@ --></p><img src=x onerror="window.__hits=1">`],
     ];
 
     for (const [label, payload] of bypasses) {
@@ -182,6 +188,14 @@ if (!browser && REQUIRED) {
       ["S5 script end tag trailing slash", `<script></script/><img src=x onerror="window.__hits=1"></script>`],
       ["S5 svg script foreign content", `<svg><script><img src=x onerror="window.__hits=1"></script></svg>`],
       ["S5 svg style foreign content", `<svg><style><img src=x onerror="window.__hits=1"></style></svg>`],
+      ["bogus comment embedded script", `<!x <script>window.__hits=1</script>>`],
+      ["DOCTYPE embedded script", `<!DOCTYPE <script>window.__hits=1</script>>`],
+      ["processing-instruction embedded script", `<?x <script>window.__hits=1</script>>`],
+      ["foreign CDATA embedded script", `<svg><![CDATA[<script>window.__hits=1</script>]]></svg>`],
+      ["math foreign CDATA embedded script", `<math><![CDATA[<script>window.__hits=1</script>]]></math>`],
+      ["marker abrupt comment <!-->", `<style>.x{color:red}</style><p>@@A<!-->W_STYLE_0@@ --></p>`],
+      ["marker abrupt comment <!--->", `<style>.x{color:red}</style><p>@@A<!--->W_STYLE_0@@ --></p>`],
+      ["marker bang comment --!>", `<style>.x{color:red}</style><p>@@A<!--x--!>W_STYLE_0@@ --></p>`],
     ];
 
     for (const [label, payload] of jsxPayloads) {
@@ -201,6 +215,20 @@ if (!browser && REQUIRED) {
         }
       });
     }
+
+    it("abrupt/bang comment marker payloads inject only one style into rendered markup", { timeout: 60_000 }, async () => {
+      for (const comment of ["<!-->", "<!--->", "<!--x--!>"]) {
+        const payload = `<style>.x{color:red}</style><p>@@A${comment}W_STYLE_0@@ --></p>`;
+        for (const [label, source] of [
+          ["rebuild", rebuildSource(payload)],
+          ["rehost", rehostSource(payload)],
+        ] as const) {
+          const markup = sectionMarkup(source);
+          if (label === "rebuild") expect(markup.match(/<style\b/g) ?? [], comment).toHaveLength(1);
+          expect(markup).not.toMatch(/<\s*\/?\s*script\b/i);
+        }
+      }
+    });
 
     it("S5 head raw end tags: pinned/style extraction does not leak a raw handler into the Next layout", { timeout: 60_000 }, async () => {
       const source = `<!doctype html><html><head><title>t</title><style>.c-0 p { color: red; }</style x><link rel="stylesheet" href="https://cdn.test/remote.css"><img src=x onerror="window.__hits=1"></style></head><body><section class="c-0"><p>x</p></section></body></html>`;

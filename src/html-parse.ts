@@ -10,9 +10,11 @@ import {
   parseFragment,
   Parser,
   serialize,
+  Token as TokenModule,
   type DefaultTreeAdapterTypes,
   type ParserOptions,
   type Token,
+  type TokenHandler,
 } from "parse5";
 
 export const HTML_NAMESPACE = parse5Html.NS.HTML;
@@ -50,6 +52,111 @@ export function parseHtmlFragment(
     html,
     parserOptions(options.sourceCodeLocationInfo === true),
   );
+}
+
+const VALID_RAW_TAG_NAME = /^[a-zA-Z][a-zA-Z0-9-]*$/;
+type RecordedToken = Token.TagToken | Token.CommentToken | Token.DoctypeToken | Token.CharacterToken;
+
+class CapturingFragmentParser extends Parser<DefaultTreeAdapterTypes.DefaultTreeAdapterMap> {
+  readonly selfClosingStarts = new Set<number>();
+  readonly tokenSpans: Array<{ start: number; end: number }> = [];
+  readonly invalidEndTags: Array<{ start: number; end: number }> = [];
+
+  constructor(
+    options?: ParserOptions<DefaultTreeAdapterTypes.DefaultTreeAdapterMap>,
+    document?: DefaultTreeAdapterTypes.Document,
+    fragmentContext?: Parse5Element | null,
+    scriptHandler?: null | ((pendingScript: Parse5Element) => void),
+  ) {
+    super(options, document, fragmentContext, scriptHandler);
+    const parser = this;
+    const record = (token: RecordedToken): void => {
+      const loc = token.location;
+      if (!loc || loc.endOffset <= loc.startOffset) return;
+      const span = { start: loc.startOffset, end: loc.endOffset };
+      parser.tokenSpans.push(span);
+      if (token.type === TokenModule.TokenType.START_TAG && token.selfClosing) {
+        parser.selfClosingStarts.add(span.start);
+      }
+      if (token.type === TokenModule.TokenType.END_TAG && !VALID_RAW_TAG_NAME.test(token.tagName)) {
+        parser.invalidEndTags.push(span);
+      }
+    };
+    // Tokenizer-level spans are recorded once per token (Parser.on* hooks are
+    // re-entered when an insertion mode reprocesses a token).
+    const tokenizer = this.tokenizer as unknown as { handler: TokenHandler };
+    const inner = tokenizer.handler;
+    tokenizer.handler = {
+      onComment: (token) => { record(token); inner.onComment(token); },
+      onDoctype: (token) => { record(token); inner.onDoctype(token); },
+      onStartTag: (token) => { record(token); inner.onStartTag(token); },
+      onEndTag: (token) => { record(token); inner.onEndTag(token); },
+      onEof: (token) => inner.onEof(token),
+      onCharacter: (token) => { record(token); inner.onCharacter(token); },
+      onNullCharacter: (token) => { record(token); inner.onNullCharacter(token); },
+      onWhitespaceCharacter: (token) => { record(token); inner.onWhitespaceCharacter(token); },
+      onParseError: parser.onParseError,
+    };
+  }
+}
+
+export interface HtmlTreeMeta {
+  selfClosingStarts: ReadonlySet<number>;
+  tokenSpans: ReadonlyArray<{ start: number; end: number }>;
+  invalidEndTags: ReadonlyArray<{ start: number; end: number }>;
+}
+
+/** Document parse with source locations plus tokenizer token metadata. */
+export function parseHtmlDocumentWithMeta(html: string): HtmlTreeMeta & { document: Parse5Parent } {
+  const parser = new CapturingFragmentParser(parserOptions(true));
+  parser.tokenizer.write(html, true);
+  return {
+    document: parser.document,
+    selfClosingStarts: parser.selfClosingStarts,
+    tokenSpans: parser.tokenSpans,
+    invalidEndTags: parser.invalidEndTags,
+  };
+}
+
+/** Fragment parse (template context by default, so table parts/scripts keep roots). */
+export function parseHtmlFragmentWithMeta(html: string, contextTag = "template"): HtmlTreeMeta & { fragment: Parse5Fragment } {
+  const parser = (
+    CapturingFragmentParser as unknown as typeof Parser
+  ).getFragmentParser(createContext(contextTag, HTML_NAMESPACE), parserOptions(true)) as unknown as CapturingFragmentParser;
+  parser.tokenizer.write(html, true);
+  return {
+    fragment: parser.getFragment(),
+    selfClosingStarts: parser.selfClosingStarts,
+    tokenSpans: parser.tokenSpans,
+    invalidEndTags: parser.invalidEndTags,
+  };
+}
+
+// Text runs (source slices and decoded values) with comments/elements removed,
+// so callers can detect text that would become contiguous after parsing.
+export function htmlTextRuns(html: string): string[] {
+  const fragment = parseHtmlFragment(html, { sourceCodeLocationInfo: true });
+  let rawRun = "";
+  let valueRun = "";
+  const visit = (parent: Parse5Parent): void => {
+    for (const node of parent.childNodes) {
+      if (node.nodeName === "#text") {
+        const text = node as DefaultTreeAdapterTypes.TextNode;
+        valueRun += text.value;
+        const loc = text.sourceCodeLocation;
+        rawRun += loc ? html.slice(loc.startOffset, loc.endOffset) : text.value;
+        continue;
+      }
+      if (!isHtmlElementNode(node)) continue;
+      if (node.namespaceURI === HTML_NAMESPACE && node.tagName.toLowerCase() === "template") {
+        const template = node as DefaultTreeAdapterTypes.Template;
+        if (template.content) visit(template.content);
+      }
+      visit(node);
+    }
+  };
+  visit(fragment);
+  return [rawRun, valueRun];
 }
 
 /** Parse a complete document (html/head/body tree). */
@@ -303,11 +410,25 @@ export const SVG_TAG_NAMES = new Map<string, string>([
   ["fedropshadow", "feDropShadow"],
 ]);
 
+// Missing/empty type and `module` execute as scripts, plus the full WHATWG
+// JavaScript MIME type list (mimesniff "JavaScript MIME type" essence set).
 export const JS_SCRIPT_TYPES = new Set([
   "",
   "module",
-  "text/javascript",
-  "application/javascript",
-  "text/ecmascript",
   "application/ecmascript",
+  "application/javascript",
+  "application/x-ecmascript",
+  "application/x-javascript",
+  "text/ecmascript",
+  "text/javascript",
+  "text/javascript1.0",
+  "text/javascript1.1",
+  "text/javascript1.2",
+  "text/javascript1.3",
+  "text/javascript1.4",
+  "text/javascript1.5",
+  "text/jscript",
+  "text/livescript",
+  "text/x-ecmascript",
+  "text/x-javascript",
 ]);

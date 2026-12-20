@@ -28,6 +28,9 @@ describe("sanitizeWarning bare-ref redaction", () => {
       ["asset not found: sub/a.css?token=a,b(secret)", "sub/a.css"],
       ["asset not found: sub/a.css#frag(secret),more", "sub/a.css"],
       ["asset not found: ./assets/key(1).png?token=secret", "./assets/key(1).png"],
+      [`asset not found: assets/x.png?token="SECRET`, "assets/x.png"],
+      ["asset not found: assets/x.png?token='SECRET", "assets/x.png"],
+      ["asset not found: assets/x.png?token=`SECRET", "assets/x.png"],
     ] as const) {
       const warning = sanitizeWarning(message);
       expect(warning).not.toContain("secret");

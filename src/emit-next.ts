@@ -40,10 +40,13 @@ import {
   attrOf,
   hasAttr,
   HTML_NAMESPACE,
+  htmlTextRuns,
   isHtmlElementNode,
   JS_SCRIPT_TYPES,
   MATHML_NAMESPACE,
+  parseHtmlDocumentWithMeta,
   parseHtmlFragment,
+  parseHtmlFragmentWithMeta,
   scanHeadElements,
   scanHtmlElements,
   serializeHtmlFragment,
@@ -51,6 +54,8 @@ import {
   SVG_NAMESPACE,
   SVG_TAG_NAMES,
   type HtmlElementInfo,
+  type Parse5Element,
+  type Parse5Node,
   type Parse5Parent,
 } from "./html-parse.js";
 
@@ -434,177 +439,232 @@ const hasPreservedWhitespace = (attrs: ParsedAttr[]): boolean =>
  * Pure + deterministic: generator HTML → JSX text (kit jsx.mjs port). Optional
  * `warn` receives one message per dropped inline on* handler.
  */
-// End offset of an HTML comment token starting at `start` ("<!--"). Handles
-// the browser's abrupt closings (<!-->, <!--->) and --!> without touching text
-// inside tags/attributes (comments are only tokens in data state, never inside
-// a tag name or quoted attribute value).
-const htmlCommentEnd = (source: string, start: number): number => {
-  let k = start + 4;
-  if (source[k] === ">") return k + 1;
-  if (source[k] === "-" && source[k + 1] === ">") return k + 2;
-  while (k < source.length) {
-    if (source.startsWith("-->", k)) return k + 3;
-    if (source.startsWith("--!>", k)) return k + 4;
-    k += 1;
+const escapeHexMarkup = (raw: string): string => {
+  let escaped = "";
+  for (let k = 0; k < raw.length; k += 1) {
+    escaped += `&#x${(raw.charCodeAt(k) >>> 0).toString(16)};`;
   }
-  return source.length;
+  return escaped;
 };
 
+const escapePreserveMarkup = (raw: string): string => {
+  let escaped = "";
+  for (let k = 0; k < raw.length; k += 1) {
+    escaped += `\\u${(raw.charCodeAt(k) >>> 0).toString(16).padStart(4, "0")}`;
+  }
+  return `{"${escaped}"}`;
+};
+
+const escapeJsxRawText = (raw: string): string =>
+  raw
+    .replace(/</g, "&lt;")
+    .replace(/\{/g, "&#123;")
+    .replace(/\}/g, "&#125;")
+    .replace(/>/g, "&gt;");
+
+const escapeDecodedText = (text: string): string =>
+  text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/\{/g, "&#123;")
+    .replace(/\}/g, "&#125;")
+    .replace(/>/g, "&gt;");
+
+// Parse5 tree walk: comments/bogus comments/DOCTYPE/PI/foreign CDATA/raw-text
+// states/namespaces are decided by the spec parser, so only elements the
+// browser parser actually built can become JSX tags. Source slices keep the
+// existing attribute/entity spelling conventions for well-formed markup.
 export function htmlToJsx(html: string, warn?: (message: string) => void, options?: HtmlToJsxOptions): string {
-  // Keep raw source; HTML comments are skipped only as data-state tokens (a
-  // comment-like run inside an attribute value is literal text, and
-  // comment-split tag names must not re-join into executable JSX tags).
-  const noComments = String(html ?? "");
+  const source = String(html ?? "");
+  if (source === "") return "";
+  // Document parsing keeps <html>/<head>/<body>/<frameset>; template-context
+  // fragment parsing keeps table parts (<tbody>/<tr>/<td>, ...) as roots.
+  const rootTag = /^(?:\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>)*<([a-zA-Z][a-zA-Z0-9-]*)/.exec(source)?.[1]?.toLowerCase();
+  const useDocument =
+    /^\s*<!doctype/i.test(source) ||
+    rootTag === "html" ||
+    rootTag === "head" ||
+    rootTag === "body" ||
+    rootTag === "frameset";
+  const parsed = useDocument
+    ? parseHtmlDocumentWithMeta(source)
+    : parseHtmlFragmentWithMeta(source, "template");
+  const root = "document" in parsed ? parsed.document : parsed.fragment;
+  const { selfClosingStarts, tokenSpans, invalidEndTags } = parsed;
   let out = "";
-  let i = 0;
-  // One frame per open non-void element carries whether its text preserves
-  // whitespace, so closing a nested same-tag element pops only its own frame.
-  const frames: Array<{ tag: string; fixed: string; preserve: boolean }> = [];
-  const inPreserve = (): boolean => frames.some((f) => f.preserve);
-  const emitEscapedMarkup = (raw: string): void => {
+  let forceHexNextText = false;
+  const emitMarkupEscape = (raw: string, preserve: boolean): void => {
     if (raw === "") return;
-    // Escape every code unit (entities in text, \u escapes in a JS string) so
-    // hostile tag-name bytes can neither form JSX syntax nor survive verbatim.
-    if (inPreserve()) {
-      let escaped = "";
-      for (let k = 0; k < raw.length; k += 1) {
-        escaped += `\\u${(raw.charCodeAt(k) >>> 0).toString(16).padStart(4, "0")}`;
-      }
-      out += `{"${escaped}"}`;
+    out += preserve ? escapePreserveMarkup(raw) : escapeHexMarkup(raw);
+  };
+  const emitTextNode = (node: Parse5Node, preserve: boolean, inTextarea: boolean): void => {
+    const value = (node as Parse5Node & { value: string }).value;
+    if (value === "") return;
+    if (forceHexNextText) {
+      forceHexNextText = false;
+      out += escapeHexMarkup(value);
       return;
     }
-    let escaped = "";
-    for (let k = 0; k < raw.length; k += 1) {
-      escaped += `&#x${(raw.charCodeAt(k) >>> 0).toString(16)};`;
-    }
-    out += escaped;
-  };
-  const emitText = (text: string): void => {
-    if (text === "") return;
-    if (inPreserve()) {
-      const decoded = decodeHTML(normalizeNewlines(text));
-      if (decoded !== "") out += `{${markerSafeJson(decoded)}}`;
+    if (inTextarea || preserve) {
+      out += `{${markerSafeJson(value)}}`;
       return;
     }
-    out += text.replace(/\{/g, "&#123;").replace(/\}/g, "&#125;").replace(/>/g, "&gt;");
+    const loc = node.sourceCodeLocation;
+    if (loc) {
+      const raw = source.slice(loc.startOffset, loc.endOffset);
+      if (raw !== "") {
+        const normalized = normalizeNewlines(raw);
+        if (normalized === value || decodeHTML(normalized) === value) {
+          out += escapeJsxRawText(raw);
+          return;
+        }
+      }
+    }
+    // CDATA/merged-token text (or any slice that does not round-trip) is
+    // emitted from the parser's decoded value, fully escaped.
+    out += escapeDecodedText(value);
   };
-  while (i < noComments.length) {
-    const lt = noComments.indexOf("<", i);
-    if (lt === -1) {
-      emitText(noComments.slice(i));
-      break;
+  const emitElement = (el: Parse5Element, preserve: boolean, forceClose: boolean): void => {
+    const loc = el.sourceCodeLocation;
+    const startTag = loc?.startTag;
+    const closeHere = forceClose || Boolean(loc?.endTag) || options?.closeUnclosed === true;
+    const template = el as Parse5Element & { content?: Parse5Parent };
+    const templateKids = template.content;
+    if (!startTag) {
+      // Implied/synthetic nodes have no source bytes; keep their children.
+      if (templateKids) walkChildren(templateKids, preserve, false, closeHere);
+      else walkChildren(el, preserve, false, closeHere);
+      return;
     }
-    emitText(noComments.slice(i, lt));
-    if (noComments.startsWith("<!--", lt)) {
-      i = htmlCommentEnd(noComments, lt);
-      continue;
+    const rawStart = source.slice(startTag.startOffset, startTag.endOffset);
+    if (!HTML_TAG_NAME.test(el.tagName)) {
+      emitMarkupEscape(rawStart, preserve);
+      forceHexNextText = true;
+      if (templateKids) walkChildren(templateKids, preserve, false, closeHere);
+      else walkChildren(el, preserve, false, closeHere);
+      if (loc?.endTag) emitMarkupEscape(source.slice(loc.endTag.startOffset, loc.endTag.endOffset), preserve);
+      return;
     }
-    let j = lt + 1;
-    const slash = noComments[j] === "/";
-    if (slash) j += 1;
-    if (!/[a-zA-Z]/.test(noComments[j] ?? "")) {
-      // Not a tag (`<` in text): escape it or TSX parses the literal `<` as
-      // the start of an expression/tag; the entity renders identically.
-      out += "&lt;";
-      i = lt + 1;
-      continue;
-    }
-    const nameStart = j;
-    while (j < noComments.length && !/[\s>/]/.test(noComments[j]!)) j += 1;
-    const name = noComments.slice(nameStart, j);
-    if (!HTML_TAG_NAME.test(name)) {
-      // Invalid/hostile tag name: escape it as text instead of emitting raw
-      // tag-name bytes into JSX (which could parse as spread expressions).
-      // Find the candidate's own closing ">" quote-aware so a quoted ">"
-      // inside the hostile name does not split it.
-      let end = lt + 1;
-      let rawQuote = "";
-      for (; end < noComments.length; end += 1) {
-        const ch = noComments[end]!;
-        if (rawQuote !== "") {
-          if (ch === rawQuote) rawQuote = "";
-        } else if (ch === '"' || ch === "'") {
-          rawQuote = ch;
-        } else if (ch === ">") {
-          break;
-        }
-      }
-      const closed = end < noComments.length;
-      emitEscapedMarkup(noComments.slice(lt, closed ? end + 1 : noComments.length));
-      i = closed ? end + 1 : noComments.length;
-      continue;
-    }
-    const tagScan = scanHtmlTag(noComments, lt);
-    if (tagScan.end === -1) {
-      // Unterminated tag (open quote or EOF): neutralize the rest as escaped
-      // text so no raw attribute bytes reach JSX/TSX.
-      emitEscapedMarkup(noComments.slice(lt));
-      break;
-    }
-    const q = tagScan.end;
-    const lower = name.toLowerCase();
-    const fixed =
-      SVG_TAG_FIXES.get(lower) ??
-      (options?.keepSectionMarkers === true && /^Section\d+$/.test(name) ? name : lower);
-    if (slash) {
-      if (!VOID_TAGS.has(lower)) {
-        let match = -1;
-        for (let k = frames.length - 1; k >= 0; k -= 1) {
-          if (frames[k]?.tag === lower) {
-            match = k;
-            break;
-          }
-        }
-        // Unmatched close tags are ignored (browser parse behavior) instead of
-        // emitting a stray JSX closing tag.
-        if (match !== -1) {
-          // Close any still-open inner elements before this outer close so
-          // misnested input still emits valid, balanced JSX.
-          for (let k = frames.length - 1; k >= match; k -= 1) out += `</${frames[k]!.fixed}>`;
-          frames.splice(match);
-        }
-      }
-      i = q + 1;
-      continue;
-    }
-    const selfClosed = tagScan.selfClosing;
-    let body = noComments.slice(j, selfClosed ? tagScan.slash : q);
-    // Only the whitespace *between* attributes normalizes; anything inside a
-    // value is data (a browser keeps "one  two" verbatim).
+    let nameEnd = 1;
+    while (nameEnd < rawStart.length && !/[\s/>]/.test(rawStart[nameEnd] ?? "")) nameEnd += 1;
+    const rawName = rawStart.slice(1, nameEnd);
+    const rawLower = rawName.toLowerCase();
+    const selfClosed = selfClosingStarts.has(startTag.startOffset);
+    const bodyEnd = selfClosed ? rawStart.length - 2 : rawStart.length - 1;
+    const body = rawStart.slice(nameEnd, Math.max(nameEnd, bodyEnd));
     const attrs = parseAttrs(body);
     const converted = attrs
       .map((a) => convertAttr(a, warn, options))
       .filter(Boolean)
       .join(" ");
-    const voidLike = selfClosed || VOID_TAGS.has(lower);
+    const fixed =
+      SVG_TAG_FIXES.get(rawLower) ??
+      (options?.keepSectionMarkers === true && /^Section\d+$/.test(rawName) ? rawName : rawLower);
+    const voidLike = selfClosed || VOID_TAGS.has(rawLower);
     out += `<${fixed}${converted ? " " + converted : ""}${voidLike ? "/>" : ">"}`;
-    i = q + 1;
-    if (voidLike) continue;
-    if (lower === "textarea") {
-      // RCDATA: raw text until </textarea>, entities decoded, no nested tags.
-      const closeRe = /<\/textarea\s*>/gi;
-      closeRe.lastIndex = i;
-      const close = closeRe.exec(noComments);
-      if (close) {
-        let raw = normalizeNewlines(noComments.slice(i, close.index));
-        if (raw.startsWith("\n")) raw = raw.slice(1); // HTML parser drops first LF
-        const decoded = decodeHTML(raw);
-        if (decoded !== "") out += `{${markerSafeJson(decoded)}}`;
-        out += "</textarea>";
-        i = close.index + close[0].length;
+    if (VOID_TAGS.has(rawLower)) return;
+    const childPreserve = preserve || rawLower === "pre" || hasPreservedWhitespace(attrs);
+    const inTextarea = rawLower === "textarea";
+    if (templateKids) walkChildren(templateKids, childPreserve, inTextarea, closeHere);
+    else walkChildren(el, childPreserve, inTextarea, closeHere);
+    // HTML parsers ignore the self-closing flag on non-void elements (e.g.
+    // <Section01 /> markers), so any tree children still follow the tag.
+    if (selfClosed) return;
+    if (closeHere) out += `</${fixed}>`;
+  };
+  const emitNode = (node: Parse5Node, preserve: boolean, inTextarea: boolean, forceClose: boolean): void => {
+    if (node.nodeName === "#text") {
+      emitTextNode(node, preserve, inTextarea);
+      return;
+    }
+    if (!isHtmlElementNode(node)) return;
+    emitElement(node, preserve, forceClose);
+  };
+
+  // Source bytes the tokenizer discarded (unterminated tag at EOF) and
+  // invalid-name end tags never reach the tree. Place them inside the deepest
+  // containing element so a single-root section stays one JSX element.
+  const endTagStarts = new Set<number>();
+  const collectEndTags = (parent: Parse5Parent): void => {
+    for (const node of parent.childNodes) {
+      if (!isHtmlElementNode(node)) continue;
+      const loc = node.sourceCodeLocation;
+      if (loc?.endTag) endTagStarts.add(loc.endTag.startOffset);
+      const template = node as Parse5Element & { content?: Parse5Parent };
+      collectEndTags(template.content ?? node);
+    }
+  };
+  collectEndTags(root);
+  const leftoverSpans: Array<{ start: number; end: number }> = [];
+  let cursor = 0;
+  for (const span of [...tokenSpans].sort((a, b) => a.start - b.start || a.end - b.end)) {
+    if (span.start > cursor) leftoverSpans.push({ start: cursor, end: span.start });
+    if (span.end > cursor) cursor = span.end;
+  }
+  if (cursor < source.length) leftoverSpans.push({ start: cursor, end: source.length });
+  for (const span of invalidEndTags) {
+    if (!endTagStarts.has(span.start)) leftoverSpans.push(span);
+  }
+  leftoverSpans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const leftoversByParent = new Map<Parse5Parent, Array<{ start: number; end: number }>>();
+  const findChildContainer = (
+    container: Parse5Parent,
+    rangeEnd: number,
+    span: { start: number; end: number },
+  ): Parse5Parent | null => {
+    for (const node of container.childNodes) {
+      if (!isHtmlElementNode(node)) continue;
+      const loc = node.sourceCodeLocation;
+      const startTag = loc?.startTag;
+      const template = node as Parse5Element & { content?: Parse5Parent };
+      const kids = (template.content ?? node) as Parse5Parent;
+      if (!startTag) {
+        const found = findChildContainer(kids, rangeEnd, span);
+        if (found) return found;
+        continue;
       }
-      continue;
+      const contentStart = startTag.endOffset;
+      const contentEnd = loc?.endTag ? loc.endTag.startOffset : rangeEnd;
+      if (span.start >= contentStart && span.end <= contentEnd) {
+        return findChildContainer(kids, contentEnd, span) ?? kids;
+      }
     }
-    if (lower === "pre") {
-      // HTML parser drops one leading LF immediately after <pre>.
-      if (noComments.startsWith("\r\n", i)) i += 2;
-      else if (noComments.startsWith("\n", i)) i += 1;
+    return null;
+  };
+  for (const span of leftoverSpans) {
+    const target = findChildContainer(root, source.length, span) ?? root;
+    const list = leftoversByParent.get(target);
+    if (list) list.push(span);
+    else leftoversByParent.set(target, [span]);
+  }
+  const walkChildren = (parent: Parse5Parent, preserve: boolean, inTextarea: boolean, forceClose: boolean): void => {
+    const spans = leftoversByParent.get(parent);
+    let si = 0;
+    const flush = (offset: number): void => {
+      if (!spans) return;
+      while (si < spans.length && spans[si]!.start < offset) {
+        const span = spans[si++]!;
+        emitMarkupEscape(source.slice(span.start, span.end), false);
+      }
+    };
+    for (const node of parent.childNodes) {
+      const loc = node.sourceCodeLocation;
+      const start = loc
+        ? isHtmlElementNode(node)
+          ? (loc as { startTag?: { startOffset: number } }).startTag?.startOffset ?? loc.startOffset
+          : loc.startOffset
+        : undefined;
+      if (start !== undefined) flush(start);
+      emitNode(node, preserve, inTextarea, forceClose);
     }
-    frames.push({ tag: lower, fixed, preserve: lower === "pre" || hasPreservedWhitespace(attrs) });
-  }
-  if (options?.closeUnclosed === true) {
-    for (let k = frames.length - 1; k >= 0; k -= 1) out += `</${frames[k]!.fixed}>`;
-  }
+    if (spans) {
+      while (si < spans.length) {
+        const span = spans[si++]!;
+        emitMarkupEscape(source.slice(span.start, span.end), false);
+      }
+    }
+  };
+  walkChildren(root, false, false, false);
   return out;
 }
 
@@ -698,56 +758,6 @@ const warnHandlersInAttrs = (attrs: string, warn?: (message: string) => void): v
   }
 };
 
-const isHtmlSpace = (ch: string | undefined): boolean =>
-  ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
-
-interface HtmlTagScan {
-  end: number;
-  selfClosing: boolean;
-  slash: number;
-}
-
-// Scanner mirroring the HTML tokenizer's tag/attribute grammar: quotes only
-// delimit values in attribute-value position, `/` before `>` is the
-// self-closing flag only outside unquoted values, and EOF inside a tag is -1.
-const scanHtmlTag = (html: string, start: number): HtmlTagScan => {
-  const len = html.length;
-  let i = start + 1;
-  if (html[i] === "/") i += 1;
-  while (i < len && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">") i += 1;
-  while (i < len) {
-    const ch = html[i]!;
-    if (ch === ">") return { end: i, selfClosing: false, slash: -1 };
-    if (isHtmlSpace(ch)) {
-      i += 1;
-      continue;
-    }
-    if (ch === "/") {
-      if (html[i + 1] === ">") return { end: i + 1, selfClosing: true, slash: i };
-      i += 1;
-      continue;
-    }
-    // Attribute name: the first character is always part of the name (an "="
-    // in before-attribute-name position starts the name, per the tokenizer).
-    i += 1;
-    while (i < len && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">" && html[i] !== "=") i += 1;
-    while (i < len && isHtmlSpace(html[i])) i += 1;
-    if (html[i] === "=") {
-      i += 1;
-      while (i < len && isHtmlSpace(html[i])) i += 1;
-      const q = html[i];
-      if (q === '"' || q === "'") {
-        const close = html.indexOf(q, i + 1);
-        if (close === -1) return { end: -1, selfClosing: false, slash: -1 };
-        i = close + 1;
-      } else if (html[i] !== ">") {
-        while (i < len && !isHtmlSpace(html[i]) && html[i] !== ">") i += 1;
-      }
-    }
-  }
-  return { end: -1, selfClosing: false, slash: -1 };
-};
-
 // Opaque innerHTML goes through parse5's spec-compliant parser/serializer so
 // dropping attrs can never alter tag/attribute boundaries, comments, raw-text
 // states, foreign content or CDATA handling. Inline on* handlers and srcdoc are
@@ -801,12 +811,12 @@ const sectionJsx = (html: string, warn?: (message: string) => void, options?: Ht
   const rawScripts: Array<{ open: string; body: string }> = [];
   const externalScripts: string[] = [];
   const styles: Array<{ css: string; media: string }> = [];
-  // Avoid colliding with a literal "@@AW_...@@" string in the source or in
-  // the comment-stripped source htmlToJsx actually converts (a split comment
-  // can synthesize the marker after stripping).
-  const commentStrippedHtml = String(html ?? "").replace(/<!--[\s\S]*?-->/g, "");
+  // Avoid colliding with any marker-shaped text the spec parser would leave
+  // contiguous in htmlToJsx's output (comments/bogus comments are dropped, so
+  // text on both sides of them joins; attributes stay raw in the source).
+  const markerRuns = [String(html ?? ""), ...htmlTextRuns(String(html ?? ""))];
   let markerPrefix = "@@AW_";
-  while (html.includes(markerPrefix) || commentStrippedHtml.includes(markerPrefix)) markerPrefix += "_";
+  while (markerRuns.some((text) => text.includes(markerPrefix))) markerPrefix += "_";
   const edits: Array<{ start: number; end: number; text: string }> = [];
   for (const el of scanHtmlElements(html)) {
     if (el.namespace !== HTML_NAMESPACE) continue;

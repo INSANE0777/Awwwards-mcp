@@ -19,6 +19,7 @@ import {
   attrOf,
   hasAttr,
   HTML_NAMESPACE,
+  JS_SCRIPT_TYPES,
   removeHtmlRanges,
   scanDocumentTags,
   scanHeadElements,
@@ -42,7 +43,7 @@ export const MAX_WARNING_LENGTH = 500;
 export const sanitizeWarning = (message: string): string => {
   const redacted = redactUrlsInText(message)
     .replace(/\/\/[^\s"'<>`,;)]+/g, (url: string) => redactUrl(url))
-    .replace(/[^\s"'<>`]+[?#][^\s"'<>`]*/g, (token: string) => redactUrl(token));
+    .replace(/[^\s<>]+[?#][^\s<>]*/g, (token: string) => redactUrl(token));
   return redacted.length > MAX_WARNING_LENGTH ? `${redacted.slice(0, MAX_WARNING_LENGTH - 3)}...` : redacted;
 };
 
@@ -151,14 +152,6 @@ export interface Split {
 const GENERIC_CONTAINERS = new Set(["section", "header", "footer", "main", "nav", "aside", "article", "div", "form"]);
 const REBUILD_ROOT_CLASS = /^c-\d+$/;
 const CDN_SRC = /(gsap|scrolltrigger)/i;
-const JS_TYPES = new Set([
-  "",
-  "module",
-  "text/javascript",
-  "application/javascript",
-  "text/ecmascript",
-  "application/ecmascript",
-]);
 const VOID_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
   "link", "meta", "param", "source", "track", "wbr",
@@ -1076,7 +1069,7 @@ export function extractScripts(html: string): ExtractedScripts {
     }
     const type = attrOf(el, "type") ?? "";
     // importmap/ld+json modules are data, not page JS
-    if (!JS_TYPES.has(type.toLowerCase().trim())) {
+    if (!JS_SCRIPT_TYPES.has(type.toLowerCase().trim())) {
       if (!head) bodyScripts.push({ kind: "raw", tag, open: el.open, body: el.body });
       continue;
     }
@@ -1129,7 +1122,7 @@ export const collectHeadTags = (html: string, keptLinksAreBarriers = false): Hea
       continue;
     }
     const type = attrOf(el, "type") ?? "";
-    if (!JS_TYPES.has(type.toLowerCase().trim())) {
+    if (!JS_SCRIPT_TYPES.has(type.toLowerCase().trim())) {
       tags.push({ kind: "raw", tag, open: el.open, body: el.body });
       continue;
     }
@@ -1411,7 +1404,7 @@ export const collectInlineScriptAssetRefs = (html: string): TextAssetRefs => {
   for (const el of scanHtmlElements(html, { mode: "document" })) {
     if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
     if ((attrOf(el, "src") ?? "") !== "") continue;
-    if (!JS_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim())) continue;
+    if (!JS_SCRIPT_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim())) continue;
     const found = collectTextAssetRefs(el.body, true);
     refs.push(...found.refs);
     rejected.push(...found.rejected);
@@ -1589,7 +1582,7 @@ const collectScriptEntries = (html: string): Array<LoaderScript & { head: boolea
       });
       continue;
     }
-    if (!JS_TYPES.has(type)) continue;
+    if (!JS_SCRIPT_TYPES.has(type)) continue;
     const js = el.body.trim();
     if (js !== "") {
       const attrs = el.open.replace(/^<script\b/i, "").replace(/\/?>$/i, "").trim();
@@ -1600,7 +1593,7 @@ const collectScriptEntries = (html: string): Array<LoaderScript & { head: boolea
 };
 
 const isDataScript = (el: HtmlElementInfo): boolean =>
-  el.lowerName === "script" && (attrOf(el, "src") ?? "") === "" && !JS_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim());
+  el.lowerName === "script" && (attrOf(el, "src") ?? "") === "" && !JS_SCRIPT_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim());
 
 // Section components never carry style tags or executable scripts: JS goes to
 // the one loader, CSS to tokens/site. Inline non-JS data scripts (JSON-LD,
@@ -2523,7 +2516,7 @@ const rehostHeadReplay = (
     }
     if (el.lowerName === "script") {
       const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
-      if (JS_TYPES.has(type)) {
+      if (JS_SCRIPT_TYPES.has(type)) {
         const entry = rehost.headScripts[scriptIndex];
         scriptIndex += 1;
         if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptTag(entry, dir, astro));
