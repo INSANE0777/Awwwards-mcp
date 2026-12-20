@@ -129,6 +129,55 @@ describe.skipIf(!available)("observed scroll motion (Chromium)", () => {
     }
   }, 60_000);
 
+  it("matches census nth-of-type indices past 256 same-tag siblings", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      const rows = Array.from(
+        { length: 300 },
+        (_, i) => `<div class="row" data-n="${i + 1}"></div>`,
+      ).join("");
+      await page.setContent(`<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        .row { height: 4px; }
+      </style></head><body>${rows}</body></html>`);
+      await page.evaluate(() => {
+        for (const n of [258, 300]) {
+          const el = document.querySelector(`.row[data-n="${n}"]`)!;
+          el.animate([{ opacity: 1 }, { opacity: 0.5 }], {
+            duration: 1000,
+            fill: "forwards",
+          });
+        }
+      });
+      const scan = (await page.evaluate(SCROLL_CENSUS_SNIPPET)) as {
+        anims: { selector: string }[];
+      };
+      const censusSelectors = scan.anims.map((a) => a.selector);
+      expect(censusSelectors).toEqual([
+        "html>body>div:nth-of-type(258)",
+        "html>body>div:nth-of-type(300)",
+      ]);
+      const key = "__aww_observed_300_siblings_test";
+      const init = (await page.evaluate(OBSERVED_MOTION_INIT_SNIPPET, {
+        key,
+        maxCandidates: 400,
+        props: [],
+        mode: "document",
+      })) as { candidates: { selector: string }[] };
+      const selectors = init.candidates.map((c) => c.selector);
+      expect(selectors).toHaveLength(300);
+      expect(selectors[257]).toBe("html>body>div:nth-of-type(258)");
+      expect(selectors[299]).toBe("html>body>div:nth-of-type(300)");
+      expect(selectors).toEqual(expect.arrayContaining(censusSelectors));
+      expect(new Set(selectors).size).toBe(300);
+      await page.evaluate(OBSERVED_MOTION_CLEANUP_SNIPPET, { key });
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
   it("captures inner-scroller motion with a structural scrollRoot and cleans up", async () => {
     const { chromium } = await import("playwright");
     const browser = await chromium.launch();

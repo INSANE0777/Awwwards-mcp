@@ -43,7 +43,7 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
         .boolean()
         .optional()
         .describe(
-          "token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; it cannot feed build_motion (anims[] is omitted) — use compact=false for that handoff",
+          "token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; it cannot feed build_motion (anims[] is omitted) - use compact=false for that handoff. observed motion (when requested) is also dropped and observedNote is added",
         ),
     })
     .strict(),

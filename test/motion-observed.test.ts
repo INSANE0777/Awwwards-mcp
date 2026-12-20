@@ -264,6 +264,113 @@ describe("observed motion normalization", () => {
     expect((parsed.groups[0]?.selectors ?? []).length).toBeLessThanOrEqual(64);
   });
 
+  it("strips relative query tails from observed labels while keeping #id selectors", () => {
+    const parsed = normalizeObservedMotion({
+      scrollMode: "element",
+      scrollRoot: "div#root?token=SECRET",
+      tracks: [
+        observedTrack({
+          selector: "#a .title?token=SECRET",
+          tag: "div?token=SECRET",
+          staggerGroup: "g?token=SECRET",
+          scrollRoot: "div#own?token=SECRET",
+        }),
+      ],
+      groups: [
+        {
+          id: "grp?token=SECRET",
+          startPx: 0,
+          endPx: 100,
+          selectors: [".x?token=SECRET", "g?token=SECRET", "div#root?token=SECRET"],
+          kind: "stagger",
+        },
+      ],
+    });
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("token=");
+    const track = parsed.tracks[0]!;
+    expect(track.selector).toBe("#a .title");
+    expect(track.tag).toBe("div");
+    expect(track.staggerGroup).toBe("g");
+    expect(track.scrollRoot).toBe("div#own");
+    const group = parsed.groups[0]!;
+    expect(group.id).toBe("grp");
+    expect(group.selectors).toEqual([".x", "g", "div#root"]);
+
+    const rootFallback = normalizeObservedMotion({
+      scrollMode: "element",
+      scrollRoot: "div#root?token=SECRET",
+      tracks: [observedTrack()],
+    });
+    expect(rootFallback.tracks[0]?.scrollRoot).toBe("div#root");
+  });
+
+  it("redacts full input before slicing so long URL userinfo cannot leak as host", () => {
+    const userinfo = `SECRET-${"a".repeat(3000)}`;
+    const selector = `div#https://${userinfo}@example.com/card?token=SECRET`;
+    const style = `url("https://${userinfo}@example.com/f.svg?token=SECRET") blur(2px)`;
+    const parsed = normalizeObservedMotion({
+      tracks: [
+        {
+          selector,
+          startPx: 0,
+          endPx: 100,
+          keyframes: [{ progress: 0, styles: { filter: style } }],
+        },
+      ],
+    });
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("aaaa");
+    const track = parsed.tracks[0]!;
+    expect(track.selector).toBe("div#https://example.com/card");
+    const filter = track.keyframes[0]?.styles.filter ?? "";
+    expect(filter).toBe('url("https://example.com/f.svg") blur(2px)');
+    expect(filter.length).toBeLessThanOrEqual(120);
+  });
+
+  it("redacts props and style keys and drops unsafe CSS property names", () => {
+    const parsed = normalizeObservedMotion({
+      tracks: [
+        {
+          selector: "#a .title",
+          props: [
+            "opacity",
+            "--custom",
+            "https://user:pw@host/k?token=SECRET",
+            "--bad key",
+            "9bad",
+          ],
+          startPx: 0,
+          endPx: 100,
+          keyframes: [
+            {
+              progress: 0,
+              styles: {
+                "--custom": "4px",
+                backgroundColor: "red",
+                "background-image: url(https://user:pw@host/k?token=SECRET)": "x",
+                "https://user:pw@host/k?token=SECRET": "x",
+                "--bad key": "x",
+                "9bad": "x",
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("pw@");
+    const track = parsed.tracks[0]!;
+    expect(track.props).toEqual(["opacity", "--custom"]);
+    const styles = track.keyframes[0]?.styles ?? {};
+    expect(Object.keys(styles).sort()).toEqual(["--custom", "backgroundColor"]);
+    expect(styles["--custom"]).toBe("4px");
+    expect(styles.backgroundColor).toBe("red");
+  });
+
   it("normalizes scrollMode/scrollRoot onto tracks with per-track overrides and redaction", () => {
     const element = normalizeObservedMotion({
       scrollMode: "element",
@@ -499,9 +606,33 @@ describe("observed tracks in motion.manifest.json", () => {
     });
 
     const files = byPath(emitNext(split, "", "x", { manifest, authored: true }).files);
-    expect(files["hooks/useSection01Motion.ts"]).toContain(`scroller: "${root}"`);
-    expect(files["hooks/useSection02Motion.ts"]).toContain(`scroller: "${root}"`);
-    expect(files["hooks/usePageMotion.ts"]).toContain(`scroller: "${root}"`);
+    for (const key of ["hooks/useSection01Motion.ts", "hooks/useSection02Motion.ts", "hooks/usePageMotion.ts"]) {
+      const content = files[key] ?? "";
+      expect(content).toContain(`document.querySelector("${root}")`);
+      expect(content).toContain("return scroller ? { scroller } : {};");
+      expect(content).not.toContain(`scroller: "${root}"`);
+    }
+    for (const path of [
+      "hooks/useSection01Motion.ts",
+      "hooks/useSection02Motion.ts",
+      "hooks/usePageMotion.ts",
+      "components/MotionRoot.tsx",
+    ]) {
+      expect(diagnostics(path, files[path] ?? ""), path).toEqual([]);
+    }
+    for (const emitted of [
+      emitVite(split, "", "x", { manifest, authored: true }),
+      emitAstro(split, "", "x", { manifest, authored: true }),
+    ]) {
+      const webFiles = byPath(emitted.files);
+      for (const path of [
+        "src/animations/section01.js",
+        "src/animations/section02.js",
+        "src/animations/page.js",
+      ]) {
+        expect(diagnostics(path, webFiles[path] ?? ""), path).toEqual([]);
+      }
+    }
     const manifestJson = JSON.parse(files["motion.manifest.json"] ?? "{}") as MotionManifest;
     expect(manifestJson.sections[0]?.triggers[0]).toMatchObject({ scrollMode: "element", scrollRoot: root });
 
@@ -516,6 +647,7 @@ describe("observed tracks in motion.manifest.json", () => {
     const hook = placeholders["hooks/useSection01Motion.ts"] ?? "";
     expect(hook).toContain('"scrollMode":"element"');
     expect(hook).toContain(`"scrollRoot":"${root}"`);
+    expect(diagnostics("hooks/useSection01Motion.ts", hook)).toEqual([]);
 
     // Document mode ignores any stray scrollRoot and emits no scroller.
     const docParsed = normalizeScrollCensus({
@@ -534,7 +666,76 @@ describe("observed tracks in motion.manifest.json", () => {
     const docHook = byPath(emitNext(split, "", "x", { manifest: docManifest, authored: true }).files)[
       "hooks/useSection01Motion.ts"
     ];
-    expect(docHook).not.toContain("scroller:");
+    expect(docHook).not.toContain("scroller");
+  });
+
+  it("redacts raw observed scrollRoot/staggerGroup/selector supplied directly to buildMotionManifest", () => {
+    const split = splitBuild(sample4());
+    for (const [rawRoot, expectedRoot] of [
+      ["div#root?token=SECRET", "div#root"],
+      ["div#https://user:pw@example.com/root?token=SECRET", "div#https://example.com/root"],
+    ] as const) {
+      const parsed = normalizeScrollCensus({
+        anims: [],
+        gsapTriggers: [],
+        observed: {
+          scrollMode: "element",
+          scrollRoot: "div#safe",
+          tracks: [
+            observedTrack({
+              keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+              staggerGroup: "g",
+            }),
+          ],
+        },
+      });
+      if ("error" in parsed) throw new Error(parsed.error);
+      const rawTrack = parsed.census.observedTracks[0]!;
+      rawTrack.selector = "#a .title?token=SECRET";
+      rawTrack.scrollRoot = rawRoot;
+      rawTrack.staggerGroup = "g?token=SECRET";
+      const manifest = buildMotionManifest(split, parsed.census);
+      const trigger = manifest.sections[0]?.triggers[0];
+      expect(trigger).toMatchObject({
+        selector: "#a .title",
+        staggerGroup: "g",
+        scrollMode: "element",
+        scrollRoot: expectedRoot,
+      });
+      const serialized = JSON.stringify(manifest);
+      expect(serialized).not.toContain("SECRET");
+      expect(serialized).not.toContain("pw@");
+    }
+  });
+
+  it("merge ORs pin/scrub across duplicate matching triggers before splicing them", () => {
+    const split = splitBuild(sample4());
+    const parsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [
+        { selector: "#a .title", scrub: false, pin: false, startPx: 0, endPx: 400, vars: {} },
+        { selector: "#a .title", scrub: true, pin: true, startPx: 0, endPx: 900, vars: {} },
+      ],
+      observed: {
+        tracks: [
+          observedTrack({
+            scrub: false,
+            pin: false,
+            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+          }),
+        ],
+      },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    const triggers = manifest.sections[0]?.triggers ?? [];
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]).toMatchObject({
+      selector: "#a .title",
+      pin: true,
+      scrub: true,
+      motionKind: "scrub",
+    });
   });
 });
 
@@ -685,5 +886,129 @@ describe("observed motion skeletons", () => {
     expect(module).toContain("TODO: author steps — one timeline per remaining TRIGGERS entry");
     expect(module).toContain('"#a .subtitle"');
     expect(module).toContain('.fromTo("#a .title"');
+  });
+
+  it("executes generated Next hook and Vite/Astro module with missing/throwing querySelector", () => {
+    const split = splitBuild(sample4());
+    const parsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [],
+      scrubCurves: [],
+      observed: {
+        scrollMode: "element",
+        scrollRoot: "div#scroller",
+        tracks: [
+          observedTrack({
+            scrub: true,
+            pin: true,
+            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+          }),
+        ],
+      },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    const hook = byPath(emitNext(split, "", "x", { manifest, authored: true }).files)["hooks/useSection01Motion.ts"] ?? "";
+    expect(hook).toContain('document.querySelector("div#scroller")');
+
+    const makeEnv = (documentMock: { querySelector: (selector: string) => unknown }) => {
+      const timelineConfigs: Record<string, unknown>[] = [];
+      const gsap = {
+        registerPlugin() {},
+        context(fn: () => void) {
+          fn();
+          return { revert() {} };
+        },
+        timeline(config: unknown) {
+          timelineConfigs.push(config as Record<string, unknown>);
+          const tl = {
+            fromTo() {
+              return tl;
+            },
+            to() {
+              return tl;
+            },
+            from() {
+              return tl;
+            },
+          };
+          return tl;
+        },
+      };
+      const ScrollTrigger = { refresh() {} };
+      const requireMock = (id: string) => {
+        if (id === "react") return { useEffect: (fn: () => void) => fn() };
+        if (id === "gsap") return gsap;
+        if (id === "gsap/ScrollTrigger") return { ScrollTrigger };
+        if (id === "./useSectionMotion") return { prefersReducedMotion: () => false };
+        throw new Error(`unexpected module ${id}`);
+      };
+      return { timelineConfigs, requireMock, documentMock };
+    };
+
+    const executeHook = (source: string, documentMock: { querySelector: (selector: string) => unknown }) => {
+      const js = ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2020,
+          module: ts.ModuleKind.CommonJS,
+          esModuleInterop: true,
+        },
+      }).outputText;
+      const env = makeEnv(documentMock);
+      const exports: Record<string, unknown> = {};
+      new Function("require", "exports", "document", js)(env.requireMock, exports, documentMock);
+      (exports.useSection01Motion as () => void)();
+      return env.timelineConfigs;
+    };
+
+    const executeWebModule = (source: string, documentMock: { querySelector: (selector: string) => unknown }) => {
+      const js = ts.transpileModule(source, {
+        fileName: "section01.js",
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2020,
+          module: ts.ModuleKind.CommonJS,
+          esModuleInterop: true,
+          allowJs: true,
+        },
+      }).outputText;
+      const env = makeEnv(documentMock);
+      const exports: Record<string, unknown> = {};
+      const windowMock = { matchMedia: () => ({ matches: false }) };
+      new Function("require", "exports", "window", "document", js)(
+        env.requireMock,
+        exports,
+        windowMock,
+        documentMock,
+      );
+      (exports.initSection01 as () => () => void)();
+      return env.timelineConfigs;
+    };
+
+    for (const documentMock of [
+      { querySelector: () => null },
+      {
+        querySelector: () => {
+          throw new Error("bad selector");
+        },
+      },
+    ]) {
+      const hookConfigs = executeHook(hook, documentMock);
+      expect(hookConfigs.length).toBeGreaterThan(0);
+      const hookTrigger = (hookConfigs[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger;
+      expect(hookTrigger.trigger).toBe("#a .title");
+      expect(hookTrigger).not.toHaveProperty("scroller");
+
+      for (const emitted of [
+        emitVite(split, "", "x", { manifest, authored: true }),
+        emitAstro(split, "", "x", { manifest, authored: true }),
+      ]) {
+        const webFiles = byPath(emitted.files);
+        const webConfigs = executeWebModule(webFiles["src/animations/section01.js"] ?? "", documentMock);
+        expect(webConfigs.length).toBeGreaterThan(0);
+        const webTrigger = (webConfigs[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger;
+        expect(webTrigger.trigger).toBe("#a .title");
+        expect(webTrigger).not.toHaveProperty("scroller");
+      }
+    }
   });
 });

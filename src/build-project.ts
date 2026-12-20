@@ -42,7 +42,7 @@ import { redactUrl } from "./public-net.js";
 // secret (quotes, backticks, angle brackets, parens) cannot end the scrub
 // early, and opaque data:/blob: payloads collapse to their scheme/mime prefix.
 export const MAX_WARNING_LENGTH = 500;
-const WARNING_URL_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem|data|javascript):|\/\/)/i;
+const WARNING_URL_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto):|\/\/)/i;
 const scrubWarningToken = (token: string): string => {
   const urlMatch = WARNING_URL_RE.exec(token);
   const queryAt = token.search(/[?#]/);
@@ -1663,10 +1663,22 @@ const isMotionCdnPath = (host: string, pathname: string): boolean => {
 };
 
 export const isMotionLibraryScript = (src: string): boolean => {
-  const normalized = String(src ?? "")
-    .trim()
+  // The raw tag attribute can carry HTML entities or C0 controls that the
+  // browser decodes before resolving `src`; decode and apply WHATWG URL
+  // preprocessing before any scheme/allowlist decision.
+  let decoded = "";
+  try {
+    decoded = decodeHTMLAttribute(String(src ?? ""));
+  } catch {
+    decoded = String(src ?? "");
+  }
+  const normalized = decoded
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
     .replace(/[\t\n\r]/g, "");
   if (normalized === "") return false;
+  // Remaining C0 controls / DEL are never valid in a kept library URL and
+  // some URL parsers silently strip them, so reject instead of normalizing.
+  if (/[\u0000-\u001f\u007f]/.test(normalized)) return false;
   let path: string;
   if (/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
     let url: URL;

@@ -541,9 +541,11 @@ describe("rebuild precision documentation", () => {
       "Slow enter transitions spanning multiple samples may read as `scrub`",
       "real `.fromTo` GSAP scrollTrigger timelines",
       "same structural tag/`:nth-of-type` paths as the regular census",
-      "element-mode captures emit `scroller:`",
+      "guarded `document.querySelector` lookup",
       "existing.pin || observed.pin",
       "host-capped with `truncated`/limitations",
+      "host-side on the FULL value before any slicing",
+      "restricted to safe CSS property names",
     ]) {
       expect(docs, claim).toContain(claim);
     }
@@ -557,6 +559,8 @@ describe("rebuild precision documentation", () => {
       "host-capped",
       "mock-GSAP runtime assertions",
       "inner-scroller",
+      "WHATWG C0 preprocessing",
+      "300-sibling",
     ]) {
       expect(section, token).toContain(token);
     }

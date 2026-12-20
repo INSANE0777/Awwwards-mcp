@@ -129,6 +129,7 @@ const MAX_OBSERVED_PROPS = 32;
 const MAX_OBSERVED_GROUP_SELECTORS = 64;
 const MAX_OBSERVED_VALUE_CHARS = 120;
 const MAX_OBSERVED_RAW_ROWS = 600;
+const SAFE_CSS_PROP_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -138,6 +139,15 @@ const finite = (v: unknown): number | null =>
 
 const text = (v: unknown, max = MAX_SELECTOR_CHARS): string =>
   typeof v === "string" ? v.trim().slice(0, max) : "";
+
+// Manifest selector/root labels never carry queries. Redact URLs on the full
+// input before trimming/slicing (pre-clipping can cut userinfo before '@' and
+// leak it as a host), then drop relative query tails while keeping #id selectors.
+const manifestLabel = (v: unknown, max = MAX_SELECTOR_CHARS): string => {
+  const raw =
+    typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  return redactUrlsInText(raw).replace(/\?[\s\S]*$/, "").trim().slice(0, max);
+};
 
 const bool = (v: unknown): boolean => v === true;
 
@@ -165,7 +175,7 @@ const normalizeRows = <T extends { selector: string }>(
   for (const raw of rows) {
     if (out.length >= max) break;
     const row = asRecord(raw);
-    const selector = text(row?.selector);
+    const selector = manifestLabel(row?.selector);
     if (!row || selector === "") {
       skipped += 1;
       continue;
@@ -239,18 +249,16 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
   if (!observed) return { tracks: [], groups: [], warnings };
   const tracksRaw = Array.isArray(observed.tracks) ? observed.tracks : [];
   const groupsRaw = Array.isArray(observed.groups) ? observed.groups : [];
-  // Bound every raw input scan and redact URL/query secrets before slicing so
-  // hostile or oversized observed JSON cannot cost unbounded CPU or leak URLs.
+  // Bound every raw input scan; redact the full input before slicing so a long
+  // URL userinfo cannot be truncated before '@' and leaked as the host.
   const INPUT_FIELD_CAP = 64;
   const STYLE_FIELD_CAP = 32;
-  const boundedString = (v: unknown): string => {
-    if (typeof v === "number" && Number.isFinite(v)) v = String(v);
-    return typeof v === "string" ? v.slice(0, 1000) : "";
+  const observedText = (v: unknown, max = MAX_SELECTOR_CHARS): string => manifestLabel(v, max);
+  const observedStyle = (v: unknown): string => {
+    const raw =
+      typeof v === "number" && Number.isFinite(v) ? String(v) : typeof v === "string" ? v : "";
+    return redactCssUrls(raw).trim().slice(0, MAX_OBSERVED_VALUE_CHARS);
   };
-  const observedText = (v: unknown, max = MAX_SELECTOR_CHARS): string =>
-    redactUrlsInText(boundedString(v)).trim().slice(0, max);
-  const observedStyle = (v: unknown): string =>
-    redactCssUrls(boundedString(v)).trim().slice(0, MAX_OBSERVED_VALUE_CHARS);
   const scrollModeOf = (v: unknown): "document" | "element" | null =>
     v === "document" || v === "element" ? v : null;
   const rootScrollMode = scrollModeOf(observed.scrollMode);
@@ -296,8 +304,8 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
               cappedKeyframes = true;
               break;
             }
-            const key = text(rawKey, MAX_OBSERVED_VALUE_CHARS);
-            if (key === "") continue;
+            const key = observedText(rawKey, MAX_OBSERVED_VALUE_CHARS);
+            if (key === "" || !SAFE_CSS_PROP_RE.test(key)) continue;
             const value = observedStyle(stylesRow[rawKey]);
             if (value === "") continue;
             styles[key] = value;
@@ -323,8 +331,8 @@ export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionPar
     const props: string[] = [];
     if (Array.isArray(row.props)) {
       for (const rawProp of row.props.slice(0, INPUT_FIELD_CAP)) {
-        const prop = text(rawProp, MAX_OBSERVED_VALUE_CHARS);
-        if (prop === "" || props.includes(prop)) continue;
+        const prop = observedText(rawProp, MAX_OBSERVED_VALUE_CHARS);
+        if (prop === "" || !SAFE_CSS_PROP_RE.test(prop) || props.includes(prop)) continue;
         if (props.length >= MAX_OBSERVED_PROPS) break;
         props.push(prop);
       }
@@ -709,7 +717,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
   const observedTracks = Array.isArray(census.observedTracks) ? census.observedTracks : [];
   for (const track of observedTracks) {
     if (!track || typeof track.selector !== "string" || track.selector === "") continue;
-    const index = owner(track.selector);
+    const trackSelector = manifestLabel(track.selector);
+    if (trackSelector === "") continue;
+    const index = owner(trackSelector);
     const list = index === -1 ? pageTriggers : result[index]?.triggers;
     if (!list) continue;
     const keyframes = Array.isArray(track.keyframes)
@@ -718,8 +728,11 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     const props = Array.isArray(track.props) ? [...track.props] : [];
     const scrollMode: MotionTrigger["scrollMode"] =
       track.scrollMode === "element" ? "element" : track.scrollMode === "document" ? "document" : undefined;
-    const rawScrollRoot = scrollMode === "element" ? text(track.scrollRoot) : "";
-    const matches = list.filter((t) => t.selector === track.selector);
+    const rawScrollRoot = scrollMode === "element" ? manifestLabel(track.scrollRoot) : "";
+    const staggerGroup = track.staggerGroup
+      ? manifestLabel(track.staggerGroup, MAX_OBSERVED_VALUE_CHARS)
+      : "";
+    const matches = list.filter((t) => t.selector === trackSelector);
     const existing = matches[0];
     if (existing) {
       existing.durationMs ??= matches.find((t) => t.durationMs !== null)?.durationMs ?? null;
@@ -728,8 +741,8 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       existing.end = track.endPx;
       // Observed one-sample captures report scrub:false/pin:false; never erase
       // pin/scrub the census actually measured on the same trigger.
-      existing.scrub = existing.scrub || track.scrub;
-      existing.pin = existing.pin || track.pin;
+      existing.scrub = existing.scrub || matches.some((t) => t.scrub) || track.scrub;
+      existing.pin = existing.pin || matches.some((t) => t.pin) || track.pin;
       existing.keyframes = keyframes;
       existing.props = props;
       existing.motionKind = existing.scrub ? "scrub" : "enter";
@@ -740,17 +753,17 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         existing.scrollMode = "document";
         delete existing.scrollRoot;
       }
-      if (track.staggerGroup) existing.staggerGroup = track.staggerGroup;
+      if (staggerGroup) existing.staggerGroup = staggerGroup;
       else delete existing.staggerGroup;
       for (const duplicate of matches.slice(1)) {
         const at = list.indexOf(duplicate);
         if (at !== -1) list.splice(at, 1);
       }
-      markAnimated(index, track.selector);
+      markAnimated(index, trackSelector);
       continue;
     }
     add(index, {
-      selector: track.selector,
+      selector: trackSelector,
       start: track.startPx,
       end: track.endPx,
       scrub: track.scrub,
@@ -760,7 +773,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       keyframes,
       props,
       motionKind: track.scrub ? "scrub" : "enter",
-      ...(track.staggerGroup ? { staggerGroup: track.staggerGroup } : {}),
+      ...(staggerGroup ? { staggerGroup } : {}),
       ...(scrollMode ? { scrollMode } : {}),
       ...(rawScrollRoot ? { scrollRoot: rawScrollRoot } : {}),
     });

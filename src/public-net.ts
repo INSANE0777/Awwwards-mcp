@@ -78,6 +78,13 @@ export function redactUrl(value: string): string {
   if (opaque) {
     return redactOpaqueUrl(opaque[1].toLowerCase(), opaque[2]);
   }
+  // Non-hierarchical/opaque schemes carry their payload in the path; new URL
+  // would preserve it (javascript:, vbscript:, mailto: credentials, urn:, tel:).
+  // Collapse them to the scheme prefix rather than leaking arbitrary payloads.
+  const schemeOnly = /^([a-z][a-z0-9+.-]*):([\s\S]*)$/i.exec(raw);
+  if (schemeOnly && !schemeOnly[2]!.startsWith("//")) {
+    return `${schemeOnly[1]!.toLowerCase()}:`;
+  }
   try {
     const url = new URL(raw);
     url.username = "";
@@ -90,7 +97,7 @@ export function redactUrl(value: string): string {
   }
 }
 
-const URL_START_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:)/i;
+const URL_START_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:)/i;
 
 function findDataUrlEnd(text: string, start: number): number {
   const len = text.length;

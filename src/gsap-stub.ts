@@ -109,18 +109,33 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
       ? (observedRoot.raw as Record<string, unknown>)
       : null;
   const observed = normalizeObservedMotion(observedRoot?.observed ?? rawRecord?.observed ?? rawRecord);
+  // Observed tracks supersede matching census/measured timelines, so inherit
+  // their measured pin/scrub flags instead of dropping them.
+  const inheritedPin = new Set(supersededPins);
+  const inheritedScrub = new Set<string>(measured.map((m) => m.selector));
+  const inheritFlags = (rows: unknown[]) => {
+    for (const raw of rows) {
+      const row = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : null;
+      if (!row || typeof row.selector !== "string" || !row.selector.trim()) continue;
+      if (row.pin === true) inheritedPin.add(row.selector);
+      if (row.scrub === true) inheritedScrub.add(row.selector);
+    }
+  };
+  inheritFlags(anims);
+  inheritFlags(Array.isArray(observedRoot?.gsapTriggers) ? observedRoot.gsapTriggers : []);
   const observedEntries = observed.tracks.flatMap((track) => {
+    const scrub = track.scrub || inheritedScrub.has(track.selector);
+    const pin = track.pin || inheritedPin.has(track.selector);
+    // Standalone stub has no captured DOM; scroll on window in every mode.
     const code = synthesizeTimelineCode(
       {
         selector: track.selector,
         start: track.startPx,
         end: track.endPx,
-        scrub: track.scrub,
-        pin: track.pin,
+        scrub,
+        pin,
         keyframes: track.keyframes,
-        motionKind: track.scrub ? "scrub" : "enter",
-        ...(track.scrollMode ? { scrollMode: track.scrollMode } : {}),
-        ...(track.scrollRoot ? { scrollRoot: track.scrollRoot } : {}),
+        motionKind: scrub ? "scrub" : "enter",
       },
       "  ",
     );

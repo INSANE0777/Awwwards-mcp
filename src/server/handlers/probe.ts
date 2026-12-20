@@ -62,8 +62,9 @@ function blockedByGuard(guard: PublicNetworkGuard): ToolResponse {
 }
 
 function redactUrlValue(value: string, kind: "url" | "srcset", max: number): string {
-  const raw = value.slice(0, 8000);
-  const redacted = kind === "srcset" ? redactSrcset(raw) : redactUrl(raw);
+  // Redact the full value first: clipping before redaction can drop the `@`
+  // delimiter of a long URL userinfo and turn the secret into a "hostname".
+  const redacted = kind === "srcset" ? redactSrcset(value) : redactUrl(value);
   return redacted.slice(0, max);
 }
 
@@ -73,13 +74,13 @@ function redactStyleMap(raw: any): any {
   for (const key of Object.keys(raw)) {
     const v = (raw as any)[key];
     out[String(key).slice(0, 64)] =
-      typeof v === "string" ? redactCssUrls(v.slice(0, 8000)).slice(0, 240) : v;
+      typeof v === "string" ? redactCssUrls(v).slice(0, 240) : v;
   }
   return out;
 }
 
 function redactTextValue(value: string, max: number): string {
-  return redactUrlsInText(value.slice(0, 8000)).slice(0, max);
+  return redactUrlsInText(value).slice(0, max);
 }
 
 function redactMediaElementForOutput(raw: any): any {

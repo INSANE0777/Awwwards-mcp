@@ -283,6 +283,44 @@ describe("synthesizeTimelineCode", () => {
     expect(code).toContain("duration: 1");
   });
 
+  it("clamps numeric ranges before zero-range fallback for negative and >1e9 bounds", () => {
+    const make = (start: number | null, end: number | null) =>
+      synthesizeTimelineCode({
+        selector: ".bounds",
+        start,
+        end,
+        scrub: true,
+        pin: false,
+        keyframes: [
+          { progress: 0, styles: { opacity: "0" } },
+          { progress: 1, styles: { opacity: "1" } },
+        ],
+      });
+    const negative = make(-50, -10);
+    expect(negative).toBeTruthy();
+    expect(negative).toContain("start: 0");
+    expect(negative).toContain('end: "bottom top"');
+    expect(negative).not.toContain("end: 0");
+
+    const huge = make(2e9, 3e9);
+    expect(huge).toBeTruthy();
+    expect(huge).toContain("start: 1000000000");
+    expect(huge).toContain('end: "bottom top"');
+    expect(huge).not.toContain("end: 1000000000");
+
+    const equalAtLimit = make(1e9, 1e9);
+    expect(equalAtLimit).toContain("start: 1000000000");
+    expect(equalAtLimit).toContain('end: "bottom top"');
+
+    const missingStart = make(null, 500);
+    expect(missingStart).toContain('start: "top 85%"');
+    expect(missingStart).toContain('end: "bottom top"');
+
+    const valid = make(0, 1);
+    expect(valid).toContain("start: 0");
+    expect(valid).toContain("end: 1");
+  });
+
   it("emits custom properties under css and respects motionKind over scrub", () => {
     const code = synthesizeTimelineCode({
       selector: ".css",
@@ -338,28 +376,35 @@ describe("synthesizeTimelineCode", () => {
     expect(noneToTranslate).toContain('transform: "translateY(20px)"');
   });
 
-  it("emits ScrollTrigger scroller only for element mode with a bounded safe scrollRoot", () => {
+  it("emits a guarded ScrollTrigger scroller lookup only for element mode with a bounded safe scrollRoot", () => {
     const element = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: "#scroller" }), "  ");
-    expect(element).toContain('scroller: "#scroller"');
+    expect(element).toContain(
+      `document.querySelector("#scroller"); return scroller ? { scroller } : {}; } catch (e) { return {}; } })()`,
+    );
+    expect(element).not.toContain('scroller: "#scroller"');
     const document = synthesizeTimelineCode(
       scrubTrigger({ scrollMode: "document", scrollRoot: "#scroller" }),
       "  ",
     );
-    expect(document).not.toContain("scroller:");
+    expect(document).not.toContain("scroller");
     const noMode = synthesizeTimelineCode(scrubTrigger({ scrollRoot: "#scroller" }), "  ");
-    expect(noMode).not.toContain("scroller:");
+    expect(noMode).not.toContain("scroller");
     const blankRoot = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: "   " }), "  ");
-    expect(blankRoot).not.toContain("scroller:");
+    expect(blankRoot).not.toContain("scroller");
     const hostileRoot = "</script><script>" + "x".repeat(500);
     const hostile = synthesizeTimelineCode(scrubTrigger({ scrollMode: "element", scrollRoot: hostileRoot }), "  ");
-    expect(hostile).toContain('scroller: "\\u003c/script>\\u003cscript>x');
+    expect(hostile).toContain('document.querySelector("\\u003c/script>\\u003cscript>x');
     expect(hostile).not.toContain("</script");
-    expect(hostile).toContain(`scroller: ${jsString(hostileRoot.slice(0, 200))}`);
+    expect(hostile).toContain(`document.querySelector(${jsString(hostileRoot.slice(0, 200))})`);
     expect(hostile).not.toContain("x".repeat(184));
+    expect(hostile).not.toContain('scroller: "');
   });
 
   it("runs synthesized scrub and enter timelines against a mock gsap with exact tween positions", () => {
-    const execute = (code: string) => {
+    const execute = (
+      code: string,
+      documentMock: { querySelector: (selector: string) => unknown } = { querySelector: () => null },
+    ) => {
       const calls: { method: string; args: unknown[] }[] = [];
       const gsap = {
         timeline(config: unknown) {
@@ -377,7 +422,7 @@ describe("synthesizeTimelineCode", () => {
           return tl;
         },
       };
-      new Function("gsap", code)(gsap);
+      new Function("gsap", "document", code)(gsap, documentMock);
       return calls;
     };
 
@@ -392,7 +437,6 @@ describe("synthesizeTimelineCode", () => {
       end: 900,
       scrub: true,
       pin: true,
-      scroller: "#scroller",
     });
     expect(scrubCalls[1]).toEqual({
       method: "fromTo",
@@ -417,6 +461,21 @@ describe("synthesizeTimelineCode", () => {
     expect((docCalls[0]?.args[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger).not.toHaveProperty(
       "scroller",
     );
+
+    const rootElement = { id: "scroller" };
+    const elementCalls = execute(scrubCode!, { querySelector: () => rootElement });
+    expect((elementCalls[0]?.args[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger.scroller).toBe(
+      rootElement,
+    );
+    const throwingCalls = execute(scrubCode!, {
+      querySelector: () => {
+        throw new Error("bad selector");
+      },
+    });
+    expect(throwingCalls).toHaveLength(3);
+    expect(
+      (throwingCalls[0]?.args[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger,
+    ).not.toHaveProperty("scroller");
 
     const enterCode = synthesizeTimelineCode({
       selector: "#b .grid",

@@ -35,6 +35,19 @@ describe("redactUrl", () => {
     );
   });
 
+  it("collapses non-network opaque schemes instead of preserving their payload", () => {
+    expect(redactUrl("javascript:alert(SECRET)")).toBe("javascript:");
+    expect(redactUrl("VBScript:msgbox(SECRET)")).toBe("vbscript:");
+    expect(redactUrl("mailto:user:SECRET@example.com?subject=SECRET")).toBe("mailto:");
+    expect(redactUrl("tel:+123SECRET")).toBe("tel:");
+    expect(redactCssUrls('filter: url("javascript:alert(SECRET)")')).toBe(
+      'filter: url("javascript:")',
+    );
+    const text = redactUrlsInText("failed javascript:alert(SECRET) here");
+    expect(text).not.toContain("SECRET");
+    expect(text).toContain("javascript:");
+  });
+
   it("recursively redacts embedded http(s) URLs in opaque schemes", () => {
     expect(redactUrl("blob:https://user:pass@example.com/uuid?token=secret#frag")).toBe(
       "blob:https://example.com/uuid",

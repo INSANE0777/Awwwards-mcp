@@ -475,6 +475,140 @@ describe("reduceObservedMotion", () => {
     expect(serialized).not.toContain("A".repeat(20));
   });
 
+  it("redacts URL credentials before clipping selectors, styles, notes and limitations", () => {
+    const userinfo = "SECRET-TOKEN-" + "U".repeat(2500);
+    const longUrl = `https://${userinfo}@host/path?q=1`;
+    const styleUserinfo = "STYLESECRET-" + "V".repeat(2500);
+    const longStyleUrl = `https://${styleUserinfo}@cdn.example.com/f.svg?q=1`;
+    const changedStyleUrl = `https://${styleUserinfo}@cdn.example.com/g.svg?q=1`;
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 500],
+        { 1: [{ index: 0, props: { filter: `url("${changedStyleUrl}")` } }] },
+        [
+          candidate(`div.${longUrl}`, "div", {
+            filter: `url("${longStyleUrl}")`,
+          }),
+        ],
+        {
+          scrollMode: "element",
+          scrollRoot: `div.${longUrl}`,
+          limitations: [`failed at ${longUrl}`],
+          note: `see ${longUrl} for details`,
+        },
+      ),
+    );
+    expect(result.scrollRoot).toBe("div.https://host/path");
+    expect(result.tracks[0]!.selector).toBe("div.https://host/path");
+    expect(result.tracks[0]!.keyframes[0]!.styles.filter).toBe(
+      'url("https://cdn.example.com/f.svg")',
+    );
+    expect(result.tracks[0]!.keyframes[1]!.styles.filter).toBe(
+      'url("https://cdn.example.com/g.svg")',
+    );
+    expect(result.note).toBe("see https://host/path for details");
+    expect(result.limitations.some((l) => l.includes("https://host/path"))).toBe(true);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("U".repeat(20));
+    expect(serialized).not.toContain("V".repeat(20));
+    expect(serialized).not.toContain("q=1");
+  });
+
+  it("strips relative query and path-like fragment tails from notes, errors and selectors", () => {
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 500],
+        {
+          1: [
+            { index: 0, props: { opacity: "1" } },
+            { index: 1, props: { opacity: "1" } },
+          ],
+        },
+        [
+          candidate("#a .title?token=SECRET", "div", { opacity: "0" }),
+          candidate("#plain", "div", { opacity: "0" }),
+        ],
+        {
+          scrollMode: "element",
+          scrollRoot: "html>body>div?token=SECRET",
+          limitations: [
+            "fetch /api?token=SECRET failed",
+            "see note?token=SECRET and /docs#fragment-secret",
+            "keep issue #123 and #section",
+          ],
+          note: "see /api?token=SECRET and note?token=SECRET and /docs#fragment-secret",
+        },
+      ),
+    );
+    expect(result.scrollRoot).toBe("html>body>div");
+    expect(result.tracks.map((t) => t.selector)).toEqual(["#a .title", "#plain"]);
+    expect(result.note).toBe("see /api and note and /docs");
+    expect(result.limitations).toEqual(
+      expect.arrayContaining([
+        "fetch /api failed",
+        "see note and /docs",
+        "keep issue #123 and #section",
+      ]),
+    );
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("token=");
+    expect(serialized).not.toContain("fragment-secret");
+  });
+
+  it("host-redacts opaque-scheme styles and keeps derived group fields clean", () => {
+    const styles = { filter: 'url("javascript:alert(STYLESECRET)")', opacity: "0" };
+    const changed = {
+      filter: 'url("vbscript:msgbox(VBSCRIPT)")',
+      opacity: "1",
+    };
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 100, 200],
+        {
+          1: [
+            { index: 0, props: changed },
+            { index: 1, props: changed },
+            { index: 2, props: changed },
+          ],
+        },
+        [
+          candidate("#a?token=SECRET", "DIV?token=SECRET", styles),
+          candidate("div.https://user:pass@host/b?token=SECRET", "div", styles),
+          candidate("svg.g?token=SECRET", "svg", styles),
+        ],
+        {
+          scrollMode: "element",
+          scrollRoot: "html>body#scroll?token=SECRET",
+          limitations: ["/api?token=SECRET"],
+          note: "note?token=SECRET /docs#fragment-secret",
+        },
+      ),
+    );
+    expect(result.scrollRoot).toBe("html>body#scroll");
+    expect(result.tracks.map((t) => t.selector)).toEqual([
+      "#a",
+      "div.https://host/b",
+      "svg.g",
+    ]);
+    expect(result.tracks.map((t) => t.tag)).toEqual(["div", "div", "svg"]);
+    expect(result.tracks[0]!.keyframes[0]!.styles.filter).toBe('url("javascript:")');
+    expect(result.tracks[0]!.keyframes[1]!.styles.filter).toBe('url("vbscript:")');
+    expect(result.groups).toHaveLength(1);
+    expect(result.groups[0]!.id).toBe("stagger-1");
+    expect(result.groups[0]!.selectors).toEqual(["#a", "div.https://host/b", "svg.g"]);
+    for (const track of result.tracks) expect(track.staggerGroup).toBe("stagger-1");
+    expect(result.note).toBe("note /docs");
+    expect(result.limitations.some((l) => l === "/api")).toBe(true);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("STYLESECRET");
+    expect(serialized).not.toContain("VBSCRIPT");
+    expect(serialized).not.toContain("token=");
+    expect(serialized).not.toContain("fragment-secret");
+  });
+
   it("bounds oversized tampered candidates, steps and rows before iterating them", () => {
     let candidateIndexReads = 0;
     let stepIndexReads = 0;
@@ -546,10 +680,14 @@ describe("observed-motion page snippets", () => {
     const root = String(OBSERVED_MOTION_ROOT_SNIPPET);
     expect(root).toContain("data-__probe_scrollroot");
     expect(root).toContain("maxScroll");
+    expect(root).not.toContain("scrubBareUrl");
+    expect(root).not.toContain("scrubUrlValue");
+    expect(root).not.toContain("scrubLabelToken");
     const init = String(OBSERVED_MOTION_INIT_SNIPPET);
     expect(init).toContain("Object.defineProperty");
     expect(init).toContain("getComputedStyle");
     expect(init).toContain(".slice(0, 120)");
+    expect(init).not.toContain("scrubLabelToken");
     const step = String(OBSERVED_MOTION_STEP_SNIPPET);
     expect(step).toContain("getComputedStyle");
     expect(step).toContain("maxRows");
@@ -1108,6 +1246,212 @@ describe("observed-motion page snippets", () => {
       expect(childrenAccessed).toBe(false);
     });
   });
+
+  it("counts nth-of-type past 256 siblings and drops paths when the sibling cap is exceeded", () => {
+    const buildChain = (count: number) => {
+      let prev: any = null;
+      for (let i = 0; i < count; i++) {
+        const sib: any = {
+          tagName: "DIV",
+          previousElementSibling: prev,
+          nextElementSibling: null,
+        };
+        if (prev) prev.nextElementSibling = sib;
+        prev = sib;
+      }
+      return prev;
+    };
+    const runInit = (target: any) => {
+      const root = fakeElement("body");
+      const parent = fakeElement("section");
+      parent.parentElement = root;
+      root.children = [parent];
+      target.parentElement = parent;
+      parent.children = [target];
+      root.querySelectorAll = (sel: string) => (sel === "*" ? [target] : []);
+      const doc = {
+        documentElement: root,
+        body: root,
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      };
+      const getComputedStyle = () => ({ getPropertyValue: () => "" });
+      return withEnv({ document: doc, getComputedStyle, CSS: undefined }, () =>
+        OBSERVED_MOTION_INIT_SNIPPET({
+          key: "",
+          maxCandidates: 10,
+          props: OBSERVED_PROPS.slice(),
+          mode: "document",
+        }),
+      );
+    };
+
+    // 4096 previous same-tag siblings still resolve exactly (index 4097).
+    const atBoundary = fakeElement("div");
+    atBoundary.previousElementSibling = buildChain(4096);
+    atBoundary.nextElementSibling = null;
+    const boundaryInit = runInit(atBoundary);
+    expect(boundaryInit.candidates).toHaveLength(1);
+    expect(boundaryInit.candidates[0]!.selector).toBe(
+      "body>section>div:nth-of-type(4097)",
+    );
+    expect(boundaryInit.truncated).toBe(false);
+
+    // One past the cap: no wrong selector is emitted and truncation is flagged.
+    const beyond = fakeElement("div");
+    beyond.previousElementSibling = buildChain(4097);
+    beyond.nextElementSibling = null;
+    const cappedInit = runInit(beyond);
+    expect(cappedInit.candidates).toEqual([]);
+    expect(cappedInit.truncated).toBe(true);
+    expect(cappedInit.selectorCapped).toBe(true);
+  });
+
+  it("drops overlong structural paths instead of emitting partial selectors for candidates and scrollRoot", () => {
+    const longTag = "x".repeat(60);
+    const root = fakeElement("body");
+    const l1 = fakeElement(longTag);
+    const l2 = fakeElement(longTag);
+    const l3 = fakeElement(longTag);
+    l1.parentElement = root;
+    l2.parentElement = l1;
+    l3.parentElement = l2;
+    l1.children = [l2];
+    l2.children = [l3];
+    root.children = [l1];
+    const sibling = fakeElement("div");
+    const target = fakeElement("div");
+    sibling.parentElement = l3;
+    target.parentElement = l3;
+    l3.children = [sibling, target];
+    sibling.previousElementSibling = null;
+    sibling.nextElementSibling = target;
+    target.previousElementSibling = sibling;
+    target.nextElementSibling = null;
+    root.querySelectorAll = (sel: string) => (sel === "*" ? [target] : []);
+    const doc = {
+      documentElement: root,
+      body: root,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    const getComputedStyle = () => ({ getPropertyValue: () => "" });
+    withEnv({ document: doc, getComputedStyle, CSS: undefined }, () => {
+      const init = OBSERVED_MOTION_INIT_SNIPPET({
+        key: "",
+        maxCandidates: 10,
+        props: OBSERVED_PROPS.slice(),
+        mode: "document",
+      });
+      expect(init.candidates).toEqual([]);
+      expect(init.truncated).toBe(true);
+      expect(init.selectorCapped).toBe(true);
+      expect(JSON.stringify(init)).not.toContain(":nth-of-type(");
+    });
+
+    // Root scroller with an overlong structural path omits scrollRoot + flags truncation.
+    const de = fakeElement("html");
+    de.scrollHeight = 1000;
+    de.clientHeight = 1000;
+    const body = fakeElement("body");
+    body.parentElement = de;
+    de.children = [body];
+    body.scrollHeight = 1000;
+    body.clientHeight = 1000;
+    const a1 = fakeElement(longTag);
+    const a2 = fakeElement(longTag);
+    const a3 = fakeElement(longTag);
+    const scroller = fakeElement("div");
+    const scrollerSibling = fakeElement("div");
+    a1.parentElement = body;
+    body.children = [a1];
+    a2.parentElement = a1;
+    a1.children = [a2];
+    a3.parentElement = a2;
+    a2.children = [a3];
+    scroller.parentElement = a3;
+    scrollerSibling.parentElement = a3;
+    a3.children = [scrollerSibling, scroller];
+    scrollerSibling.previousElementSibling = null;
+    scrollerSibling.nextElementSibling = scroller;
+    scroller.previousElementSibling = scrollerSibling;
+    scroller.nextElementSibling = null;
+    scroller.scrollHeight = 3000;
+    scroller.clientHeight = 500;
+    scroller.overflowY = "auto";
+    scroller.getBoundingClientRect = () => ({ width: 800, height: 500, left: 0, top: 0 });
+    const rootDoc = {
+      documentElement: de,
+      body,
+      querySelectorAll(sel: string) {
+        if (sel === "[data-__probe_scrollroot]") {
+          return [de, body, scroller].filter((el: any) =>
+            el.getAttribute("data-__probe_scrollroot"),
+          );
+        }
+        return [body, scroller];
+      },
+      querySelector: () => null,
+    };
+    withEnv(
+      {
+        document: rootDoc,
+        innerHeight: 1000,
+        innerWidth: 1000,
+        getComputedStyle: (el: any) => ({
+          overflowY: el.overflowY ?? "visible",
+          display: "block",
+          visibility: "visible",
+        }),
+      },
+      () => {
+        const rootResult = OBSERVED_MOTION_ROOT_SNIPPET();
+        expect(rootResult.mode).toBe("element");
+        expect(rootResult.scrollRoot).toBeUndefined();
+        expect(rootResult.truncated).toBe(true);
+        expect(rootResult.selectorCapped).toBe(true);
+        expect(scroller.getAttribute("data-__probe_scrollroot")).toBe("1");
+        OBSERVED_MOTION_CLEANUP_SNIPPET({ key: "" });
+        expect(scroller.getAttribute("data-__probe_scrollroot")).toBeNull();
+      },
+    );
+
+    // Host-side clipping also drops oversized structural selectors instead of cutting mid-segment.
+    const overlong = [
+      "html",
+      "body",
+      longTag + ":nth-of-type(1)",
+      longTag + ":nth-of-type(2)",
+      longTag + ":nth-of-type(3)",
+      "div:nth-of-type(4)",
+    ].join(">");
+    expect(overlong.length).toBeGreaterThan(200);
+    const droppedCandidate = reduceObservedMotion(
+      rawCapture(
+        [0, 500],
+        { 1: [{ index: 0, props: { opacity: "1" } }] },
+        [candidate(overlong, "div", { opacity: "0" })],
+        { scrollMode: "element", scrollRoot: "html>body" },
+      ),
+    );
+    expect(droppedCandidate.tracks).toEqual([]);
+    expect(droppedCandidate.scrollRoot).toBe("html>body");
+    expect(droppedCandidate.truncated).toBe(true);
+    expect(JSON.stringify(droppedCandidate)).not.toContain(":nth-of-type(");
+    expect(JSON.stringify(droppedCandidate)).not.toContain(longTag);
+
+    const droppedRoot = reduceObservedMotion(
+      rawCapture([0, 500], {}, [candidate("#ok", "div", {})], {
+        scrollMode: "element",
+        scrollRoot: overlong,
+      }),
+    );
+    expect(droppedRoot.candidateCount).toBe(1);
+    expect(droppedRoot.scrollRoot).toBeUndefined();
+    expect(droppedRoot.truncated).toBe(true);
+    expect(JSON.stringify(droppedRoot)).not.toContain(":nth-of-type(");
+    expect(JSON.stringify(droppedRoot)).not.toContain(longTag);
+  });
 });
 
 describe("captureObservedMotion", () => {
@@ -1369,6 +1713,117 @@ describe("captureObservedMotion", () => {
     expect(errored.limitations.join(" ")).toContain("https://host/x");
     expect(JSON.stringify(errored)).not.toContain("SECRET");
     expect(JSON.stringify(errored)).not.toContain("pass");
+  });
+
+  it("redacts long URL credentials on capture paths before clipping", async () => {
+    const userinfo = "SECRET-TOKEN-" + "U".repeat(2500);
+    const longUrl = `https://${userinfo}@host/path?q=1`;
+    const styleUserinfo = "STYLESECRET-" + "V".repeat(2500);
+    const longStyle = `https://${styleUserinfo}@cdn.example.com/f.svg?q=1`;
+    const changedStyle = `https://${styleUserinfo}@cdn.example.com/g.svg?q=1`;
+    const harness = fakeSamplerPage({
+      root: { mode: "element", scrollRoot: `div.${longUrl}`, maxScroll: 4000 },
+      initResponse: {
+        candidates: [
+          {
+            selector: `div.${longUrl}`,
+            tag: "DIV?token=SECRET",
+            styles: {
+              opacity: "0",
+              filter: `url("${longStyle}")`,
+              "clip-path": 'url("javascript:alert(STYLESECRET)")',
+            },
+          },
+        ],
+        truncated: false,
+      },
+      stepResponse: (currentY) => ({
+        scrollY: currentY,
+        rows:
+          currentY > 0
+            ? [
+                {
+                  index: 0,
+                  props: {
+                    opacity: "1",
+                    filter: `url("${changedStyle}")`,
+                    "clip-path": 'url("vbscript:msgbox(VBSECRET)")',
+                  },
+                },
+              ]
+            : [],
+        truncated: false,
+      }),
+    });
+    const observed = await captureObservedMotion(harness.page, { steps: 5 });
+    expect(observed.scrollRoot).toBe("div.https://host/path");
+    expect(observed.tracks).toHaveLength(1);
+    const track = observed.tracks[0]!;
+    expect(track.selector).toBe("div.https://host/path");
+    expect(track.tag).toBe("div");
+    expect(track.keyframes[0]!.styles.filter).toBe('url("https://cdn.example.com/f.svg")');
+    expect(track.keyframes[0]!.styles["clip-path"]).toBe('url("javascript:")');
+    const lastStyle = track.keyframes[track.keyframes.length - 1]!.styles;
+    expect(lastStyle.filter).toBe('url("https://cdn.example.com/g.svg")');
+    expect(lastStyle["clip-path"]).toBe('url("vbscript:")');
+    const serialized = JSON.stringify(observed);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("STYLESECRET");
+    expect(serialized).not.toContain("VBSECRET");
+    expect(serialized).not.toContain("U".repeat(20));
+    expect(serialized).not.toContain("V".repeat(20));
+    expect(serialized).not.toContain("token=");
+    expect(serialized).not.toContain("q=1");
+  });
+
+  it("redacts long URL credentials and relative query/hash tails in capture errors", async () => {
+    const userinfo = "SECRET-TOKEN-" + "Z".repeat(2500);
+    const longUrl = `https://${userinfo}@host/path?q=1`;
+    const errorPage = fakeSamplerPage({
+      root: { mode: "document", maxScroll: 4000 },
+      throwOnInit: `init failed at ${longUrl} and /api?token=SECRET note?token=SECRET /docs#fragment-secret`,
+    });
+    const errored = await captureObservedMotion(errorPage.page, { steps: 5 });
+    expect(errored.truncated).toBe(true);
+    const text = errored.limitations.join(" ");
+    expect(text).toContain("https://host/path");
+    expect(text).toContain("/api");
+    expect(text).not.toContain("SECRET");
+    expect(text).not.toContain("Z".repeat(20));
+    expect(text).not.toContain("token=");
+    expect(text).not.toContain("fragment-secret");
+    const serialized = JSON.stringify(errored);
+    expect(serialized).not.toContain("SECRET");
+    expect(serialized).not.toContain("Z".repeat(20));
+  });
+
+  it("translates selector cap/omission flags into truncated limitations", async () => {
+    const rootCapped = fakeSamplerPage({
+      root: { mode: "element", truncated: true, selectorCapped: true, maxScroll: 2500 },
+      rowsByY: { 1250: [{ index: 0, props: { opacity: "1" } }] },
+    });
+    const observedRoot = await captureObservedMotion(rootCapped.page, { steps: 5 });
+    expect(observedRoot.truncated).toBe(true);
+    expect(observedRoot.scrollMode).toBe("element");
+    expect(observedRoot.scrollRoot).toBeUndefined();
+    expect(
+      observedRoot.limitations.some((l) => l.includes("scroll root selector omitted")),
+    ).toBe(true);
+    expect(observedRoot.tracks).toHaveLength(1);
+
+    const initCapped = fakeSamplerPage({
+      root: { mode: "document", maxScroll: 4000 },
+      initResponse: { candidates: [], truncated: true, selectorCapped: true },
+    });
+    const observedInit = await captureObservedMotion(initCapped.page, { steps: 5 });
+    expect(observedInit.truncated).toBe(true);
+    expect(observedInit.tracks).toEqual([]);
+    expect(
+      observedInit.limitations.some((l) => l.includes("structural selector omitted")),
+    ).toBe(true);
+    expect(
+      observedInit.limitations.some((l) => l.includes("candidate cap reached")),
+    ).toBe(false);
   });
 });
 

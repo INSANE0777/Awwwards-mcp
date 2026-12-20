@@ -50,6 +50,9 @@ describe("sanitizeWarning bare-ref redaction", () => {
       [`fetch("data:text/javascript,x)SECRET//x.js")`, "data:text/javascript"],
       [`fetch("blob:https://evil.example/x?token='SECRET")`, "blob:https://evil.example/x"],
       ["data:text/javascript,x)SECRET//x.js", "data:text/javascript"],
+      ["authored: dropped external script javascript:alert(SECRET)", "javascript:"],
+      ["authored: dropped external script vbscript:msgbox(SECRET)", "vbscript:"],
+      ["mailto:user:SECRET@example.com", "mailto:"],
     ] as const) {
       const warning = sanitizeWarning(message);
       expect(warning).not.toContain("SECRET");

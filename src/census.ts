@@ -1,9 +1,9 @@
 import {
   captureObservedMotion,
   OBSERVED_MOTION_BASE_LIMITATION,
+  redactObservedFreeText,
   type ObservedMotion,
 } from "./observed-motion.js";
-import { redactUrlsInText } from "./public-net.js";
 import { installSnippetShims, preScroll, type WaitStrategy } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
 
@@ -729,7 +729,9 @@ export async function captureScrollCensus(
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          const safeMessage = redactUrlsInText(message.slice(0, 8000)).slice(0, 200);
+          // Redact the full message before any slice so long URL userinfo
+          // cannot lose its `@` delimiter to truncation and leak as a host.
+          const safeFull = redactObservedFreeText(message);
           census.observed = {
             scrollMode: "document",
             maxScrollPx: 0,
@@ -741,7 +743,7 @@ export async function captureScrollCensus(
             truncated: true,
             limitations: [
               OBSERVED_MOTION_BASE_LIMITATION,
-              redactUrlsInText("observed motion capture failed: " + safeMessage).slice(0, 300),
+              ("observed motion capture failed: " + safeFull).slice(0, 300),
             ],
           };
         }

@@ -257,6 +257,12 @@ describe("WHATWG JavaScript MIME type classification", () => {
       "https://cdn.jsdelivr.net/gh/attacker/repo/gsap.min.js",
       "https://unpkg.com/evil-pkg/gsap.min.js",
       "https://cdn.jsdelivr.net:8443/npm/gsap@3.12.5/dist/gsap.min.js",
+      "&#104;ttps://attacker.example/gsap.min.js",
+      "\u0001https://attacker.example/gsap.min.js",
+      "&#1;https://attacker.example/gsap.min.js",
+      "\u0001//attacker.example/gsap.min.js",
+      "https://cdn.jsdelivr.net\u0001.evil.example/npm/gsap@3.12.5/dist/gsap.min.js",
+      "&#x6a;avascript:alert(1)//gsap.min.js",
     ];
     for (const src of rejected) expect(isMotionLibraryScript(src), src).toBe(false);
     const accepted = [
@@ -270,6 +276,8 @@ describe("WHATWG JavaScript MIME type classification", () => {
       "https://cdn.jsdelivr.net/npm/split-type@0.3.4/dist/index.min.js",
       "https://cdn.jsdelivr.net/npm/circletype@2.3.0/dist/circletype.min.js",
       "https://esm.sh/three@0.160.0",
+      "&#104;ttps://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js",
+      "\u0001https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js",
     ];
     for (const src of accepted) expect(isMotionLibraryScript(src), src).toBe(true);
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import ts from "typescript";
 import { buildGsapStub, normalizeEase } from "../src/gsap-stub.js";
 
 // Lenient fixtures mirroring the ScrollCensus RawAnim / ScrollCensus shapes.
@@ -364,25 +365,112 @@ describe("buildGsapStub", () => {
       expect(buildGsapStub(null, pack)).toBe(buildGsapStub(null, pack));
     });
 
-    it("emits scroller only for element scrollMode with a scrollRoot", () => {
+    it("maps element scrollMode to window scroll in the standalone stub", () => {
       const element = buildGsapStub(
         null,
         census([], { observed: { ...observed(), scrollMode: "element", scrollRoot: "div#scroller" } }),
       );
-      expect(element).toContain('scroller: "div#scroller"');
+      expect(element).not.toContain("scroller");
+      expect(element).not.toContain("div#scroller");
+      expect(element).toContain('trigger: "#a .title"');
+      expect(element).toContain('.fromTo("#a .title"');
+      expect(element).toContain("scrub: true");
+      expect(element).toContain("pin: true");
+      const inlineScripts = [...element.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? "");
+      expect(inlineScripts).toHaveLength(1);
+      const script = inlineScripts[0]!;
+      expect(script).not.toContain("scroller");
+      expect(script).not.toContain("querySelector");
+      const transpiled = ts.transpileModule(script, {
+        fileName: "stub.js",
+        reportDiagnostics: true,
+        compilerOptions: { allowJs: true, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
+      });
+      expect(
+        (transpiled.diagnostics ?? []).filter((d) => d.category === ts.DiagnosticCategory.Error),
+      ).toEqual([]);
+      for (const documentMock of [
+        { querySelector: () => null },
+        {
+          querySelector: () => {
+            throw new Error("bad selector");
+          },
+        },
+      ]) {
+        const configs: Record<string, unknown>[] = [];
+        const gsap = {
+          registerPlugin() {},
+          timeline(config: unknown) {
+            configs.push(config as Record<string, unknown>);
+            const tl = {
+              fromTo() {
+                return tl;
+              },
+              to() {
+                return tl;
+              },
+              from() {
+                return tl;
+              },
+            };
+            return tl;
+          },
+        };
+        const windowMock = { matchMedia: () => ({ matches: false }) };
+        const ScrollTrigger = { refresh() {} };
+        expect(() =>
+          new Function("gsap", "ScrollTrigger", "window", "document", transpiled.outputText)(
+            gsap,
+            ScrollTrigger,
+            windowMock,
+            documentMock,
+          ),
+        ).not.toThrow();
+        expect(configs.length).toBeGreaterThan(0);
+        expect(
+          (configs[0] as { scrollTrigger: Record<string, unknown> }).scrollTrigger,
+        ).not.toHaveProperty("scroller");
+      }
       const documentMode = buildGsapStub(
         null,
         census([], { observed: { ...observed(), scrollMode: "document", scrollRoot: "div#scroller" } }),
       );
-      expect(documentMode).not.toContain("scroller:");
+      expect(documentMode).not.toContain("scroller");
+      expect(documentMode).toContain('.fromTo("#a .title"');
       const hostile = buildGsapStub(
         null,
         census([], {
           observed: { ...observed(), scrollMode: "element", scrollRoot: "</script><script>" },
         }),
       );
+      expect(hostile).not.toContain("scroller");
       expect(hostile).not.toContain("</script><script>");
-      expect(hostile).toContain('scroller: "\\u003c/script>\\u003cscript>"');
+      expect(hostile).toContain('.fromTo("#a .title"');
+    });
+
+    it("inherits census pin/scrub when an observed track supersedes a pinned scrub anim", () => {
+      const html = buildGsapStub(
+        null,
+        census([anim({ selector: ".hero", scrub: true, pin: true })], {
+          observed: observed([
+            track({
+              selector: ".hero",
+              scrub: false,
+              pin: false,
+              keyframes: [
+                { progress: 0, styles: { opacity: "0" } },
+                { progress: 1, styles: { opacity: "1" } },
+              ],
+            }),
+          ]),
+        }),
+      );
+      expect((html.match(/gsap\.timeline/g) ?? []).length).toBe(1);
+      expect(html).toContain("// observed motion: .hero 0->900");
+      expect(html).not.toContain("// census anim");
+      expect(html).toContain("scrub: true");
+      expect(html).toContain("pin: true");
+      expect(html).toContain('.fromTo(".hero"');
     });
 
     it("emits exactly one observed timeline when census and observed share a structural selector", () => {

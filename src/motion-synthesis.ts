@@ -263,21 +263,34 @@ export function synthesizeTimelineCode(trigger: SynthesizeTriggerInput, indent =
   const elementMode = trigger.scrollMode === "element" || (trigger.motionKind as unknown) === "element";
   const scrollRoot =
     elementMode && typeof trigger.scrollRoot === "string" ? trigger.scrollRoot.trim().slice(0, MAX_SCROLL_ROOT_CHARS) : "";
-  const start = scrollPosition(trigger.start, jsString("top 85%"));
-  const numericStart = typeof trigger.start === "number" && Number.isFinite(trigger.start) ? trigger.start : null;
-  const numericEnd = typeof trigger.end === "number" && Number.isFinite(trigger.end) ? trigger.end : null;
-  const zeroRange = numericStart !== null && numericEnd !== null && numericEnd <= numericStart;
-  const end = scrollPosition(trigger.end, jsString("bottom top"));
+  // Clamp to the emitted ScrollTrigger range before comparing, so negative or
+  // >NUM_LIMIT bounds cannot collapse into an equal (zero-length) range.
+  const clampScroll = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value)
+      ? roundNumber(Math.max(0, Math.min(NUM_LIMIT, value)), 2)
+      : null;
+  const clampedStart = clampScroll(trigger.start);
+  const clampedEnd = clampScroll(trigger.end);
+  const start = scrollPosition(clampedStart, jsString("top 85%"));
+  const end = scrollPosition(clampedEnd, jsString("bottom top"));
   // Observed enter tracks share startPx===endPx at the first changed scroll
   // sample; a zero-length ScrollTrigger range would never fire reliably.
-  const endValue = zeroRange ? jsString("bottom top") : end;
+  const endValue =
+    clampedStart === null || clampedEnd === null || clampedEnd <= clampedStart
+      ? jsString("bottom top")
+      : end;
   const st = [
     `trigger: ${sel}`,
     `start: ${start}`,
     `end: ${endValue}`,
     ...(scrub ? ["scrub: true"] : [`toggleActions: ${jsString("play none none reverse")}`]),
     ...(pin ? ["pin: true"] : []),
-    ...(scrollRoot ? [`scroller: ${jsString(scrollRoot)}`] : []),
+    // Guarded lookup: missing/invalid root falls back to window instead of GSAP throwing.
+    ...(scrollRoot
+      ? [
+          `...(function () { try { const scroller = document.querySelector(${jsString(scrollRoot)}); return scroller ? { scroller } : {}; } catch (e) { return {}; } })()`,
+        ]
+      : []),
   ];
   const lines: string[] = [`${indent}gsap.timeline({`];
   if (scrub) lines.push(`${indent}  defaults: { ease: "none" },`);
