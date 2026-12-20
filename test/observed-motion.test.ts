@@ -117,6 +117,25 @@ describe("reduceObservedMotion", () => {
     expect(track.keyframes.length).toBe(4);
   });
 
+  it("keeps endPx at the last observed change when the sweep stopped early", () => {
+    const result = reduceObservedMotion(
+      rawCapture(
+        [0, 100, 200, 300],
+        {
+          1: [{ index: 0, props: { transform: "translateY(20px)" } }],
+          2: [{ index: 0, props: { transform: "translateY(10px)" } }],
+          3: [{ index: 0, props: { transform: "translateY(0px)" } }],
+        },
+        [candidate("#hero", "div", { transform: "translateY(30px)" })],
+        { maxScrollPx: 1000, sweepCompleted: false, truncated: true },
+      ),
+    );
+    const track = result.tracks[0]!;
+    expect(track.startPx).toBe(0);
+    expect(track.endPx).toBe(300);
+    expect(track.scrub).toBe(true);
+  });
+
   it("marks a single discrete enter/step reveal as scrub=false with initial and final keyframes", () => {
     const result = reduceObservedMotion(
       rawCapture(
@@ -1013,6 +1032,35 @@ describe("observed-motion page snippets", () => {
         expect(inner.getAttribute("data-__probe_scrollroot")).toBe("1");
         OBSERVED_MOTION_CLEANUP_SNIPPET({ key: "" });
         expect(inner.getAttribute("data-__probe_scrollroot")).toBeNull();
+      },
+    );
+
+    // Inner scroller still wins when the document itself overflows by a few px.
+    const hybridInner: any = fakeElement("div", { id: "scroller", classes: ["page"] });
+    hybridInner.scrollHeight = 3000;
+    hybridInner.clientHeight = 500;
+    hybridInner.overflowY = "auto";
+    hybridInner.getBoundingClientRect = () => ({ width: 800, height: 500, left: 0, top: 0 });
+    const hybridDoc = makeDoc({
+      htmlOverflow: "visible",
+      bodyOverflow: "visible",
+      htmlScrollHeight: 1010,
+      bodyScrollHeight: 1010,
+      bodyClientHeight: 1000,
+      inner: [hybridInner],
+    });
+    withEnv(
+      {
+        document: hybridDoc,
+        innerHeight: 1000,
+        innerWidth: 1000,
+        getComputedStyle: (el: any) => stylesFor(el.overflowY ?? "visible"),
+      },
+      () => {
+        const root = OBSERVED_MOTION_ROOT_SNIPPET();
+        expect(root.mode).toBe("element");
+        expect(root.scrollRoot).toBe("html>body>div");
+        expect(root.maxScroll).toBe(2500);
       },
     );
   });
@@ -1998,7 +2046,12 @@ describe("captureScrollCensus observedMotion integration", () => {
     expect(harness.scrolled).toEqual([0, 1000, 2000, 3000, 4000, 0]);
     expect(harness.cleanupArgs.length).toBe(1);
     expect(harness.cleanupArgs[0]!.key).toMatch(/^__aww_observed_/);
-    expect(harness.calls[harness.calls.length - 1]).toBe("observed-cleanup");
+    // Observed sweep runs BEFORE preScroll so one-shot reveals are still live.
+    const observedRootIndex = harness.calls.indexOf("observed-root");
+    const prescrollIndex = harness.calls.indexOf("prescroll");
+    expect(observedRootIndex).toBeGreaterThanOrEqual(0);
+    expect(prescrollIndex).toBeGreaterThan(observedRootIndex);
+    expect(harness.calls.indexOf("observed-cleanup")).toBeLessThan(prescrollIndex);
     // Existing census payload fields remain intact.
     expect(result.acquisition).toBeDefined();
     expect(result.url).toBe("https://example.com/page");

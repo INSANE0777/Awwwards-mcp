@@ -2203,15 +2203,10 @@ describe("readPageState", () => {
       scroller: { id: long, className: "pane", scrollHeight: 2000, clientHeight: 500 },
     });
     const page = makeScrollPage("/flow", dom);
-    const raw = await page.evaluate(SCROLL_ROOT_SNIPPET, {
-      scanLimit: MAX_SCROLL_ROOT_SCAN,
-      scrubPattern: "\\[|#|ab",
-      scrubMarker: "",
-    });
-    expect(raw.mode).toBe("element");
-    expect(raw.scrollRoot).toBeDefined();
-    expect(raw.scrollRoot).not.toContain("ab");
-    expect(raw.scrollRoot).not.toContain(long.slice(0, 60));
+    const info = await detectScrollRoot(page, [long], "");
+    expect(info.scrollMode).toBe("element");
+    expect(info.scrollRoot).toBe("div#.pane");
+    expect(info.scrollRoot).not.toContain(long.slice(0, 60));
   });
 
   it("scrubs plus-encoded and over-encoded chars in the in-page scroll-root snippet", async () => {
@@ -2243,9 +2238,10 @@ describe("readPageState", () => {
     const info = await detectScrollRoot(page, ["my secret token", "abc"]);
     expect(info.scrollMode).toBe("element");
     expect(info.scrollRoot).toBe("div#[redacted].[redacted]");
-    expect(typeof capturedArg?.scrubPattern).toBe("string");
-    // Raw snippet output must already be scrubbed before host-side scrubbing.
-    expect(capturedRaw?.scrollRoot).toBe("div#[redacted].[redacted]");
+    expect(capturedArg?.scrubPattern).toBeUndefined();
+    expect(capturedArg?.scrubMarker).toBeUndefined();
+    expect(JSON.stringify(capturedArg)).not.toContain("secret");
+    expect(capturedRaw?.scrollRootFull).toBeDefined();
   });
 
   it("scrubs double-encoded secrets in the in-page scroll-root snippet", async () => {
@@ -2283,8 +2279,10 @@ describe("readPageState", () => {
       const info = await detectScrollRoot(page, [secret]);
       expect(info.scrollMode).toBe("element");
       expect(info.scrollRoot).toBe("div#[redacted].[redacted]");
-      expect(typeof capturedArg?.scrubPattern).toBe("string");
-      expect(capturedRaw?.scrollRoot).toBe("div#[redacted].[redacted]");
+      expect(capturedArg?.scrubPattern).toBeUndefined();
+      expect(capturedArg?.scrubMarker).toBeUndefined();
+      expect(JSON.stringify(capturedArg)).not.toContain("secret");
+      expect(capturedRaw?.scrollRootFull).toBeDefined();
     }
   });
 

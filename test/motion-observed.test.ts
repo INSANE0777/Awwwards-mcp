@@ -789,6 +789,41 @@ describe("observed tracks in motion.manifest.json", () => {
     }
   });
 
+  it("remaps html>body structural selectors into Next.js <main> while keeping web output unchanged", () => {
+    const split = splitBuild(sample4());
+    const selector = "html>body>section:nth-of-type(1)>h2";
+    const parsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [],
+      observed: {
+        tracks: [
+          observedTrack({
+            selector,
+            tag: "h2",
+            props: ["opacity", "transform"],
+            keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+          }),
+        ],
+      },
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    const nextFiles = byPath(emitNext(split, "", "x", { manifest, authored: true }).files);
+    const nextHooks = Object.entries(nextFiles)
+      .filter(([path]) => path.startsWith("hooks/use") && path.endsWith("Motion.ts"))
+      .map(([, content]) => content)
+      .join("\n");
+    expect(nextHooks).toContain("html>body>main>section:nth-of-type(1)>h2");
+    expect(nextHooks).not.toContain(`${selector}"`);
+    const viteFiles = byPath(emitVite(split, "", "x", { manifest, authored: true }).files);
+    const viteAnimations = Object.entries(viteFiles)
+      .filter(([path]) => path.startsWith("src/animations/"))
+      .map(([, content]) => content)
+      .join("\n");
+    expect(viteAnimations).toContain(selector);
+    expect(viteAnimations).not.toContain("html>body>main>section");
+  });
+
   it("merge ORs pin/scrub across duplicate matching triggers before splicing them", () => {
     const split = splitBuild(sample4());
     const parsed = normalizeScrollCensus({

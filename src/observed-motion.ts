@@ -73,6 +73,8 @@ export interface ObservedMotionRawCapture {
   candidates: ObservedMotionRawCandidate[];
   stepSamples: ObservedMotionRawStep[];
   truncated?: boolean;
+  /** True only when the sweep reached the final planned step (default true for legacy raw captures). */
+  sweepCompleted?: boolean;
   limitations?: string[];
   note?: string;
 }
@@ -256,12 +258,13 @@ export const OBSERVED_MOTION_ROOT_SNIPPET = function (): {
     return hasSibling ? ":nth-of-type(" + index + ")" : "";
   }
   // Structural selector path matching census selPath (tag lowercase +
-  // :nth-of-type only when same-tag siblings exist, depth 6; drop the path
-  // when the sibling walk cap or length bound is exceeded).
+  // :nth-of-type only when same-tag siblings exist) walking the full ancestor
+  // chain (bounded 64 levels) so deep repeated components stay unique; drop
+  // the path when the sibling walk cap or length bound is exceeded.
   function selPath(el: any, maxChars: number): string {
     const parts: string[] = [];
     let node = el;
-    for (let depth = 0; node && depth < 6; depth++) {
+    for (let depth = 0; node && depth < 64; depth++) {
       const suffix = nthOfTypeSuffix(node);
       if (suffix === null) return "";
       const tag = String(node.tagName || "*").toLowerCase();
@@ -291,59 +294,67 @@ export const OBSERVED_MOTION_ROOT_SNIPPET = function (): {
     (bodyOy === "auto" || bodyOy === "scroll") &&
     bodyCh > 0 &&
     bodySh > bodyCh + 4;
+  // Always evaluate visible inner scrollers (not only when the document has no
+  // overflow): a primary inner scroller on a page with a few px of document
+  // overflow must still win when its scroll range exceeds the document's.
+  let bestCandidate: any = null;
+  let bestArea = 0;
+  let bestRange = 0;
+  try {
+    const all = doc.querySelectorAll("*");
+    const total = Number(all && all.length) || 0;
+    for (let i = 0; i < total && i < 4000; i++) {
+      const el = all[i];
+      if (!el || el === body || el === de) continue;
+      let sh = 0;
+      let ch = 0;
+      try {
+        sh = Number(el.scrollHeight) || 0;
+        ch = Number(el.clientHeight) || 0;
+      } catch {
+        continue;
+      }
+      if (!(sh > ch + 4)) continue;
+      let s: any = null;
+      try {
+        s = g.getComputedStyle(el);
+      } catch {
+        continue;
+      }
+      if (!s) continue;
+      const oy = String(s.overflowY);
+      if (oy !== "auto" && oy !== "scroll") continue;
+      if (String(s.display) === "none" || String(s.visibility) === "hidden") continue;
+      let r: any = null;
+      try {
+        r = el.getBoundingClientRect();
+      } catch {
+        continue;
+      }
+      const w = Number(r && r.width) || 0;
+      const h = Number(r && r.height) || 0;
+      if (w <= 0 || h <= 0) continue;
+      const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
+      const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
+      const visibleW = Math.max(0, Math.min(left + w, vw) - Math.max(left, 0));
+      const visibleH = Math.max(0, Math.min(top + h, vh) - Math.max(top, 0));
+      if (visibleW <= 0 || visibleH <= 0) continue;
+      const area = Math.max(0, visibleW) * Math.max(0, visibleH);
+      if (area > bestArea) {
+        bestArea = area;
+        bestCandidate = el;
+        bestRange = Math.max(0, sh - ch);
+      }
+    }
+  } catch {}
   let scroller: any = null;
+  const docRange = htmlClipped && !bodyScrollable ? 0 : Math.max(0, docHeight - vh);
   if (bodyScrollable && htmlClipped) {
     scroller = body;
-  } else if (!(docHeight > vh + 4) && bodyScrollable) {
+  } else if (bestCandidate && bestRange > docRange) {
+    scroller = bestCandidate;
+  } else if (bodyScrollable && !(docHeight > vh + 4)) {
     scroller = body;
-  } else if (!(docHeight > vh + 4)) {
-    try {
-      const all = doc.querySelectorAll("*");
-      const total = Number(all && all.length) || 0;
-      let bestArea = 0;
-      for (let i = 0; i < total && i < 4000; i++) {
-        const el = all[i];
-        if (!el || el === body || el === de) continue;
-        let sh = 0;
-        let ch = 0;
-        try {
-          sh = Number(el.scrollHeight) || 0;
-          ch = Number(el.clientHeight) || 0;
-        } catch {
-          continue;
-        }
-        if (!(sh > ch + 4)) continue;
-        let s: any = null;
-        try {
-          s = g.getComputedStyle(el);
-        } catch {
-          continue;
-        }
-        if (!s) continue;
-        const oy = String(s.overflowY);
-        if (oy !== "auto" && oy !== "scroll") continue;
-        if (String(s.display) === "none" || String(s.visibility) === "hidden") continue;
-        let r: any = null;
-        try {
-          r = el.getBoundingClientRect();
-        } catch {
-          continue;
-        }
-        const w = Number(r && r.width) || 0;
-        const h = Number(r && r.height) || 0;
-        if (w <= 0 || h <= 0) continue;
-        const left = Number(r && (r.left !== undefined ? r.left : r.x)) || 0;
-        const top = Number(r && (r.top !== undefined ? r.top : r.y)) || 0;
-        const visibleW = Math.max(0, Math.min(left + w, vw) - Math.max(left, 0));
-        const visibleH = Math.max(0, Math.min(top + h, vh) - Math.max(top, 0));
-        if (visibleW <= 0 || visibleH <= 0) continue;
-        const area = visibleW * visibleH;
-        if (area > bestArea) {
-          bestArea = area;
-          scroller = el;
-        }
-      }
-    } catch {}
   }
   if (scroller) {
     try {
@@ -589,12 +600,14 @@ export const OBSERVED_MOTION_INIT_SNIPPET = function (arg: {
     return hasSibling ? ":nth-of-type(" + index + ")" : "";
   }
   // Structural selector path matching census selPath (tag lowercase +
-  // :nth-of-type only when same-tag siblings exist, depth 6; no id/class
-  // labels; drop the path when the sibling walk cap or length bound is exceeded).
+  // :nth-of-type only when same-tag siblings exist) walking the full ancestor
+  // chain (bounded 64 levels) so deep repeated components stay unique; no
+  // id/class labels; drop the path when the sibling walk cap or length bound
+  // is exceeded.
   function selPath(el: any, maxChars: number): string {
     const parts: string[] = [];
     let node = el;
-    for (let depth = 0; node && depth < 6; depth++) {
+    for (let depth = 0; node && depth < 64; depth++) {
       const suffix = nthOfTypeSuffix(node);
       if (suffix === null) return "";
       const tag = String(node.tagName || "*").toLowerCase();
@@ -1194,8 +1207,12 @@ export function reduceObservedMotion(raw: ObservedMotionRawCapture): ObservedMot
         : positions[firstChangeSample] ?? evs[0].y;
     const startPx = round2(scrub ? anchorY : evs[0].y);
     const lastChangeY = evs[evs.length - 1].y;
+    // Only extend endPx to maxScrollPx when the sweep actually completed: a
+    // sweep that stopped early on a row cap or step error must not replay its
+    // last observed change across the unsampled remainder of the page.
+    const sweepCompleted = source.sweepCompleted !== false && source.truncated !== true;
     const endPx =
-      positions.length > 0 && lastChangeSample === positions.length - 1
+      sweepCompleted && positions.length > 0 && lastChangeSample === positions.length - 1
         ? Math.max(maxScrollPx, round2(lastChangeY))
         : round2(lastChangeY);
 
@@ -1472,6 +1489,7 @@ export async function captureObservedMotion(
   const stepSamples: ObservedMotionRawStep[] = [];
   const limitations: string[] = [];
   let truncated = false;
+  let sweepCompleted = true;
   let note: string | undefined;
 
   const partial = (): ObservedMotion => {
@@ -1484,6 +1502,7 @@ export async function captureObservedMotion(
         candidates,
         stepSamples,
         truncated,
+        sweepCompleted,
         limitations,
         ...(note ? { note } : {}),
       };
@@ -1656,6 +1675,7 @@ export async function captureObservedMotion(
         } catch (err) {
           limitations.push("observed scroll step " + i + " failed: " + errorText(err));
           truncated = true;
+          sweepCompleted = false;
         }
         await sleep(page, settleMs);
       }
@@ -1668,11 +1688,13 @@ export async function captureObservedMotion(
       } catch (err) {
         limitations.push("observed sample step " + i + "/" + steps + " failed: " + errorText(err));
         truncated = true;
+        sweepCompleted = false;
         break;
       }
       if (!rawStep || typeof rawStep !== "object") {
         limitations.push("observed sample step " + i + "/" + steps + " returned no data");
         truncated = true;
+        sweepCompleted = false;
         break;
       }
       if (rawStep.error) {
@@ -1680,6 +1702,7 @@ export async function captureObservedMotion(
           "observed sampler state unavailable: " + redactErrorText(rawStep.error, 120),
         );
         truncated = true;
+        sweepCompleted = false;
         break;
       }
       const stepY = finiteNumber(rawStep.scrollY);
@@ -1709,6 +1732,7 @@ export async function captureObservedMotion(
       }
       if (totalRows >= maxTotalRows) {
         truncated = true;
+        sweepCompleted = false;
         limitations.push(`observed changed rows capped at ${maxTotalRows}`);
         break;
       }

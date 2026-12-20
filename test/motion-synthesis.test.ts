@@ -54,6 +54,16 @@ describe("stylesToGsapVars", () => {
     });
   });
 
+  it("preserves genuine 3D matrix3d() values instead of projecting them to 2D", () => {
+    const translateZ = "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 50, 1)";
+    const rotateX = "matrix3d(1, 0, 0, 0, 0, 0.5, 0.866, 0, 0, -0.866, 0.5, 0, 0, 0, 0, 1)";
+    expect(stylesToGsapVars({ transform: translateZ })).toEqual({ transform: translateZ });
+    expect(stylesToGsapVars({ transform: rotateX })).toEqual({ transform: rotateX });
+    expect(stylesToGsapVars({ transform: translateZ })).not.toEqual(
+      stylesToGsapVars({ transform: "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)" }),
+    );
+  });
+
   it("converts kebab CSS props to GSAP/JS camelCase", () => {
     expect(
       stylesToGsapVars({

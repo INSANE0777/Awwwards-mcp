@@ -677,6 +677,40 @@ export async function captureScrollCensus(
         timeout: opts?.timeoutMs ?? 45_000,
       });
       await page.waitForTimeout(3000);
+      // Generic observed-motion sampler: opt-in phase BEFORE preScroll, so
+      // one-shot below-fold reveals (IntersectionObserver once triggers, etc.)
+      // have not already fired and their style transitions are still observable.
+      // Never throws; any failure yields a partial/empty observed block with
+      // truncated:true and limitations, cleaned up in the helper's finally.
+      let observedBlock: ObservedMotion | undefined;
+      if (opts?.observedMotion) {
+        try {
+          observedBlock = await captureObservedMotion(page, {
+            ...(opts.observedMotionSteps !== undefined
+              ? { steps: opts.observedMotionSteps }
+              : {}),
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          // Redact the full message before any slice so long URL userinfo
+          // cannot lose its `@` delimiter to truncation and leak as a host.
+          const safeFull = redactObservedFreeText(message);
+          observedBlock = {
+            scrollMode: "document",
+            maxScrollPx: 0,
+            steps: 0,
+            candidateCount: 0,
+            changedCount: 0,
+            tracks: [],
+            groups: [],
+            truncated: true,
+            limitations: [
+              OBSERVED_MOTION_BASE_LIMITATION,
+              ("observed motion capture failed: " + safeFull).slice(0, 300),
+            ],
+          };
+        }
+      }
       await preScroll(page);
       await page.waitForTimeout(500);
       const scan = (await page.evaluate(SCROLL_CENSUS_SNIPPET)) as ScrollScan;
@@ -716,38 +750,7 @@ export async function captureScrollCensus(
             : null;
         })(),
       };
-      // Generic observed-motion sampler: opt-in phase before the scrub probe
-      // (the page is still at the top after preScroll). Never throws; any
-      // failure yields a partial/empty observed block with truncated:true and
-      // limitations, cleaned up in the helper's finally.
-      if (opts?.observedMotion) {
-        try {
-          census.observed = await captureObservedMotion(page, {
-            ...(opts.observedMotionSteps !== undefined
-              ? { steps: opts.observedMotionSteps }
-              : {}),
-          });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          // Redact the full message before any slice so long URL userinfo
-          // cannot lose its `@` delimiter to truncation and leak as a host.
-          const safeFull = redactObservedFreeText(message);
-          census.observed = {
-            scrollMode: "document",
-            maxScrollPx: 0,
-            steps: 0,
-            candidateCount: 0,
-            changedCount: 0,
-            tracks: [],
-            groups: [],
-            truncated: true,
-            limitations: [
-              OBSERVED_MOTION_BASE_LIMITATION,
-              ("observed motion capture failed: " + safeFull).slice(0, 300),
-            ],
-          };
-        }
-      }
+      if (observedBlock) census.observed = observedBlock;
       // L3 scrub probe: opt-in second phase, page still open after the census
       // evaluate. Drives ≤8 evenly spaced scrollTo steps across 0..maxScroll
       // and samples the same triggers' live progress each step. ZERO extra

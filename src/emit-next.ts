@@ -403,7 +403,7 @@ const rawTextRoundTrips = (tag: "style" | "script", body: string): boolean => {
   if (body === "") return el.childNodes.length === 0;
   if (el.childNodes.length !== 1) return false;
   const text = el.childNodes[0] as Parse5Node & { value?: string };
-  return text.nodeName === "#text" && text.value === body;
+  return text.nodeName === "#text" && text.value === normalizeNewlines(body);
 };
 
 // Spread values are JS, not JSX: a JSX string literal decodes HTML entities and

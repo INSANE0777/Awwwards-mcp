@@ -153,6 +153,23 @@ const parseTransform = (raw: string): GsapVars | null => {
   if (matrix3d) {
     const n = matrix3d[1].split(",").map((s) => Number(s.trim()));
     if (n.length !== 16 || !n.every(Number.isFinite)) return null;
+    // Only planar matrices (z = 0, no perspective/out-of-plane rotation,
+    // scaleZ 1) can be projected to 2D without losing motion. Preserve genuine
+    // 3D transforms verbatim so keyframes differing only in translateZ or 3D
+    // rotation stay distinct instead of collapsing to identical GSAP vars.
+    const eps = 1e-6;
+    const planar =
+      Math.abs(n[2]!) <= eps &&
+      Math.abs(n[3]!) <= eps &&
+      Math.abs(n[6]!) <= eps &&
+      Math.abs(n[7]!) <= eps &&
+      Math.abs(n[8]!) <= eps &&
+      Math.abs(n[9]!) <= eps &&
+      Math.abs(n[10]! - 1) <= eps &&
+      Math.abs(n[11]!) <= eps &&
+      Math.abs(n[14]!) <= eps &&
+      Math.abs(n[15]! - 1) <= eps;
+    if (!planar) return { transform: raw };
     return decompose2d(n[0]!, n[1]!, n[4]!, n[5]!, n[12]!, n[13]!);
   }
   return null;

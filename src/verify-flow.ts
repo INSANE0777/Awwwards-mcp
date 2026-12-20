@@ -358,11 +358,10 @@ export function stateFromRaw(
 // Plain function expression, zero outer references (page.evaluate re-serializes).
 export const SCROLL_ROOT_SNIPPET = function (arg: {
   scanLimit: number;
-  scrubPattern?: string;
-  scrubMarker?: string;
 }): {
   mode: "document" | "element";
   scrollRoot?: string;
+  scrollRootFull?: string;
   truncated: boolean;
 } {
   const g = globalThis as any;
@@ -372,49 +371,13 @@ export const SCROLL_ROOT_SNIPPET = function (arg: {
   const vw = Number(g.innerWidth || (de && de.clientWidth) || 0);
   const vh = Number(g.innerHeight || (de && de.clientHeight) || 0);
   const scanLimit = Math.max(0, Math.floor(Number(arg && arg.scanLimit) || 0));
-  const scrubPattern =
-    arg && typeof arg.scrubPattern === "string" ? arg.scrubPattern : "";
-  const scrubMarker =
-    arg && typeof arg.scrubMarker === "string" ? arg.scrubMarker : "[redacted]";
-  let scrubRegex: RegExp | null = null;
-  try {
-    if (scrubPattern) scrubRegex = new RegExp(scrubPattern, "g");
-  } catch {
-    scrubRegex = null;
-  }
-  const scrubSecretsText = function (value: any): string {
-    let out = String(value == null ? "" : value);
-    if (!scrubRegex) return out;
-    const maxPasses = out.length * 2 + 100;
-    let settled = false;
-    for (let pass = 0; pass < maxPasses; pass++) {
-      scrubRegex.lastIndex = 0;
-      const next = out.replace(scrubRegex, function (): string {
-        return scrubMarker;
-      });
-      if (next === out) {
-        settled = true;
-        break;
-      }
-      out = next;
-    }
-    if (!settled) {
-      while (out.length > 0) {
-        scrubRegex.lastIndex = 0;
-        const next = out.replace(scrubRegex, "");
-        if (next === out) break;
-        out = next;
-      }
-    }
-    return out;
-  };
   const scrubBare = function (value: string): string {
     return String(value == null ? "" : value)
       .replace(/\/\/[^\s/]*@/g, "//")
       .replace(/[?#][\s\S]*$/, "");
   };
   const scrubUrlValue = function (value: any): string {
-    const raw = scrubSecretsText(value)
+    const raw = String(value == null ? "" : value)
       .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
       .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
     if (!raw) return "";
@@ -454,7 +417,7 @@ export const SCROLL_ROOT_SNIPPET = function (arg: {
     return scrubBare(raw);
   };
   const scrubLabel = function (value: any): string {
-    let out = scrubSecretsText(value);
+    let out = String(value == null ? "" : value);
     out = out.replace(/data:[^\s"'`<>)]*/gi, function (m: string): string {
       return scrubUrlValue(m);
     });
@@ -569,15 +532,21 @@ export const SCROLL_ROOT_SNIPPET = function (arg: {
     } catch {}
     let label = String(scroller.tagName || "").toLowerCase() || "element";
     try {
-      if (scroller.id) label += "#" + scrubLabel(String(scroller.id)).slice(0, 60);
+      // Do not clip id/class here: a long secret is only scrubbed host-side,
+      // so pre-clipping would cut it and defeat host redaction.
+      if (scroller.id) label += "#" + scrubLabel(String(scroller.id));
     } catch {}
     try {
       const cl = scroller.classList;
-      if (cl && cl.length) label += "." + scrubLabel(String(cl[0])).slice(0, 60);
+      if (cl && cl.length) label += "." + scrubLabel(String(cl[0]));
     } catch {}
+    const fullLabel = scrubLabel(label);
     return {
       mode: "element",
-      scrollRoot: scrubLabel(label).slice(0, 120),
+      // `scrollRoot` remains the bounded label for display callers; `scrollRootFull`
+      // carries enough raw label for host-side secret scrubbing before the final cap.
+      scrollRoot: fullLabel.slice(0, 120),
+      scrollRootFull: fullLabel.slice(0, 4096),
       truncated,
     };
   }
@@ -746,29 +715,26 @@ export async function detectScrollRoot(
   marker = "[redacted]",
 ): Promise<FlowScrollInfo> {
   try {
-    const arg: { scanLimit: number; scrubPattern?: string; scrubMarker?: string } = {
-      scanLimit: MAX_SCROLL_ROOT_SCAN,
-    };
-    const scrubPattern = scrubPatternSource(secrets);
-    if (scrubPattern) {
-      arg.scrubPattern = scrubPattern;
-      arg.scrubMarker = marker;
-    }
+    // Never send typed secrets into the page: SCROLL_ROOT_SNIPPET only detects
+    // the scroller and redacts URLs; scrubSecrets runs host-side on the result.
+    const arg: { scanLimit: number } = { scanLimit: MAX_SCROLL_ROOT_SCAN };
     const raw = (await page.evaluate(SCROLL_ROOT_SNIPPET, arg)) as {
       mode?: string;
       scrollRoot?: string;
+      scrollRootFull?: string;
       truncated?: boolean;
     } | null;
-    if (
-      raw &&
-      raw.mode === "element" &&
-      typeof raw.scrollRoot === "string" &&
-      raw.scrollRoot.trim()
-    ) {
+    const rawLabel =
+      raw && typeof raw.scrollRootFull === "string" && raw.scrollRootFull.trim()
+        ? raw.scrollRootFull
+        : raw && typeof raw.scrollRoot === "string"
+          ? raw.scrollRoot
+          : "";
+    if (raw && raw.mode === "element" && rawLabel.trim()) {
       return {
         scrollMode: "element",
         scrollRoot: scrubSecrets(
-          redactUrlsInText(raw.scrollRoot.trim()),
+          redactUrlsInText(rawLabel.trim()),
           secrets,
           marker,
         ).slice(0, MAX_SCROLL_ROOT_LABEL),

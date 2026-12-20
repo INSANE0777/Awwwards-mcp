@@ -129,6 +129,39 @@ describe.skipIf(!available)("observed scroll motion (Chromium)", () => {
     }
   }, 60_000);
 
+  it("keeps deep repeated components unique by walking the full ancestor path", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      const nested = (label: string) =>
+        `<div class="wrap"><div class="wrap"><div class="wrap"><div class="wrap"><div class="wrap"><div class="wrap"><div class="item" data-label="${label}">${label}</div></div></div></div></div></div></div>`;
+      await page.setContent(`<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        .wrap { margin: 0; padding: 0; }
+      </style></head><body><section>${nested("first")}</section><section>${nested("second")}</section></body></html>`);
+      const key = "__aww_observed_deep_selector_test";
+      const init = (await page.evaluate(OBSERVED_MOTION_INIT_SNIPPET, {
+        key,
+        maxCandidates: 20,
+        props: [],
+        mode: "document",
+      })) as { candidates: { selector: string }[] };
+      const selectors = init.candidates.map((c) => c.selector);
+      expect(selectors.length).toBeGreaterThan(0);
+      expect(new Set(selectors).size).toBe(selectors.length);
+      for (const selector of selectors) {
+        expect(
+          await page.evaluate((sel) => document.querySelectorAll(sel).length, selector),
+          selector,
+        ).toBe(1);
+      }
+      await page.evaluate(OBSERVED_MOTION_CLEANUP_SNIPPET, { key });
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
   it("matches census nth-of-type indices past 256 same-tag siblings", async () => {
     const { chromium } = await import("playwright");
     const browser = await chromium.launch();

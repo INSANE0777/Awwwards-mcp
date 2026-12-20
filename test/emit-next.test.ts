@@ -780,6 +780,20 @@ describe("emitNext: section JSX hardening", () => {
     expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
   });
 
+  it("keeps multiline CRLF raw scripts and styles instead of dropping them", () => {
+    const body = '{\r\n  "a": 1\r\n}';
+    const css = ".x {\r\n  color: red;\r\n}";
+    const html = `<!doctype html>\r\n<html><head><title>x</title><style>${css}</style></head><body><section class="c-0"><script type="application/ld+json">${body}</script><p>after</p></section></body></html>`;
+    const emitted = emitNext(splitBuild(html), "unused", "x");
+    const all = Object.values(byPath(emitted.files)).join("\n");
+    expect(all).toContain("application/ld+json");
+    expect(all).toContain("color: red");
+    expect(all).not.toContain("dropped");
+    const s1 = byPath(emitted.files)["components/Section01.tsx"] ?? "";
+    expect(s1).toContain('type="application/ld+json"');
+    expect(transpileErrors(s1, "Section01.tsx")).toEqual([]);
+  });
+
   it("classifies unquoted section script src and type attributes", () => {
     const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0">
 <script src=./assets/app.js></script>

@@ -36,15 +36,33 @@ const triggerListOf = (triggers: MotionTrigger[]): string =>
 const wired = (manifest: MotionManifest): SectionMotion[] =>
   manifest.sections.filter((s) => s.triggers.length > 0);
 
+// Next.js pages render rebuild sections inside <main>; structural selectors
+// captured from the source page (html>body>...) must insert that wrapper so
+// synthesized timelines and placeholder trigger literals still match.
+const remapNextSelector = (selector: string): string => {
+  if (selector === "html>body") return "html>body>main";
+  if (selector.startsWith("html>body>")) return "html>body>main>" + selector.slice("html>body>".length);
+  if (selector === "body") return "body>main";
+  if (selector.startsWith("body>")) return "body>main>" + selector.slice("body>".length);
+  return selector;
+};
+
 // Triggers with >=2 usable keyframes become runnable timelines; everything
 // else stays inert in TRIGGERS with the TODO placeholder.
-const partitionTriggers = (triggers: MotionTrigger[], indent: string): { code: string; placeholders: MotionTrigger[] } => {
+const partitionTriggers = (
+  triggers: MotionTrigger[],
+  indent: string,
+  remapSelector?: (selector: string) => string,
+): { code: string; placeholders: MotionTrigger[] } => {
   const code: string[] = [];
   const placeholders: MotionTrigger[] = [];
   for (const trigger of triggers) {
-    const generated = synthesizeTimelineCode(trigger, indent);
+    const effective = remapSelector
+      ? { ...trigger, selector: remapSelector(trigger.selector) }
+      : trigger;
+    const generated = synthesizeTimelineCode(effective, indent);
     if (generated) code.push(generated);
-    else placeholders.push(trigger);
+    else placeholders.push(effective);
   }
   return { code: code.join("\n"), placeholders };
 };
@@ -60,7 +78,7 @@ export function prefersReducedMotion(): boolean {
 
 const nextSectionHook = (section: SectionMotion): string => {
   const nn = sectionNN(section);
-  const { code: synth, placeholders } = partitionTriggers(section.triggers, "      ");
+  const { code: synth, placeholders } = partitionTriggers(section.triggers, "      ", remapNextSelector);
   const todo = placeholders.length
     ? `      // TODO: author steps — one timeline per ${synth ? "remaining " : ""}TRIGGERS entry (selector + range).
       void TRIGGERS;
@@ -105,7 +123,7 @@ export function usePageMotion(): void {
 }
 `;
   }
-  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "      ");
+  const { code: synth, placeholders } = partitionTriggers(manifest.pageTriggers, "      ", remapNextSelector);
   const todo = placeholders.length
     ? `      // TODO: author steps — one page-level timeline per ${synth ? "remaining " : ""}PAGE_TRIGGERS entry.
       void PAGE_TRIGGERS;
@@ -120,7 +138,7 @@ import { prefersReducedMotion } from "./useSectionMotion";
 
 // Page-level census triggers no section owned (page scrubs); ranges are viewport pixels.
 const PAGE_TRIGGERS = ${triggerListOf(placeholders)} as const;
-const PAGE_SELECTORS = ${jsonLiteral(manifest.pageAnimatedSelectors)} as const;
+const PAGE_SELECTORS = ${jsonLiteral(manifest.pageAnimatedSelectors.map(remapNextSelector))} as const;
 
 export function usePageMotion(): void {
   useEffect(() => {
