@@ -19,7 +19,7 @@ import type { MotionRecorderSession } from "./motion-recorder.js";
 
 export const SCROLL_EVIDENCE_PROPS = ["transform","opacity","filter","clip-path","translate","rotate","scale","color","background-color","background-position","background-size","width","height","border-radius","letter-spacing","stroke-dashoffset","stroke-dasharray","font-weight","font-variation-settings","mask-position","mask-size","box-shadow","text-shadow"] as const;
 export const SCROLL_EVIDENCE_LIMITS = { coarseSteps: 12, tolerancePx: 12, maxProbes: 32, maxPositions: 40, settleMs: 150, denseMs: 180, maxTracks: 60, maxChannelsPerTrack: 16, maxScrollGrowthFactor: 1.5 } as const;
-export interface ScrollObservation { y: number; scrollY: number; styles: Record<string, string>; rectTop: number; rectHeight: number; }
+export interface ScrollObservation { y: number; scrollY: number; styles: Record<string, string>; rectTop: number; rectHeight: number; position?: string; scrollHeightGrew?: boolean; }
 export interface ScrollTrackEvidenceRaw {
   selector: string; tag: string; kind: "scrub" | "enter"; startPx: number; endPx: number;
   pin: boolean; pinSpacingPx: number | null; snap: MotionSnap | null;
@@ -104,6 +104,16 @@ function styleMapsClose(a: Record<string, string>, b: Record<string, string>): b
     if (!styleValuesClose(a[key] ?? "", b[key] ?? "")) return false;
   }
   return true;
+}
+
+function styleMapsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  return !styleMapsDiffer(a, b);
+}
+
+function isPinnedPosition(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const pos = value.trim().toLowerCase();
+  return pos === "fixed" || pos === "sticky";
 }
 
 export function nextRefinementProbes(
@@ -225,18 +235,22 @@ function cleanObservation(value: unknown): ScrollObservation | null {
       styles[key] = String(raw);
     }
   }
-  return {
+  const obs: ScrollObservation = {
     y: Math.max(0, y),
     scrollY: Math.max(0, scrollY),
     styles,
     rectTop: finiteNumber(value.rectTop) ?? 0,
     rectHeight: finiteNumber(value.rectHeight) ?? 0,
   };
+  if (typeof value.position === "string") obs.position = value.position;
+  if (typeof value.scrollHeightGrew === "boolean") obs.scrollHeightGrew = value.scrollHeightGrew;
+  return obs;
 }
 
 export function classifyScrollTrack(input: {
   forward: ScrollObservation[];
   reverse: ScrollObservation[];
+  scrollHeightGrew?: boolean;
 }): { kind: "scrub" | "enter"; startPx: number; endPx: number; pin: boolean } {
   const rawForward = Array.isArray(input?.forward) ? input.forward : [];
   const rawReverse = Array.isArray(input?.reverse) ? input.reverse : [];
@@ -273,7 +287,15 @@ export function classifyScrollTrack(input: {
       const topDrift = Math.max(...tops) - Math.min(...tops);
       const scrollYs = changed.map((obs) => observationPosition(obs));
       const scrollSpan = Math.max(...scrollYs) - Math.min(...scrollYs);
-      if (topDrift <= 2 && scrollSpan >= 24) pin = true;
+      const positionEvidence =
+        input?.scrollHeightGrew === true ||
+        changed.some(
+          (obs) =>
+            obs.scrollHeightGrew === true ||
+            isPinnedPosition(obs.position) ||
+            isPinnedPosition(obs.styles.position),
+        );
+      if (topDrift <= 2 && scrollSpan >= 24 && positionEvidence) pin = true;
     }
   }
 
@@ -755,19 +777,27 @@ const SCROLL_INIT_SNIPPET = function motionScrollInit(arg: {
 
 const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
   key: string;
-  settleMs: number;
   denseMs: number;
   activeOnly?: boolean;
+  maxDenseCandidates?: number;
+  maxDenseFrames?: number;
 }): Promise<{
   scrollY: number;
   maxScroll: number;
   scrollHeight: number;
   clientHeight: number;
-  rows: { index: number; styles: Record<string, string>; baseline?: Record<string, string> }[];
+  rows: {
+    index: number;
+    styles: Record<string, string>;
+    baseline?: Record<string, string>;
+    position?: string;
+  }[];
+  dense?: { index: number; styles: Record<string, string> }[];
   rects: number[];
   scrollerLost?: boolean;
   error?: string;
   activeCapHit?: boolean;
+  denseCapHit?: boolean;
   denseTicks?: number;
 }> {
   const g = globalThis as any;
@@ -791,7 +821,13 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
     maxScroll: 0,
     scrollHeight: 0,
     clientHeight: 0,
-    rows: [] as { index: number; styles: Record<string, string>; baseline?: Record<string, string> }[],
+    rows: [] as {
+      index: number;
+      styles: Record<string, string>;
+      baseline?: Record<string, string>;
+      position?: string;
+    }[],
+    dense: [] as { index: number; styles: Record<string, string> }[],
     rects: [] as number[],
     denseTicks: 0,
   };
@@ -905,6 +941,15 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
     }
     return styles;
   }
+  function stylesDiffer(a: Record<string, string> | null | undefined, b: Record<string, string> | null | undefined): boolean {
+    const left = a || {};
+    const right = b || {};
+    for (let i = 0; i < props.length; i++) {
+      const prop = props[i]!;
+      if (String(left[prop] ?? "") !== String(right[prop] ?? "")) return true;
+    }
+    return false;
+  }
   function rectOf(el: any): { top: number; height: number } | null {
     try {
       const r = el.getBoundingClientRect();
@@ -993,29 +1038,65 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
     return Object.assign({}, empty, { scrollerLost: true });
   }
 
-  const settleMs = Math.max(0, Math.min(1000, Math.round(Number(arg && arg.settleMs) || 0)));
   const denseMs = Math.max(0, Math.min(1000, Math.round(Number(arg && arg.denseMs) || 0)));
-  const duration = Math.max(settleMs, denseMs);
+  const maxDenseCandidates = Math.max(
+    1,
+    Math.min(800, Math.floor(Number(arg && arg.maxDenseCandidates) || 120)),
+  );
+  const maxDenseFrames = Math.max(1, Math.min(60, Math.floor(Number(arg && arg.maxDenseFrames) || 60)));
+  const cands = state.candidates;
+  const candCount = Math.min(cands.length, 800);
+  const denseIndices: number[] = [];
+  const denseSeen: Record<number, boolean> = {};
+  try {
+    for (let i = 0; i < candCount && denseIndices.length < maxDenseCandidates; i++) {
+      denseIndices.push(i);
+      denseSeen[i] = true;
+    }
+    for (let a = 0; a < state.activeIndices.length; a++) {
+      const idx = state.activeIndices[a];
+      if (typeof idx === "number" && idx >= 0 && idx < candCount && !denseSeen[idx]) {
+        denseSeen[idx] = true;
+        denseIndices.push(idx);
+      }
+    }
+  } catch {}
+  for (let d = 0; d < denseIndices.length; d++) {
+    const cand = cands[denseIndices[d]!];
+    if (cand) cand.denseTransient = null;
+  }
   let denseTicks = 0;
 
   function denseTick(): void {
     try {
-      const active = state.activeIndices;
-      if (!Array.isArray(active) || active.length === 0) return;
-      const maxActive = Math.min(active.length, 60);
-      for (let a = 0; a < maxActive; a++) {
-        const cand = state.candidates[active[a]];
+      for (let d = 0; d < denseIndices.length; d++) {
+        const idx = denseIndices[d]!;
+        const cand = cands[idx];
         if (!cand || !cand.el || cand.el.isConnected === false) continue;
+        let styles: Record<string, string> | null = null;
         try {
-          // Record transient dense frames for changed candidates; the final
-          // snapshot below is authoritative for settled values.
-          cand.denseLast = snapshotStyles(cand.el);
-        } catch {}
+          styles = snapshotStyles(cand.el);
+        } catch {
+          styles = null;
+        }
+        if (!styles) continue;
+        if (!stylesDiffer(styles, cand.last)) continue;
+        cand.denseTransient = styles;
+        if (!cand.active) {
+          const maxTracks = Math.max(1, Math.min(60, Math.floor(Number(state.maxTracks) || 60)));
+          if (state.activeIndices.length < maxTracks) {
+            cand.active = true;
+            cand.justActivated = true;
+            state.activeIndices.push(idx);
+          } else {
+            state.activeCapHit = true;
+          }
+        }
       }
     } catch {}
   }
 
-  if (duration > 0) {
+  if (denseMs > 0) {
     await new Promise<void>(function (resolve) {
       let done = false;
       let ticks = 0;
@@ -1099,13 +1180,13 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
         try {
           denseTick();
         } catch {}
-        let elapsed = duration;
+        let elapsed = denseMs;
         try {
           if (start > 0) elapsed = Date.now() - start;
         } catch {
-          elapsed = duration;
+          elapsed = denseMs;
         }
-        if (ticks >= 90 || !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= duration) {
+        if (ticks >= 90 || !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= denseMs) {
           finish();
           return;
         }
@@ -1113,7 +1194,7 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
       }
       try {
         if (typeof g.setTimeout === "function") {
-          watchdog = g.setTimeout(finish, duration + 250);
+          watchdog = g.setTimeout(finish, denseMs + 250);
         }
       } catch {}
       schedule();
@@ -1124,8 +1205,6 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
   if (metrics.lost) {
     return Object.assign({}, empty, { scrollerLost: true, denseTicks: denseTicks });
   }
-  const cands = state.candidates;
-  const candCount = Math.min(cands.length, 800);
   const rects: number[] = [];
   const activeOnly = arg && arg.activeOnly === true;
   const activeSet = new Set<number>();
@@ -1145,15 +1224,7 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
     if (activeOnly && !activeSet.has(i)) continue;
     const styles = snapshotStyles(cand.el);
     if (!styles) continue;
-    let changed = false;
-    const last = cand.last || {};
-    for (let p = 0; p < props.length; p++) {
-      const prop = props[p]!;
-      if (last[prop] !== styles[prop]) {
-        changed = true;
-        break;
-      }
-    }
+    const changed = stylesDiffer(styles, cand.last);
     cand.last = styles;
     if (changed && !cand.active) {
       const maxTracks = Math.max(1, Math.min(60, Math.floor(Number(state.maxTracks) || 60)));
@@ -1166,15 +1237,31 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
       }
     }
   }
-  const rows: { index: number; styles: Record<string, string>; baseline?: Record<string, string> }[] = [];
+  const rows: {
+    index: number;
+    styles: Record<string, string>;
+    baseline?: Record<string, string>;
+    position?: string;
+  }[] = [];
   for (let a = 0; a < state.activeIndices.length; a++) {
     const idx = state.activeIndices[a];
     const cand = cands[idx];
     if (!cand) continue;
     const styles = cand.last || cand.initial || {};
-    const row: { index: number; styles: Record<string, string>; baseline?: Record<string, string> } = {
+    let position = "";
+    try {
+      const cs = g.getComputedStyle(cand.el);
+      if (cs) position = String(cs.getPropertyValue("position") || "").trim().toLowerCase().slice(0, 20);
+    } catch {}
+    const row: {
+      index: number;
+      styles: Record<string, string>;
+      baseline?: Record<string, string>;
+      position?: string;
+    } = {
       index: idx,
       styles: styles,
+      position: position,
     };
     if (cand.justActivated) {
       row.baseline = cand.initial || {};
@@ -1182,14 +1269,28 @@ const SCROLL_SAMPLE_SNIPPET = async function motionScrollSample(arg: {
     }
     rows.push(row);
   }
+  const denseOut: { index: number; styles: Record<string, string> }[] = [];
+  let denseCapHit = false;
+  for (let d = 0; d < denseIndices.length; d++) {
+    const idx = denseIndices[d]!;
+    const cand = cands[idx];
+    if (!cand || !cand.denseTransient) continue;
+    const transient = cand.denseTransient;
+    cand.denseTransient = null;
+    if (!stylesDiffer(transient, cand.last)) continue;
+    if (denseOut.length < maxDenseFrames) denseOut.push({ index: idx, styles: transient });
+    else denseCapHit = true;
+  }
   return {
     scrollY: metrics.scrollY,
     maxScroll: metrics.maxScroll,
     scrollHeight: metrics.scrollHeight,
     clientHeight: metrics.clientHeight,
     rows: rows,
+    dense: denseOut,
     rects: rects,
     activeCapHit: state.activeCapHit === true,
+    denseCapHit: denseCapHit,
     denseTicks: denseTicks,
   };
 };
@@ -1292,9 +1393,32 @@ interface RawCandidateMeta {
 interface StoredSample {
   y: number;
   scrollY: number;
+  scrollHeight: number;
   rows: Map<number, Record<string, string>>;
+  dense: Map<number, Record<string, string>>;
+  positions: Map<number, string>;
   rects: number[];
 }
+
+interface StoredEntry {
+  sample: StoredSample;
+  styles: Record<string, string>;
+  position: string;
+}
+
+const SCROLL_SHIM_SNIPPET = function motionScrollEnsureNameShim(): void {
+  const g = globalThis as any;
+  try {
+    if (typeof g.__name !== "function" && typeof g.Object === "function") {
+      Object.defineProperty(g, "__name", {
+        value: g.Object,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  } catch {}
+};
 
 export async function captureScrollEvidence(
   page: any,
@@ -1312,12 +1436,14 @@ export async function captureScrollEvidence(
   let mode: "document" | "element" = "document";
   let scrollRoot: string | undefined;
   let initialMaxPx = 0;
+  let initialScrollHeight = 0;
   let effectiveMaxPx = 0;
   let truncated = false;
   let globalBudgetTruncated = false;
   let dynamicTruncated = false;
   let stopSweep = false;
   let denseUnavailableMarked = false;
+  let denseCapMarked = false;
   const limitations: string[] = [];
   const candidates: (RawCandidateMeta | null)[] = [];
   const nodeBaselines = new Map<number, Record<string, string>>();
@@ -1375,13 +1501,20 @@ export async function captureScrollEvidence(
       stopSweep = true;
       return null;
     }
+    await sleep(page, settleMs);
     let raw: any = null;
     try {
       raw = await withTimeout(
         Promise.resolve(
-          page.evaluate(SCROLL_SAMPLE_SNIPPET, { key, settleMs, denseMs, activeOnly }),
+          page.evaluate(SCROLL_SAMPLE_SNIPPET, {
+            key,
+            denseMs,
+            activeOnly,
+            maxDenseCandidates: 120,
+            maxDenseFrames: maxTracks,
+          }),
         ),
-        Math.max(2000, Math.max(settleMs, denseMs) + 1200),
+        Math.max(2000, denseMs + 1200),
         "scroll sample",
       );
     } catch (err) {
@@ -1412,7 +1545,11 @@ export async function captureScrollEvidence(
     if (raw.activeCapHit === true) {
       markGlobalBudget(`active scroll tracks capped at ${maxTracks}; additional changing elements were ignored`);
     }
-    if (raw.denseTicks === 0 && Math.max(settleMs, denseMs) > 0) {
+    if (raw.denseCapHit === true && !denseCapMarked) {
+      denseCapMarked = true;
+      markGlobalBudget(`dense transient evidence capped at ${maxTracks} candidates`);
+    }
+    if (raw.denseTicks === 0 && denseMs > 0) {
       if (!denseUnavailableMarked) {
         denseUnavailableMarked = true;
         truncated = true;
@@ -1435,6 +1572,7 @@ export async function captureScrollEvidence(
     }
 
     const rowMap = new Map<number, Record<string, string>>();
+    const positionMap = new Map<number, string>();
     if (Array.isArray(raw.rows)) {
       const rowLimit = Math.min(raw.rows.length, Math.max(0, candidates.length || 800));
       for (let i = 0; i < rowLimit; i++) {
@@ -1455,6 +1593,29 @@ export async function captureScrollEvidence(
         if (!nodeBaselines.has(index) && isObject(rawRow.baseline)) {
           nodeBaselines.set(index, sanitizeStylesInput(rawRow.baseline));
         }
+        if (typeof rawRow.position === "string") {
+          const pos = rawRow.position.trim().toLowerCase();
+          if (/^[a-z-]{0,20}$/.test(pos)) positionMap.set(index, pos);
+        }
+      }
+    }
+    const denseMap = new Map<number, Record<string, string>>();
+    if (Array.isArray(raw.dense)) {
+      const denseLimit = Math.min(raw.dense.length, maxTracks);
+      for (let i = 0; i < denseLimit; i++) {
+        const rawFrame = raw.dense[i];
+        if (!isObject(rawFrame)) continue;
+        const index = rawFrame.index;
+        if (
+          typeof index !== "number" ||
+          !Number.isInteger(index) ||
+          index < 0 ||
+          (candidates.length > 0 && index >= candidates.length) ||
+          index >= 800
+        ) {
+          continue;
+        }
+        if (!denseMap.has(index)) denseMap.set(index, sanitizeStylesInput(rawFrame.styles));
       }
     }
     const rects: number[] = [];
@@ -1464,45 +1625,59 @@ export async function captureScrollEvidence(
       const value = finiteNumber(rawRects[i]);
       rects.push(value === null ? 0 : round2(value));
     }
+    const scrollHeightRaw = finiteNumber(raw.scrollHeight);
+    const sampleScrollHeight = scrollHeightRaw === null ? initialScrollHeight : Math.max(0, Math.round(scrollHeightRaw));
     const sample: StoredSample = {
       y: Math.round(y),
       scrollY: round2(sampleActualY),
+      scrollHeight: sampleScrollHeight,
       rows: rowMap,
+      dense: denseMap,
+      positions: positionMap,
       rects,
     };
     smoothSamples.push({ commandedY: y, actualY: sampleActualY });
     return sample;
   };
 
+  const reconstructSeries = (
+    idx: number,
+    samples: StoredSample[],
+    base: Record<string, string>,
+  ): StoredEntry[] => {
+    let current = base;
+    let currentPosition = "";
+    const out: StoredEntry[] = [];
+    for (const sample of samples) {
+      const row = sample.rows.get(idx);
+      const dense = sample.dense.get(idx);
+      if (row) {
+        if (dense && styleMapsDiffer(dense, row) && styleMapsEqual(row, current)) {
+          current = dense;
+        } else {
+          current = row;
+        }
+        const pos = sample.positions.get(idx);
+        if (pos) currentPosition = pos;
+      } else if (dense && styleMapsDiffer(dense, current)) {
+        current = dense;
+      }
+      out.push({ sample, styles: current, position: currentPosition });
+    }
+    return out;
+  };
+
   const reconstructForward = (
     idx: number,
     samples: StoredSample[],
     base: Record<string, string>,
-  ): { sample: StoredSample; styles: Record<string, string> }[] => {
-    let current = base;
-    const out: { sample: StoredSample; styles: Record<string, string> }[] = [];
-    for (const sample of samples) {
-      const row = sample.rows.get(idx);
-      if (row) current = row;
-      out.push({ sample, styles: current });
-    }
-    return out;
-  };
+  ): StoredEntry[] => reconstructSeries(idx, samples, base);
 
   const reconstructReverse = (
     idx: number,
     samples: StoredSample[],
     base: Record<string, string>,
-  ): { sample: StoredSample; styles: Record<string, string> }[] => {
-    let current = base;
-    const out: { sample: StoredSample; styles: Record<string, string> }[] = [];
-    for (const sample of samples) {
-      const row = sample.rows.get(idx);
-      if (row) current = row;
-      out.push({ sample, styles: current });
-    }
-    return out;
-  };
+  ): StoredEntry[] => reconstructSeries(idx, samples, base);
 
   const computeRefinementProbes = (): number[] => {
     const samples = sortedForwardSamples();
@@ -1548,7 +1723,7 @@ export async function captureScrollEvidence(
         }
       }
     }
-    const maxY = Math.max(0, Math.min(initialMaxPx, effectiveMaxPx || initialMaxPx));
+    const maxY = Math.max(0, effectiveMaxPx || initialMaxPx);
     return Array.from(probes)
       .filter(
         (probe) =>
@@ -1558,6 +1733,64 @@ export async function captureScrollEvidence(
           !forwardSamples.has(probe),
       )
       .sort((a, b) => a - b);
+  };
+
+  const appendRangeExtension = async (): Promise<void> => {
+    if (stopSweep) return;
+    const samples = sortedForwardSamples();
+    if (samples.length === 0) return;
+    const lastMeasuredY = samples[samples.length - 1]!.y;
+    if (!(effectiveMaxPx > lastMeasuredY + 1)) return;
+    const coarseStep = Math.max(
+      tolerancePx,
+      Math.ceil(initialMaxPx / Math.max(1, SCROLL_EVIDENCE_LIMITS.coarseSteps - 1)),
+    );
+    const positions: number[] = [];
+    let nextY = lastMeasuredY + coarseStep;
+    while (
+      nextY < effectiveMaxPx - tolerancePx &&
+      positions.length < SCROLL_EVIDENCE_LIMITS.coarseSteps
+    ) {
+      const rounded = Math.round(nextY);
+      if (rounded > lastMeasuredY && rounded < effectiveMaxPx - 1 && !forwardSamples.has(rounded)) {
+        positions.push(rounded);
+      }
+      nextY += coarseStep;
+    }
+    const targetMax = Math.round(effectiveMaxPx);
+    if (targetMax > lastMeasuredY && !forwardSamples.has(targetMax)) positions.push(targetMax);
+    const wanted = Array.from(new Set(positions))
+      .filter((y) => y > lastMeasuredY && y <= effectiveMaxPx && !forwardSamples.has(y))
+      .sort((a, b) => a - b);
+    if (wanted.length === 0) return;
+    const positionBudget = Math.max(0, maxPositions - forwardSamples.size);
+    const probeBudget = Math.max(0, maxProbes - probesUsed);
+    const budget = Math.max(0, Math.min(positionBudget, probeBudget));
+    if (budget < wanted.length) {
+      markGlobalBudget(
+        `budget-truncated: scroll range grew to ${Math.round(effectiveMaxPx)}px but position/probe budget prevented full extended sampling`,
+      );
+    }
+    if (budget <= 0) return;
+    let toSample: number[];
+    if (wanted.length <= budget) {
+      toSample = wanted;
+    } else if (budget === 1) {
+      toSample = [wanted[wanted.length - 1]!];
+    } else {
+      const picked = new Set<number>();
+      for (let i = 0; i < budget; i++) {
+        picked.add(wanted[Math.round((i * (wanted.length - 1)) / (budget - 1))]!);
+      }
+      toSample = Array.from(picked).sort((a, b) => a - b);
+    }
+    for (const y of toSample) {
+      const sample = await runSample(y, false);
+      if (!sample) break;
+      forwardSamples.set(sample.y, sample);
+      probesUsed++;
+      if (stopSweep) break;
+    }
   };
 
   const trackGaps = (extraBudget: boolean, pin: boolean): MotionGapCode[] => {
@@ -1632,11 +1865,18 @@ export async function captureScrollEvidence(
         }
       }
     }
+    let maxObservedScrollHeight = initialScrollHeight;
+    for (const sample of samples) {
+      if (sample.scrollHeight > maxObservedScrollHeight) maxObservedScrollHeight = sample.scrollHeight;
+    }
+    for (const sample of reverseOrdered) {
+      if (sample.scrollHeight > maxObservedScrollHeight) maxObservedScrollHeight = sample.scrollHeight;
+    }
+    const scrollHeightGrew =
+      initialScrollHeight > 0 && maxObservedScrollHeight > initialScrollHeight + 4;
+
     if (smoothSamples.length > 0) {
-      const smoothDetected = detectSmoothScrollLag(smoothSamples);
-      smoothScroll = coarseDuplicateEvidence
-        ? { detected: false, lagPx: smoothDetected.lagPx }
-        : smoothDetected;
+      smoothScroll = detectSmoothScrollLag(smoothSamples);
       if (smoothScroll.detected) {
         addLimitation(
           `smooth-scroll lag detected (max ${smoothScroll.lagPx ?? "unknown"}px); actual scroll positions recorded for ranges`,
@@ -1645,20 +1885,9 @@ export async function captureScrollEvidence(
     }
 
     let detectedSnap: MotionSnap | null = null;
-    if (samples.length > 0) {
-      const actualYs = samples.map((sample) => sample.scrollY);
-      let deviationEvidence = false;
-      for (let i = 0; i < samples.length && !deviationEvidence; i++) {
-        if (Math.abs(samples[i]!.scrollY - samples[i]!.y) > tolerancePx) {
-          deviationEvidence = true;
-          break;
-        }
-      }
-      const snapEvidence =
-        coarseDuplicateEvidence || (deviationEvidence && !(smoothScroll && smoothScroll.detected));
-      if (snapEvidence) {
-        detectedSnap = detectSnap(actualYs, effectiveMaxPx, tolerancePx);
-      }
+    if (coarseDuplicateEvidence && coarseSamples.length > 0) {
+      const coarseActualYs = coarseSamples.map((sample) => sample.scrollY);
+      detectedSnap = detectSnap(coarseActualYs, effectiveMaxPx, tolerancePx);
     }
 
     const activeIdx = new Set<number>();
@@ -1700,6 +1929,7 @@ export async function captureScrollEvidence(
       forwardEntries = forwardEntries.map((entry) => ({
         sample: entry.sample,
         styles: entry.styles,
+        position: entry.position,
       }));
       const reverseEntries = reconstructReverse(idx, reverseOrdered, base);
       const forwardObs: ScrollObservation[] = forwardEntries.map((entry) => {
@@ -1713,6 +1943,9 @@ export async function captureScrollEvidence(
           styles,
           rectTop: top === null ? 0 : top,
           rectHeight: height === null ? 0 : height,
+          ...(entry.position ? { position: entry.position } : {}),
+          scrollHeightGrew:
+            initialScrollHeight > 0 && entry.sample.scrollHeight > initialScrollHeight + 4,
         };
       });
       const reverseObs: ScrollObservation[] = reverseEntries.map((entry) => {
@@ -1726,14 +1959,21 @@ export async function captureScrollEvidence(
           styles,
           rectTop: top === null ? 0 : top,
           rectHeight: height === null ? 0 : height,
+          ...(entry.position ? { position: entry.position } : {}),
+          scrollHeightGrew:
+            initialScrollHeight > 0 && entry.sample.scrollHeight > initialScrollHeight + 4,
         };
       });
-      const classified = classifyScrollTrack({ forward: forwardObs, reverse: reverseObs });
+      const classified = classifyScrollTrack({
+        forward: forwardObs,
+        reverse: reverseObs,
+        scrollHeightGrew,
+      });
       let startPx = classified.startPx;
       let endPx = classified.endPx;
       if (classified.kind === "scrub" && !stopSweep) {
         const lastSample = samples[samples.length - 1];
-        if (lastSample && lastSample.y >= initialMaxPx - 1) {
+        if (lastSample && lastSample.y >= effectiveMaxPx - 1) {
           const lastFwd = forwardObs[forwardObs.length - 1];
           const prevFwd = forwardObs[forwardObs.length - 2];
           if (lastFwd && prevFwd && styleMapsDiffer(prevFwd.styles, lastFwd.styles)) {
@@ -1779,7 +2019,7 @@ export async function captureScrollEvidence(
       });
     }
 
-    const result: ScrollEvidenceRaw = {
+    const assembleResult = (): ScrollEvidenceRaw => ({
       scrollMode: mode,
       ...(mode === "element" && scrollRoot ? { scrollRoot } : {}),
       maxScrollPx: Math.max(0, Math.round(effectiveMaxPx)),
@@ -1788,7 +2028,24 @@ export async function captureScrollEvidence(
       truncated,
       limitations: limitations.slice(0, 30).map(sanitizeLimitation).filter(Boolean),
       ...(smoothScroll ? { smoothScroll } : {}),
-    };
+    });
+    let result = assembleResult();
+    const MAX_PAYLOAD_CHARS = 2_000_000;
+    if (JSON.stringify(result).length > MAX_PAYLOAD_CHARS) {
+      markGlobalBudget(
+        "budget-truncated: raw scroll evidence exceeded 2000000-char payload cap; trailing tracks omitted",
+      );
+      for (const track of tracks) {
+        if (!track.gaps.includes("budget-truncated")) track.gaps.push("budget-truncated");
+      }
+      result = assembleResult();
+      while (result.tracks.length > 0 && JSON.stringify(result).length > MAX_PAYLOAD_CHARS) {
+        result.tracks.pop();
+      }
+      if (JSON.stringify(result).length > MAX_PAYLOAD_CHARS) {
+        result.limitations = result.limitations.slice(0, 1);
+      }
+    }
     return result;
   };
 
@@ -1809,6 +2066,9 @@ export async function captureScrollEvidence(
       return finalize();
     }
 
+    try {
+      await page.evaluate(SCROLL_SHIM_SNIPPET);
+    } catch {}
     let rootRaw: any = null;
     try {
       rootRaw = await page.evaluate(OBSERVED_MOTION_ROOT_SNIPPET);
@@ -1835,6 +2095,7 @@ export async function captureScrollEvidence(
     }
     const rootMax = finiteNumber(rootRaw.maxScroll);
     initialMaxPx = rootMax === null ? 0 : Math.max(0, Math.round(rootMax));
+    initialScrollHeight = Math.max(0, Math.round(finiteNumber(rootRaw.scrollHeight) ?? 0));
     effectiveMaxPx = initialMaxPx;
     if (!(initialMaxPx > 0)) {
       addLimitation("page does not scroll (max scroll 0px); no scroll motion sampled");
@@ -1889,10 +2150,11 @@ export async function captureScrollEvidence(
     } else if (initRaw.truncated === true && initRaw.selectorCapped !== true && initRaw.scanCapped !== true) {
       markGlobalBudget("scroll candidate cap reached (800): some DOM elements were not sampled");
     }
-    const rawCandidates = Array.isArray(initRaw.candidates) ? initRaw.candidates.slice(0, 800) : [];
-    if (rawCandidates.length > 800) {
+    const rawCandidatesAll = Array.isArray(initRaw.candidates) ? initRaw.candidates : [];
+    if (rawCandidatesAll.length > 800) {
       markGlobalBudget("scroll candidate cap reached (800): some DOM elements were not sampled");
     }
+    const rawCandidates = rawCandidatesAll.slice(0, 800);
     for (let i = 0; i < rawCandidates.length; i++) {
       const rawCand = rawCandidates[i];
       if (!isObject(rawCand)) {
@@ -1930,10 +2192,15 @@ export async function captureScrollEvidence(
       coarseYs.add(sample.y);
       if (stopSweep) break;
     }
+    if (!stopSweep) await appendRangeExtension();
 
     let refinementIterations = 0;
     while (!stopSweep && refinementIterations < 80) {
       refinementIterations++;
+      const latestSamples = sortedForwardSamples();
+      const latestMaxY = latestSamples.length ? latestSamples[latestSamples.length - 1]!.y : 0;
+      if (effectiveMaxPx > latestMaxY + 1) await appendRangeExtension();
+      if (stopSweep) break;
       const requested = computeRefinementProbes();
       if (requested.length === 0) break;
       const positionBudget = Math.max(0, maxPositions - forwardSamples.size);
@@ -1963,6 +2230,7 @@ export async function captureScrollEvidence(
       }
       if (!sampledAny) break;
     }
+    if (!stopSweep) await appendRangeExtension();
 
     if (!stopSweep && forwardSamples.size > 0) {
       const reversePositions = sortedForwardSamples()
@@ -1996,6 +2264,15 @@ export async function captureScrollEvidence(
       return fallbackResult();
     }
   } finally {
+    if (page && typeof page.evaluate === "function") {
+      try {
+        await withTimeout(
+          Promise.resolve(page.evaluate(SCROLL_SHIM_SNIPPET)),
+          1000,
+          "scroll shim",
+        );
+      } catch {}
+    }
     try {
       if (page && typeof page.evaluate === "function") {
         await withTimeout(
