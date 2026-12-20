@@ -735,6 +735,10 @@ describe("page-probe snippets", () => {
       attributes: [
         { name: "href", value: secretHref },
         { name: "data-url", value: secretHref.replace("asset.png", "data.png") },
+        {
+          name: "data-tab-url",
+          value: "https://u:TOPSECRET\t" + "a".repeat(200) + "@cdn.example/x",
+        },
       ],
       children: [],
       childNodes: [],
@@ -773,6 +777,8 @@ describe("page-probe snippets", () => {
       expect(rootHtml).toContain("https://cdn.example/asset.png");
       expect(anchorHtml).toContain('href="https://cdn.example/asset.png"');
       expect(anchorHtml).toContain('data-url="https://cdn.example/data.png"');
+      expect(anchorHtml).toContain("https://cdn.example/x");
+      expect(rootHtml).not.toContain("TOPSECRET");
       expect(rootHtml).toContain('data-note="Is this a question? Yes"');
 
       const h = makeHarness({

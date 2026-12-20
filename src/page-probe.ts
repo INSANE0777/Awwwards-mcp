@@ -597,8 +597,9 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
   }
   function scrubUrlValue(value: any): string {
     const raw = String(value == null ? "" : value)
-      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
-      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+      .replace(/[\t\n\r]/g, "")
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'\u0060]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'\u0060]+$/, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) {
       const match = /^data:([^;,#?]*)/i.exec(raw);
@@ -614,7 +615,8 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
       const scheme = opaque[1].toLowerCase();
       const body = String(opaque[2] || "").replace(/^\s+/, "");
       if (!body) return scheme + ":";
-      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+      const credentialLike = /^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !credentialLike) {
         return scheme + ":" + scrubUrlValue(body);
       }
       const httpIndex = body.search(/https?:\/\//i);
@@ -623,6 +625,10 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
     }
     const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (scheme) {
+      const name = scheme[1].toLowerCase();
+      if (name !== "http" && name !== "https" && name !== "ftp" && name !== "ws" && name !== "wss" && name !== "file") {
+        return name + ":";
+      }
       const prefix = scheme[1] + ":";
       let rest = raw.slice(prefix.length);
       if (rest.slice(0, 2) === "//") {
@@ -636,7 +642,8 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
     return scrubBareUrl(raw);
   }
   function scrubCssValue(value: any): string {
-    let out = String(value == null ? "" : value).replace(
+    let out = String(value == null ? "" : value).replace(/[\t\n\r]/g, "");
+    out = out.replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -658,7 +665,7 @@ export const SCROLL_SAMPLE_SNIPPET = function (arg: {
       },
     );
     out = out.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):|\/\/)[^\s"'\u0060<>)]*/gi,
       function (match: string): string {
         return scrubUrlValue(match);
       },
@@ -872,8 +879,9 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
   }
   function scrubUrlValue(value: any): string {
     const raw = String(value == null ? "" : value)
-      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
-      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+      .replace(/[\t\n\r]/g, "")
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'\u0060]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'\u0060]+$/, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) {
       const match = /^data:([^;,#?]*)/i.exec(raw);
@@ -889,7 +897,8 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
       const scheme = opaque[1].toLowerCase();
       const body = String(opaque[2] || "").replace(/^\s+/, "");
       if (!body) return scheme + ":";
-      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+      const credentialLike = /^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !credentialLike) {
         return scheme + ":" + scrubUrlValue(body);
       }
       const httpIndex = body.search(/https?:\/\//i);
@@ -898,6 +907,10 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
     }
     const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (scheme) {
+      const name = scheme[1].toLowerCase();
+      if (name !== "http" && name !== "https" && name !== "ftp" && name !== "ws" && name !== "wss" && name !== "file") {
+        return name + ":";
+      }
       const prefix = scheme[1] + ":";
       let rest = raw.slice(prefix.length);
       if (rest.slice(0, 2) === "//") {
@@ -911,7 +924,8 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
     return scrubBareUrl(raw);
   }
   function scrubCssValue(value: any): string {
-    let out = String(value == null ? "" : value).replace(
+    let out = String(value == null ? "" : value).replace(/[\t\n\r]/g, "");
+    out = out.replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -933,7 +947,7 @@ export const HOVER_PREPARE_SNIPPET = function (arg: {
       },
     );
     out = out.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):|\/\/)[^\s"'\u0060<>)]*/gi,
       function (match: string): string {
         return scrubUrlValue(match);
       },
@@ -1083,8 +1097,9 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
   }
   function scrubUrlValue(value: any): string {
     const raw = String(value == null ? "" : value)
-      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
-      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+      .replace(/[\t\n\r]/g, "")
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'\u0060]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'\u0060]+$/, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) {
       const match = /^data:([^;,#?]*)/i.exec(raw);
@@ -1100,7 +1115,8 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
       const scheme = opaque[1].toLowerCase();
       const body = String(opaque[2] || "").replace(/^\s+/, "");
       if (!body) return scheme + ":";
-      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+      const credentialLike = /^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !credentialLike) {
         return scheme + ":" + scrubUrlValue(body);
       }
       const httpIndex = body.search(/https?:\/\//i);
@@ -1109,6 +1125,10 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
     }
     const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (scheme) {
+      const name = scheme[1].toLowerCase();
+      if (name !== "http" && name !== "https" && name !== "ftp" && name !== "ws" && name !== "wss" && name !== "file") {
+        return name + ":";
+      }
       const prefix = scheme[1] + ":";
       let rest = raw.slice(prefix.length);
       if (rest.slice(0, 2) === "//") {
@@ -1122,7 +1142,8 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
     return scrubBareUrl(raw);
   }
   function scrubCssValue(value: any): string {
-    let out = String(value == null ? "" : value).replace(
+    let out = String(value == null ? "" : value).replace(/[\t\n\r]/g, "");
+    out = out.replace(
       /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
       function (
         match: string,
@@ -1144,7 +1165,7 @@ export const HOVER_SNAPSHOT_SNIPPET = function (arg: {
       },
     );
     out = out.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:|\/\/)[^\s"'`<>)]*/gi,
+      /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):|\/\/)[^\s"'\u0060<>)]*/gi,
       function (match: string): string {
         return scrubUrlValue(match);
       },
@@ -1315,8 +1336,9 @@ export const MEDIA_DOM_SNIPPET = function (): {
   }
   function scrubUrlValue(value: any): string {
     const raw = String(value == null ? "" : value)
-      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'`]+/, "")
-      .replace(/[\s\u0000-\u001f\u007f-\u009f"'`]+$/, "");
+      .replace(/[\t\n\r]/g, "")
+      .replace(/^[\s\u0000-\u001f\u007f-\u009f"'\u0060]+/, "")
+      .replace(/[\s\u0000-\u001f\u007f-\u009f"'\u0060]+$/, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) {
       const match = /^data:([^;,#?]*)/i.exec(raw);
@@ -1332,7 +1354,8 @@ export const MEDIA_DOM_SNIPPET = function (): {
       const scheme = opaque[1].toLowerCase();
       const body = String(opaque[2] || "").replace(/^\s+/, "");
       if (!body) return scheme + ":";
-      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+      const credentialLike = /^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !credentialLike) {
         return scheme + ":" + scrubUrlValue(body);
       }
       const httpIndex = body.search(/https?:\/\//i);
@@ -1341,6 +1364,10 @@ export const MEDIA_DOM_SNIPPET = function (): {
     }
     const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (scheme) {
+      const name = scheme[1].toLowerCase();
+      if (name !== "http" && name !== "https" && name !== "ftp" && name !== "ws" && name !== "wss" && name !== "file") {
+        return name + ":";
+      }
       const prefix = scheme[1] + ":";
       let rest = raw.slice(prefix.length);
       if (rest.slice(0, 2) === "//") {
@@ -1361,7 +1388,7 @@ export const MEDIA_DOM_SNIPPET = function (): {
     return scrubUrlValue(s).slice(0, 500);
   }
   function scrubSrcsetValue(value: any): string {
-    let s = String(value == null ? "" : value);
+    let s = String(value == null ? "" : value).replace(/[\t\n\r]/g, "");
     s = s.replace(/data:[^\s]+/gi, function (m: string): string {
       const match = /^data:([^;,#?]*)/i.exec(m);
       let mime = match && match[1] ? String(match[1]).trim().toLowerCase() : "";
@@ -1372,13 +1399,19 @@ export const MEDIA_DOM_SNIPPET = function (): {
       return mime ? "data:" + mime : "data:";
     });
     s = s.replace(
-      /([a-z][a-z0-9+.-]*:\/\/|\/\/)([^\s,/?#]+)/gi,
+      /(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):[^\s,]*/gi,
+      function (m: string): string {
+        return scrubUrlValue(m);
+      },
+    );
+    s = s.replace(
+      /([a-z][a-z0-9+-]*:\/\/|\/\/)([^\s,/?#]+)/gi,
       function (_m: string, pre: string, authority: string): string {
         const at = authority.lastIndexOf("@");
         return pre + (at >= 0 ? authority.slice(at + 1) : authority);
       },
     );
-    s = s.replace(/((?:[a-z][a-z0-9+.-]*:)?\/\/[^\s,]*)[?#][^\s,]*/gi, "$1");
+    s = s.replace(/((?:[a-z][a-z0-9+-]*:)?\/\/[^\s,]*)[?#][^\s,]*/gi, "$1");
     s = s.replace(/(^|,)\s*([^\s,]+)[?#][^\s,]*/g, "$1 $2");
     return s.slice(0, 2000);
   }
@@ -1631,7 +1664,7 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
     return out;
   }
   function redactUrlValue(value: any): string {
-    const raw = trimUrlText(value);
+    const raw = trimUrlText(value).replace(/[\t\n\r]/g, "");
     if (!raw) return "";
     if (/^data:/i.test(raw)) return dataUrlMimeOnly(raw);
     const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
@@ -1639,7 +1672,8 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
       const scheme = opaque[1].toLowerCase();
       const body = String(opaque[2] || "").replace(/^\s+/, "");
       if (!body) return scheme + ":";
-      if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+      const credentialLike = /^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !credentialLike) {
         return scheme + ":" + redactUrlValue(body);
       }
       const httpIndex = body.search(/https?:\/\//i);
@@ -1648,6 +1682,10 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
     }
     const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (scheme) {
+      const name = scheme[1].toLowerCase();
+      if (name !== "http" && name !== "https" && name !== "ftp" && name !== "ws" && name !== "wss" && name !== "file") {
+        return name + ":";
+      }
       const prefix = scheme[1] + ":";
       let rest = raw.slice(prefix.length);
       if (rest.slice(0, 2) === "//") {
@@ -1664,7 +1702,7 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
   function looksSensitiveValue(value: string): boolean {
     const s = String(value == null ? "" : value);
     if (!s) return false;
-    if (/(?:^|[^a-z0-9+.-/:@_~%])(?:blob|view-source|filesystem|data):/i.test(s)) return true;
+    if (/(?:^|[^a-z0-9+.-/:@_~%])(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):/i.test(s)) return true;
     if (/\/\/[^\s/]*@/.test(s)) return true;
     if (/(?:^|[\s"'(=,])[^\s/@:]+:[^\s/@]*@/.test(s)) return true;
     if (/[?&][^=\s&#]+=/.test(s)) return true;
@@ -1679,7 +1717,7 @@ export const DUMP_COMPUTED_SNIPPET = function (arg: {
       out = out.slice(0, dataAt) + dataUrlMimeOnly(out.slice(dataAt));
     }
     out = out.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|\/\/)[^\s"'`<>)]*/gi,
+      /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):|\/\/)[^\s"'`<>)]*/gi,
       function (match: string): string {
         return redactUrlValue(match);
       },

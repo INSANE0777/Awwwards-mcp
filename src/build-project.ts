@@ -53,7 +53,11 @@ const scrubWarningToken = (token: string): string => {
   return token.slice(0, queryAt);
 };
 export const sanitizeWarning = (message: string): string => {
-  const redacted = String(message ?? "").replace(/\S+/g, scrubWarningToken);
+  // Warnings are single-line; strip WHATWG URL-ignored tab/newline bytes up
+  // front so obfuscated schemes (java\tscript:) are still recognized/scanned.
+  const redacted = String(message ?? "")
+    .replace(/[\t\n\r]/g, "")
+    .replace(/\S+/g, scrubWarningToken);
   return redacted.length > MAX_WARNING_LENGTH ? `${redacted.slice(0, MAX_WARNING_LENGTH - 3)}...` : redacted;
 };
 

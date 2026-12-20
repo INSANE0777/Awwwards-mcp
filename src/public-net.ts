@@ -55,7 +55,7 @@ function redactBareUrl(value: string): string {
 function redactOpaqueUrl(scheme: string, rest: string): string {
   const body = rest.trim();
   if (!body) return `${scheme}:`;
-  if (/^(?:blob|view-source|filesystem|data|https?|javascript|vbscript|mailto|tel|urn):/i.test(body)) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)) {
     return `${scheme}:${redactUrl(body)}`;
   }
   const httpIndex = body.search(/https?:\/\//i);
@@ -147,88 +147,137 @@ function findDataUrlEnd(text: string, start: number): number {
   return len;
 }
 
+function scanOpaquePayloadEnd(text: string, start: number, opener: string): number {
+  const len = text.length;
+  const outer = opener === '"' || opener === "'" || opener === "`" ? opener : "";
+  let i = start;
+  let quote = "";
+  let escaped = false;
+  let depth = 0;
+  while (i < len) {
+    const c = text.charAt(i);
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        escaped = true;
+        i++;
+        continue;
+      }
+      if (c === quote) {
+        quote = "";
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (outer && c === outer) return i;
+    if (c === '"' || c === "'" || c === "`") {
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === "\\") {
+      i += i + 1 < len ? 2 : 1;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (c === ")" || c === "]" || c === "}") {
+      if (depth > 0) {
+        depth--;
+        i++;
+        continue;
+      }
+      return i;
+    }
+    if (depth === 0 && (/\s/.test(c) || c === "<" || c === ">")) return i;
+    i++;
+  }
+  return len;
+}
+
 /** Redact every URL embedded in free text (errors, logs) via redactUrl. */
 export function redactUrlsInText(value: string): string {
   const text = String(value ?? "");
+  // WHATWG URL preprocessing strips ASCII tab/newline anywhere inside a URL;
+  // scan a tab/newline-free copy with offsets back to the original so prose
+  // newlines outside URL spans are preserved.
+  let scan = text;
+  let offsets: number[] | null = null;
+  if (/[\t\n\r]/.test(text)) {
+    const mapped: number[] = [];
+    let chars = "";
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charAt(i);
+      if (c === "\t" || c === "\n" || c === "\r") continue;
+      chars += c;
+      mapped.push(i);
+    }
+    scan = chars;
+    offsets = mapped;
+  }
+  const origStart = (idx: number): number => (offsets ? (offsets[idx] ?? text.length) : idx);
+  const origEnd = (end: number): number =>
+    offsets ? (end <= 0 ? 0 : (offsets[end - 1] ?? text.length) + 1) : end;
   let out = "";
   let cursor = 0;
-  while (cursor < text.length) {
-    const rest = text.slice(cursor);
+  let origCursor = 0;
+  while (cursor < scan.length) {
+    const rest = scan.slice(cursor);
     const match = URL_START_RE.exec(rest);
-    if (!match) {
-      out += rest;
-      break;
-    }
+    if (!match) break;
     const start = cursor + match.index;
-    out += text.slice(cursor, start);
+    out += text.slice(origCursor, origStart(start));
     if (/^data:/i.test(match[0])) {
-      const end = findDataUrlEnd(text, start);
-      out += redactUrl(text.slice(start, end));
+      let end = findDataUrlEnd(scan, start);
+      const dataOpener = start > 0 ? scan.charAt(start - 1) : "";
+      const quotedData = dataOpener === '"' || dataOpener === "'" || dataOpener === "`";
+      if (offsets && !quotedData) {
+        // A newline in the original still terminates an unquoted data URL.
+        for (let k = start + 1; k < end; k++) {
+          if (offsets[k] > offsets[k - 1] + 1) {
+            const gap = text.slice(offsets[k - 1] + 1, offsets[k]);
+            if (/[\n\r]/.test(gap)) {
+              end = k;
+              break;
+            }
+          }
+        }
+      }
+      out += redactUrl(scan.slice(start, end));
       cursor = end;
+      origCursor = origEnd(end);
       continue;
     }
     if (/^(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):/i.test(match[0])) {
-      // Opaque payloads can contain quotes/parens (javascript:alert('x')) or
-      // whitespace-free arguments; consume to the next whitespace/markup
-      // delimiter. When the match starts inside a quoted value (CSS url("...")),
-      // consume through the matching closing quote so the surrounding wrapper
-      // stays intact.
-      let end = start + match[0].length;
-      const opener = start > 0 ? text.charAt(start - 1) : "";
-      let closeQuote = opener === '"' || opener === "'" || opener === "`" ? opener : "";
-      if (closeQuote) {
-        let escaped = false;
-        while (end < text.length) {
-          const c = text.charAt(end);
-          if (escaped) {
-            escaped = false;
-            end++;
-            continue;
-          }
-          if (c === "\\") {
-            escaped = true;
-            end++;
-            continue;
-          }
-          if (c === closeQuote) break;
-          end++;
-        }
-      } else {
-        closeQuote = "";
-        while (end < text.length && !/[\s<>]/.test(text.charAt(end))) end++;
-        // Preserve trailing punctuation/wrappers (e.g. CSS url(...) closing `)`)
-        // outside tokens that carry a hierarchical URL; nested opaque payloads
-        // consume their own quoting/parens.
-        let trimmedEnd = end;
-        if (text.slice(start, end).includes("://")) {
-          while (
-            trimmedEnd > start + match[0].length &&
-            /[),.;:\]}]$/.test(text.charAt(trimmedEnd - 1))
-          ) {
-            trimmedEnd--;
-          }
-        }
-        if (trimmedEnd !== end) {
-          out += redactUrl(text.slice(start, trimmedEnd)) + text.slice(trimmedEnd, end);
-          cursor = end;
-          continue;
-        }
-      }
-      out += redactUrl(text.slice(start, end));
+      const opener = start > 0 ? scan.charAt(start - 1) : "";
+      const end = Math.max(start + match[0].length, scanOpaquePayloadEnd(scan, start, opener));
+      out += redactUrl(scan.slice(start, end));
       cursor = end;
+      origCursor = origEnd(end);
       continue;
     }
     let end = start + match[0].length;
-    while (end < text.length && !/[\s"'<>`]/.test(text.charAt(end))) end++;
+    while (end < scan.length && !/[\s"'<>`]/.test(scan.charAt(end))) end++;
     let trimmed = end;
-    while (trimmed > start && /[),.;:\]}]$/.test(text.charAt(trimmed - 1))) trimmed--;
+    while (trimmed > start && /[),.;:\]}]$/.test(scan.charAt(trimmed - 1))) trimmed--;
     if (trimmed <= start) {
-      out += text.slice(start, end);
+      out += scan.slice(start, end);
     } else {
-      out += redactUrl(text.slice(start, trimmed)) + text.slice(trimmed, end);
+      out += redactUrl(scan.slice(start, trimmed)) + scan.slice(trimmed, end);
     }
     cursor = end;
+    origCursor = origEnd(end);
   }
+  out += text.slice(origCursor);
   return out;
 }
 
@@ -290,7 +339,7 @@ function htmlUrlAttrKind(name: string): string {
 function redactHtmlAttributeValue(kind: string, raw: string): string {
   if (kind === "srcset") return redactSrcset(raw);
   if (kind === "style") return redactCssUrls(raw);
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/[\t\n\r]/g, "");
   if (!trimmed || trimmed.charAt(0) === "#") return raw;
   let redacted = trimmed;
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
@@ -452,7 +501,7 @@ function normalizeSrcsetDescriptor(rawDescriptor: string): string {
  * or URL-bearing descriptors are dropped; every emitted URL is redacted.
  */
 export function redactSrcset(value: string): string {
-  const raw = String(value ?? "");
+  const raw = String(value ?? "").replace(/[\t\n\r]/g, "");
   if (!raw.trim()) return "";
   const out: string[] = [];
   const len = raw.length;

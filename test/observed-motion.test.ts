@@ -634,6 +634,13 @@ describe("reduceObservedMotion", () => {
     expect(result.limitations.join("\n")).toContain("tel:");
     expect(result.limitations.join("\n")).toContain("urn:");
     expect(result.note).toBe("//host/note");
+    const multiHash = reduceObservedMotion(
+      rawCapture([0, 100, 200], { 1: [{ index: 0, props: { opacity: "1" } }] }, [
+        candidate("section", "section", { opacity: "0" }),
+      ], { limitations: ["#keep/path#FRAGMENT"], note: "#keep/path#NOTE" }),
+    );
+    expect(multiHash.limitations.some((l) => l === "#keep/path")).toBe(true);
+    expect(multiHash.note).toBe("#keep/path");
 
     const pathFragment = reduceObservedMotion(
       rawCapture(

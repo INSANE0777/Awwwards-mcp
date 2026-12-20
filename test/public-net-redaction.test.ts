@@ -6,6 +6,7 @@ import {
   redactUrl,
   redactUrlsInText,
 } from "../src/public-net.js";
+import { sanitizeWarning } from "../src/build-project.js";
 
 describe("redactUrl", () => {
   it("collapses data URLs to mime only and trims wrappers before detection", () => {
@@ -89,6 +90,29 @@ describe("redactUrl", () => {
     expect(
       redactCssUrls('filter: url("blob:javascript:alert(\'SECRET\')")'),
     ).toBe('filter: url("blob:javascript:")');
+  });
+
+  it("preprocesses WHATWG tabs/newlines in every scanner and handles nested opaque schemes", () => {
+    const tabUrl = "https://user:p\tass@host/x?token=SECRET";
+    expect(redactUrlsInText(`open ${tabUrl} now`)).toBe("open https://host/x now");
+    expect(redactUrl("blob:custom:secret")).toBe("blob:custom:");
+    expect(redactUrl("view-source:foo:secret")).toBe("view-source:foo:");
+    expect(redactUrl("blob:filesystem:foo:secret")).toBe("blob:filesystem:foo:");
+    expect(redactCssUrls('background:url("java\tscript:alert(SECRET)")')).toBe(
+      'background:url("javascript:")',
+    );
+    expect(redactHtmlUrls('<a href="java\tscript:alert(SECRET)">')).toBe(
+      '<a href="javascript:">',
+    );
+    for (const input of [
+      'javascript:alert("x>SECRET")',
+      "javascript:alert( 'SECRET' )",
+      'href=" javascript:alert( \'SECRET\' ) "',
+    ]) {
+      const cleaned = input.startsWith("href=") ? redactHtmlUrls(input) : redactUrlsInText(input);
+      expect(cleaned, input).not.toContain("SECRET");
+    }
+    expect(sanitizeWarning("x java\tscript:alert(SECRET) y")).not.toContain("SECRET");
   });
 
   it("redacts full srcset candidates before capping", () => {

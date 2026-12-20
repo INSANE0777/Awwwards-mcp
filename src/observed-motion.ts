@@ -907,12 +907,14 @@ function scrubFreeTextToken(token: string): string {
   let out = token;
   const query = out.indexOf("?");
   if (query !== -1) out = out.slice(0, query);
-  const hash = out.indexOf("#");
-  if (hash !== -1) {
-    const prefix = out.slice(0, hash);
+  let hashAt = out.indexOf("#");
+  while (hashAt !== -1) {
+    const prefix = out.slice(0, hashAt);
     if (prefix.indexOf("/") !== -1 || out.startsWith("./") || out.startsWith("../")) {
       out = prefix;
+      break;
     }
+    hashAt = out.indexOf("#", hashAt + 1);
   }
   return out;
 }
