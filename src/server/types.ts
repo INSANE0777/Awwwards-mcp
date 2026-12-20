@@ -17,6 +17,11 @@ import type { DirectoryArgs, DirectoryResult } from "../directory.js";
 import type { DesignBriefInput } from "../design-brief.js";
 import type { GsapStubFn } from "../gsap-stub.js";
 import type { HoverCensusFn } from "../hover-census.js";
+import type {
+  MicroAction,
+  MicroCaptureOptions,
+  MicroCaptureResult,
+} from "../micro-interactions.js";
 import type { RawImageScan } from "../images.js";
 import type { IndexStatsArgs, IndexStatsResult } from "../index-stats.js";
 import type { NetworkCaptureResult } from "../network-capture.js";
@@ -200,6 +205,11 @@ export type { GsapStubFn };
 // Re-exported for consumers that spell deps in terms of server.ts types;
 // captureHoverCensus (hover-census.ts) owns the canonical shape.
 export type { HoverCensusFn };
+export type { MicroAction };
+export type MicroInteractionsFn = (
+  url: string,
+  opts?: MicroCaptureOptions,
+) => Promise<MicroCaptureResult>;
 export type { VerifyBuildFn };
 export type { ComponentPack };
 
@@ -619,6 +629,8 @@ export interface Handlers {
     viewport?: ViewportName;
     reducedMotion?: boolean;
     compact?: boolean;
+    interactions?: boolean;
+    actions?: MicroAction[];
   }): Promise<ToolResponse>;
   analyze_bundle(args: {
     url: string;
@@ -743,6 +755,7 @@ export interface CreateHandlersDeps {
   motionDnaFn?: MotionDnaFn;
   scrollMapFn?: ScrollMapFn;
   hoverCensusFn?: HoverCensusFn;
+  microInteractionsFn?: MicroInteractionsFn;
   bundleFn?: BundleFn;
   networkCaptureFn?: NetworkCaptureFn;
   verifyFlowFn?: VerifyFlowFn;

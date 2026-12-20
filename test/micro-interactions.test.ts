@@ -1,0 +1,184 @@
+import { describe, expect, it } from "vitest";
+import { extractInteractionCandidates } from "../src/micro-interactions.js";
+import type { HandlerContext } from "../src/server/context.js";
+import { analyze_hover_census } from "../src/server/handlers/capture.js";
+import type { HoverCensus } from "../src/hover-census.js";
+import type { MotionInteraction } from "../src/motion-evidence.js";
+import { createServer } from "../src/server-instance.js";
+
+it("derives deduped trigger selectors and actions from CSS rules with caps", () => {
+  const out = extractInteractionCandidates([".card:hover .title", ".card:hover::before", "button:focus-visible", ".btn:active", "a:hover", "a:hover"]);
+  expect(out).toEqual(expect.arrayContaining([
+    { triggerSelector: ".card", actions: ["hover"] },
+    { triggerSelector: "button", actions: ["focus-visible"] },
+    { triggerSelector: ".btn", actions: ["active"] },
+  ]));
+  expect(out.filter((c) => c.triggerSelector === "a")).toHaveLength(1);
+  expect(extractInteractionCandidates(Array.from({ length: 200 }, (_, i) => `.x${i}:hover`)).length).toBeLessThanOrEqual(24);
+  const secret = extractInteractionCandidates(['[href="https://u:p@x.test/a?token=secret"]:hover']);
+  expect(JSON.stringify(secret)).not.toMatch(/u:p@|token=secret/);
+});
+
+describe("extractInteractionCandidates edge handling", () => {
+  it("maps :focus to focus-visible, handles quoted attributes/combinators and merges actions", () => {
+    const out = extractInteractionCandidates([
+      'input[data-x="a,b"]:focus, .panel > .row:hover::after',
+      ".btn:hover.primary",
+      ".btn:active",
+    ]);
+    expect(out).toEqual(expect.arrayContaining([
+      { triggerSelector: 'input[data-x="a,b"]', actions: ["focus-visible"] },
+      { triggerSelector: ".panel > .row", actions: ["hover"] },
+      { triggerSelector: ".btn.primary", actions: ["hover"] },
+      { triggerSelector: ".btn", actions: ["active"] },
+    ]));
+  });
+});
+
+const hoverBody = (): HoverCensus => ({
+  url: "https://example.com/page",
+  capturedAt: 0,
+  hoverRuleCount: 1,
+  candidates: 1,
+  samples: [],
+  reducedMotion: false,
+});
+
+const interaction = (): MotionInteraction => ({
+  id: "ix-1",
+  triggerSelector: ".card",
+  action: "hover",
+  targetSelector: ".card",
+  states: [{ name: "rest", styles: {}, attrs: {}, timestampMs: 0 }],
+  channels: [],
+  timing: {
+    durationMs: 300,
+    delayMs: null,
+    staggerMs: null,
+    iterations: null,
+    direction: null,
+    fill: null,
+    easing: { raw: "ease-out", normalized: "ease-out", source: "exact", fitError: 0 },
+  },
+  reverse: true,
+  provenance: "runtime-api",
+  confidence: 0.9,
+  gaps: [],
+});
+
+const ctxWith = (deps: HandlerContext["deps"]): HandlerContext =>
+  ({ deps } as unknown as HandlerContext);
+
+const bodyOf = (res: { content: unknown[] }): any =>
+  JSON.parse((res.content[0] as { text: string }).text);
+
+describe("analyze_hover_census interactions wiring", () => {
+  it("keeps legacy calls unchanged and never invokes microInteractionsFn", async () => {
+    let called = 0;
+    const h = analyze_hover_census(
+      ctxWith({
+        hoverCensusFn: async () => hoverBody(),
+        microInteractionsFn: async () => {
+          called++;
+          return { interactions: [interaction()], gaps: [], truncated: false, limitations: [] };
+        },
+      } as any),
+      { url: "https://example.com/page" },
+    );
+    const res = await h;
+    expect(res.isError).toBeUndefined();
+    expect(called).toBe(0);
+    const body = bodyOf(res);
+    expect(body.interactions).toBeUndefined();
+    expect(body.interactionGaps).toBeUndefined();
+    expect(body.samples).toEqual([]);
+  });
+
+  it("forwards options only when interactions=true and attaches additive fields", async () => {
+    const seen: unknown[] = [];
+    const h = analyze_hover_census(
+      ctxWith({
+        hoverCensusFn: async () => hoverBody(),
+        microInteractionsFn: async (_url, opts) => {
+          seen.push(opts);
+          return {
+            interactions: [interaction()],
+            gaps: ["unmeasured-easing"],
+            truncated: true,
+            limitations: ["note"],
+          };
+        },
+      } as any),
+      {
+        url: "https://example.com/page",
+        interactions: true,
+        actions: ["hover", "click"],
+        viewport: "desktop",
+        reducedMotion: true,
+        waitStrategy: "load",
+      },
+    );
+    const res = await h;
+    expect(res.isError).toBeUndefined();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      actions: ["hover", "click"],
+      viewport: "desktop",
+      reducedMotion: true,
+      waitStrategy: "load",
+    });
+    const body = bodyOf(res);
+    expect(body.interactions).toHaveLength(1);
+    expect(body.interactionGaps).toEqual(["unmeasured-easing"]);
+    expect(body.interactionTruncated).toBe(true);
+    expect(body.interactionLimitations).toEqual(["note"]);
+  });
+
+  it("drops interaction arrays in compact mode with a note", async () => {
+    const h = analyze_hover_census(
+      ctxWith({
+        hoverCensusFn: async () => hoverBody(),
+        microInteractionsFn: async () => ({
+          interactions: [interaction()],
+          gaps: ["budget-truncated"],
+          truncated: true,
+          limitations: ["capped"],
+        }),
+      } as any),
+      { url: "https://example.com/page", interactions: true, compact: true },
+    );
+    const res = await h;
+    const body = bodyOf(res);
+    expect(body.interactions).toBeUndefined();
+    expect(body.interactionGaps).toBeUndefined();
+    expect(body.interactionTruncated).toBeUndefined();
+    expect(body.interactionLimitations).toBeUndefined();
+    expect(body.interactionNote).toContain("compact");
+  });
+
+  it("advertises the interactions option and action enum in the tool schema", () => {
+    const savedProfile = process.env.AWWWARDS_MCP_PROFILE;
+    delete process.env.AWWWARDS_MCP_PROFILE;
+    let server: ReturnType<typeof createServer>;
+    try {
+      server = createServer({ handlers: {} as any, version: "0.0.0-test" });
+    } finally {
+      if (savedProfile !== undefined) process.env.AWWWARDS_MCP_PROFILE = savedProfile;
+    }
+    const schema = (server as any).toolInputSchemaJson("analyze_hover_census");
+    expect(schema.properties.interactions?.default).toBe(false);
+    expect(schema.required ?? []).not.toContain("interactions");
+    expect(schema.properties.interactions?.description).toContain("micro-interaction");
+    expect(schema.properties.actions?.description).toContain("pointer-path");
+    expect(schema.properties.actions?.items?.enum).toEqual([
+      "hover",
+      "focus-visible",
+      "active",
+      "press",
+      "click",
+      "toggle",
+      "pointer-path",
+    ]);
+    expect(schema.required ?? []).not.toContain("actions");
+  });
+});

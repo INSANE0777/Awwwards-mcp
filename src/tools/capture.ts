@@ -94,7 +94,7 @@ export function registerAnalyzeScrollMap(ctx: ToolContext): void {
 export function registerAnalyzeHoverCensus(ctx: ToolContext): void {
   ctx.tool(
     "analyze_hover_census",
-    ":hover interaction census of a live page: extracts :hover rules from readable stylesheets, derives each rule's trigger selector (the part before :hover, so .card:hover .title hovers .card) and queries matching DOM elements across the page; labels up to 20 visible non-zero-rect triggers, samples hover before/after diffs for trigger styles and bounded descendant targets (including hidden-to-visible reveals), reports changed properties with transition duration/easing, unions descendant changes into changedProps and adds changed targets[] details. Use it to reproduce micro-interactions and verify interaction-state coverage. On mobile the hover loop is skipped and a note is returned. compact=true returns a token-diet summary. Runs on any URL — does not fetch awwwards.com.",
+    ":hover interaction census of a live page: extracts :hover rules from readable stylesheets, derives each rule's trigger selector (the part before :hover, so .card:hover .title hovers .card) and queries matching DOM elements across the page; labels up to 20 visible non-zero-rect triggers, samples hover before/after diffs for trigger styles and bounded descendant targets (including hidden-to-visible reveals), reports changed properties with transition duration/easing, unions descendant changes into changedProps and adds changed targets[] details. Optional interactions=true adds real-input micro-interaction captures (hover with pointer path, focus-visible, active/press, click, toggle, pointer-path) with rest/acting/settled/reverse states, descendants, ::before/::after, CSS/WAAPI/GSAP/js-raf mechanisms, View Transition detection, and additive interactions/interactionGaps/interactionTruncated/interactionLimitations fields; actions filters which actions to probe. Use it to reproduce micro-interactions and verify interaction-state coverage. On mobile the hover loop is skipped and a note is returned. compact=true returns a token-diet summary and drops interactions with a note. Runs on any URL — does not fetch awwwards.com.",
     {
       url: z.url().describe("Absolute page URL to census"),
       // Inline optional enum, not waitStrategySchema: that schema's .default("load")
@@ -105,7 +105,13 @@ export function registerAnalyzeHoverCensus(ctx: ToolContext): void {
       reducedMotion: z.boolean().default(false)
         .describe("Emulate prefers-reduced-motion: reduce for this capture"),
       compact: z.boolean().optional()
-        .describe("token-diet summary: sample style bodies become a selector list + count"),
+        .describe("token-diet summary: sample style bodies become a selector list + count; interactions are dropped with an interactionNote"),
+      interactions: z.boolean().default(false)
+        .describe("opt-in micro-interaction capture with real Playwright input: adds interactions (trigger/target selectors, action, reverse flag, states with attrs/styles, channels, timing, mechanism, provenance/confidence/gaps) plus interactionGaps, interactionTruncated and interactionLimitations; adds seconds. compact=true drops them with an interactionNote"),
+      actions: z
+        .array(z.enum(["hover", "focus-visible", "active", "press", "click", "toggle", "pointer-path"]))
+        .optional()
+        .describe("when interactions=true, restrict probing to these actions in deterministic order: hover, focus-visible, active, press, click, toggle, pointer-path (optional; default all discovered actions)"),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     (args: any) => asMcpResult(ctx.handlers.analyze_hover_census(args)),
