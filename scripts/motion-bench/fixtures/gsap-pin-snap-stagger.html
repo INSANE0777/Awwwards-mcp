@@ -50,14 +50,14 @@
       end: "+=900",
       pin: true,
       scrub: true,
-      // Declares ground-truth snap points while keeping the capture sweep
-      // deterministic: snapTo is identity (no interpolated snap tween), so
-      // programmatic scroll samples stay monotonic and styles match scrollY.
+      // Real GSAP snap config with an actual snap-point array. The long delay
+      // keeps programmatic scroll samples deterministic by deferring the snap
+      // tween beyond the capture window (GSAP clamps duration/delay 0 to 0.1s,
+      // which otherwise tweens scrollY mid-sample).
       snap: {
-        points: [0, 0.25, 0.5, 0.75, 1],
-        snapTo: function (value) { return value; },
-        duration: 0.001,
-        delay: 0.001,
+        snapTo: [0, 0.25, 0.5, 0.75, 1],
+        duration: 0,
+        delay: 100,
         ease: "none",
         inertia: false
       },

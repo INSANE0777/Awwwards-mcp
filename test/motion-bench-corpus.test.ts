@@ -183,8 +183,12 @@ describe("motion benchmark corpus", () => {
     expect(pin.expected.tracks![0]!.channels!.map((c) => c.property)).toEqual(["transform.x"]);
     expect(pin.expected.tracks!.slice(1).every((t) => t.channels === undefined)).toBe(true);
     expect(pin.notes).toMatch(/pin-spacer/);
-    expect(pin.notes).toMatch(/identity snapTo/);
+    expect(pin.notes).toMatch(/real GSAP snap object with snapTo array/);
     expect(pin.notes).toMatch(/truncated=false/);
+    const pinHtml = readFixture(pin.file);
+    expect(pinHtml).toContain("snapTo: [0, 0.25, 0.5, 0.75, 1]");
+    expect(pinHtml).not.toMatch(/\bpoints\s*:/);
+    expect(pinHtml).not.toMatch(/snapTo\s*:\s*function/);
 
     const snapTriggers = MOTION_FIXTURE_CORPUS.flatMap((f) =>
       (f.expected.triggers ?? []).filter((t) => t.snap === true || t.snapPoints !== undefined).map((t) => `${f.id}:${t.query}`),

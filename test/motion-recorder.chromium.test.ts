@@ -84,7 +84,11 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
         pinRow!.children.some((child) => child.startTimeMs === 200 && child.durationMs === 500 && child.staggerMs === 100 && child.ease === "none"),
         JSON.stringify(pinRow!.children),
       ).toBe(true);
-      expect(pinRow!.snap?.points).toEqual([0, 0.25, 0.5, 0.75, 1]);
+      expect(pinRow!.snap).toEqual({
+        points: [0, 0.25, 0.5, 0.75, 1],
+        direction: null,
+        delayMs: 100000,
+      });
       expect(pinRow!.pin).toBe(true);
       expect(pinRow!.scrub).toBe(true);
       expect(pin.limitations.join(" ")).not.toMatch(/GSAP child .* probe failed/);
