@@ -178,6 +178,20 @@ payloads/verdicts stay unchanged):
    and deadlines return `inconclusive`; legacy `overall`/`verdict`/`bands`/
    `motion` fingerprints never change. `compact=true` keeps legacy keys and
    summarizes `motionFidelity` to `{status, trajectoryRms, missing, extra}`.
+   Warning: `verify_build` advertises `readOnlyHint: false` on v1 and v2
+   conservatively because `motionFidelity=true` performs real Playwright
+   hover/focus/click input (no force) and can mutate DOM state, fire handlers,
+   submit forms or navigate; proxy/`publicOnly` request guards remain active
+   when configured, but clicks remain real input. Use it only on URLs you are
+   authorized to inspect; the default `motionFidelity=false` flow stays legacy
+   read-only-like.
+   `motionFidelity=true` performs real Playwright hover/focus/click input on
+   reference and build pages (no force), so it can mutate DOM state, fire
+   handlers, submit forms or navigate; use it only on URLs you are authorized
+   to inspect. Proxy/publicOnly request guards remain active when configured,
+   but clicks remain real input. `verify_build` advertises `readOnlyHint: false`
+   on v1 and v2 conservatively; the default `motionFidelity=false` flow stays
+   legacy read-only-like.
 4. Fix and re-verify high-severity deltas. `compact=false` returns the full
    block (up to 25 ranked redacted deltas) and evidence lines; use `compact=true`
    for loop summaries.

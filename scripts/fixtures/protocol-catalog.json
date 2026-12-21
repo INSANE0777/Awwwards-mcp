@@ -275,7 +275,7 @@
         {
           "name": "verify_build",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -557,7 +557,7 @@
         {
           "name": "verify_build",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -719,7 +719,7 @@
         {
           "name": "verify_build",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -1023,7 +1023,7 @@
         {
           "name": "verify_build",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -1345,7 +1345,7 @@
         {
           "name": "verify_build",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -1507,7 +1507,7 @@
         {
           "name": "verify_build",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true

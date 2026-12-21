@@ -609,6 +609,69 @@ function findEvidenceDataUrlEnd(text: string, start: number): number {
   return len;
 }
 
+const EVIDENCE_SECRET_KEY_SOURCE =
+  "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+const EVIDENCE_AUTHORIZATION_RE =
+  /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+const EVIDENCE_BEARER_RE =
+  /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+const EVIDENCE_BASIC_RE =
+  /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+const EVIDENCE_SECRET_PROSE_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    EVIDENCE_SECRET_KEY_SOURCE +
+    ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+  "gi",
+);
+const EVIDENCE_SECRET_KV_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    EVIDENCE_SECRET_KEY_SOURCE +
+    ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+  "gi",
+);
+
+function redactEvidenceSecretValue(value: string): string {
+  if (!value) return value;
+  const first = value.charAt(0);
+  if (first === '"' || first === "'") {
+    if (value.length >= 2 && value.charAt(value.length - 1) === first) {
+      return first + "[redacted]" + first;
+    }
+    return "[redacted]";
+  }
+  let end = value.length;
+  while (end > 0 && /[.,:;!?]/.test(value.charAt(end - 1))) end--;
+  return "[redacted]" + value.slice(end);
+}
+
+function redactEvidenceSecrets(value: string): string {
+  let text = value;
+  try {
+    text = text.replace(EVIDENCE_AUTHORIZATION_RE, (_m, key: string, sep: string) => `${key}${sep}[redacted]`);
+  } catch {}
+  try {
+    text = text.replace(EVIDENCE_BEARER_RE, (_m, scheme: string) => `${scheme} [redacted]`);
+  } catch {}
+  try {
+    text = text.replace(EVIDENCE_BASIC_RE, (_m, scheme: string) => `${scheme} [redacted]`);
+  } catch {}
+  try {
+    text = text.replace(
+      EVIDENCE_SECRET_PROSE_RE,
+      (_m, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
+        prefix + quote + key + quote + sep + redactEvidenceSecretValue(secretValue),
+    );
+  } catch {}
+  try {
+    text = text.replace(
+      EVIDENCE_SECRET_KV_RE,
+      (_m, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
+        prefix + quote + key + quote + sep + redactEvidenceSecretValue(secretValue),
+    );
+  } catch {}
+  return text;
+}
+
 function redactEvidenceText(value: unknown): string {
   const text = String(value ?? "");
   let out = "";
@@ -639,7 +702,7 @@ function redactEvidenceText(value: unknown): string {
     }
     cursor = end;
   }
-  return out;
+  return redactEvidenceSecrets(out);
 }
 
 const sanitizeEvidenceReason = (value: unknown, maxChars = 500): string =>
@@ -752,8 +815,8 @@ function normalizeFidelityDelta(raw: unknown): FidelityResult["deltas"][number] 
     textSimilarity: nullableNumber(rec.textSimilarity),
     overlap: nullableNumber(rec.overlap),
     colorDelta: nullableNumber(rec.colorDelta),
-    changedStyles: [...(rec.changedStyles as string[])],
-    issues: [...(rec.issues as string[])],
+    changedStyles: (rec.changedStyles as string[]).map((item) => redactEvidenceText(item)),
+    issues: (rec.issues as string[]).map((item) => redactEvidenceText(item)),
     severity: rec.severity,
   };
 }
@@ -839,7 +902,9 @@ function normalizeFidelityResult(raw: unknown): FidelityResult {
     ) {
       return malformedFidelityResult();
     }
-    const limitations = [...(rec.limitations as string[])];
+    const limitations = (rec.limitations as string[]).map((item) =>
+      sanitizeEvidenceReason(item, 500),
+    );
     const error = typeof rec.error === "string" ? redactEvidenceText(rec.error) : undefined;
     return {
       status,

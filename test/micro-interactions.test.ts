@@ -55,6 +55,44 @@ describe("extractInteractionCandidates edge handling", () => {
     expect(out.some((c) => c.triggerSelector === ".late820")).toBe(true);
     expect(out.length).toBeLessThanOrEqual(24);
   });
+
+  it("drops selectors whose attribute values scrub secrets or protocol-relative userinfo", () => {
+    const longUser = "u".repeat(260);
+    const out = extractInteractionCandidates([
+      '.card:hover',
+      'button:focus-visible',
+      '[data-token="SECRET_TOKEN_VALUE"]:hover',
+      '[aria-label="Bearer SECRET_BEARER_VALUE"]:hover',
+      `[href="//${longUser}:secret@host.test/x"]:hover`,
+      '[title="x?token=secret"]:hover',
+    ]);
+    expect(out).toEqual(
+      expect.arrayContaining([
+        { triggerSelector: ".card", actions: ["hover"] },
+        { triggerSelector: "button", actions: ["focus-visible"] },
+        { triggerSelector: '[title="x"]', actions: ["hover"] },
+      ]),
+    );
+    expect(out.some((c) => c.triggerSelector.includes("data-token"))).toBe(false);
+    expect(out.some((c) => c.triggerSelector.includes("aria-label"))).toBe(false);
+    expect(out.some((c) => c.triggerSelector.includes("href"))).toBe(false);
+    const blob = JSON.stringify(out);
+    for (const secret of ["SECRET_TOKEN_VALUE", "SECRET_BEARER_VALUE", "secret@", "uuuuuuuu", longUser]) {
+      expect(blob).not.toContain(secret);
+    }
+  });
+
+  it("drops unbalanced or partial selectors instead of truncating them", () => {
+    const out = extractInteractionCandidates([
+      '[data-x="a":hover',
+      '.valid:hover',
+      `[title="${"z".repeat(240)}"]:hover`,
+    ]);
+    expect(out.find((c) => c.triggerSelector === ".valid")?.actions).toEqual(["hover"]);
+    expect(out.some((c) => c.triggerSelector.startsWith('[data-x'))).toBe(false);
+    expect(out.some((c) => c.triggerSelector.includes("zzzzzzzz"))).toBe(false);
+    expect(JSON.stringify(out)).not.toContain("zzzzzzzz");
+  });
 });
 
 describe("capture error safety", () => {

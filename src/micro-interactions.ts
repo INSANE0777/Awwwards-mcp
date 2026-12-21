@@ -1,6 +1,7 @@
 import {
   MOTION_EVIDENCE_LIMITS,
   redactMotionLabel,
+  redactMotionSecrets,
   redactMotionStyle,
   redactMotionText,
   type MotionCurveKeyframe,
@@ -124,9 +125,23 @@ const ACTION_TIMEOUT_MS = 2000;
 function scrubSelectorAttrValue(value: string): string {
   let out = value;
   try {
-    out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
     const q = out.indexOf("?");
     if (q !== -1) out = out.slice(0, q);
+    let hashAt = out.indexOf("#");
+    while (hashAt !== -1) {
+      const prefix = out.slice(0, hashAt);
+      if (
+        hashAt > 0 &&
+        (prefix.includes("/") ||
+          out.startsWith("./") ||
+          out.startsWith("../") ||
+          /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(prefix))
+      ) {
+        out = prefix;
+        break;
+      }
+      hashAt = out.indexOf("#", hashAt + 1);
+    }
   } catch {}
   return out;
 }
@@ -284,11 +299,17 @@ function safeSliceSelector(selector: string, max: number): string {
 // complete (attribute quotes/brackets stay closed) before any length cap.
 function redactSelector(value: unknown, max: number = MAX_SELECTOR): string {
   if (typeof value !== "string") return "";
-  let sanitized = sanitizeSelectorAttrValues(value).trim();
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const sanitized = sanitizeSelectorAttrValues(trimmed).trim();
   if (!sanitized) return "";
-  if (sanitized.length > max) sanitized = safeSliceSelector(sanitized, max);
-  if (!sanitized) return "";
-  const redacted = redactMotionLabel(sanitized, max);
+  const scrubbed = redactMotionSecrets(sanitized);
+  if (scrubbed !== sanitized) return "";
+  if (!selectorBalanced(scrubbed)) return "";
+  let capped = scrubbed;
+  if (capped.length > max) capped = safeSliceSelector(capped, max);
+  if (!capped) return "";
+  const redacted = redactMotionLabel(capped, max);
   if (!redacted) return "";
   if (!selectorBalanced(redacted)) return "";
   return redacted;
@@ -316,6 +337,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
       settled = true;
       reject(new Error("timeout:" + label));
     }, limit);
+    timer.unref?.();
     Promise.resolve(promise).then(
       (value) => {
         if (settled) return;
@@ -330,6 +352,32 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
         reject(err);
       },
     );
+  });
+}
+
+const MICRO_CLEANUP_GRACE_MS = 1200;
+
+function runBoundedMicroCleanup(fn: () => any, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), Math.max(10, ms));
+    timer.unref?.();
+    try {
+      Promise.resolve()
+        .then(fn)
+        .then(
+          () => done(true),
+          () => done(true),
+        );
+    } catch {
+      done(true);
+    }
   });
 }
 
@@ -657,15 +705,141 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     let s = "";
     try {
       s = String(value == null ? "" : value);
-      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      const SECRET_KEY_SOURCE =
+        "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      const AUTH_RE =
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BEARER_RE =
+        /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BASIC_RE =
+        /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+      const redactValueToken = function (v: string): string {
+        if (!v) return v;
+        const first = v.charAt(0);
+        if (first === '"' || first === "'") {
+          return v.length >= 2 && v.charAt(v.length - 1) === first
+            ? first + "[redacted]" + first
+            : "[redacted]";
+        }
+        let end = v.length;
+        while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+        return "[redacted]" + v.slice(end);
+      };
+      const PROSE_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const KV_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const stripTail = function (v: string): string {
+        let out = v;
+        const q = out.indexOf("?");
+        if (q !== -1) out = out.slice(0, q);
+        out = out.replace(/([^\s"'<>`]*)#[^\s"'<>`]*/g, function (m: string, p: string): string {
+          return p &&
+            (/[\/]/.test(p) || /^\.{1,2}\//.test(p) || /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(p))
+            ? p
+            : m;
+        });
+        return out;
+      };
+      const redactUrlToken = function (raw: string): string {
+        const text = String(raw || "");
+        if (/^data:/i.test(text)) {
+          const m = /^data:([^;,?#\s]*)/i.exec(text);
+          const mime =
+            m && m[1] ? String(m[1]).trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "") : "";
+          return mime ? "data:" + mime : "data:";
+        }
+        const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
+        if (opaque) return opaque[1].toLowerCase() + ":";
+        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+        if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+          return scheme[1].toLowerCase() + ":";
+        }
+        let out = text;
+        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
+        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        const cut = out.search(/[?#]/);
+        if (cut !== -1) out = out.slice(0, cut);
+        return out;
+      };
+      const redactRef = function (raw: string): string {
+        const v = String(raw || "").trim();
+        if (!v || v.charAt(0) === "#") return v;
+        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        return stripTail(v);
+      };
+      s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(
-        /url\(\s*(['"]?)([^)'\"]*)\1\s*\)/gi,
-        function (_m: string, q: string, inner: string) {
-          let v = String(inner || "").trim();
-          v = v.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-          v = v.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
-          return "url(" + (q || "") + v + (q || "") + ")";
+        /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+        function (_m: string, dq: string, sq: string, bare: string, closer: string): string {
+          const inner = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+          const trimmed = String(inner == null ? "" : inner).trim();
+          if (!trimmed || trimmed.charAt(0) === "#") return _m;
+          const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+          return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
+        },
+      );
+      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
+      s = s.replace(
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        function (_m: string, scheme: string): string {
+          return String(scheme).toLowerCase() + ":";
+        },
+      );
+      s = s.replace(
+        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        function (_m: string, lead: string, url: string): string {
+          return lead + redactUrlToken(url);
+        },
+      );
+      s = s.replace(/[^\s"'<>`]*\?[^\s"'<>`]*/g, function (m: string): string {
+        const q = m.indexOf("?");
+        return /[\/=.:]/.test(m.slice(0, q)) ? stripTail(m) : m;
+      });
+      s = s.replace(/[^\s"'<>`]*#[^\s"'<>`]*/g, function (m: string): string {
+        const h = m.indexOf("#");
+        const prefix = m.slice(0, h);
+        if (
+          prefix &&
+          (/[\/]/.test(prefix) ||
+            /^\.{1,2}\//.test(m) ||
+            /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(prefix))
+        ) {
+          return prefix;
+        }
+        return m;
+      });
+      s = s.replace(AUTH_RE, function (_m: string, k: string, sep: string): string {
+        return k + sep + "[redacted]";
+      });
+      s = s.replace(BEARER_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(
+        PROSE_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
+        },
+      );
+      s = s.replace(
+        KV_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
         },
       );
     } catch {}
@@ -1078,8 +1252,12 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     }
     if (hasCandidate(el, action)) return false;
     const index = labelElement(el);
+    const rawSel = String(triggerSelector == null ? "" : triggerSelector).trim();
+    const fullSel = rawSel ? scrub(rawSel, 1000000) : "";
+    const safeSel =
+      rawSel && fullSel === rawSel && rawSel.length <= 200 ? rawSel : "el-" + index;
     out.candidates.push({
-      triggerSelector: scrub(triggerSelector, 200) || ("el-" + index),
+      triggerSelector: safeSel,
       action: action,
       index: index,
     });
@@ -1088,11 +1266,20 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
   function describeElement(el: any): string {
     const tag = cssEscapeIdent(tagOf(el) || "*");
     const id = attr(el, "id");
-    if (id) return "#" + cssEscapeIdent(scrub(id, 80));
+    if (id) {
+      const cleanId = scrub(id, 1000000);
+      return cleanId === id && id.length <= 80 ? "#" + cssEscapeIdent(id) : tag;
+    }
     const cls = attr(el, "class");
     if (cls) {
       const parts = cls.trim().split(/\s+/);
-      if (parts[0]) return tag + "." + cssEscapeIdent(scrub(parts[0], 80));
+      const first = parts[0] || "";
+      if (first) {
+        const cleanCls = scrub(first, 1000000);
+        if (cleanCls === first && first.length <= 80) {
+          return tag + "." + cssEscapeIdent(first);
+        }
+      }
     }
     const flags = ["data-motion-pointer", "data-magnetic", "data-ripple", "aria-expanded", "data-state"];
     for (let i = 0; i < flags.length; i++) {
@@ -1419,15 +1606,141 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
     let s = "";
     try {
       s = String(value == null ? "" : value);
-      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      const SECRET_KEY_SOURCE =
+        "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      const AUTH_RE =
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BEARER_RE =
+        /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BASIC_RE =
+        /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+      const redactValueToken = function (v: string): string {
+        if (!v) return v;
+        const first = v.charAt(0);
+        if (first === '"' || first === "'") {
+          return v.length >= 2 && v.charAt(v.length - 1) === first
+            ? first + "[redacted]" + first
+            : "[redacted]";
+        }
+        let end = v.length;
+        while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+        return "[redacted]" + v.slice(end);
+      };
+      const PROSE_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const KV_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const stripTail = function (v: string): string {
+        let out = v;
+        const q = out.indexOf("?");
+        if (q !== -1) out = out.slice(0, q);
+        out = out.replace(/([^\s"'<>`]*)#[^\s"'<>`]*/g, function (m: string, p: string): string {
+          return p &&
+            (/[\/]/.test(p) || /^\.{1,2}\//.test(p) || /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(p))
+            ? p
+            : m;
+        });
+        return out;
+      };
+      const redactUrlToken = function (raw: string): string {
+        const text = String(raw || "");
+        if (/^data:/i.test(text)) {
+          const m = /^data:([^;,?#\s]*)/i.exec(text);
+          const mime =
+            m && m[1] ? String(m[1]).trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "") : "";
+          return mime ? "data:" + mime : "data:";
+        }
+        const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
+        if (opaque) return opaque[1].toLowerCase() + ":";
+        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+        if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+          return scheme[1].toLowerCase() + ":";
+        }
+        let out = text;
+        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
+        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        const cut = out.search(/[?#]/);
+        if (cut !== -1) out = out.slice(0, cut);
+        return out;
+      };
+      const redactRef = function (raw: string): string {
+        const v = String(raw || "").trim();
+        if (!v || v.charAt(0) === "#") return v;
+        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        return stripTail(v);
+      };
+      s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(
-        /url\(\s*(['"]?)([^)'\"]*)\1\s*\)/gi,
-        function (_m: string, q: string, inner: string) {
-          let v = String(inner || "").trim();
-          v = v.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-          v = v.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
-          return "url(" + (q || "") + v + (q || "") + ")";
+        /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+        function (_m: string, dq: string, sq: string, bare: string, closer: string): string {
+          const inner = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+          const trimmed = String(inner == null ? "" : inner).trim();
+          if (!trimmed || trimmed.charAt(0) === "#") return _m;
+          const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+          return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
+        },
+      );
+      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
+      s = s.replace(
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        function (_m: string, scheme: string): string {
+          return String(scheme).toLowerCase() + ":";
+        },
+      );
+      s = s.replace(
+        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        function (_m: string, lead: string, url: string): string {
+          return lead + redactUrlToken(url);
+        },
+      );
+      s = s.replace(/[^\s"'<>`]*\?[^\s"'<>`]*/g, function (m: string): string {
+        const q = m.indexOf("?");
+        return /[\/=.:]/.test(m.slice(0, q)) ? stripTail(m) : m;
+      });
+      s = s.replace(/[^\s"'<>`]*#[^\s"'<>`]*/g, function (m: string): string {
+        const h = m.indexOf("#");
+        const prefix = m.slice(0, h);
+        if (
+          prefix &&
+          (/[\/]/.test(prefix) ||
+            /^\.{1,2}\//.test(m) ||
+            /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(prefix))
+        ) {
+          return prefix;
+        }
+        return m;
+      });
+      s = s.replace(AUTH_RE, function (_m: string, k: string, sep: string): string {
+        return k + sep + "[redacted]";
+      });
+      s = s.replace(BEARER_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(
+        PROSE_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
+        },
+      );
+      s = s.replace(
+        KV_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
         },
       );
     } catch {}
@@ -1841,15 +2154,141 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     let s = "";
     try {
       s = String(value == null ? "" : value);
-      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      const SECRET_KEY_SOURCE =
+        "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      const AUTH_RE =
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BEARER_RE =
+        /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BASIC_RE =
+        /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+      const redactValueToken = function (v: string): string {
+        if (!v) return v;
+        const first = v.charAt(0);
+        if (first === '"' || first === "'") {
+          return v.length >= 2 && v.charAt(v.length - 1) === first
+            ? first + "[redacted]" + first
+            : "[redacted]";
+        }
+        let end = v.length;
+        while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+        return "[redacted]" + v.slice(end);
+      };
+      const PROSE_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const KV_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const stripTail = function (v: string): string {
+        let out = v;
+        const q = out.indexOf("?");
+        if (q !== -1) out = out.slice(0, q);
+        out = out.replace(/([^\s"'<>`]*)#[^\s"'<>`]*/g, function (m: string, p: string): string {
+          return p &&
+            (/[\/]/.test(p) || /^\.{1,2}\//.test(p) || /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(p))
+            ? p
+            : m;
+        });
+        return out;
+      };
+      const redactUrlToken = function (raw: string): string {
+        const text = String(raw || "");
+        if (/^data:/i.test(text)) {
+          const m = /^data:([^;,?#\s]*)/i.exec(text);
+          const mime =
+            m && m[1] ? String(m[1]).trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "") : "";
+          return mime ? "data:" + mime : "data:";
+        }
+        const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
+        if (opaque) return opaque[1].toLowerCase() + ":";
+        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+        if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+          return scheme[1].toLowerCase() + ":";
+        }
+        let out = text;
+        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
+        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        const cut = out.search(/[?#]/);
+        if (cut !== -1) out = out.slice(0, cut);
+        return out;
+      };
+      const redactRef = function (raw: string): string {
+        const v = String(raw || "").trim();
+        if (!v || v.charAt(0) === "#") return v;
+        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        return stripTail(v);
+      };
+      s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(
-        /url\(\s*(['"]?)([^)'\"]*)\1\s*\)/gi,
-        function (_m: string, q: string, inner: string) {
-          let v = String(inner || "").trim();
-          v = v.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-          v = v.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
-          return "url(" + (q || "") + v + (q || "") + ")";
+        /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+        function (_m: string, dq: string, sq: string, bare: string, closer: string): string {
+          const inner = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+          const trimmed = String(inner == null ? "" : inner).trim();
+          if (!trimmed || trimmed.charAt(0) === "#") return _m;
+          const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+          return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
+        },
+      );
+      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
+      s = s.replace(
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        function (_m: string, scheme: string): string {
+          return String(scheme).toLowerCase() + ":";
+        },
+      );
+      s = s.replace(
+        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        function (_m: string, lead: string, url: string): string {
+          return lead + redactUrlToken(url);
+        },
+      );
+      s = s.replace(/[^\s"'<>`]*\?[^\s"'<>`]*/g, function (m: string): string {
+        const q = m.indexOf("?");
+        return /[\/=.:]/.test(m.slice(0, q)) ? stripTail(m) : m;
+      });
+      s = s.replace(/[^\s"'<>`]*#[^\s"'<>`]*/g, function (m: string): string {
+        const h = m.indexOf("#");
+        const prefix = m.slice(0, h);
+        if (
+          prefix &&
+          (/[\/]/.test(prefix) ||
+            /^\.{1,2}\//.test(m) ||
+            /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(prefix))
+        ) {
+          return prefix;
+        }
+        return m;
+      });
+      s = s.replace(AUTH_RE, function (_m: string, k: string, sep: string): string {
+        return k + sep + "[redacted]";
+      });
+      s = s.replace(BEARER_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(
+        PROSE_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
+        },
+      );
+      s = s.replace(
+        KV_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
         },
       );
     } catch {}
@@ -2478,8 +2917,143 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
     let s = "";
     try {
       s = String(value == null ? "" : value);
-      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      const SECRET_KEY_SOURCE =
+        "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      const AUTH_RE =
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BEARER_RE =
+        /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BASIC_RE =
+        /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+      const redactValueToken = function (v: string): string {
+        if (!v) return v;
+        const first = v.charAt(0);
+        if (first === '"' || first === "'") {
+          return v.length >= 2 && v.charAt(v.length - 1) === first
+            ? first + "[redacted]" + first
+            : "[redacted]";
+        }
+        let end = v.length;
+        while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+        return "[redacted]" + v.slice(end);
+      };
+      const PROSE_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const KV_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const stripTail = function (v: string): string {
+        let out = v;
+        const q = out.indexOf("?");
+        if (q !== -1) out = out.slice(0, q);
+        out = out.replace(/([^\s"'<>`]*)#[^\s"'<>`]*/g, function (m: string, p: string): string {
+          return p &&
+            (/[\/]/.test(p) || /^\.{1,2}\//.test(p) || /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(p))
+            ? p
+            : m;
+        });
+        return out;
+      };
+      const redactUrlToken = function (raw: string): string {
+        const text = String(raw || "");
+        if (/^data:/i.test(text)) {
+          const m = /^data:([^;,?#\s]*)/i.exec(text);
+          const mime =
+            m && m[1] ? String(m[1]).trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "") : "";
+          return mime ? "data:" + mime : "data:";
+        }
+        const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
+        if (opaque) return opaque[1].toLowerCase() + ":";
+        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+        if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+          return scheme[1].toLowerCase() + ":";
+        }
+        let out = text;
+        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
+        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        const cut = out.search(/[?#]/);
+        if (cut !== -1) out = out.slice(0, cut);
+        return out;
+      };
+      const redactRef = function (raw: string): string {
+        const v = String(raw || "").trim();
+        if (!v || v.charAt(0) === "#") return v;
+        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        return stripTail(v);
+      };
+      s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
+      s = s.replace(
+        /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+        function (_m: string, dq: string, sq: string, bare: string, closer: string): string {
+          const inner = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+          const trimmed = String(inner == null ? "" : inner).trim();
+          if (!trimmed || trimmed.charAt(0) === "#") return _m;
+          const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+          return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
+        },
+      );
+      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
+      s = s.replace(
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        function (_m: string, scheme: string): string {
+          return String(scheme).toLowerCase() + ":";
+        },
+      );
+      s = s.replace(
+        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        function (_m: string, lead: string, url: string): string {
+          return lead + redactUrlToken(url);
+        },
+      );
+      s = s.replace(/[^\s"'<>`]*\?[^\s"'<>`]*/g, function (m: string): string {
+        const q = m.indexOf("?");
+        return /[\/=.:]/.test(m.slice(0, q)) ? stripTail(m) : m;
+      });
+      s = s.replace(/[^\s"'<>`]*#[^\s"'<>`]*/g, function (m: string): string {
+        const h = m.indexOf("#");
+        const prefix = m.slice(0, h);
+        if (
+          prefix &&
+          (/[\/]/.test(prefix) ||
+            /^\.{1,2}\//.test(m) ||
+            /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(prefix))
+        ) {
+          return prefix;
+        }
+        return m;
+      });
+      s = s.replace(AUTH_RE, function (_m: string, k: string, sep: string): string {
+        return k + sep + "[redacted]";
+      });
+      s = s.replace(BEARER_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(
+        PROSE_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
+        },
+      );
+      s = s.replace(
+        KV_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
+        },
+      );
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s;
@@ -2642,15 +3216,141 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
     let s = "";
     try {
       s = String(value == null ? "" : value);
-      s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-      s = s.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
+      const SECRET_KEY_SOURCE =
+        "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      const AUTH_RE =
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BEARER_RE =
+        /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BASIC_RE =
+        /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+      const redactValueToken = function (v: string): string {
+        if (!v) return v;
+        const first = v.charAt(0);
+        if (first === '"' || first === "'") {
+          return v.length >= 2 && v.charAt(v.length - 1) === first
+            ? first + "[redacted]" + first
+            : "[redacted]";
+        }
+        let end = v.length;
+        while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+        return "[redacted]" + v.slice(end);
+      };
+      const PROSE_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const KV_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const stripTail = function (v: string): string {
+        let out = v;
+        const q = out.indexOf("?");
+        if (q !== -1) out = out.slice(0, q);
+        out = out.replace(/([^\s"'<>`]*)#[^\s"'<>`]*/g, function (m: string, p: string): string {
+          return p &&
+            (/[\/]/.test(p) || /^\.{1,2}\//.test(p) || /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(p))
+            ? p
+            : m;
+        });
+        return out;
+      };
+      const redactUrlToken = function (raw: string): string {
+        const text = String(raw || "");
+        if (/^data:/i.test(text)) {
+          const m = /^data:([^;,?#\s]*)/i.exec(text);
+          const mime =
+            m && m[1] ? String(m[1]).trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "") : "";
+          return mime ? "data:" + mime : "data:";
+        }
+        const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
+        if (opaque) return opaque[1].toLowerCase() + ":";
+        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+        if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+          return scheme[1].toLowerCase() + ":";
+        }
+        let out = text;
+        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
+        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        const cut = out.search(/[?#]/);
+        if (cut !== -1) out = out.slice(0, cut);
+        return out;
+      };
+      const redactRef = function (raw: string): string {
+        const v = String(raw || "").trim();
+        if (!v || v.charAt(0) === "#") return v;
+        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        return stripTail(v);
+      };
+      s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(
-        /url\(\s*(['"]?)([^)'\"]*)\1\s*\)/gi,
-        function (_m: string, q: string, inner: string) {
-          let v = String(inner || "").trim();
-          v = v.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1");
-          v = v.replace(/(https?:\/\/[^\s"'`]+)[?#][^\s"'`]*/gi, "$1");
-          return "url(" + (q || "") + v + (q || "") + ")";
+        /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)]*))\s*(\)|$)/gi,
+        function (_m: string, dq: string, sq: string, bare: string, closer: string): string {
+          const inner = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+          const trimmed = String(inner == null ? "" : inner).trim();
+          if (!trimmed || trimmed.charAt(0) === "#") return _m;
+          const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+          return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
+        },
+      );
+      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
+      s = s.replace(
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        function (_m: string, scheme: string): string {
+          return String(scheme).toLowerCase() + ":";
+        },
+      );
+      s = s.replace(
+        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        function (_m: string, lead: string, url: string): string {
+          return lead + redactUrlToken(url);
+        },
+      );
+      s = s.replace(/[^\s"'<>`]*\?[^\s"'<>`]*/g, function (m: string): string {
+        const q = m.indexOf("?");
+        return /[\/=.:]/.test(m.slice(0, q)) ? stripTail(m) : m;
+      });
+      s = s.replace(/[^\s"'<>`]*#[^\s"'<>`]*/g, function (m: string): string {
+        const h = m.indexOf("#");
+        const prefix = m.slice(0, h);
+        if (
+          prefix &&
+          (/[\/]/.test(prefix) ||
+            /^\.{1,2}\//.test(m) ||
+            /[A-Za-z0-9_-]\.[A-Za-z0-9]+$/.test(prefix))
+        ) {
+          return prefix;
+        }
+        return m;
+      });
+      s = s.replace(AUTH_RE, function (_m: string, k: string, sep: string): string {
+        return k + sep + "[redacted]";
+      });
+      s = s.replace(BEARER_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
+        return scheme + " [redacted]";
+      });
+      s = s.replace(
+        PROSE_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
+        },
+      );
+      s = s.replace(
+        KV_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
         },
       );
     } catch {}
@@ -4721,14 +5421,22 @@ async function reverseAction(args: {
     try {
       await locator.blur({ timeout });
     } catch {
-      await page.evaluate(function (selector: string) {
-        const g = globalThis as any;
-        const doc = g.document;
-        try {
-          const el = doc.querySelector(selector);
-          if (el && typeof el.blur === "function") el.blur();
-        } catch {}
-      }, "[data-__midx='" + index + "']");
+      try {
+        await withTimeout(
+          Promise.resolve(
+            page.evaluate(function (selector: string) {
+              const g = globalThis as any;
+              const doc = g.document;
+              try {
+                const el = doc.querySelector(selector);
+                if (el && typeof el.blur === "function") el.blur();
+              } catch {}
+            }, "[data-__midx='" + index + "']"),
+          ),
+          1000,
+          "reverse-blur",
+        );
+      } catch {}
     }
     return;
   }
@@ -4787,22 +5495,42 @@ async function captureMicroInteractionsInternal(
   const gotoLimit = opts?.timeoutMs ?? 45_000;
   {
     const loader = opts?.loader ?? (() => import("playwright" as string));
-    const loaded = await loader();
+    const setupTimeout = Math.max(1000, Math.min(gotoLimit, 15000));
+    const loaded = await withTimeout(Promise.resolve().then(() => loader()), setupTimeout, "loader");
     const chrome = loaded?.chromium ?? loaded?.default?.chromium;
     if (!chrome) throw new Error("playwright chromium unavailable");
-    browser = await chrome.launch(
-      opts?.proxyServer
-        ? { proxy: { server: opts.proxyServer, bypass: "<-loopback>" } }
-        : {},
+    const launchPromise = Promise.resolve().then(() =>
+      chrome.launch(
+        opts?.proxyServer
+          ? { proxy: { server: opts.proxyServer, bypass: "<-loopback>" } }
+          : {},
+      ),
     );
+    try {
+      browser = await withTimeout(launchPromise, setupTimeout, "browser-launch");
+    } catch (err) {
+      void launchPromise.then(
+        (late: any) => {
+          try {
+            late?.close?.();
+          } catch {}
+        },
+        () => undefined,
+      );
+      throw err;
+    }
     try {
       const { width, height, ...contextOpts } = resolveViewport(opts?.viewport ?? "desktop");
       hasTouch = !!contextOpts.hasTouch;
-      page = await browser.newPage({
-        viewport: { width, height },
-        ...contextOpts,
-        ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
-      });
+      page = await withTimeout(
+        browser.newPage({
+          viewport: { width, height },
+          ...contextOpts,
+          ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
+        }),
+        setupTimeout,
+        "browser-page",
+      );
       try {
         await withTimeout(Promise.resolve(installSnippetShims(page)), evalTimeout, "shims");
       } catch {}
@@ -4911,7 +5639,7 @@ async function captureMicroInteractionsInternal(
         } finally {
           try {
             await withTimeout(
-              page.evaluate(MICRO_CLEANUP_SNIPPET, { index: candidate.index }),
+              Promise.resolve(page.evaluate(MICRO_CLEANUP_SNIPPET, { index: candidate.index })),
               Math.min(evalTimeout, 1000),
               "cleanup",
             );
@@ -4920,21 +5648,36 @@ async function captureMicroInteractionsInternal(
       }
       try {
         await withTimeout(
-          page.evaluate(MICRO_CLEANUP_SNIPPET, { maxIndex: Math.max(0, candidateCount) }),
+          Promise.resolve(
+            page.evaluate(MICRO_CLEANUP_SNIPPET, { maxIndex: Math.max(0, candidateCount) }),
+          ),
           Math.min(evalTimeout, 1000),
           "cleanup-all",
         );
       } catch {}
     } finally {
+      let cleanupTimedOut = false;
       if (session) {
         try {
-          await session.dispose();
+          const ok = await runBoundedMicroCleanup(() => session!.dispose(), MICRO_CLEANUP_GRACE_MS);
+          if (!ok) cleanupTimedOut = true;
         } catch {}
       }
+      try {
+        if (page && typeof page.close === "function") {
+          const ok = await runBoundedMicroCleanup(() => page.close(), MICRO_CLEANUP_GRACE_MS);
+          if (!ok) cleanupTimedOut = true;
+        }
+      } catch {}
       if (browser) {
         try {
-          await browser.close();
+          const ok = await runBoundedMicroCleanup(() => browser.close(), 2000);
+          if (!ok) cleanupTimedOut = true;
         } catch {}
+      }
+      if (cleanupTimedOut) {
+        col.truncated = true;
+        addLimitation(col, "cleanup timed out; resources closed best-effort");
       }
     }
   }
@@ -5086,18 +5829,25 @@ async function probeCandidate(args: {
     } catch {}
   };
   const pointerRelease = async (): Promise<void> => {
+    const pointerTimeout = Math.max(50, Math.min(evalTimeout, 1000));
+    let releaseTimedOut = false;
+    const release = async (fn: () => unknown, label: string): Promise<void> => {
+      try {
+        await withTimeout(Promise.resolve(fn()), pointerTimeout, label);
+      } catch (err) {
+        if (errorClass(err) === "timeout") releaseTimedOut = true;
+      }
+    };
     if (pointer.down) {
-      try {
-        await page.mouse.move(0, 0);
-      } catch {}
-      try {
-        await page.mouse.up();
-      } catch {}
+      await release(() => page.mouse.move(0, 0), "pointer-release-move");
+      await release(() => page.mouse.up(), "pointer-release-up");
       pointer.down = false;
     } else {
-      try {
-        await page.mouse.move(0, 0);
-      } catch {}
+      await release(() => page.mouse.move(0, 0), "pointer-release-move");
+    }
+    if (releaseTimedOut) {
+      col.truncated = true;
+      addLimitation(col, "pointer release timed out");
     }
   };
   const waitForTransitionsSettled = async (
@@ -5304,6 +6054,7 @@ async function probeCandidate(args: {
         const midData = await readSnapshot("acting");
         midSnap = midData ? midData.elements : null;
       }
+
       sampler = await finishSampler();
       applySamplerCaps(col, sampler);
       if (actionOk) {
@@ -6062,6 +6813,7 @@ export async function captureMicroInteractions(
     interactions = result.interactions;
   } catch (err) {
     col.gaps.add("interaction-unreachable");
+    col.truncated = true;
     addLimitation(col, `micro interaction capture failed (${errorClass(err)})`);
   }
   let finalInteractions = interactions.slice(0, MICRO_LIMITS.maxInteractions);

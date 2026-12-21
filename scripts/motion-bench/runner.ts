@@ -34,9 +34,9 @@ import { sampleEasing, fitEasing } from "../../src/motion-curves.js";
 import { compareFilmstripFrames } from "../../src/motion-fidelity.js";
 import {
   redactUrl,
-  redactUrlsInText,
   startPublicNetworkGuard,
 } from "../../src/public-net.js";
+import { redactMotionText } from "../../src/motion-evidence.js";
 import type {
   MotionEvidenceGraph,
   MotionPropertyChannel,
@@ -433,7 +433,68 @@ export function evaluateFilmstripAgainstReference(
 }
 
 export function sanitizeLiveError(err: unknown): string {
-  return redactUrlsInText(errorText(err)).slice(0, 500);
+  return redactMotionText(errorText(err), 500);
+}
+
+const LIVE_CAPTURE_TIMEOUT_MS = 60_000;
+const LIVE_CLEANUP_TIMEOUT_MS = 1_000;
+
+function withLiveTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const limit = Math.max(10, Math.floor(ms));
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("live benchmark capture cancelled"));
+      return;
+    }
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = (): void => finish(() => reject(new Error("live benchmark capture cancelled")));
+    const timer = setTimeout(
+      () => finish(() => reject(new Error(label + " timed out after " + limit + "ms"))),
+      limit,
+    );
+    timer.unref?.();
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => finish(() => resolve(value)),
+      (err) => finish(() => reject(err)),
+    );
+  });
+}
+
+function runBoundedLiveCleanup(fn: () => any, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), Math.max(10, Math.floor(ms)));
+    timer.unref?.();
+    try {
+      Promise.resolve()
+        .then(fn)
+        .then(
+          () => done(true),
+          () => done(true),
+        );
+    } catch {
+      done(true);
+    }
+  });
 }
 
 function hasGsap(fixture: MotionFixtureSpec): boolean {
@@ -1684,66 +1745,144 @@ function readBaselineMetrics(): Partial<BenchMetrics> | undefined {
   }
 }
 
-async function captureLiveUrl(url: string): Promise<Record<string, unknown>> {
+async function captureLiveUrl(
+  url: string,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
   let guard: Awaited<ReturnType<typeof startPublicNetworkGuard>> | null = null;
   let browser: any = null;
+  let context: any = null;
+  let page: any = null;
+  let session: { dispose?: () => unknown } | null = null;
+  let result: Record<string, unknown> | null = null;
+  let cleanupTimedOut = false;
+  const timeoutMs = Math.max(1000, Math.min(opts?.timeoutMs ?? LIVE_CAPTURE_TIMEOUT_MS, 120_000));
+  const controller = new AbortController();
+  const parentSignal = opts?.signal;
+  const onParentAbort = (): void => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort();
+    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const deadline = setTimeout(() => controller.abort(), timeoutMs);
+  deadline.unref?.();
+  const stage = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+    withLiveTimeout(promise, Math.min(ms, timeoutMs), label, controller.signal);
   try {
-    guard = await startPublicNetworkGuard(url);
+    guard = await stage(Promise.resolve().then(() => startPublicNetworkGuard(url)), 10_000, "network guard");
     if ("error" in guard) {
-      return { url: redactUrl(url), ok: false, error: guard.error };
+      result = { url: redactUrl(url), ok: false, error: guard.error };
+      return result;
     }
-    const { chromium } = await import("playwright" as string);
-    browser = await chromium.launch({
-      headless: true,
-      proxy: { server: guard.proxyUrl, bypass: "<-loopback>" },
+    const { chromium } = await stage(import("playwright" as string), 10_000, "playwright import");
+    browser = await stage(
+      Promise.resolve().then(() =>
+        chromium.launch({
+          headless: true,
+          proxy: { server: guard!.proxyUrl, bypass: "<-loopback>" },
+        }),
+      ),
+      15_000,
+      "browser launch",
+    );
+    context = await stage(
+      Promise.resolve().then(() =>
+        browser.newContext({
+          viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
+        }),
+      ),
+      10_000,
+      "browser context",
+    );
+    page = await stage(Promise.resolve().then(() => context.newPage()), 10_000, "page");
+    session = await stage(
+      Promise.resolve().then(() => installMotionRecorder(page, { cdp: true })),
+      10_000,
+      "recorder install",
+    );
+    const activeSession = session as any;
+    await stage(
+      Promise.resolve().then(() => page.goto(url, { waitUntil: "load", timeout: 30_000 })),
+      31_000,
+      "navigation",
+    );
+    await stage(Promise.resolve().then(() => page.waitForTimeout(500)), 2000, "settle");
+    const scroll = await stage(
+      Promise.resolve().then(() => captureScrollEvidence(page, { recorder: activeSession })),
+      20_000,
+      "scroll evidence",
+    );
+    const runtime = await stage(
+      Promise.resolve().then(() => activeSession.read()),
+      5000,
+      "recorder read",
+    );
+    const built = buildMotionEvidenceGraph({
+      scroll,
+      runtime,
+      cdp: activeSession.cdp?.events ?? [],
     });
-    const context = await browser.newContext({
-      viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
-    });
-    const page = await context.newPage();
-    const session = await installMotionRecorder(page, { cdp: true });
-    try {
-      await page.goto(url, { waitUntil: "load", timeout: 30000 });
-      await page.waitForTimeout(500);
-      const scroll = await captureScrollEvidence(page, { recorder: session });
-      const runtime = await session.read();
-      const built = buildMotionEvidenceGraph({
-        scroll,
-        runtime,
-        cdp: session.cdp?.events ?? [],
-      });
-      return {
-        url: redactUrl(url),
-        ok: true,
-        triggers: built.graph.triggers.length,
-        tracks: built.graph.tracks.length,
-        scenes: built.graph.scenes.length,
-        truncated: built.graph.truncated || scroll.truncated,
-        limitations: uniqueStrings([
-          ...(scroll.limitations ?? []),
-          ...(runtime.limitations ?? []),
-          ...(built.graph.limitations ?? []),
-        ]).slice(0, 10),
-        payloadBytes: Buffer.byteLength(JSON.stringify(built.graph), "utf8"),
-        blockedRequests: typeof guard.blocked === "function" ? guard.blocked() : 0,
-      };
-    } finally {
-      try {
-        await session.dispose();
-      } catch {}
-      try {
-        await context.close();
-      } catch {}
-    }
+    result = {
+      url: redactUrl(url),
+      ok: true,
+      triggers: built.graph.triggers.length,
+      tracks: built.graph.tracks.length,
+      scenes: built.graph.scenes.length,
+      truncated: built.graph.truncated || scroll.truncated,
+      limitations: uniqueStrings([
+        ...(scroll.limitations ?? []),
+        ...(runtime.limitations ?? []),
+        ...(built.graph.limitations ?? []),
+      ]).slice(0, 10),
+      payloadBytes: Buffer.byteLength(JSON.stringify(built.graph), "utf8"),
+      blockedRequests: typeof guard.blocked === "function" ? guard.blocked() : 0,
+    };
+    return result;
   } catch (err) {
-    return { url: redactUrl(url), ok: false, error: sanitizeLiveError(err) };
+    result = { url: redactUrl(url), ok: false, error: sanitizeLiveError(err) };
+    return result;
   } finally {
+    clearTimeout(deadline);
+    if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+    const cleanup = async (fn: () => any, ms = LIVE_CLEANUP_TIMEOUT_MS): Promise<void> => {
+      const ok = await runBoundedLiveCleanup(fn, ms);
+      if (!ok) cleanupTimedOut = true;
+    };
     try {
-      if (browser) await browser.close();
+      if (session && typeof session.dispose === "function") {
+        await cleanup(() => session!.dispose!(), 1200);
+      }
     } catch {}
     try {
-      if (guard && !("error" in guard) && typeof guard.close === "function") await guard.close();
+      if (page && typeof page.close === "function") {
+        await cleanup(() => page.close());
+      }
     } catch {}
+    try {
+      if (context && typeof context.close === "function") {
+        await cleanup(() => context.close());
+      }
+    } catch {}
+    try {
+      if (browser && typeof browser.close === "function") {
+        await cleanup(() => browser.close(), 2000);
+      }
+    } catch {}
+    try {
+      if (guard && !("error" in guard) && typeof guard.close === "function") {
+        await cleanup(() => guard!.close());
+      }
+    } catch {}
+    if (cleanupTimedOut && result) {
+      const message = "cleanup timed out; resources closed best-effort";
+      if (result.ok === true) {
+        const existing = Array.isArray(result.limitations) ? result.limitations : [];
+        result.limitations = [...existing, message].slice(0, 10);
+        result.truncated = true;
+      } else if (typeof result.error === "string") {
+        result.error = (result.error + "; " + message).slice(0, 500);
+      }
+    }
   }
 }
 
@@ -1785,7 +1924,11 @@ export async function runMotionBench(opts?: {
     live = [];
     for (const url of opts.liveUrls) {
       if (opts?.signal?.aborted) throw new Error("motion benchmark aborted");
-      live.push(await captureLiveUrl(url));
+      live.push(
+        await captureLiveUrl(url, {
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        }),
+      );
     }
   }
   return {

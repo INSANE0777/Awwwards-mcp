@@ -471,27 +471,193 @@ function redactTextInternal(value: unknown, max: number, onCut?: () => void): st
   return text.slice(0, max);
 }
 
+function stripLabelTails(value: string): string {
+  let out = value;
+  const q = out.indexOf("?");
+  if (q !== -1) out = out.slice(0, q);
+  let hashAt = out.indexOf("#");
+  while (hashAt !== -1) {
+    const prefix = out.slice(0, hashAt);
+    if (
+      hashAt > 0 &&
+      (prefix.includes("/") || out.startsWith("./") || out.startsWith("../"))
+    ) {
+      out = prefix;
+      break;
+    }
+    hashAt = out.indexOf("#", hashAt + 1);
+  }
+  return out;
+}
+
+function selectorBalanced(selector: string): boolean {
+  let quote = "";
+  let bracket = 0;
+  let paren = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector.charAt(i);
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") bracket++;
+    else if (ch === "]") {
+      if (bracket <= 0) return false;
+      bracket--;
+    } else if (ch === "(") paren++;
+    else if (ch === ")") {
+      if (paren <= 0) return false;
+      paren--;
+    }
+  }
+  return quote === "" && bracket === 0 && paren === 0;
+}
+
+function looksLikeSelector(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return false;
+  if (trimmed.slice(0, 2) === "//" && !trimmed.includes("[")) return false;
+  return (
+    /[\[\]>+~]/.test(trimmed) ||
+    /^[.#]/.test(trimmed) ||
+    /(?:^|[\s>+~,])[a-z][a-z0-9-]*(?:[.#:][a-z0-9_-]|\[)/i.test(trimmed)
+  );
+}
+
+// Strip query/path-hash tails inside attribute values before any secret
+// scrub or cap, so quoted attribute selectors stay syntactically complete.
+function stripSelectorTails(selector: string): string {
+  let out = "";
+  let i = 0;
+  let bracket = 0;
+  while (i < selector.length) {
+    const ch = selector.charAt(i);
+    if (ch === "[") {
+      bracket++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      if (bracket > 0) bracket--;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let inner = "";
+      let j = i + 1;
+      let closed = false;
+      while (j < selector.length) {
+        const c = selector.charAt(j);
+        if (c === "\\") {
+          inner += c;
+          if (j + 1 < selector.length) {
+            inner += selector.charAt(j + 1);
+            j += 2;
+          } else {
+            j++;
+          }
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          j++;
+          break;
+        }
+        inner += c;
+        j++;
+      }
+      if (bracket > 0) {
+        out += quote + stripLabelTails(inner) + (closed ? quote : "");
+      } else {
+        out += quote + inner + (closed ? quote : "");
+      }
+      i = j;
+      continue;
+    }
+    if (bracket > 0 && ch === "=") {
+      out += ch;
+      i++;
+      while (i < selector.length && (selector.charAt(i) === " " || selector.charAt(i) === "\t")) {
+        out += selector.charAt(i);
+        i++;
+      }
+      if (i < selector.length && selector.charAt(i) !== '"' && selector.charAt(i) !== "'") {
+        const start = i;
+        while (
+          i < selector.length &&
+          selector.charAt(i) !== "]" &&
+          !/[\s]/.test(selector.charAt(i))
+        ) {
+          i++;
+        }
+        out += stripLabelTails(selector.slice(start, i));
+      }
+      continue;
+    }
+    if (bracket === 0 && ch === "?") break;
+    if (bracket === 0 && ch === "#") {
+      const prefix = out;
+      if (
+        prefix.length > 0 &&
+        (prefix.includes("/") || selector.startsWith("./") || selector.startsWith("../"))
+      ) {
+        break;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function redactLabelInternal(
   value: unknown,
   max: number,
-  onCut?: (dropped: boolean) => void,
+  onCut?: (dropped: boolean, reason?: "overlong" | "redacted") => void,
 ): string {
   if (typeof value !== "string") return "";
-  let cleaned = redactUrlsInText(value).trim().replace(/\?[\s\S]*$/, "");
-  let hashAt = cleaned.indexOf("#");
-  while (hashAt !== -1) {
-    const prefix = cleaned.slice(0, hashAt);
-    if (
-      hashAt > 0 &&
-      (prefix.includes("/") || cleaned.startsWith("./") || cleaned.startsWith("../"))
-    ) {
-      cleaned = prefix;
-      break;
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const isSelector = looksLikeSelector(trimmed);
+  let cleaned: string;
+  if (isSelector) {
+    const afterTails = stripSelectorTails(trimmed).trim();
+    const scrubbed = scrubSecretPatterns(
+      scrubOpaqueSchemes(redactUrlsInText(afterTails)),
+    );
+    if (scrubbed !== afterTails) {
+      onCut?.(true, "redacted");
+      return "";
     }
-    hashAt = cleaned.indexOf("#", hashAt + 1);
+    cleaned = scrubbed;
+  } else {
+    cleaned = stripLabelTails(
+      scrubSecretPatterns(scrubOpaqueSchemes(redactUrlsInText(trimmed))).trim(),
+    );
+  }
+  if (!cleaned) return "";
+  if (isSelector && !selectorBalanced(cleaned)) {
+    onCut?.(true, "redacted");
+    return "";
   }
   if (cleaned.length <= max) return cleaned;
-  if (cleaned.includes(">")) {
+  if (isSelector || cleaned.includes(">")) {
     onCut?.(true);
     return "";
   }
@@ -504,7 +670,9 @@ function redactStyleInternal(value: unknown, max: number, onCut?: () => void): s
   if (typeof value === "string") text = value;
   else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
   else return "";
-  const out = scrubStyleRelative(redactCssUrls(text));
+  const out = scrubStyleRelative(
+    scrubSecretPatterns(scrubOpaqueSchemes(redactCssUrls(text))),
+  );
   if (out.length <= max) return out;
   onCut?.();
   return out.slice(0, max);
@@ -529,6 +697,10 @@ export function redactMotionStyle(value: unknown, max?: number): string {
     value,
     safeLimit(max, MOTION_EVIDENCE_LIMITS.maxValueChars),
   );
+}
+
+export function redactMotionSecrets(value: unknown): string {
+  return scrubSecretPatterns(scrubOpaqueSchemes(redactUrlsInText(toText(value))));
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -559,11 +731,13 @@ interface NormCtx {
 }
 
 function redactLabelField(value: unknown, max: number, what: string, ctx: NormCtx): string {
-  return redactLabelInternal(value, max, (dropped) => {
+  return redactLabelInternal(value, max, (dropped, reason) => {
     ctx.markTruncated(
-      dropped
-        ? `${what} exceeded ${max} chars and was dropped`
-        : `${what} exceeded ${max} chars and was truncated`,
+      reason === "redacted"
+        ? `${what} was altered by redaction and dropped`
+        : dropped
+          ? `${what} exceeded ${max} chars and was dropped`
+          : `${what} exceeded ${max} chars and was truncated`,
     );
   });
 }

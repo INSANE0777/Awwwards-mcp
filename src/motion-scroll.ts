@@ -1464,10 +1464,13 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+const SCROLL_PAGE_OP_TIMEOUT_MS = 2500;
+const SCROLL_PAGE_CLEANUP_TIMEOUT_MS = 1000;
+
 function sleep(page: any, ms: number): Promise<void> {
   if (!(ms > 0)) return Promise.resolve();
   if (page && typeof page.waitForTimeout === "function") {
-    return Promise.resolve(page.waitForTimeout(ms)).then(
+    return withTimeout(Promise.resolve(page.waitForTimeout(ms)), ms + 1000, "scroll settle").then(
       () => {},
       () => {},
     );
@@ -1545,6 +1548,11 @@ export async function captureScrollEvidence(
   let probesUsed = 0;
   let smoothScroll: { detected: boolean; lagPx: number | null } | undefined;
   let finalized = false;
+  let result: ScrollEvidenceRaw | null = null;
+  const done = (value: ScrollEvidenceRaw): ScrollEvidenceRaw => {
+    result = value;
+    return value;
+  };
 
   const addLimitation = (message: string): void => {
     const clean = sanitizeLimitation(message);
@@ -1584,7 +1592,11 @@ export async function captureScrollEvidence(
       return null;
     }
     try {
-      await page.evaluate(SCROLL_TO_SNIPPET, { y, mode });
+      await withTimeout(
+        Promise.resolve(page.evaluate(SCROLL_TO_SNIPPET, { y, mode })),
+        SCROLL_PAGE_CLEANUP_TIMEOUT_MS,
+        "scroll command",
+      );
     } catch (err) {
       addLimitation("scroll command failed: " + errorText(err));
       truncated = true;
@@ -2201,24 +2213,32 @@ export async function captureScrollEvidence(
     if (!page || typeof page.evaluate !== "function") {
       addLimitation("scroll evidence capture unavailable: page.evaluate missing");
       truncated = true;
-      return finalize();
+      return done(finalize());
     }
 
     try {
-      await page.evaluate(SCROLL_SHIM_SNIPPET);
+      await withTimeout(
+        Promise.resolve(page.evaluate(SCROLL_SHIM_SNIPPET)),
+        SCROLL_PAGE_CLEANUP_TIMEOUT_MS,
+        "scroll shim",
+      );
     } catch {}
     let rootRaw: any = null;
     try {
-      rootRaw = await page.evaluate(OBSERVED_MOTION_ROOT_SNIPPET);
+      rootRaw = await withTimeout(
+        Promise.resolve(page.evaluate(OBSERVED_MOTION_ROOT_SNIPPET)),
+        SCROLL_PAGE_OP_TIMEOUT_MS,
+        "scroll root detection",
+      );
     } catch (err) {
       addLimitation("scroll root detection failed: " + errorText(err));
       truncated = true;
-      return finalize();
+      return done(finalize());
     }
     if (!isObject(rootRaw)) {
       addLimitation("scroll root detection returned no data");
       truncated = true;
-      return finalize();
+      return done(finalize());
     }
     mode = rootRaw.mode === "element" ? "element" : "document";
     if (mode === "element" && typeof rootRaw.scrollRoot === "string") {
@@ -2237,15 +2257,19 @@ export async function captureScrollEvidence(
     effectiveMaxPx = initialMaxPx;
     if (!(initialMaxPx > 0)) {
       addLimitation("page does not scroll (max scroll 0px); no scroll motion sampled");
-      return finalize();
+      return done(finalize());
     }
     if (initialMaxPx < 24) {
       addLimitation(`scroll range too small (${initialMaxPx}px); no scroll motion sampled`);
-      return finalize();
+      return done(finalize());
     }
 
     try {
-      await page.evaluate(SCROLL_TO_SNIPPET, { y: 0, mode });
+      await withTimeout(
+        Promise.resolve(page.evaluate(SCROLL_TO_SNIPPET, { y: 0, mode })),
+        SCROLL_PAGE_CLEANUP_TIMEOUT_MS,
+        "scroll reset",
+      );
     } catch {}
     await sleep(page, Math.min(60, settleMs));
 
@@ -2266,12 +2290,12 @@ export async function captureScrollEvidence(
     } catch (err) {
       addLimitation("scroll candidate init failed: " + errorText(err));
       truncated = true;
-      return finalize();
+      return done(finalize());
     }
     if (!isObject(initRaw)) {
       addLimitation("scroll candidate init returned no data");
       truncated = true;
-      return finalize();
+      return done(finalize());
     }
     if (typeof initRaw.error === "string" && initRaw.error) {
       addLimitation("scroll candidate init error: " + errorText(initRaw.error));
@@ -2314,7 +2338,7 @@ export async function captureScrollEvidence(
     }
     if (candidates.every((candidate) => candidate === null)) {
       addLimitation("no sampleable DOM elements found in body");
-      return finalize();
+      return done(finalize());
     }
 
     const coarseCount = Math.max(1, Math.min(SCROLL_EVIDENCE_LIMITS.coarseSteps, maxPositions));
@@ -2412,49 +2436,54 @@ export async function captureScrollEvidence(
     let recorderCapture: unknown = null;
     if (opts?.recorder) {
       try {
-        recorderCapture = await opts.recorder.read();
+        recorderCapture = await withTimeout(
+          Promise.resolve(opts.recorder.read()),
+          SCROLL_PAGE_OP_TIMEOUT_MS,
+          "recorder read",
+        );
       } catch (err) {
         truncated = true;
         addLimitation("recorder read failed: " + errorText(err));
       }
     }
-    return finalize(recorderCapture);
+    return done(finalize(recorderCapture));
   } catch (err) {
     addLimitation("scroll evidence capture failed: " + errorText(err));
     truncated = true;
     try {
-      if (!finalized) return finalize();
-      return fallbackResult();
+      if (!finalized) return done(finalize());
+      return done(fallbackResult());
     } catch {
-      return fallbackResult();
+      return done(fallbackResult());
     }
   } finally {
-    if (page && typeof page.evaluate === "function") {
+    let cleanupTimedOut = false;
+    const runCleanup = async (label: string, fn: () => Promise<unknown>): Promise<void> => {
       try {
-        await withTimeout(
-          Promise.resolve(page.evaluate(SCROLL_SHIM_SNIPPET)),
-          1000,
-          "scroll shim",
-        );
-      } catch {}
+        await withTimeout(Promise.resolve().then(fn), SCROLL_PAGE_CLEANUP_TIMEOUT_MS, label);
+      } catch {
+        cleanupTimedOut = true;
+      }
+    };
+    const tasks: Promise<void>[] = [];
+    if (page && typeof page.evaluate === "function") {
+      tasks.push(runCleanup("scroll shim", () => page.evaluate(SCROLL_SHIM_SNIPPET)));
+      tasks.push(runCleanup("restore scroll", () => page.evaluate(SCROLL_TO_SNIPPET, { y: 0, mode })));
+      tasks.push(runCleanup("scroll cleanup", () => page.evaluate(OBSERVED_MOTION_CLEANUP_SNIPPET, { key })));
     }
     try {
-      if (page && typeof page.evaluate === "function") {
-        await withTimeout(
-          Promise.resolve(page.evaluate(SCROLL_TO_SNIPPET, { y: 0, mode })),
-          1000,
-          "restore scroll",
-        );
-      }
+      await Promise.all(tasks);
     } catch {}
-    try {
-      if (page && typeof page.evaluate === "function") {
-        await withTimeout(
-          Promise.resolve(page.evaluate(OBSERVED_MOTION_CLEANUP_SNIPPET, { key })),
-          1000,
-          "scroll cleanup",
-        );
-      }
-    } catch {}
+    if (cleanupTimedOut && result) {
+      const value = result as ScrollEvidenceRaw;
+      value.truncated = true;
+      const message = "cleanup timed out; scroll cleanup best-effort";
+      value.limitations = [
+        ...value.limitations.filter((item) => item !== message),
+        sanitizeLimitation(message),
+      ]
+        .filter(Boolean)
+        .slice(-30);
+    }
   }
 }

@@ -3742,10 +3742,44 @@ function clampMaxRecords(value: unknown): number {
   return Math.max(1, Math.min(RECORDER_MAX_WAAPI, Math.floor(n)));
 }
 
+const RECORDER_OP_TIMEOUT_MS = 2000;
+const RECORDER_CLEANUP_TIMEOUT_MS = 1000;
+
+function withRecorderTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  const limit = Math.max(10, Math.floor(ms));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("timeout: " + label));
+    }, limit);
+    timer.unref?.();
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function installMotionClock(page: any): Promise<boolean> {
   try {
     if (!page || !page.clock || typeof page.clock.install !== "function") return false;
-    await page.clock.install();
+    await withRecorderTimeout(
+      Promise.resolve(page.clock.install()),
+      RECORDER_OP_TIMEOUT_MS,
+      "motion clock install",
+    );
     return true;
   } catch {
     return false;
@@ -3778,7 +3812,11 @@ export async function installMotionRecorder(
   }
   if (opts?.cdp) {
     try {
-      cdpSession = await attachCdpAnimations(page, RECORDER_MAX_CDP);
+      cdpSession = await withRecorderTimeout(
+        attachCdpAnimations(page, RECORDER_MAX_CDP),
+        RECORDER_OP_TIMEOUT_MS,
+        "CDP animation attach",
+      );
     } catch {
       cdpSession = null;
     }
@@ -3789,11 +3827,17 @@ export async function installMotionRecorder(
   let initFailed = false;
   try {
     if (page && typeof page.addInitScript === "function") {
-      await page.addInitScript(MOTION_RECORDER_INIT_SNIPPET, {
-        key,
-        maxRecords,
-        maxMutations,
-      });
+      await withRecorderTimeout(
+        Promise.resolve(
+          page.addInitScript(MOTION_RECORDER_INIT_SNIPPET, {
+            key,
+            maxRecords,
+            maxMutations,
+          }),
+        ),
+        RECORDER_OP_TIMEOUT_MS,
+        "recorder init script",
+      );
     } else {
       initFailed = true;
     }
@@ -3802,11 +3846,17 @@ export async function installMotionRecorder(
   }
   try {
     if (page && typeof page.evaluate === "function") {
-      await page.evaluate(MOTION_RECORDER_INIT_SNIPPET, {
-        key,
-        maxRecords,
-        maxMutations,
-      });
+      await withRecorderTimeout(
+        Promise.resolve(
+          page.evaluate(MOTION_RECORDER_INIT_SNIPPET, {
+            key,
+            maxRecords,
+            maxMutations,
+          }),
+        ),
+        RECORDER_OP_TIMEOUT_MS,
+        "recorder init",
+      );
     } else {
       initFailed = true;
     }
@@ -3820,17 +3870,29 @@ export async function installMotionRecorder(
     async read(): Promise<RawRuntimeCapture> {
       try {
         const waitForPending = cdpSession ? (cdpSession as any).__waitForPending : null;
-        if (typeof waitForPending === "function") await waitForPending();
+        if (typeof waitForPending === "function") {
+          await withRecorderTimeout(
+            Promise.resolve(waitForPending()),
+            RECORDER_CLEANUP_TIMEOUT_MS,
+            "CDP pending events",
+          );
+        }
       } catch {}
       let raw: unknown = null;
       let readError = "";
       try {
         if (page && typeof page.evaluate === "function") {
-          raw = await page.evaluate(MOTION_RECORDER_READ_SNIPPET, {
-            key,
-            maxRecords,
-            maxMutations,
-          });
+          raw = await withRecorderTimeout(
+            Promise.resolve(
+              page.evaluate(MOTION_RECORDER_READ_SNIPPET, {
+                key,
+                maxRecords,
+                maxMutations,
+              }),
+            ),
+            RECORDER_OP_TIMEOUT_MS,
+            "recorder read",
+          );
         } else {
           readError = "page.evaluate unavailable";
         }
@@ -3875,20 +3937,42 @@ export async function installMotionRecorder(
       } catch {}
       try {
         if (page && typeof page.evaluate === "function") {
-          await page.evaluate(RESET_SNIPPET, { key });
+          await withRecorderTimeout(
+            Promise.resolve(page.evaluate(RESET_SNIPPET, { key })),
+            RECORDER_CLEANUP_TIMEOUT_MS,
+            "recorder reset",
+          );
         }
       } catch {}
     },
     async dispose(): Promise<void> {
+      const tasks: Promise<unknown>[] = [];
       try {
-        if (cdpSession) await cdpSession.dispose();
+        if (cdpSession) {
+          tasks.push(
+            withRecorderTimeout(
+              Promise.resolve(cdpSession.dispose()),
+              RECORDER_CLEANUP_TIMEOUT_MS,
+              "CDP dispose",
+            ).catch(() => undefined),
+          );
+        }
       } catch {}
       // Playwright addInitScript registrations cannot be unregistered; cleanup
       // restores current-document hooks and removes the state key/markers.
       try {
         if (page && typeof page.evaluate === "function") {
-          await page.evaluate(CLEANUP_SNIPPET, { key });
+          tasks.push(
+            withRecorderTimeout(
+              Promise.resolve(page.evaluate(CLEANUP_SNIPPET, { key })),
+              RECORDER_CLEANUP_TIMEOUT_MS,
+              "recorder cleanup",
+            ).catch(() => undefined),
+          );
         }
+      } catch {}
+      try {
+        await Promise.allSettled(tasks);
       } catch {}
     },
   };

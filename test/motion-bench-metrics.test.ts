@@ -255,6 +255,61 @@ describe("motion benchmark metrics", () => {
     expect(sanitized).not.toContain("token=abc123");
   });
 
+  it("redacts long headers and secret patterns before the 500-char live-error cap", () => {
+    const longToken = "T".repeat(120) + "LIVE_TOKEN_TAIL";
+    const error =
+      "e".repeat(420) +
+      ` Authorization: Bearer ${longToken}` +
+      ` private_key=${"P".repeat(100)}PRIVATE_LIVE_TAIL` +
+      ` accessKey=${"K".repeat(100)}ACCESS_LIVE_TAIL` +
+      ` {"token":"${"J".repeat(90)}JSON_LIVE_TAIL"} Bearer short9 Basic YQ==`;
+    const sanitized = sanitizeLiveError(new Error(error));
+    expect(sanitized.length).toBeLessThanOrEqual(500);
+    for (const secret of [
+      "LIVE_TOKEN_TAIL",
+      "TTTTTTTTTTTTTTTT",
+      "PRIVATE_LIVE_TAIL",
+      "ACCESS_LIVE_TAIL",
+      "JSON_LIVE_TAIL",
+      "JJJJJJJJJJ",
+      "short9",
+      "YQ==",
+    ]) {
+      expect(sanitized, secret).not.toContain(secret);
+    }
+  });
+
+  it("redacts long headers, tokens and secret pairs from live-mode errors before the 500-char cap", () => {
+    const error = new Error(
+      "e".repeat(440) +
+        " Authorization: Bearer " +
+        "A".repeat(160) +
+        "AUTH_TAIL private_key=" +
+        "P".repeat(120) +
+        "PRIVATE_TAIL accessKey=" +
+        "K".repeat(120) +
+        "ACCESS_TAIL {\"token\":\"" +
+        "J".repeat(120) +
+        "JSON_TAIL\"} Bearer short1 Basic YQ==",
+    );
+    const sanitized = sanitizeLiveError(error);
+    expect(sanitized.length).toBeLessThanOrEqual(500);
+    for (const secret of [
+      "AAAAAAAAAAAAAAAAAAAA",
+      "AUTH_TAIL",
+      "PPPPPPPPPPPPPPPPPPPP",
+      "PRIVATE_TAIL",
+      "KKKKKKKKKKKKKKKKKKKK",
+      "ACCESS_TAIL",
+      "JJJJJJJJJJJJJJJJJJJJ",
+      "JSON_TAIL",
+      "short1",
+      "YQ==",
+    ]) {
+      expect(sanitized, secret).not.toContain(secret);
+    }
+  });
+
   it("validates filmstrip against deterministic reference frame data (never self-comparison)", () => {
     const reference = {
       durationMs: 1000,

@@ -165,4 +165,30 @@ describe("tool annotations", () => {
     expect(v2).toContain("motionEvidence");
     expect(v2).toContain("interactions");
   });
+
+  it("registers verify_build conservatively non-read-only on v1 and v2 with a motionFidelity warning", () => {
+    const legacy = registrationBlock("tool", "verify_build");
+    expect(legacy).toContain("readOnlyHint: false");
+    expect(legacy).toContain("destructiveHint: false");
+    expect(legacy).toContain("idempotentHint: false");
+    expect(legacy).toContain("openWorldHint: true");
+    expect(legacy).toContain("not read-only when motionFidelity is enabled");
+    expect(legacy).toContain("real Playwright hover/focus/click input on reference and build pages");
+    expect(legacy).toContain("can mutate DOM state, fire handlers, submit forms or navigate");
+    expect(legacy).toContain("authorized to inspect");
+    expect(legacy).toContain("Proxy/publicOnly request guards remain active");
+    expect(legacy).not.toContain("readOnlyHint: true");
+    const v2 = readFileSync(join(__dirname, "../src/v2/retained.ts"), "utf8");
+    const start = v2.search(/ctx\.tool\(\s*"verify_build"/);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const next = v2.indexOf("ctx.tool(", start + 10);
+    const block = next > 0 ? v2.slice(start, next) : v2.slice(start);
+    expect(block).toContain("readOnlyHint: false");
+    expect(block).toContain("not read-only when motionFidelity is enabled");
+    expect(block).toContain("real Playwright hover/focus/click input on reference and build pages");
+    expect(block).toContain("can mutate DOM state");
+    expect(block).toContain("authorized to inspect");
+    expect(block).toContain("Proxy/publicOnly request guards remain active when configured");
+    expect(block).not.toContain("readOnlyHint: true");
+  });
 });

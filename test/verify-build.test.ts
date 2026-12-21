@@ -1212,6 +1212,62 @@ describe("verifyBuild orchestrator", () => {
       }
     });
 
+    it("redacts long secrets and headers before clipping in fidelity errors, limitations and lines", async () => {
+      const longToken = "A".repeat(120) + "TOKEN_TAIL_SECRET";
+      const secretLine =
+        "x".repeat(430) +
+        ` Authorization: Bearer ${longToken}` +
+        ` private_key=${"P".repeat(90)}PRIVATE_TAIL accessKey=${"K".repeat(90)}ACCESS_TAIL encryptionKey=ENC_SECRET_BODY {"token":"${"J".repeat(80)}JSON_TAIL"} Basic ${"Q".repeat(60)}`;
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(secretLine);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of [
+        "TOKEN_TAIL_SECRET",
+        "AAAAAAAAAAAAAAAA",
+        "PRIVATE_TAIL",
+        "ACCESS_TAIL",
+        "ENC_SECRET_BODY",
+        "JSON_TAIL",
+        "JJJJJJJJJJ",
+        "QQQQQQQQQQ",
+      ]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.error!.length).toBeLessThanOrEqual(500);
+      expect(report.evidence.at(-1)).not.toContain("TOKEN_TAIL_SECRET");
+
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error:
+          "y".repeat(160) +
+          ` Authorization: Bearer ${longToken}` +
+          ` private_key=${"P".repeat(90)}PRIVATE_TAIL` +
+          ` Bearer short7 Basic YQ==` +
+          ` https://user:${"u".repeat(160)}:${"p".repeat(160)}@host.test/a?token=URLSECRET`,
+        limitations: [`Bearer ${longToken}`],
+      });
+      for (const secret of [
+        "AAAAAAAAAAAAAAAA",
+        "TOKEN_TAIL_SECRET",
+        "PRIVATE_TAIL",
+        "short7",
+        "YQ==",
+        "URLSECRET",
+        "pppppppppp",
+      ]) {
+        expect(line, secret).not.toContain(secret);
+      }
+    });
+
     it("redacts long credential URLs before the 500-char cap and in fidelityEvidenceLine", async () => {
       const error =
         "p".repeat(450) +
@@ -1262,6 +1318,51 @@ describe("verifyBuild orchestrator", () => {
       expect(dataLine).not.toContain("base64");
       expect(dataLine).not.toContain("user:pass");
       expect(dataLine).not.toContain("token");
+    });
+
+    it("redacts headers, bearer/basic tokens and secret key-value pairs before clipping", async () => {
+      const longToken = "Bearer " + "T".repeat(180) + "TOKEN_TAIL";
+      const header = "Authorization: Bearer " + "H".repeat(140) + "AUTH_TAIL";
+      const json = '{"accessKey":"' + "K".repeat(120) + 'KEY_TAIL"}';
+      const error = "e".repeat(430) + " " + longToken + " " + header + " " + json;
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(error);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of [
+        "TTTTTTTTTTTTTTTTTTTT",
+        "TOKEN_TAIL",
+        "HHHHHHHHHHHHHHHHHHHH",
+        "AUTH_TAIL",
+        "KKKKKKKKKKKKKKKKKKKK",
+        "KEY_TAIL",
+      ]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.error!.length).toBeLessThanOrEqual(500);
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error: "x".repeat(180) + " " + longToken + " " + header + " " + json,
+        limitations: [],
+      });
+      for (const secret of [
+        "TTTTTTTTTTTTTTTTTTTT",
+        "TOKEN_TAIL",
+        "HHHHHHHHHHHHHHHHHHHH",
+        "AUTH_TAIL",
+        "KKKKKKKKKKKKKKKKKKKK",
+        "KEY_TAIL",
+      ]) {
+        expect(line, secret).not.toContain(secret);
+      }
     });
 
     it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
@@ -1626,6 +1727,119 @@ describe("verifyBuild orchestrator", () => {
       for (const secret of ["s3cr3t", "abc123", "frag", "user:"]) {
         expect(serialized).not.toContain(secret);
       }
+    });
+
+    it("redacts long secrets in motionFidelity deltas and limitations before clipping", async () => {
+      const secret = (tag: string) => "Authorization: Bearer " + tag.repeat(60) + tag + "_TAIL";
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "inconclusive",
+        error: "f".repeat(430) + " Basic " + "B".repeat(120) + "BASIC_TAIL",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "#ok",
+            severity: 2,
+            reference: secret("R"),
+            build: secret("U"),
+            detail: "d".repeat(250) + " " + secret("D") + " private_key=" + "K".repeat(100) + "PRIVATE_TAIL",
+          },
+        ],
+        limitations: Array.from({ length: 6 }, (_, i) => `lim ${i} ${secret(String.fromCharCode(65 + i))}`),
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const mf = report.motionFidelity!;
+      const serialized = JSON.stringify(mf);
+      for (const secretFragment of [
+        "BBBBBBBBBBBBBBBBBBBB",
+        "BASIC_TAIL",
+        "RRRRRRRRRRRRRRRRRRRR",
+        "R_TAIL",
+        "UUUUUUUUUUUUUUUUUUUU",
+        "U_TAIL",
+        "DDDDDDDDDDDDDDDDDDDD",
+        "D_TAIL",
+        "KKKKKKKKKKKKKKKKKKKK",
+        "PRIVATE_TAIL",
+        "AAAAAAA_TAIL",
+        "FFFFFF_TAIL",
+      ]) {
+        expect(serialized, secretFragment).not.toContain(secretFragment);
+      }
+      expect(mf.error!.length).toBeLessThanOrEqual(500);
+      for (const limitation of mf.limitations) expect(limitation.length).toBeLessThanOrEqual(300);
+      for (const delta of mf.deltas) {
+        if (typeof delta.reference === "string") expect(delta.reference.length).toBeLessThanOrEqual(160);
+        if (typeof delta.build === "string") expect(delta.build.length).toBeLessThanOrEqual(160);
+        expect(delta.detail.length).toBeLessThanOrEqual(300);
+      }
+    });
+
+    it("redacts long secrets, headers and JSON pairs in motionFidelity errors, deltas and limitations before clipping", async () => {
+      const longToken = "B".repeat(140) + "MOTION_TOKEN_TAIL";
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "#short",
+            severity: 2,
+            reference: `z`.repeat(120) + ` Authorization: Bearer ${longToken}`,
+            build: `encryptionKey=${"E".repeat(120)}ENC_TAIL`,
+            detail:
+              "d".repeat(230) +
+              ` private_key=${"P".repeat(100)}PRIVATE_TAIL {"token":"${"J".repeat(90)}JSON_TAIL"} Bearer short8 Basic YQ==`,
+          },
+        ],
+        limitations: [
+          `l`.repeat(240) + ` Authorization: Bearer ${longToken} accessKey=${"K".repeat(120)}ACCESS_TAIL`,
+        ],
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of [
+        "MOTION_TOKEN_TAIL",
+        "BBBBBBBBBBBBBBBBBBBB",
+        "ENC_TAIL",
+        "PRIVATE_TAIL",
+        "JSON_TAIL",
+        "JJJJJJJJJJ",
+        "short8",
+        "YQ==",
+        "ACCESS_TAIL",
+        "KKKKKKKKKKKK",
+      ]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      const errorReport = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => {
+          throw new Error("f".repeat(450) + ` Authorization: Bearer ${longToken}`);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in errorReport).toBe(false);
+      if ("error" in errorReport) return;
+      expect(errorReport.motionFidelity!.status).toBe("inconclusive");
+      expect(errorReport.motionFidelity!.error!.length).toBeLessThanOrEqual(500);
+      expect(JSON.stringify(errorReport)).not.toContain("MOTION_TOKEN_TAIL");
+      expect(JSON.stringify(errorReport)).not.toContain("BBBBBBBBBB");
     });
 
     it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {

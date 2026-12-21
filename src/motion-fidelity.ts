@@ -19,7 +19,6 @@ import type { FilmstripFrame } from "./motion-macro.js";
 import { installMotionRecorder } from "./motion-recorder.js";
 import type { ScrollEvidenceRaw } from "./motion-scroll.js";
 import { sampleEasing } from "./motion-curves.js";
-import { redactUrlsInText } from "./public-net.js";
 import { installSnippetShims, type WaitStrategy } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
 
@@ -192,7 +191,7 @@ export function sanitizeMotionFidelityReason(value: unknown): string {
   const text = String(value ?? "")
     .replace(/\s+/g, " ")
     .trim();
-  return redactUrlsInText(text).slice(0, 500);
+  return redactMotionText(text, 500);
 }
 
 const safeLabel = (value: unknown): string | null => {
@@ -1689,17 +1688,8 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
         const mime = m && m[1] ? m[1].trim().toLowerCase().replace(/[\s\u0000-\u001f\u007f]/g, "").slice(0, 120) : "";
         return mime ? "data:" + mime : "data:";
       }
-      if (/^(blob|filesystem|view-source):/i.test(text)) {
-        const colon = text.indexOf(":");
-        const scheme = colon > 0 ? text.slice(0, colon).toLowerCase() : text.toLowerCase();
-        const rest = colon > 0 ? text.slice(colon + 1) : "";
-        if (/^(?:blob|filesystem|view-source|data):/i.test(rest.trim())) {
-          return scheme + ":" + scrubUrlToken(rest.trim());
-        }
-        const httpIdx = rest.search(/https?:\/\//i);
-        const inner = httpIdx >= 0 ? rest.slice(httpIdx) : rest;
-        return scheme + ":" + inner.replace(/\/\/[^/\s?#]*@/g, "//").replace(/[?#][\s\S]*$/, "");
-      }
+      const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
+      if (opaque) return opaque[1].toLowerCase() + ":";
       let out = text.replace(/\/\/[^/\s?#]*@/g, "//");
       out = out.replace(/[?#][\s\S]*$/, "");
       return out;
@@ -1716,7 +1706,7 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       ): string {
         return "url(" + scrubUrlToken(inner) + ")";
       });
-      text = text.replace(/(?:https?|blob|filesystem|view-source):[^\s"'<>)]*/gi, function (
+      text = text.replace(/(?:https?|blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>)]*/gi, function (
         m: string,
       ): string {
         return scrubUrlToken(m);
@@ -1724,6 +1714,12 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
         return scrubUrlToken(m);
       });
+      text = text.replace(
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>)]*/gi,
+        function (_m: string, scheme: string): string {
+          return String(scheme).toLowerCase() + ":";
+        },
+      );
       text = text.replace(/(^|[\s"'(=,])(\/\/[^\s"'<>)]*)/g, function (
         _m: string,
         lead: string,
@@ -1731,14 +1727,44 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       ): string {
         return lead + scrubUrlToken(url);
       });
-      text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, function (
-        _m: string,
-        prefix: string,
-      ): string {
-        return prefix + " [redacted]";
-      });
       text = text.replace(
-        /\b(api[_-]?key|token|secret|password|passwd|authorization|private[_-]?key|secret[_-]?key|access[_-]?token)\b(\s*[:=]\s*)("?)[^\s"'&;]{3,}/gi,
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"[^"]*"|'[^']*'|[^\s,;}\]<>"']+)/gi,
+        function (_m: string, key: string, sep: string): string {
+          return key + sep + "[redacted]";
+        },
+      );
+      text = text.replace(
+        /\b(Bearer)\s+(?:\[redacted\]|"[^"]*"|'[^']*'|[A-Za-z0-9._~+\/=%:@-]+)/gi,
+        function (_m: string, prefix: string): string {
+          return prefix + " [redacted]";
+        },
+      );
+      text = text.replace(
+        /\b(Basic)\s+(?:\[redacted\]|"[^"]*"|'[^']*'|[A-Za-z0-9._~+\/=%:@-]+)/gi,
+        function (_m: string, prefix: string): string {
+          return prefix + " [redacted]";
+        },
+      );
+      text = text.replace(
+        /\b([A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)\b(\s+(?:is|are|was|were)\s+)("?)([^\s"'&;]+)/gi,
+        function (_m: string, key: string, sep: string, quote: string): string {
+          return key + sep + quote + "[redacted]";
+        },
+      );
+      text = text.replace(
+        /\b([A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)\b(\s*[:=]\s*)("?)([^\s"'&;]{1,})/gi,
+        function (_m: string, key: string, sep: string, quote: string): string {
+          return key + sep + quote + "[redacted]";
+        },
+      );
+      text = text.replace(
+        /\b([A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret|token|key|authorization|credential|bearer|auth))\b(\s+(?:is|are|was|were)\s+)("?)([^\s"'&;}]+)/gi,
+        function (_m: string, key: string, sep: string, quote: string): string {
+          return key + sep + quote + "[redacted]";
+        },
+      );
+      text = text.replace(
+        /\b((?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?))\b(\s+(?:is|are|was|were)\s+)("?)([^\s"'&;}]+)/gi,
         function (_m: string, key: string, sep: string, quote: string): string {
           return key + sep + quote + "[redacted]";
         },
@@ -2210,12 +2236,47 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
       const inner = httpIdx >= 0 ? rest.slice(httpIdx) : rest;
       return scheme + ":" + inner.replace(/\/\/[^/\s?#]*@/g, "//").replace(/[?#][\s\S]*$/, "");
     }
+    if (/^(javascript|vbscript|mailto|tel|urn):/i.test(text)) {
+      return text.slice(0, text.indexOf(":")).toLowerCase() + ":";
+    }
     let out = text.replace(/\/\/[^/\s?#]*@/g, "//");
     out = out.replace(/[?#][\s\S]*$/, "");
     return out;
   };
   const scrubValue = function (value: any): string {
     let text = String(value == null ? "" : value);
+    const SECRET_KEY_SOURCE =
+      "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+    const AUTH_RE =
+      /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+    const BEARER_RE =
+      /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+    const BASIC_RE =
+      /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+    const redactValueToken = function (v: string): string {
+      if (!v) return v;
+      const first = v.charAt(0);
+      if (first === '"' || first === "'") {
+        return v.length >= 2 && v.charAt(v.length - 1) === first
+          ? first + "[redacted]" + first
+          : "[redacted]";
+      }
+      let end = v.length;
+      while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+      return "[redacted]" + v.slice(end);
+    };
+    const PROSE_RE = new RegExp(
+      "(^|[^A-Za-z0-9_$])([\"']?)(" +
+        SECRET_KEY_SOURCE +
+        ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+      "gi",
+    );
+    const KV_RE = new RegExp(
+      "(^|[^A-Za-z0-9_$])([\"']?)(" +
+        SECRET_KEY_SOURCE +
+        ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+      "gi",
+    );
     text = text.replace(/data:[^\s"'<>)]*/gi, function (m: string): string {
       return scrubUrlToken(m);
     });
@@ -2234,6 +2295,12 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
       return scrubUrlToken(m);
     });
+    text = text.replace(
+      /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>)]*/gi,
+      function (_m: string, scheme: string): string {
+        return String(scheme).toLowerCase() + ":";
+      },
+    );
     text = text.replace(/(^|[\s"'(=,])(\/\/[^\s"'<>)]*)/g, function (
       _m: string,
       lead: string,
@@ -2241,16 +2308,25 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     ): string {
       return lead + scrubUrlToken(url);
     });
-    text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, function (
-      _m: string,
-      prefix: string,
-    ): string {
+    text = text.replace(AUTH_RE, function (_m: string, key: string, sep: string): string {
+      return key + sep + "[redacted]";
+    });
+    text = text.replace(BEARER_RE, function (_m: string, prefix: string): string {
+      return prefix + " [redacted]";
+    });
+    text = text.replace(BASIC_RE, function (_m: string, prefix: string): string {
       return prefix + " [redacted]";
     });
     text = text.replace(
-      /\b(api[_-]?key|token|secret|password|passwd|authorization|private[_-]?key|secret[_-]?key|access[_-]?token)\b(\s*[:=]\s*)("?)[^\s"'&;]{3,}/gi,
-      function (_m: string, key: string, sep: string, quote: string): string {
-        return key + sep + quote + "[redacted]";
+      PROSE_RE,
+      function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+        return p + q + k + q + sep + redactValueToken(v);
+      },
+    );
+    text = text.replace(
+      KV_RE,
+      function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+        return p + q + k + q + sep + redactValueToken(v);
       },
     );
     text = text.replace(

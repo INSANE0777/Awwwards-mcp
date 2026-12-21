@@ -91,6 +91,97 @@ describe("motion evidence redaction", () => {
     expect(label).not.toMatch(/uuuuuuuuuu|pppppppppp|SECRET|@/);
   });
 
+  it("scrubs headers, bearer/basic, compound keys and JSON secrets from styles and labels", () => {
+    const style =
+      'url("https://u:p@host/a?token=Q") Authorization: Bearer STYLE_TOKEN_SECRET private_key=PRIVATE_STYLE_SECRET accessKey=ACCESS_STYLE_SECRET encryptionKey=ENC_STYLE_SECRET {"token":"JSON_STYLE_SECRET"} Bearer short1 Basic YQ==';
+    const scrubbed = redactMotionStyle(style, 500);
+    for (const secret of [
+      "STYLE_TOKEN_SECRET",
+      "PRIVATE_STYLE_SECRET",
+      "ACCESS_STYLE_SECRET",
+      "ENC_STYLE_SECRET",
+      "JSON_STYLE_SECRET",
+      "short1",
+      "YQ==",
+      "u:p@",
+      "token=Q",
+    ]) {
+      expect(scrubbed, secret).not.toContain(secret);
+    }
+    expect(redactMotionLabel('[data-token="SECRET_LABEL"]', 200)).toBe("");
+    expect(redactMotionLabel('[aria-label="Bearer SECRET_ARIA"]', 200)).toBe("");
+    expect(redactMotionLabel(`[href="//${"u".repeat(300)}:secret@host.test/a"]`, 200)).toBe("");
+    expect(redactMotionLabel('[title="x?token=secret"]', 200)).toBe('[title="x"]');
+    expect(redactMotionLabel(".card:hover", 200)).toBe(".card:hover");
+    expect(redactMotionLabel("button:focus-visible", 200)).toBe("button:focus-visible");
+  });
+
+  it("drops secret-altered or unbalanced selectors in normalization and keeps valid ones", () => {
+    const { graph, warnings } = normalizeMotionEvidence({
+      version: 1,
+      tracks: [
+        {
+          selector: '[data-token="SECRET_TRACK"]',
+          channels: [],
+          provenance: "runtime-api",
+        },
+        {
+          selector: '#valid-track',
+          channels: [],
+          provenance: "runtime-api",
+        },
+        {
+          selector: `[href="//${"u".repeat(260)}:secret@host.test/a"]`,
+          channels: [],
+          provenance: "runtime-api",
+        },
+        {
+          selector: '[data-x="unbalanced',
+          channels: [],
+          provenance: "runtime-api",
+        },
+      ],
+      interactions: [{
+        triggerSelector: '[aria-label="Bearer SECRET_INTERACTION"]',
+        targetSelector: "#ok",
+        action: "hover",
+        provenance: "runtime-api",
+      }],
+    });
+    expect(graph.tracks.map((t) => t.selector)).toEqual(["#valid-track"]);
+    expect(graph.interactions).toEqual([]);
+    expect(JSON.stringify(graph)).not.toMatch(/SECRET_TRACK|SECRET_INTERACTION|secret@|uuuuuuuuuu/);
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(graph.truncated).toBe(true);
+  });
+
+  it("redacts long secrets near and beyond clip boundaries without partial leaks", () => {
+    const longToken = "Bearer " + "A".repeat(120) + "TAIL_SECRET";
+    const text = redactMotionText("prefix ".repeat(30) + longToken, 80);
+    expect(text.length).toBeLessThanOrEqual(80);
+    expect(text).not.toContain("AAAAAAAAAAAAAAAAAAAA");
+    expect(text).not.toContain("TAIL_SECRET");
+    expect(text).not.toContain("Bearer A");
+
+    const header = "Authorization: Bearer " + "B".repeat(100) + "HEADER_TAIL";
+    const style = redactMotionStyle(`color: red; ${header}`, 60);
+    expect(style.length).toBeLessThanOrEqual(60);
+    expect(style).not.toContain("BBBBBBBBBB");
+    expect(style).not.toContain("HEADER_TAIL");
+
+    const json = '{"note":"' + "x".repeat(80) + '","token":"' + "C".repeat(80) + 'JSON_TAIL"}';
+    const clipped = redactMotionText(json, 140);
+    expect(clipped.length).toBeLessThanOrEqual(140);
+    expect(clipped).not.toContain("CCCCCCCCCC");
+    expect(clipped).not.toContain("JSON_TAIL");
+
+    const shortSecret = "Basic " + "Q".repeat(50) + "SHORT_TAIL";
+    const shortText = redactMotionText(shortSecret, 32);
+    expect(shortText.length).toBeLessThanOrEqual(32);
+    expect(shortText).not.toContain("QQQQQQQQQQ");
+    expect(shortText).not.toContain("SHORT_TAIL");
+  });
+
   it("redacts labels and text while preserving #id and stripping relative tails", () => {
     expect(redactMotionLabel("#hero")).toBe("#hero");
     expect(redactMotionLabel("html>body>div#hero?token=SECRET")).toBe("html>body>div#hero");

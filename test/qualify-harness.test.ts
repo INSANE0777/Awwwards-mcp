@@ -315,6 +315,7 @@ describe("Atlas annotations", () => {
     { name: "get_atlas", annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false } },
     { name: "capture_atlas", annotations: { readOnlyHint: false, idempotentHint: false, openWorldHint: true } },
     { name: "export_evidence_pack", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false } },
+    { name: "verify_build", annotations: { readOnlyHint: false } },
   ];
   const v2 = [
     { name: "search_references", annotations: { readOnlyHint: true } },
@@ -322,6 +323,7 @@ describe("Atlas annotations", () => {
     { name: "get_index", annotations: { readOnlyHint: true } },
     { name: "analyze_motion", annotations: { readOnlyHint: false } },
     { name: "capture_page", annotations: { readOnlyHint: false } },
+    { name: "verify_build", annotations: { readOnlyHint: false } },
   ];
 
   it("accepts the spec 11.6 annotation table", () => {
@@ -335,6 +337,21 @@ describe("Atlas annotations", () => {
     const result = analyzeAnnotations({ fullTools: full, v2Tools: tools });
     expect(result.ok).toBe(false);
     expect(result.problems.join("\n")).toMatch(/capture_page: readOnlyHint/);
+  });
+
+  it("rejects verify_build marked read-only on v1 or v2 because motionFidelity clicks", () => {
+    const badFull = full.map((tool) =>
+      tool.name === "verify_build" ? { name: "verify_build", annotations: { readOnlyHint: true } } : tool,
+    );
+    const fullResult = analyzeAnnotations({ fullTools: badFull, v2Tools: v2 });
+    expect(fullResult.ok).toBe(false);
+    expect(fullResult.problems.join("\n")).toMatch(/verify_build: readOnlyHint/);
+    const badV2 = v2.map((tool) =>
+      tool.name === "verify_build" ? { name: "verify_build", annotations: { readOnlyHint: true } } : tool,
+    );
+    const v2Result = analyzeAnnotations({ fullTools: full, v2Tools: badV2 });
+    expect(v2Result.ok).toBe(false);
+    expect(v2Result.problems.join("\n")).toMatch(/verify_build: readOnlyHint/);
   });
 
   it("rejects capture_atlas marked read-only or closed-world", () => {

@@ -169,3 +169,26 @@ it("reports the CDP event cap on read without changing capture shape", async () 
   expect(afterReset.truncated).toBe(false);
   expect(afterReset.limitations.join(" ")).not.toContain("CDP animation events capped");
 });
+
+it("bounds install, read, reset and dispose when page evaluations never resolve", async () => {
+  const hangingPage = {
+    async addInitScript() {},
+    evaluate() {
+      return new Promise(() => {});
+    },
+  };
+  const started = Date.now();
+  const session = await installMotionRecorder(hangingPage as any);
+  expect(Date.now() - started).toBeLessThan(4000);
+  const readStarted = Date.now();
+  const capture = await session.read();
+  expect(Date.now() - readStarted).toBeLessThan(3500);
+  expect(capture.truncated).toBe(true);
+  expect(capture.limitations.join(" ")).toMatch(/timed out|failed/i);
+  const resetStarted = Date.now();
+  await session.reset();
+  expect(Date.now() - resetStarted).toBeLessThan(2500);
+  const disposeStarted = Date.now();
+  await session.dispose();
+  expect(Date.now() - disposeStarted).toBeLessThan(2500);
+}, 15_000);

@@ -638,6 +638,57 @@ export function reduceScrollCensus(
   };
 }
 
+function withCensusTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  const limit = Math.max(10, Math.floor(ms));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(label + " timed out"));
+    }, limit);
+    timer.unref?.();
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function runBoundedCensusCleanup(fn: () => any, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), Math.max(10, ms));
+    timer.unref?.();
+    try {
+      Promise.resolve()
+        .then(fn)
+        .then(
+          () => done(true),
+          () => done(true),
+        );
+    } catch {
+      done(true);
+    }
+  });
+}
+
 export async function captureScrollCensus(
   url: string,
   opts?: {
@@ -658,52 +709,103 @@ export async function captureScrollCensus(
   },
 ): Promise<ScrollCensus | { error: string }> {
   let chrome: any;
+  let browser: any = null;
+  let page: any = null;
   let evidenceRecorder: import("./motion-recorder.js").MotionRecorderSession | null = null;
+  let result: ScrollCensus | { error: string } | null = null;
+  let cleanupTimedOut = false;
+  const evalTimeoutMs = Math.max(500, Math.min(opts?.timeoutMs ?? 10_000, 10_000));
+  const setupTimeoutMs = Math.max(1000, Math.min(opts?.timeoutMs ?? 5000, 5000));
+  const extraEvidenceLimitations: string[] = [];
+  const addEvidenceLimitation = (graph: MotionEvidenceGraph, message: string): void => {
+    try {
+      if (!graph.limitations.includes(message)) {
+        if (graph.limitations.length >= 30) graph.limitations[graph.limitations.length - 1] = message;
+        else graph.limitations.push(message);
+      }
+      graph.truncated = true;
+      if (!graph.gaps.includes("verification-partial")) graph.gaps.push("verification-partial");
+    } catch {}
+  };
   try {
     // Lazy default: playwright is only touched when the tool actually runs.
     const loader = opts?.loader ?? (() => import("playwright" as string));
     ({ chromium: chrome } = await loader());
-    const browser = await chrome.launch(
+    browser = await chrome.launch(
       opts?.proxyServer
         ? { proxy: { server: opts.proxyServer, bypass: "<-loopback>" } }
         : {},
     );
+    // Viewport profile split as in structure.ts: width/height fill the
+    // `viewport` key; mobile-profile flags are sibling context options.
+    const { width, height, ...contextOpts } = resolveViewport(opts?.viewport ?? "desktop");
+    page = await browser.newPage({
+      viewport: { width, height },
+      ...contextOpts,
+      ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
+    });
     try {
-      // Viewport profile split as in structure.ts: width/height fill the
-      // `viewport` key; mobile-profile flags are sibling context options.
-      const { width, height, ...contextOpts } = resolveViewport(opts?.viewport ?? "desktop");
-      const page = await browser.newPage({
-        viewport: { width, height },
-        ...contextOpts,
-        ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
-      });
-      await installSnippetShims(page);
-      let evidenceModules: {
-        scroll: typeof import("./motion-scroll.js");
-        graph: typeof import("./motion-graph.js");
-        evidence: typeof import("./motion-evidence.js");
-      } | null = null;
-      let evidenceSetupError = "";
-      let motionEvidence: MotionEvidenceGraph | undefined;
-      if (opts?.motionEvidence) {
-        try {
-          const [recorderMod, scrollMod, graphMod, evidenceMod] = await Promise.all([
+      await withCensusTimeout(Promise.resolve(installSnippetShims(page)), setupTimeoutMs, "snippet shims");
+    } catch {
+      if (opts?.motionEvidence) extraEvidenceLimitations.push("snippet shim install timed out");
+    }
+    let evidenceModules: {
+      scroll: typeof import("./motion-scroll.js");
+      graph: typeof import("./motion-graph.js");
+      evidence: typeof import("./motion-evidence.js");
+    } | null = null;
+    let evidenceSetupError = "";
+    let motionEvidence: MotionEvidenceGraph | undefined;
+    if (opts?.motionEvidence) {
+      try {
+        const [recorderMod, scrollMod, graphMod, evidenceMod] = await withCensusTimeout(
+          Promise.all([
             import("./motion-recorder.js"),
             import("./motion-scroll.js"),
             import("./motion-graph.js"),
             import("./motion-evidence.js"),
-          ]);
-          evidenceModules = { scroll: scrollMod, graph: graphMod, evidence: evidenceMod };
-          evidenceRecorder = await recorderMod.installMotionRecorder(page, { cdp: true });
-        } catch (err) {
-          evidenceSetupError = err instanceof Error ? err.message : String(err);
-        }
+          ]),
+          setupTimeoutMs,
+          "motion evidence modules",
+        );
+        evidenceModules = { scroll: scrollMod, graph: graphMod, evidence: evidenceMod };
+        evidenceRecorder = await withCensusTimeout(
+          Promise.resolve(recorderMod.installMotionRecorder(page, { cdp: true })),
+          setupTimeoutMs,
+          "motion recorder install",
+        );
+      } catch (err) {
+        evidenceSetupError = err instanceof Error ? err.message : String(err);
       }
-      await page.goto(url, {
-        waitUntil: opts?.waitStrategy ?? "networkidle",
-        timeout: opts?.timeoutMs ?? 45_000,
-      });
-      await page.waitForTimeout(3000);
+    }
+    const gotoTimeoutMs = Math.max(1000, opts?.timeoutMs ?? 45_000);
+    let navigationFailed = false;
+    try {
+      await withCensusTimeout(
+        Promise.resolve(
+          page.goto(url, {
+            waitUntil: opts?.waitStrategy ?? "networkidle",
+            timeout: gotoTimeoutMs,
+          }),
+        ),
+        gotoTimeoutMs + 1000,
+        "page navigation",
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!opts?.motionEvidence) throw err;
+      navigationFailed = true;
+      extraEvidenceLimitations.push(
+        "page navigation failed: " + (message.slice(0, 120) || "unknown error"),
+      );
+    }
+    if (!navigationFailed) {
+      try {
+        await withCensusTimeout(Promise.resolve(page.waitForTimeout(3000)), 4000, "settle");
+      } catch {
+        if (opts?.motionEvidence) extraEvidenceLimitations.push("page settle timed out");
+      }
+    }
       // Generic observed-motion sampler: opt-in phase BEFORE preScroll, so
       // one-shot below-fold reveals (IntersectionObserver once triggers, etc.)
       // have not already fired and their style transitions are still observable.
@@ -738,22 +840,40 @@ export async function captureScrollCensus(
           };
         }
       }
+      let evidencePageUnresponsive = navigationFailed;
       if (opts?.motionEvidence) {
         let partialScroll: import("./motion-scroll.js").ScrollEvidenceRaw | undefined;
         try {
           if (evidenceSetupError) throw new Error(evidenceSetupError);
           if (!evidenceModules || !evidenceRecorder) throw new Error("motion evidence modules unavailable");
-          partialScroll = await evidenceModules.scroll.captureScrollEvidence(page, {
-            recorder: evidenceRecorder,
-          });
-          const runtime = await evidenceRecorder.read();
+          partialScroll = await withCensusTimeout(
+            Promise.resolve(
+              evidenceModules.scroll.captureScrollEvidence(page, {
+                recorder: evidenceRecorder,
+              }),
+            ),
+            Math.max(evalTimeoutMs, 8000),
+            "scroll evidence",
+          );
+          const runtime = await withCensusTimeout(
+            Promise.resolve(evidenceRecorder.read()),
+            Math.max(evalTimeoutMs, 3000),
+            "recorder read",
+          );
           const cdp = evidenceRecorder.cdp?.events ?? [];
+          if (
+            (partialScroll.limitations ?? []).some((item) => /timeout|timed out|failed|cleanup/i.test(item)) ||
+            (runtime.limitations ?? []).some((item) => /recorder read failed.*timeout/i.test(item))
+          ) {
+            evidencePageUnresponsive = true;
+          }
           motionEvidence = evidenceModules.graph.buildMotionEvidenceGraph({
             scroll: partialScroll,
             runtime,
             cdp,
           }).graph;
         } catch (err) {
+          evidencePageUnresponsive = true;
           const rawMessage = err instanceof Error ? err.message : String(err);
           const safeMessage =
             (evidenceModules
@@ -794,9 +914,42 @@ export async function captureScrollCensus(
               };
         }
       }
-      await preScroll(page);
-      await page.waitForTimeout(500);
-      const scan = (await page.evaluate(SCROLL_CENSUS_SNIPPET)) as ScrollScan;
+      const stepTimeoutMs =
+        opts?.motionEvidence && evidencePageUnresponsive
+          ? Math.min(evalTimeoutMs, 1200)
+          : evalTimeoutMs;
+      try {
+        await withCensusTimeout(Promise.resolve(preScroll(page)), stepTimeoutMs, "page pre-scroll");
+      } catch (err) {
+        if (opts?.motionEvidence) {
+          const message = err instanceof Error ? err.message : String(err);
+          extraEvidenceLimitations.push("page pre-scroll failed: " + message.slice(0, 120));
+        }
+      }
+      try {
+        await withCensusTimeout(Promise.resolve(page.waitForTimeout(500)), 1500, "post-scroll settle");
+      } catch {}
+      let scan: ScrollScan;
+      try {
+        scan = (await withCensusTimeout(
+          Promise.resolve(page.evaluate(SCROLL_CENSUS_SNIPPET)),
+          stepTimeoutMs,
+          "census scan",
+        )) as ScrollScan;
+      } catch (err) {
+        if (!opts?.motionEvidence) throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        extraEvidenceLimitations.push("census scan failed: " + message.slice(0, 120));
+        scan = {
+          anims: [],
+          smilSelectors: [],
+          nativeTimelines: [],
+          gsapTriggers: [],
+          gsapRegistryTotal: 0,
+          startHeight: null,
+          documentHeight: null,
+        };
+      }
       const census = reduceScrollCensus(url, scan, Date.now(), !!opts?.reducedMotion);
       // Acquisition disclosure: record what the fixed waits actually sampled.
       // The bracket is start-of-evaluate -> end-of-evaluate -> post-evaluate
@@ -810,7 +963,13 @@ export async function captureScrollCensus(
       const sampledHeight = scanHeight(scan.documentHeight);
       let afterHeight: number | null = null;
       try {
-        afterHeight = scanHeight(await page.evaluate(ACQUISITION_HEIGHT));
+        afterHeight = scanHeight(
+          await withCensusTimeout(
+            Promise.resolve(page.evaluate(ACQUISITION_HEIGHT)),
+            stepTimeoutMs,
+            "acquisition height",
+          ),
+        );
       } catch {
         /* probe is best-effort: stable stays null */
       }
@@ -843,7 +1002,11 @@ export async function captureScrollCensus(
       if (opts?.scrubProbe) {
         const curves: ScrubCurve[] = [];
         try {
-          const intro = (await page.evaluate(SCRUB_PROBE_INTRO)) as {
+          const intro = (await withCensusTimeout(
+            Promise.resolve(page.evaluate(SCRUB_PROBE_INTRO)),
+            evalTimeoutMs,
+            "scrub probe intro",
+          )) as {
             maxScroll: number;
             triggers: { selector: string; startPx: number; endPx: number }[];
           };
@@ -877,18 +1040,32 @@ export async function captureScrollCensus(
               if (y !== lastY) {
                 lastY = y;
                 try {
-                  await page.evaluate(SCRUB_SCROLL_TO, y);
+                  await withCensusTimeout(
+                    Promise.resolve(page.evaluate(SCRUB_SCROLL_TO, y)),
+                    evalTimeoutMs,
+                    "scrub scroll",
+                  );
                 } catch {
                   /* a refused scroll still gets sampled at the old offset */
                 }
-                await page.waitForTimeout(150);
+                await withCensusTimeout(
+                  Promise.resolve(page.waitForTimeout(150)),
+                  1000,
+                  "scrub settle",
+                ).catch(() => undefined);
               }
               try {
-                const rows = (await page.evaluate(
-                  SCRUB_PROBE_STEP,
-                  triggers.map(function (t) {
-                    return t.selector;
-                  }),
+                const rows = (await withCensusTimeout(
+                  Promise.resolve(
+                    page.evaluate(
+                      SCRUB_PROBE_STEP,
+                      triggers.map(function (t) {
+                        return t.selector;
+                      }),
+                    ),
+                  ),
+                  evalTimeoutMs,
+                  "scrub probe step",
                 )) as ScrubProbeSample[];
                 for (let i = 0; i < triggers.length; i++) {
                   const row = rows && rows[i] ? rows[i] : null;
@@ -932,21 +1109,42 @@ export async function captureScrollCensus(
         // Flag ON: the key is always present ([] when nothing probed).
         census.scrubCurves = curves;
       }
+      if (census.evidence) {
+        for (const limitation of extraEvidenceLimitations) {
+          addEvidenceLimitation(census.evidence, limitation);
+        }
+      }
+      result = census;
       return census;
-    } finally {
+  } catch (err) {
+    result = { error: err instanceof Error ? err.message : String(err) };
+    return result;
+  } finally {
+    if (evidenceRecorder) {
       try {
-        if (evidenceRecorder) await evidenceRecorder.dispose();
+        const ok = await runBoundedCensusCleanup(() => evidenceRecorder!.dispose(), 1000);
+        if (!ok) cleanupTimedOut = true;
       } catch {
         /* best-effort recorder cleanup */
       }
-      try {
-        await browser.close();
-      } catch {
-        /* keep the primary error */
-      }
     }
-  } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) };
+    try {
+      if (page && typeof page.close === "function") {
+        const ok = await runBoundedCensusCleanup(() => page.close(), 1000);
+        if (!ok) cleanupTimedOut = true;
+      }
+    } catch {}
+    try {
+      if (browser && typeof browser.close === "function") {
+        const ok = await runBoundedCensusCleanup(() => browser.close(), 2000);
+        if (!ok) cleanupTimedOut = true;
+      }
+    } catch {
+      /* keep the primary error */
+    }
+    if (cleanupTimedOut && result && !("error" in result) && result.evidence) {
+      addEvidenceLimitation(result.evidence, "cleanup timed out; resources closed best-effort");
+    }
   }
 }
 

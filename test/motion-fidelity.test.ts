@@ -646,6 +646,65 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
       else g.__name = saved.__name;
     }
   });
+
+  it("scrubs headers, compound keys, JSON secrets and opaque schemes before the 160-char cap", () => {
+    const g = globalThis as any;
+    const saved = { document: g.document, getComputedStyle: g.getComputedStyle, __name: g.__name };
+    const longToken = "T".repeat(180) + "SNAP_TAIL";
+    const secretStyle =
+      `Authorization: Bearer ${longToken} private_key=${"P".repeat(100)}PRIVATE_TAIL ` +
+      `encryptionKey=${"E".repeat(100)}ENC_TAIL {"token":"${"J".repeat(100)}JSON_TAIL"} ` +
+      `Basic ${"Q".repeat(80)}BASIC_TAIL javascript:alert(${"Z".repeat(200)})`;
+    const styles: Record<string, string> = {
+      "background-image": `url("blob:https://user:${"u".repeat(180)}:secret@host.test/a.png?token=TOK")`,
+      filter: `view-source:https://user:${"v".repeat(180)}@host.test/x?token=VS`,
+      "box-shadow": `0 0 1px data:image/png;base64,${"D".repeat(200)}`,
+      color: secretStyle,
+    };
+    const attrs: Record<string, string> = {
+      class: `c-${"A".repeat(180)} Authorization: Bearer ${longToken}`,
+      "aria-expanded": "true",
+    };
+    try {
+      g.__name = typeof g.__name === "function" ? g.__name : (target: any) => target;
+      g.document = {
+        querySelector: (selector: string) =>
+          selector === "html>body>button" ? { getAttribute: (name: string) => attrs[name] ?? null } : null,
+      };
+      g.getComputedStyle = () => ({ getPropertyValue: (prop: string) => styles[prop] ?? "" });
+      const snap = (INTERACTION_SNAPSHOT_SNIPPET as any)({ selector: "html>body>button" });
+      const blob = JSON.stringify(snap);
+      for (const secret of [
+        "SNAP_TAIL",
+        "TTTTTTTTTTTTTTTT",
+        "PRIVATE_TAIL",
+        "ENC_TAIL",
+        "JSON_TAIL",
+        "BASIC_TAIL",
+        "secret@",
+        "vvvvvvvvvvvvvvvv",
+        "DDDDDDDDDDDDDDDD",
+        "ZZZZZZZZZZZZZZZZ",
+        "TOK",
+        "VS",
+      ]) {
+        expect(blob, secret).not.toContain(secret);
+      }
+      expect(blob).toContain("data:image/png");
+      expect(blob).toContain("blob:");
+      expect(blob).toContain("view-source:");
+      expect(blob).toContain("javascript:");
+      for (const value of Object.values(snap.styles)) expect(value.length).toBeLessThanOrEqual(160);
+      expect(snap.attrs.class.length).toBeLessThanOrEqual(160);
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
 });
 
 describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
@@ -822,6 +881,35 @@ describe("verifyMotionFidelity validation and failure handling", () => {
     const blob = JSON.stringify(failed);
     for (const secret of ["s3cr3t", "abc123", "frag", "user:"]) {
       expect(blob).not.toContain(secret);
+    }
+
+    const longToken = "M".repeat(140) + "MOTION_FID_TAIL";
+    const longFailed = await verifyMotionFidelity({
+      referenceUrl: "https://r.test",
+      buildUrl: "https://b.test",
+      loader: async () => ({
+        chromium: {
+          launch: async () => {
+            throw new Error(
+              "x".repeat(430) +
+                ` Authorization: Bearer ${longToken}` +
+                ` private_key=${"P".repeat(100)}PRIVATE_FID_TAIL` +
+                ` {"token":"${"J".repeat(90)}JSON_FID_TAIL"} Basic YQ==`,
+            );
+          },
+        },
+      }),
+    });
+    expect(longFailed.status).toBe("inconclusive");
+    expect(longFailed.error!.length).toBeLessThanOrEqual(500);
+    for (const secret of [
+      "MOTION_FID_TAIL",
+      "MMMMMMMMMMMMMM",
+      "PRIVATE_FID_TAIL",
+      "JSON_FID_TAIL",
+      "YQ==",
+    ]) {
+      expect(JSON.stringify(longFailed), secret).not.toContain(secret);
     }
 
     const timed = await verifyMotionFidelity({
