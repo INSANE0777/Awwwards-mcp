@@ -76,7 +76,7 @@
 (function () {
   var preloader = document.getElementById("preloader");
   var title = document.getElementById("pre-title");
-  var fragments = ["MOT", "ION", "MOTION"];
+  var fragments = ["ION", "MOTION", "IN MOTION"];
   function setFragment(phase) {
     title.textContent = fragments[phase];
   }
@@ -85,15 +85,15 @@
   }, 300);
   window.setTimeout(function () {
     setFragment(1);
-  }, 500);
+  }, 900);
   window.setTimeout(function () {
     setFragment(2);
-  }, 800);
+  }, 1400);
   window.setTimeout(function () {
     preloader.style.opacity = "0";
     preloader.style.visibility = "hidden";
     preloader.style.pointerEvents = "none";
-  }, 1350);
+  }, 1650);
 })();
 </script>
 </body>

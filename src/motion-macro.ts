@@ -246,8 +246,12 @@ function segmentScenesInternal(
       for (let i = 0; i < n; i++) {
         if (motionFlags[i]) continue;
         const last = stableRuns[stableRuns.length - 1];
-        if (last && last.endIdx === i - 1) last.endIdx = i;
-        else stableRuns.push({ startIdx: i, endIdx: i });
+        // A capture gap longer than the similarity window separates distinct plateaus.
+        if (last && last.endIdx === i - 1 && list[i]!.atMs - list[i - 1]!.atMs <= windowMs) {
+          last.endIdx = i;
+        } else {
+          stableRuns.push({ startIdx: i, endIdx: i });
+        }
       }
       if (stableRuns.length >= 2) {
         for (let k = 0; k < stableRuns.length - 1; k++) {
@@ -323,6 +327,43 @@ export function segmentScenes(
   opts?: { windowMs?: number; settleDelta?: number; minSceneMs?: number },
 ): MotionScene[] {
   return segmentScenesInternal(frames, opts).scenes;
+}
+
+const PRE_PAINT_GRACE_MS = 15;
+
+export function trimLeadingPrePaintFrames<T extends { atMs: number; signature: number[] }>(
+  frames: T[],
+  navigatedAtMs: number | null,
+  decoded?: boolean[],
+): { frames: T[]; dropped: number } {
+  if (!Array.isArray(frames) || frames.length === 0) return { frames: [], dropped: 0 };
+  if (navigatedAtMs === null || !Number.isFinite(navigatedAtMs)) return { frames, dropped: 0 };
+  const isUniformBlank = (signature: number[]): boolean => {
+    if (signature.length === 0) return true;
+    let sum = 0;
+    let min = 1;
+    let max = 0;
+    for (const value of signature) {
+      const clamped = clamp01(finiteNumber(value) ?? 0);
+      sum += clamped;
+      if (clamped < min) min = clamped;
+      if (clamped > max) max = clamped;
+    }
+    const mean = sum / signature.length;
+    const spread = max - min;
+    return (mean <= 0.01 && spread <= 0.01) || (mean >= 0.99 && spread <= 0.01);
+  };
+  let firstKept = 0;
+  while (
+    firstKept < frames.length - 1 &&
+    decoded?.[firstKept] !== false &&
+    frames[firstKept]!.atMs < navigatedAtMs + PRE_PAINT_GRACE_MS &&
+    isUniformBlank(frames[firstKept]!.signature)
+  ) {
+    firstKept++;
+  }
+  if (firstKept === 0) return { frames, dropped: 0 };
+  return { frames: frames.slice(firstKept), dropped: firstKept };
 }
 
 function parseCounterNumber(text: string): number | null {
@@ -2507,6 +2548,7 @@ export async function captureMacroMotion(
   let samplerRaw: unknown = null;
   let decodeRaw: unknown = null;
   let t0Wall = 0;
+  let navigatedAtWall = 0;
   let frameEventHandler: ((params: any) => void) | null = null;
   let svgTracks: MotionTrackEvidence[] = [];
   let svgFallbackGapNeeded = false;
@@ -2618,7 +2660,10 @@ export async function captureMacroMotion(
         // Ignore screencast frames from the previous document before navigation commits.
         page.on("framenavigated", (frame: any) => {
           try {
-            if (frame === page.mainFrame()) navigated = true;
+            if (frame === page.mainFrame()) {
+              navigated = true;
+              navigatedAtWall = Date.now();
+            }
           } catch {}
         });
       } catch {}
@@ -2691,6 +2736,8 @@ export async function captureMacroMotion(
       }
 
       // Start the shared clock immediately before navigation, after all setup.
+      navigated = false;
+      navigatedAtWall = 0;
       t0Wall = Date.now();
       try {
         await page.addInitScript(MACRO_SAMPLER_INIT, {
@@ -2721,6 +2768,31 @@ export async function captureMacroMotion(
           await withTimeout(Promise.resolve(cdp.send("Page.stopScreencast")), 1500, "stop screencast");
         } catch {}
         screencastStarted = false;
+      }
+      if (!capReached && page && typeof page.screenshot === "function") {
+        try {
+          const shotPromise = Promise.resolve(
+            page.screenshot({ type: "jpeg", quality: 55 }),
+          ).catch(() => null);
+          const shot = await Promise.race([shotPromise, sleepMs(800).then(() => null)]);
+          if (shot && typeof shot.length === "number" && shot.length > 0) {
+            const data = Buffer.from(shot).toString("base64");
+            const bytes = shot.length;
+            if (
+              rawFrames.length < MACRO_LIMITS.maxFrames &&
+              totalBytes + bytes <= MACRO_LIMITS.maxBytes
+            ) {
+              const atMs = Math.max(durationMs, lastAcceptedAtMs ?? 0);
+              rawFrames.push({ atMs, data, bytes });
+              totalBytes += bytes;
+              lastAcceptedAtMs = atMs;
+            }
+          } else {
+            addLimitation("final screenshot unavailable");
+          }
+        } catch {
+          addLimitation("final screenshot unavailable");
+        }
       }
       const navResult = await Promise.race([
         gotoPromise,
@@ -2840,31 +2912,18 @@ export async function captureMacroMotion(
       if (snap && snap.rects.length > 0) frame.rects = snap.rects;
       return frame;
     });
-    // Drop leading uniform pre-paint snapshots so scene segmentation starts on page content.
-    const blankSignature = (signature: number[]): boolean => {
-      if (signature.length === 0) return true;
-      let sum = 0;
-      let min = 1;
-      let max = 0;
-      for (const value of signature) {
-        const clamped = clamp01(finiteNumber(value) ?? 0);
-        sum += clamped;
-        if (clamped < min) min = clamped;
-        if (clamped > max) max = clamped;
-      }
-      const mean = sum / signature.length;
-      const spread = max - min;
-      return (mean <= 0.01 && spread <= 0.01) || (mean >= 0.99 && spread <= 0.01);
-    };
-    let firstContent = 0;
-    while (
-      firstContent < frames.length - 1 &&
-      decodedByIndex.has(firstContent) &&
-      blankSignature(frames[firstContent]!.signature)
-    ) {
-      firstContent++;
+    const navAtMs = navigatedAtWall > 0 && t0Wall > 0 ? navigatedAtWall - t0Wall : null;
+    const trimmed = trimLeadingPrePaintFrames(
+      frames,
+      navAtMs,
+      frames.map((_, index) => decodedByIndex.has(index)),
+    );
+    if (trimmed.dropped > 0) {
+      addLimitation(
+        `dropped ${trimmed.dropped} leading pre-paint uniform filmstrip frame${trimmed.dropped === 1 ? "" : "s"}`,
+      );
     }
-    const visibleFrames = firstContent > 0 ? frames.slice(firstContent) : frames;
+    const visibleFrames = trimmed.frames.slice();
     visibleFrames.sort((a, b) => a.atMs - b.atMs);
     macro.frames = visibleFrames;
   } catch (err) {

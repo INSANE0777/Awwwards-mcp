@@ -5,6 +5,7 @@ import {
   inferTextAnimations,
   inferVisualTracks,
   segmentScenes,
+  trimLeadingPrePaintFrames,
 } from "../src/motion-macro.js";
 import type { FilmstripFrame } from "../src/motion-macro.js";
 
@@ -64,6 +65,69 @@ it("caps scenes at 40 while preserving first/last coverage", () => {
   expect(scenes.length).toBeLessThanOrEqual(40);
   expect(scenes[0]!.startMs).toBe(0);
   expect(scenes[scenes.length - 1]!.endMs).toBe(frames[frames.length - 1]!.atMs);
+});
+
+it("splits stable plateaus across long capture gaps only when their signatures differ", () => {
+  const a = new Array(16).fill(0.2);
+  const b = new Array(16).fill(0.8);
+  const build = (signatures: number[][]) =>
+    signatures.map((signature, i) => ({
+      atMs: [0, 100, 500, 600][i]!,
+      scrollY: 0,
+      shotHash: `g${i}`,
+      signature,
+      changedFraction: 0,
+    })) satisfies FilmstripFrame[];
+  const differing = segmentScenes(build([a, a, b, b]), {
+    windowMs: 200,
+    settleDelta: 0.02,
+    minSceneMs: 120,
+  });
+  expect(differing).toHaveLength(2);
+  expect(differing[0]).toMatchObject({ startMs: 0, endMs: 300 });
+  expect(differing[1]).toMatchObject({ startMs: 300, endMs: 600 });
+  const same = segmentScenes(build([a, a, a, a]), {
+    windowMs: 200,
+    settleDelta: 0.02,
+    minSceneMs: 120,
+  });
+  expect(same).toHaveLength(1);
+});
+
+it("trims only leading uniform pre-paint frames and keeps genuine uniform intros", () => {
+  const uniform = (value: number) => new Array<number>(16).fill(value);
+  const content = sig(1);
+  const prePaint = [
+    { atMs: 5, signature: uniform(1) },
+    { atMs: 18, signature: uniform(1) },
+    { atMs: 60, signature: content },
+  ];
+  const trimmed = trimLeadingPrePaintFrames(prePaint, 20);
+  expect(trimmed.dropped).toBe(2);
+  expect(trimmed.frames).toEqual([{ atMs: 60, signature: content }]);
+
+  const uniformIntro = [
+    { atMs: 5, signature: uniform(1) },
+    { atMs: 40, signature: uniform(0) },
+    { atMs: 80, signature: uniform(0) },
+    { atMs: 140, signature: content },
+  ];
+  const kept = trimLeadingPrePaintFrames(uniformIntro, 20);
+  expect(kept.dropped).toBe(1);
+  expect(kept.frames.map((frame) => frame.atMs)).toEqual([40, 80, 140]);
+
+  const allUniformEarly = [
+    { atMs: 5, signature: uniform(1) },
+    { atMs: 10, signature: uniform(1) },
+  ];
+  const preserved = trimLeadingPrePaintFrames(allUniformEarly, 20);
+  expect(preserved.dropped).toBe(1);
+  expect(preserved.frames).toHaveLength(1);
+  expect(preserved.frames[0]!.atMs).toBe(10);
+
+  const noNav = trimLeadingPrePaintFrames(uniformIntro, null);
+  expect(noNav.dropped).toBe(0);
+  expect(noNav.frames).toHaveLength(uniformIntro.length);
 });
 
 it("infers counter/typewriter/scramble/fragmentation text, redacts before clipping, and distinguishes substitution", () => {
