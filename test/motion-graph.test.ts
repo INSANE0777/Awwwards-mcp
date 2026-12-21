@@ -119,6 +119,60 @@ describe("buildMotionEvidenceGraph", () => {
     expect(mixed.timing.easing).toMatchObject({ normalized: "linear", source: "exact" });
   });
 
+  it("preserves populated scroll keyframes when merging empty higher-provenance GSAP channels", () => {
+    const scroll = scrollRaw();
+    scroll.tracks[0]!.provenance = "observed-time-series";
+    scroll.tracks[0]!.mechanism = "css-scroll-timeline";
+    scroll.tracks[0]!.channels = [
+      { property: "opacity", samples: [{ y: 100, value: "0.2" }, { y: 500, value: "0.8" }, { y: 900, value: "1" }] },
+    ];
+    const childSelector = scroll.tracks[0]!.selector;
+    const { graph } = buildMotionEvidenceGraph({
+      scroll,
+      runtime: {
+        waapi: [],
+        gsap: [{
+          selector: childSelector, scrub: true, pin: false, startPx: 100, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: null, timelinePositionMs: 0,
+          children: [
+            { selector: childSelector, startTimeMs: 0, durationMs: 600, ease: "power2.out", staggerMs: null, props: ["opacity", "x"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+        io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const track = graph.tracks.find((t) => t.selector === childSelector)!;
+    const opacity = track.channels.find((c) => c.property === "opacity")!;
+    expect(opacity.keyframes.length).toBeGreaterThanOrEqual(2);
+    expect(opacity.keyframes[0]).toMatchObject({ offset: 0, value: "0.2" });
+    expect(opacity.keyframes[opacity.keyframes.length - 1]).toMatchObject({ offset: 1, value: "1" });
+    expect(track.provenance).toBe("gsap-registry");
+    expect(track.timing.durationMs).toBe(600);
+    expect(track.timing.easing.normalized).toBe("power2.out");
+    // Existing empty channel + later lower-provenance populated channel still gains keyframes.
+    const { graph: reversed } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [{
+          selector: childSelector, tag: "div", animationName: null,
+          keyframes: [
+            { offset: 0, easing: "linear", props: { opacity: "0" } },
+            { offset: 1, easing: "linear", props: { opacity: "1" } },
+          ],
+          timing: { durationMs: 300, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "linear" },
+          timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+        }],
+        gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+      cdp: [{ id: "a1", kind: "started", type: "WebAnimation", name: null, playState: "running", currentTimeMs: 0, durationMs: 500, easing: "linear", targetSelector: childSelector }],
+    });
+    const reversedTrack = reversed.tracks.find((t) => t.selector === childSelector)!;
+    const reversedOpacity = reversedTrack.channels.find((c) => c.property === "opacity")!;
+    expect(reversedOpacity.keyframes.length).toBeGreaterThanOrEqual(2);
+  });
+
   it("decomposes WAAPI transform function lists into numeric transform channels", () => {
     const { graph } = buildMotionEvidenceGraph({
       runtime: {

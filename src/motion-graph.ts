@@ -433,11 +433,22 @@ function upsertTrack(state: BuildState, candidate: MotionTrackEvidence): MotionT
     }
     const priorRank = PRIORITY[prior.provenance] ?? 0;
     const nextRank = PRIORITY[channel.provenance] ?? 0;
-    if (nextRank > priorRank || (nextRank === priorRank && channel.confidence > prior.confidence)) {
-      const idx = existing.channels.indexOf(prior);
-      if (idx !== -1) existing.channels[idx] = channel;
-      existingChannels.set(channel.property, channel);
-    }
+    const candidatePreferred =
+      nextRank > priorRank || (nextRank === priorRank && channel.confidence > prior.confidence);
+    const winner = candidatePreferred ? channel : prior;
+    const loser = candidatePreferred ? prior : channel;
+    // A higher-provenance registry row (e.g. GSAP child) carries timing but no
+    // sampled keyframes. Never let it clobber populated trajectory keyframes
+    // from the lower-provenance scroll/observation channel.
+    const merged: MotionPropertyChannel =
+      winner.keyframes.length > 0
+        ? winner
+        : loser.keyframes.length > 0
+          ? { ...loser, gaps: uniqueGaps(loser.gaps, winner.gaps) }
+          : { ...winner, gaps: uniqueGaps(winner.gaps, loser.gaps) };
+    const idx = existing.channels.indexOf(prior);
+    if (idx !== -1) existing.channels[idx] = merged;
+    existingChannels.set(channel.property, merged);
   }
   if (existing.channels.length > MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack) {
     existing.channels = existing.channels.slice(0, MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack);

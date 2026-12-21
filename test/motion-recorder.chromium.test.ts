@@ -75,9 +75,13 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
       const pin = await readFixture("gsap-pin-snap-stagger.html");
       const pinRow = pin.gsap[0];
       expect(pinRow, JSON.stringify(pin.limitations)).toBeTruthy();
-      expect(pinRow!.children.length).toBeGreaterThanOrEqual(6);
+      expect(pinRow!.children.length).toBeGreaterThanOrEqual(3);
       expect(
         pinRow!.children.some((child) => child.durationMs === 1000 && child.ease === "none"),
+        JSON.stringify(pinRow!.children),
+      ).toBe(true);
+      expect(
+        pinRow!.children.some((child) => child.startTimeMs === 200 && child.durationMs === 500 && child.staggerMs === 100 && child.ease === "none"),
         JSON.stringify(pinRow!.children),
       ).toBe(true);
       expect(pinRow!.snap?.points).toEqual([0, 0.25, 0.5, 0.75, 1]);

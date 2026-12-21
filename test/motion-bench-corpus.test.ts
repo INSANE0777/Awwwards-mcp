@@ -7,6 +7,7 @@ import {
   MOTION_FIXTURE_CORPUS,
 } from "../scripts/motion-bench/corpus.js";
 import { structuralSelectorPath } from "../scripts/motion-bench/selectors.js";
+import { VIEWPORT_PROFILES } from "../src/viewport.js";
 
 const EXPECTED_ANIMWEB_TYPES = [
   "Translation",
@@ -82,7 +83,13 @@ describe("motion benchmark corpus", () => {
 
   it("encodes the desktop viewport and documents it in every fixture note", () => {
     expect(MOTION_BENCH_VIEWPORT).toEqual({ width: 1440, height: 900 });
+    expect(MOTION_BENCH_VIEWPORT).toEqual({
+      width: VIEWPORT_PROFILES.desktop.width,
+      height: VIEWPORT_PROFILES.desktop.height,
+    });
     for (const fixture of MOTION_FIXTURE_CORPUS) {
+      expect(fixture.file, fixture.id).toBe(`${fixture.id}.html`);
+      expect(fixture.notes, fixture.id).toContain("Viewport 1440x900 desktop.");
       expect(fixture.notes, fixture.id).toContain("1440x900");
     }
     for (const fixture of MOTION_FIXTURE_CORPUS) {
@@ -119,7 +126,7 @@ describe("motion benchmark corpus", () => {
   it("declares every expected captured track with concrete ground truth", () => {
     const expectedTrackTargets: Record<string, number> = {
       "css-scroll-translation": 2,
-      "gsap-pin-snap-stagger": 9,
+      "gsap-pin-snap-stagger": 4,
       "gsap-enter-reveal": 6,
       "waapi-hybrid": 1,
       "js-raf-scroll": 1,
@@ -134,9 +141,10 @@ describe("motion benchmark corpus", () => {
       "micro-pointer-ripple": 0,
       "view-transition": 0,
       "reduced-motion": 1,
-      "grid-tile-3d": 3,
+      "grid-tile-3d": 7,
       "preloader-initial-load": 5,
     };
+    expect(Object.keys(expectedTrackTargets)).toHaveLength(18);
     for (const [id, count] of Object.entries(expectedTrackTargets)) {
       const fixture = fixtureById(id);
       expect(fixture, id).toBeTruthy();
@@ -147,6 +155,12 @@ describe("motion benchmark corpus", () => {
         ...(fixture.expected.tracks ?? []),
       ].map((t) => t.query);
       expect(new Set(queries).size, `${id} duplicate track/trigger query`).toBe(queries.length);
+      for (const track of fixture.expected.tracks ?? []) {
+        const keys = Object.keys(track).sort();
+        expect(keys, `${id} ${track.query} track keys`).toEqual(
+          keys.includes("channels") ? ["channels", "query"] : ["query"],
+        );
+      }
     }
     const pin = fixtureById("gsap-pin-snap-stagger");
     expect(pin.expected.triggers).toHaveLength(1);
@@ -163,15 +177,22 @@ describe("motion benchmark corpus", () => {
     });
     expect(pin.expected.tracks!.map((t) => t.query)).toEqual([
       "#pin-title",
-      "#pin-mask",
-      "#pin-blur",
-      "#pin-depth",
       "#tile-1",
       "#tile-2",
-      "#tile-3",
-      "#tile-4",
     ]);
+    expect(pin.expected.tracks![0]!.channels!.map((c) => c.property)).toEqual(["transform.x"]);
+    expect(pin.expected.tracks!.slice(1).every((t) => t.channels === undefined)).toBe(true);
     expect(pin.notes).toMatch(/pin-spacer/);
+    expect(pin.notes).toMatch(/identity snapTo/);
+    expect(pin.notes).toMatch(/truncated=false/);
+
+    const snapTriggers = MOTION_FIXTURE_CORPUS.flatMap((f) =>
+      (f.expected.triggers ?? []).filter((t) => t.snap === true || t.snapPoints !== undefined).map((t) => `${f.id}:${t.query}`),
+    );
+    expect(snapTriggers).toEqual(["gsap-pin-snap-stagger:#pin-stage"]);
+    for (const fixture of MOTION_FIXTURE_CORPUS) {
+      expect((fixture.expected.tracks ?? []).some((t) => "snap" in t || "snapPoints" in t), fixture.id).toBe(false);
+    }
 
     const enter = fixtureById("gsap-enter-reveal");
     expect(enter.expected.triggers![0]).toMatchObject({
@@ -182,12 +203,26 @@ describe("motion benchmark corpus", () => {
       durationMs: 600,
       easing: "power2.out",
     });
+    expect(enter.expected.triggers![0]!.channels).toBeUndefined();
     expect(enter.expected.tracks!.map((t) => t.query)).toEqual([
       "#reveal-mask",
       "#reveal-tile-1",
       "#reveal-tile-2",
       "#reveal-tile-3",
       "#reveal-tile-4",
+    ]);
+    expect(enter.expected.tracks!.every((t) => t.channels === undefined)).toBe(true);
+    expect(enter.notes).toMatch(/363/);
+    // Enter/CSS-transition triggers omit trajectory channels; WAAPI card keeps them.
+    expect(fixtureById("intersection-enter").expected.triggers![0]!.channels).toBeUndefined();
+    expect(fixtureById("intersection-enter").expected.tracks!.every((t) => t.channels === undefined)).toBe(true);
+    expect(fixtureById("preloader-initial-load").expected.triggers![0]!.channels).toBeUndefined();
+    expect(fixtureById("waapi-hybrid").expected.triggers![0]!.channels!.map((c) => c.property)).toEqual([
+      "opacity",
+      "transform.x",
+      "transform.scaleX",
+      "transform.scaleY",
+      "fontWeight",
     ]);
 
     for (const id of ["waapi-hybrid", "preloader-initial-load"]) {
@@ -199,10 +234,32 @@ describe("motion benchmark corpus", () => {
       expect(loadTrigger.durationMs, id).toBeGreaterThan(0);
     }
     expect(fixtureById("preloader-initial-load").expected.tracks).toHaveLength(4);
-    expect(fixtureById("grid-tile-3d").expected.tracks!.map((t) => t.query)).toEqual([
+    expect(fixtureById("preloader-initial-load").expected.tracks!.map((t) => t.query)).toEqual([
+      "#pre-title",
+      "#pre-stripes",
+      "#pre-mask-line",
+      "#pre-image-stack",
+    ]);
+    const grid = fixtureById("grid-tile-3d");
+    expect(grid.expected.tracks!.map((t) => t.query)).toEqual([
+      "#tile-1",
+      "#tile-2",
+      "#tile-3",
+      "#tile-4",
       "#image-stack",
       "#twinkle-layer",
     ]);
+    expect(grid.expected.triggers![0]!.channels!.map((c) => c.property)).toEqual([
+      "transform.y",
+      "transform.scaleX",
+      "transform.scaleY",
+    ]);
+    expect(grid.expected.tracks!.find((t) => t.query === "#twinkle-layer")!.channels!.map((c) => c.property)).toEqual([
+      "transform.scaleX",
+      "transform.scaleY",
+      "opacity",
+    ]);
+    expect(grid.notes).toMatch(/7 tracks/);
     const inner = fixtureById("inner-scroller").expected.triggers![0]!;
     expect(inner).toMatchObject({
       query: "#inner-card",
@@ -212,6 +269,7 @@ describe("motion benchmark corpus", () => {
       scrollMode: "element",
       scrollRootQuery: "#scroller",
     });
+    expect(readFixture("inner-scroller.html")).toContain('id="scroller"');
     expect(fixtureById("lenis-like-smooth-scroll").expected.smoothScroll).toBe(true);
     expect(fixtureById("reduced-motion").expected.reducedMotion).toBe("none");
   });
@@ -219,12 +277,13 @@ describe("motion benchmark corpus", () => {
   it("declares resolvable ground truth with concrete ranges, timings, channels, actions and renderers", () => {
     for (const fixture of MOTION_FIXTURE_CORPUS) {
       const html = readFixture(fixture.file);
-      const trackGroundTruth = [
-        ...(fixture.expected.triggers ?? []),
-        ...(fixture.expected.tracks ?? []),
-      ];
+      const triggers = fixture.expected.triggers ?? [];
+      const tracks = fixture.expected.tracks ?? [];
+      const scrollRoots = triggers.flatMap((t) => (t.scrollRootQuery ? [t.scrollRootQuery] : []));
       const queries = [
-        ...trackGroundTruth.map((t) => t.query),
+        ...triggers.map((t) => t.query),
+        ...tracks.map((t) => t.query),
+        ...scrollRoots,
         ...(fixture.expected.interactions ?? []).map((i) => i.query),
         ...(fixture.expected.interactions ?? []).flatMap((i) => (i.triggerQuery ? [i.triggerQuery] : [])),
         ...(fixture.expected.textAnimations ?? []).map((t) => t.query),
@@ -238,12 +297,27 @@ describe("motion benchmark corpus", () => {
       }
       expect(
         fixture.expected.triggers !== undefined ||
+          fixture.expected.tracks !== undefined ||
           fixture.expected.interactions !== undefined ||
           fixture.expected.textAnimations !== undefined ||
           fixture.expected.visualTracks !== undefined,
         fixture.id,
       ).toBe(true);
-      for (const trigger of trackGroundTruth) {
+      const assertChannels = (channels: { property: string; samples: { offset: number; value: number }[] }[] | undefined, label: string) => {
+        for (const channel of channels ?? []) {
+          expect(channel.property.length, label).toBeGreaterThan(0);
+          expect(channel.samples.length, label).toBeGreaterThanOrEqual(2);
+          let previous = -1;
+          for (const sample of channel.samples) {
+            expect(sample.offset, label).toBeGreaterThanOrEqual(0);
+            expect(sample.offset, label).toBeLessThanOrEqual(1);
+            expect(sample.offset, label).toBeGreaterThan(previous);
+            expect(Number.isFinite(sample.value), label).toBe(true);
+            previous = sample.offset;
+          }
+        }
+      };
+      for (const trigger of triggers) {
         expect(["scrub", "enter"], fixture.id).toContain(trigger.kind);
         expect(typeof trigger.startPx, fixture.id).toBe("number");
         expect(typeof trigger.endPx, fixture.id).toBe("number");
@@ -255,6 +329,7 @@ describe("motion benchmark corpus", () => {
         if (trigger.tolerancePx !== undefined) expect(trigger.tolerancePx, fixture.id).toBeGreaterThan(0);
         if (trigger.durationMs !== undefined) expect(trigger.durationMs, fixture.id).toBeGreaterThan(0);
         if (trigger.easing !== undefined) expect(trigger.easing.length, fixture.id).toBeGreaterThan(0);
+        if (trigger.scrollRootQuery !== undefined) expect(trigger.scrollMode, `${fixture.id} ${trigger.query}`).toBe("element");
         if (trigger.snap === true) {
           expect(Array.isArray(trigger.snapPoints), `${fixture.id} ${trigger.query}`).toBe(true);
           const points = trigger.snapPoints!;
@@ -265,18 +340,13 @@ describe("motion benchmark corpus", () => {
         } else if (trigger.snapPoints !== undefined) {
           throw new Error(`${fixture.id} ${trigger.query} has snapPoints without snap:true`);
         }
-        for (const channel of trigger.channels ?? []) {
-          expect(channel.property.length, fixture.id).toBeGreaterThan(0);
-          expect(channel.samples.length, fixture.id).toBeGreaterThanOrEqual(2);
-          let previous = -1;
-          for (const sample of channel.samples) {
-            expect(sample.offset, fixture.id).toBeGreaterThanOrEqual(0);
-            expect(sample.offset, fixture.id).toBeLessThanOrEqual(1);
-            expect(sample.offset, fixture.id).toBeGreaterThan(previous);
-            expect(Number.isFinite(sample.value), fixture.id).toBe(true);
-            previous = sample.offset;
-          }
+        assertChannels(trigger.channels, `${fixture.id} ${trigger.query}`);
+      }
+      for (const track of tracks) {
+        for (const forbidden of ["kind", "startPx", "endPx", "tolerancePx", "pin", "snap", "snapPoints", "durationMs", "easing", "scrollMode", "scrollRootQuery"]) {
+          expect(forbidden in track, `${fixture.id} ${track.query} track declares ${forbidden}`).toBe(false);
         }
+        assertChannels(track.channels, `${fixture.id} ${track.query}`);
       }
       for (const interaction of fixture.expected.interactions ?? []) {
         expect(
@@ -405,11 +475,40 @@ describe("motion benchmark corpus", () => {
     const preloaderFixture = readFixture("preloader-initial-load.html");
     expect(preloaderFixture).toContain("preloader");
     expect(preloaderFixture).not.toMatch(/ambient/);
-    expect(readFixture("grid-tile-3d.html")).not.toMatch(/twinkle-1|@keyframes twinkle/);
+    const gridFixture = readFixture("grid-tile-3d.html");
+    for (const id of ["tile-grid", "tile-1", "tile-2", "tile-3", "tile-4", "image-stack", "twinkle-layer"]) {
+      expect(gridFixture, id).toContain(`id="${id}"`);
+    }
+    expect(gridFixture).toContain("STAGGER");
+    expect(gridFixture).toContain("rotateX(");
+    expect(gridFixture).toContain("rotateY(");
+    expect(gridFixture).toContain("translateZ(");
+    expect(gridFixture).toContain("twinkleWave");
+    expect(gridFixture).not.toMatch(/@keyframes twinkle|\binfinite\b/);
     const svgFixture = readFixture("svg-line-morph.html");
     expect(svgFixture).not.toMatch(/repeatCount="indefinite"/);
     expect(readFixture("inner-scroller.html")).toContain("overflow-y: auto");
     expect(readFixture("waapi-hybrid.html")).not.toMatch(/ambient/);
+
+    // Enter/CSS-transition triggers rely on duration/easing; channels are only
+    // declared for scrub or WAAPI time-curve triggers.
+    const enterIds = ["gsap-enter-reveal", "intersection-enter", "preloader-initial-load"];
+    for (const id of enterIds) {
+      const fixture = fixtureById(id);
+      expect(fixture.expected.triggers!.every((t) => t.kind === "enter"), id).toBe(true);
+      expect(fixture.expected.triggers!.every((t) => t.durationMs !== undefined && t.easing !== undefined), id).toBe(true);
+      expect(fixture.expected.triggers!.every((t) => t.channels === undefined), id).toBe(true);
+    }
+    expect(fixtureById("waapi-hybrid").expected.triggers![0]!.channels!.length).toBeGreaterThan(0);
+    const pinSnapshot = fixtureById("gsap-pin-snap-stagger").expected.tracks!.map((t) => ({
+      query: t.query,
+      channels: (t.channels ?? []).map((c) => c.property),
+    }));
+    expect(pinSnapshot).toEqual([
+      { query: "#pin-title", channels: ["transform.x"] },
+      { query: "#tile-1", channels: [] },
+      { query: "#tile-2", channels: [] },
+    ]);
   });
 });
 

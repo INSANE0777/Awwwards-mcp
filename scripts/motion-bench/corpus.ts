@@ -24,17 +24,30 @@
 // artifacts (e.g. a click probe on a button whose props live on a descendant)
 // and are ignored by the bench contract.
 //
-// TRACK CONTRACT: expected.triggers declares the primary trigger target(s);
-// expected.tracks declares every remaining expected captured animated target
-// (child tiles/letters/cards/stack/twinkle/CSS-transition targets), disjoint
-// from triggers so the union is the complete expected track set. For initial-
-// load / CSS-transition / WAAPI triggers the corpus kind is "enter" and
-// startPx/endPx are 0/0: captured kind "animation"/"transition" and range null
-// map to that tuple. easing strings are canonical measured values (CSS linear()
-// is canonicalized by the browser to "linear(0 0%, 0.35 30%, 0.78 70%, 1 100%)").
-// Channel names follow motion evidence channels: transform.x/y/scaleX/scaleY/
-// rotate, opacity, width, fontWeight, stroke-dashoffset. Samples are 33 linear
-// offsets 0..1 (i / 32), matching the runner's aligned trajectory sampling.
+// TRACK CONTRACT: expected.triggers declares the primary trigger target(s) and
+// owns ALL trigger metrics (kind, range/startPx/endPx, pin, snap/snapPoints,
+// durationMs, easing). expected.tracks declares every remaining expected
+// captured animated target (child tiles/letters/cards/stack/twinkle/CSS-
+// transition targets) and is a selector recall/precision list plus optional
+// reproducible track-local numeric channels ONLY — tracks never declare range,
+// timing, easing, pin or snap (non-primary captures often have null/fitted
+// timing or null snap; see notes). Triggers and tracks are disjoint queries so
+// their union is the complete expected track set.
+//
+// For initial-load / CSS-transition / WAAPI triggers the corpus kind is "enter"
+// and startPx/endPx are 0/0: captured kind "animation"/"transition" and range
+// null map to that tuple. easing strings are canonical measured values (CSS
+// linear() is canonicalized by the browser to
+// "linear(0 0%, 0.35 30%, 0.78 70%, 1 100%)").
+//
+// TRAJECTORY CONTRACT: channel samples are ground truth for scrub-backed
+// scroll triggers and the time-backed WAAPI card animation only (33 linear
+// offsets 0..1, i / 32). Enter/CSS-transition triggers deliberately omit
+// channels because their capture path is a time curve (GSAP/CDP duration +
+// easing), not a scroll-position trajectory; Task 12 compares duration/easing
+// for those triggers instead. Channel names follow motion evidence channels:
+// transform.x/y/scaleX/scaleY/rotate, opacity, width, fontWeight,
+// stroke-dashoffset.
 
 export const ANIMWEB_TYPES = ["Translation","Background Transition","Appearance","Masking","Fade In","Text Animation","Scale Up","Color Transition","Line Growth","Fade Out","Rotation","Numeric Counter Animation","Scale Down","Text Substitution","Image Stack Animation","Typewriter Animation","Vertical Stripe Reveal","Appearance & Opacity Changes","Blur Transition","Icon State Animation","Shake","3D Depth Motion","Grid Tile Transition","Icon State Transition","Text Scramble","Twinkling","Card Flip","Font Weight Animation","Horizontal Image Slide","Vertical Image Slide","Logo Morphing","Radial Expansion Animation","Text Fragmentation"] as const;
 export type AnimWebType = (typeof ANIMWEB_TYPES)[number];
@@ -56,6 +69,10 @@ export interface FixtureExpectedTrigger {
   scrollRootQuery?: string;
   channels?: { property: string; samples: { offset: number; value: number }[] }[];
 }
+export interface FixtureExpectedTrack {
+  query: string;
+  channels?: { property: string; samples: { offset: number; value: number }[] }[];
+}
 export interface FixtureExpectedInteraction {
   query: string;
   triggerQuery?: string;
@@ -71,7 +88,7 @@ export interface MotionFixtureSpec {
   mechanisms: string[];
   expected: {
     triggers?: FixtureExpectedTrigger[];
-    tracks?: FixtureExpectedTrigger[];
+    tracks?: FixtureExpectedTrack[];
     interactions?: FixtureExpectedInteraction[];
     textAnimations?: { query: string; kind: "counter" | "scramble" | "typewriter" | "substitution" | "fragmentation" }[];
     visualTracks?: { query: string; renderer: "canvas-2d" | "webgl" | "lottie" | "rive" | "video" | "unknown" }[];
@@ -89,7 +106,6 @@ const round4 = (value: number): number => {
   const rounded = Math.round(value * 10000) / 10000;
   return Object.is(rounded, -0) ? 0 : rounded;
 };
-const clamp01 = (value: number): number => (value < 0 ? 0 : value > 1 ? 1 : value);
 const cubicBezierAt = (x1: number, y1: number, x2: number, y2: number, t: number): number => {
   if (t <= 0) return 0;
   if (t >= 1) return 1;
@@ -145,31 +161,8 @@ const scaleChannels = (from: number, to: number, easing = "linear"): ChannelSpec
   lerpChannel("transform.scaleY", from, to, easing),
 ];
 const GSAP_PIN_SNAP_POINTS = [0, 0.25, 0.5, 0.75, 1];
-const gsapPinTileOpacity = (index: number): ChannelSpec =>
-  channelFn("opacity", (t) =>
-    0.25 + 0.75 * clamp01((t - (0.2 + 0.1 * index)) / 0.4),
-  );
-const gsapPinTileTrack = (index: number, durationMs?: number): FixtureExpectedTrigger => ({
-  query: `#tile-${index + 1}`,
-  kind: "scrub",
-  startPx: 700,
-  endPx: 1600,
-  tolerancePx: 16,
-  snap: true,
-  snapPoints: GSAP_PIN_SNAP_POINTS,
-  ...(durationMs !== undefined ? { durationMs } : {}),
-  easing: "none",
-  channels: [gsapPinTileOpacity(index)],
-});
-const gsapEnterTileTrack = (index: number, durationMs?: number): FixtureExpectedTrigger => ({
-  query: `#reveal-tile-${index + 1}`,
-  kind: "enter",
-  startPx: 360,
-  endPx: 900,
-  tolerancePx: 16,
-  ...(durationMs !== undefined ? { durationMs } : {}),
-  easing: "power2.out",
-});
+const TWINKLE_OPACITY = (t: number): number =>
+  0.2 + 0.8 * t * (0.55 + 0.45 * Math.abs(Math.sin(t * Math.PI * 4)));
 
 export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
   {
@@ -197,11 +190,6 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
       tracks: [
         {
           query: "#scroll-track",
-          kind: "scrub",
-          startPx: 0,
-          endPx: 2300,
-          tolerancePx: 24,
-          easing: "linear",
           channels: [
             lerpChannel("transform.x", 0, 300),
             lerpChannel("width", 40, 200),
@@ -233,58 +221,12 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
         },
       ],
       tracks: [
-        {
-          query: "#pin-title",
-          kind: "scrub",
-          startPx: 700,
-          endPx: 1600,
-          tolerancePx: 16,
-          snap: true,
-          snapPoints: GSAP_PIN_SNAP_POINTS,
-          durationMs: 1000,
-          easing: "none",
-          channels: [lerpChannel("transform.x", -160, 160)],
-        },
-        {
-          query: "#pin-mask",
-          kind: "scrub",
-          startPx: 700,
-          endPx: 1600,
-          tolerancePx: 16,
-          snap: true,
-          snapPoints: GSAP_PIN_SNAP_POINTS,
-          durationMs: 800,
-          easing: "none",
-        },
-        {
-          query: "#pin-blur",
-          kind: "scrub",
-          startPx: 700,
-          endPx: 1600,
-          tolerancePx: 16,
-          snap: true,
-          snapPoints: GSAP_PIN_SNAP_POINTS,
-          durationMs: 800,
-          easing: "none",
-        },
-        {
-          query: "#pin-depth",
-          kind: "scrub",
-          startPx: 700,
-          endPx: 1600,
-          tolerancePx: 16,
-          snap: true,
-          snapPoints: GSAP_PIN_SNAP_POINTS,
-          durationMs: 1000,
-          easing: "none",
-        },
-        gsapPinTileTrack(0, 700),
-        gsapPinTileTrack(1),
-        gsapPinTileTrack(2),
-        gsapPinTileTrack(3),
+        { query: "#pin-title", channels: [lerpChannel("transform.x", -160, 160)] },
+        { query: "#tile-1" },
+        { query: "#tile-2" },
       ],
     },
-    notes: "Viewport 1440x900 desktop. Runner injects local gsap.min.js + ScrollTrigger.min.js via addInitScript before goto. #pin-stage top 700, ScrollTrigger start top top (700) end +=900 (1600), pin true, scrub true, snap snapTo [0,0.25,0.5,0.75,1] delay 0.02 => delayMs 20. 9 captured scroll tracks (#pin-stage + 5 stage children + #tile-1..4); GSAP timeline reports 6 children (stage 1000ms none, title 1000, mask 800, blur 800, depth 1000, first stagger target #tile-1 with child.duration 700ms none); readGsapChild records only the first target of the multi-target stagger tween, so #tile-2..4 have no GSAP durationMs and remain scroll-evidence tracks. Queries resolve live AFTER GSAP pin wraps #pin-stage in .pin-spacer (structural path html>body>div:nth-of-type(2)>section). Tile opacity channels: 0.25->1 linear, tile i starts at timeline 0.2+0.1*i over 0.4s, timeline total 1s.",
+    notes: "Viewport 1440x900 desktop. Runner injects local gsap.min.js + ScrollTrigger.min.js via addInitScript before goto. #pin-stage top 700, ScrollTrigger start top top (700) end +=900 (1600), pin true, scrub true. Snap ground truth lives ONLY on this primary trigger: ScrollTrigger snap metadata uses snap.points [0,0.25,0.5,0.75,1] plus an identity snapTo (non-animated, no snap tween) so programmatic scroll samples stay monotonic, styles match scrollY, and captureScrollEvidence returns truncated=false with zero limitations. 4 captured scroll tracks (#pin-stage, #pin-title, #tile-1, #tile-2); captured scroll ranges are ~694..1604 for stage/title (tolerance 16 covers pin offset) and track-local ~873..1248 / ~966..1332 for tiles (no channels declared for tiles). GSAP timeline reports 3 children: #pin-stage 1000ms none (opacity+clipPath+filter), #pin-title 1000ms none (x), and the first stagger target #tile-1 with child.duration 500ms none, start 200ms, stagger 100ms (y+z+rotateY+opacity); #tile-2 has no GSAP durationMs because the recorder records only the first target of a multi-target stagger tween. Non-primary triggers have snap null and null/fitted timing; per the track contract expected.tracks declare selector recall/precision + reproducible channels only (tracks have no range/timing/easing/snap fields). Queries resolve live AFTER GSAP pin wraps #pin-stage in .pin-spacer (structural path html+body wrapper: html>body>div:nth-of-type(2)>section). #pin-title transform.x channel is -160->160 linear over the scrub range; #pin-stage opacity 0.35->1.",
   },
   {
     id: "gsap-enter-reveal",
@@ -301,26 +243,17 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
           tolerancePx: 16,
           durationMs: 600,
           easing: "power2.out",
-          channels: [lerpChannel("opacity", 0, 1, "power2.out")],
         },
       ],
       tracks: [
-        {
-          query: "#reveal-mask",
-          kind: "enter",
-          startPx: 360,
-          endPx: 900,
-          tolerancePx: 16,
-          durationMs: 500,
-          easing: "power2.out",
-        },
-        gsapEnterTileTrack(0, 690),
-        gsapEnterTileTrack(1),
-        gsapEnterTileTrack(2),
-        gsapEnterTileTrack(3),
+        { query: "#reveal-mask" },
+        { query: "#reveal-tile-1" },
+        { query: "#reveal-tile-2" },
+        { query: "#reveal-tile-3" },
+        { query: "#reveal-tile-4" },
       ],
     },
-    notes: "Viewport 1440x900 desktop. Runner injects local gsap.min.js + ScrollTrigger.min.js via addInitScript before goto. #reveal-stage top 1080; start top 80% => 360, end top 20% => 900; one-shot timeline stage 600ms power2.out, mask 500ms power2.out at +50ms, tiles 450ms power2.out at +100ms stagger 80ms. 6 captured scroll tracks (#reveal-stage, #reveal-mask, #reveal-tile-1..4); GSAP reports 3 children (stage 600 power2.out, mask 500 power2.out, first stagger target #reveal-tile-1 child.duration 690ms power2.out); #reveal-tile-2..4 have no GSAP durationMs for the same first-target recorder reason. GSAP registry range is 360..900; observed scroll-enter collapses to first-change point (~363), within tolerance 16. Queries resolve live after GSAP init.",
+    notes: "Viewport 1440x900 desktop. Runner injects local gsap.min.js + ScrollTrigger.min.js via addInitScript before goto. #reveal-stage top 1080; start top 80% => 360, end top 20% => 900; one-shot timeline stage 600ms power2.out, mask 500ms power2.out at +50ms, tiles 450ms power2.out at +100ms stagger 80ms. 6 captured scroll tracks (#reveal-stage, #reveal-mask, #reveal-tile-1..4); GSAP reports 3 children (stage 600ms power2.out, mask 500ms power2.out, first stagger target #reveal-tile-1 child.duration 690ms power2.out, start 100ms, stagger 80ms). Non-primary triggers are observed scroll-enter with collapsed range 363..363 and null duration/easing; #reveal-tile-2..4 have no GSAP timing for the same first-target recorder reason. Per the trigger/track contract, trigger metrics (range 360..900, durationMs 600, easing power2.out) are declared ONLY on expected.triggers; expected.tracks are selector-only and enter triggers omit trajectory channels (time-curve timing is checked via duration/easing, not scroll-snapshot channels). The observed collapsed ~363 start is within tolerance 16 of 360. Queries resolve live after GSAP init.",
   },
   {
     id: "waapi-hybrid",
@@ -346,7 +279,7 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
       ],
       filmstrip: { minScenes: 1, maxDurationMs: 1200 },
     },
-    notes: "Viewport 1440x900 desktop. Initial-load macro: 300ms hold then WAAPI card animation 600ms custom linear() easing (browser/capture canonicalizes to linear(0 0%, 0.35 30%, 0.78 70%, 1 100%)) + rAF spring chip 800ms. Captured trigger is kind animation with range null; corpus convention maps load/animation/transition => kind enter, 0/0 range, startPx=endPx=0. The transform function list translateX(...) scale(...) is decomposed into numeric transform.x/y/scaleX/scaleY/rotate/skewX channels by motion-curves. No ambient/infinite animation; macro captures 1 scene, no truncation at 1200ms.",
+    notes: "Viewport 1440x900 desktop. Initial-load macro: 300ms hold then WAAPI card animation 600ms custom linear() easing (browser/capture canonicalizes to linear(0 0%, 0.35 30%, 0.78 70%, 1 100%)) + rAF spring chip 800ms. Captured trigger is kind animation with range null; corpus convention maps load/animation/transition => kind enter, 0/0 range, startPx=endPx=0. The transform function list translateX(...) scale(...) is decomposed into numeric transform.x/y/scaleX/scaleY/rotate/skewX channels by motion-curves. WAAPI card channels are the time-curve trajectory ground truth (all 33 offsets with 600ms custom easing; kept per trajectory contract). No ambient/infinite animation; macro captures 1 scene, no truncation at 1200ms; captured track count 1 (same selector as trigger).",
   },
   {
     id: "js-raf-scroll",
@@ -387,26 +320,11 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
           tolerancePx: 16,
           durationMs: 450,
           easing: "ease-out",
-          channels: [lerpChannel("opacity", 0, 1, "ease-out")],
         },
       ],
-      tracks: [
-        {
-          query: "#io-image",
-          kind: "enter",
-          startPx: 410,
-          endPx: 410,
-          tolerancePx: 16,
-          durationMs: 450,
-          easing: "ease-out",
-          channels: [
-            lerpChannel("opacity", 0.2, 1, "ease-out"),
-            lerpChannel("transform.y", 80, 0, "ease-out"),
-          ],
-        },
-      ],
+      tracks: [{ query: "#io-image" }],
     },
-    notes: "Viewport 1440x900 desktop. #io-card top 1200 height 220, body 1800px, viewport 900, IntersectionObserver threshold 0.5 => 50% visible at scrollY 410; scroll sampling quantizes to 420, tolerance 16 covers it. Card opacity + image opacity/translate transitions 450ms ease-out. 2 captured scroll tracks, no truncation.",
+    notes: "Viewport 1440x900 desktop. #io-card top 1200 height 220, body 1800px, viewport 900, IntersectionObserver threshold 0.5 => 50% visible at scrollY 410; scroll sampling quantizes to 420, tolerance 16 covers it. Card opacity + image opacity/translate transitions 450ms ease-out. 2 captured scroll tracks, no truncation. Enter triggers are time-curve CSS transitions, so channels are omitted from both the #io-card trigger and #io-image track (timing/easing are the ground truth; scroll-position channel snapshots are not evaluated for enter/CSS-transition entries).",
   },
   {
     id: "inner-scroller",
@@ -504,7 +422,7 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
       visualTracks: [{ query: "#fx-canvas", renderer: "canvas-2d" }],
       filmstrip: { minScenes: 1, maxDurationMs: 900 },
     },
-    notes: "Viewport 1440x900 desktop. Opaque full-viewport 1440x900 2D canvas shapes (twinkling dots, clipped masking sweep, alpha text) with dark-to-blue background progress drawn by finite rAF loop after 200ms hold for 500ms, then stops. No ambient/infinite animations; captured visual track selector html>body>main>canvas, 16-17 frames (<24 cap), 1 scene, no truncation at 900ms.",
+    notes: "Viewport 1440x900 desktop. Opaque full-viewport 1440x900 2D canvas shapes (twinkling dots, clipped masking sweep, alpha text) with dark-to-blue background progress drawn by finite rAF loop after 200ms hold for 500ms, then stops. No ambient/infinite animations; captured visual track selector html>body>main>canvas, 16-17 frames (<24 cap), 1 scene, no truncation at 900ms. This fixture intentionally keeps a single scene/finite visual track under the 24-frame cap; multi-scene filmstrip coverage lives in preloader-initial-load and view-transition.",
   },
   {
     id: "micro-hover",
@@ -615,13 +533,12 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
         },
       ],
       tracks: [
+        { query: "#tile-1", channels: [lerpChannel("opacity", 0.35, 1)] },
+        { query: "#tile-2", channels: [lerpChannel("opacity", 0.35, 1)] },
+        { query: "#tile-3", channels: [lerpChannel("opacity", 0.35, 1)] },
+        { query: "#tile-4", channels: [lerpChannel("opacity", 0.35, 1)] },
         {
           query: "#image-stack",
-          kind: "scrub",
-          startPx: 500,
-          endPx: 1100,
-          tolerancePx: 16,
-          easing: "linear",
           channels: [
             lerpChannel("transform.y", 60, 0),
             ...scaleChannels(0.9, 1),
@@ -630,16 +547,14 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
         },
         {
           query: "#twinkle-layer",
-          kind: "scrub",
-          startPx: 500,
-          endPx: 1100,
-          tolerancePx: 16,
-          easing: "linear",
-          channels: [lerpChannel("opacity", 0.2, 1)],
+          channels: [
+            ...scaleChannels(0.9, 1),
+            channelFn("opacity", TWINKLE_OPACITY),
+          ],
         },
       ],
     },
-    notes: "Viewport 1440x900 desktop. Scroll progress = clamp((scrollY - 500) / 600, 0, 1) drives #tile-grid depth/scale, #image-stack depth/scale/opacity and #twinkle-layer opacity only; no per-tile/per-card/per-twinkle JS or infinite CSS animations (removed nonessential child loops). Captured scroll evidence: exactly 3 tracks (#tile-grid, #image-stack, #twinkle-layer), no truncation limits.",
+    notes: "Viewport 1440x900 desktop. Scroll progress p = clamp((scrollY - 500) / 600, 0, 1) drives: #tile-grid depth/scale (translateY 80->0, scale 0.9->1); #tile-1..4 staggered 3D flip/depth (STAGGER 0.01 progress = 9px within the 12px refinement tolerance; translateZ -180->0, translateY 40->0, rotateX 30->0, rotateY 0->180, opacity 0.35->1 linear over each tile's track-local range); #image-stack depth/scale/opacity; #twinkle-layer finite scroll-driven twinkle (scale 0.9->1, pulsing opacity 0.2 + 0.8*p*(0.55+0.45*|sin(4*pi*p)|), ends 0.64) with no infinite CSS animation. Captured scroll evidence: exactly 7 tracks (#tile-grid trigger + #tile-1..4 + #image-stack + #twinkle-layer), truncated=false, zero limitations (track ranges ~497..1102; tiles track-local; transform channels for tiles are non-planar matrix3d strings so only opacity is declared as numeric track channel). All animated selectors are declared exactly once (trigger + 6 tracks).",
   },
   {
     id: "preloader-initial-load",
@@ -658,14 +573,14 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
         },
       ],
       tracks: [
-        { query: "#pre-title", kind: "enter", startPx: 0, endPx: 0, durationMs: 350, easing: "ease-out" },
-        { query: "#pre-stripes", kind: "enter", startPx: 0, endPx: 0, durationMs: 420, easing: "ease-out" },
-        { query: "#pre-mask-line", kind: "enter", startPx: 0, endPx: 0, durationMs: 500, easing: "ease-out" },
-        { query: "#pre-image-stack", kind: "enter", startPx: 0, endPx: 0, durationMs: 400, easing: "ease-out" },
+        { query: "#pre-title" },
+        { query: "#pre-stripes" },
+        { query: "#pre-mask-line" },
+        { query: "#pre-image-stack" },
       ],
       textAnimations: [{ query: "#pre-title", kind: "fragmentation" }],
       filmstrip: { minScenes: 2, maxDurationMs: 1500 },
     },
-    notes: "Viewport 1440x900 desktop. Initial-load curtain: 300ms hold then adds .run; WAAPI/CSS animation on #preloader 900ms ease-out (trigger kind animation, range null => expected enter 0/0; recorder timing easing is linear while all keyframes carry ease-out, promoted to measured ease-out by motion-graph); CSS transitions on #pre-stripes 420ms ease-out (translateY -100%), #pre-title 350ms ease-out, #pre-mask-line 500ms ease-out, #pre-image-stack 400ms ease-out (opacity+translate+scale). Split title text fragments MOT (0-500ms) -> ION (500-800ms) -> MOTION (800ms+); leaf-only macro text emits only #pre-title (html>body>div>h1), not the container. Hidden at 1350ms. Captured graph: 5 tracks total (#preloader trigger + 4 transition tracks), 2 filmstrip scenes at 1500ms, no truncation.",
+    notes: "Viewport 1440x900 desktop. Initial-load curtain: 300ms hold then adds .run; WAAPI/CSS animation on #preloader 900ms ease-out (trigger kind animation, range null => expected enter 0/0; recorder timing easing is linear while all keyframes carry ease-out, promoted to measured ease-out by motion-graph); CSS transitions on #pre-stripes 420ms ease-out (translateY -100%), #pre-title 350ms ease-out, #pre-mask-line 500ms ease-out, #pre-image-stack 400ms ease-out (opacity+translate+scale). Split title text fragments MOT (0-500ms) -> ION (500-800ms) -> MOTION (800ms+); leaf-only macro text emits only #pre-title (html>body>div>h1), not the container. Hidden at 1350ms. Captured graph: 5 tracks total (#preloader trigger + 4 transition targets). Transition targets are declared as selector-only expected.tracks (non-primary transition triggers have null duration/easing and empty channels, so tracks carry no timing/range/easing); the primary #preloader trigger carries the 900ms ease-out load metrics. 2 filmstrip scenes at 1500ms, no truncation.",
   },
 ];
