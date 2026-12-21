@@ -1578,6 +1578,7 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
         parts.unshift(tag + suffix);
         node = node.parentElement;
       }
+      if (node) return "";
       const path = parts.join(">");
       return path.length > 200 ? "" : path;
     };
@@ -1919,7 +1920,7 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
   }
 };
 
-const CHECKPOINT_SNIPPET = async function (arg: {
+export const CHECKPOINT_SNIPPET = async function (arg: {
   fraction?: number;
   nativeKey?: string;
 }): Promise<{
@@ -2057,6 +2058,7 @@ const CHECKPOINT_SNIPPET = async function (arg: {
         parts.unshift(tag + suffix);
         node = node.parentElement;
       }
+      if (node) return "";
       const path = parts.join(">");
       return path.length > 200 ? "" : path;
     };
@@ -2101,7 +2103,7 @@ const CHECKPOINT_SNIPPET = async function (arg: {
   }
 };
 
-const INTERACTIVE_DISCOVERY_SNIPPET = function (arg: {
+export const INTERACTIVE_DISCOVERY_SNIPPET = function (arg: {
   maxCandidates?: number;
 }): {
   candidates: Array<{ selector: string; tag: string; action: string }>;
@@ -2156,6 +2158,7 @@ const INTERACTIVE_DISCOVERY_SNIPPET = function (arg: {
         parts.unshift(tag + suffix);
         node = node.parentElement;
       }
+      if (node) return "";
       const path = parts.join(">");
       return path.length > 200 ? "" : path;
     };

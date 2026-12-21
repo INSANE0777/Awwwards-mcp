@@ -722,6 +722,30 @@ export function sampleEndpointPreserving<T>(items: T[], max: number): T[] {
   return out;
 }
 
+// Visit either every entry or an endpoint-preserving sample of at most
+// scanLimit entries so malformed/huge raw lists stay bounded before normalize.
+function scanBoundedArray(
+  raw: unknown[],
+  scanLimit: number,
+  visit: (item: unknown) => void,
+): boolean {
+  const length = raw.length;
+  if (length <= scanLimit) {
+    for (let i = 0; i < length; i++) visit(raw[i]);
+    return false;
+  }
+  if (scanLimit <= 0) return true;
+  if (scanLimit === 1) {
+    visit(raw[0]);
+    return true;
+  }
+  const last = length - 1;
+  for (let i = 0; i < scanLimit; i++) {
+    visit(raw[Math.round((i * last) / (scanLimit - 1))]);
+  }
+  return true;
+}
+
 const finiteNumber = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
 
@@ -1099,19 +1123,21 @@ function normalizeChannels(
 ): MotionPropertyChannel[] {
   if (!Array.isArray(raw)) return [];
   const limit = MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack;
+  const scanLimit = limit * 16;
   const collected: MotionPropertyChannel[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const item = raw[i];
-    if (!isObject(item)) continue;
+  const scanCapped = scanBoundedArray(raw, scanLimit, (item) => {
+    if (!isObject(item)) return;
     const channel = normalizeChannel(item, ctx);
     if (channel) collected.push(channel);
-  }
+  });
+  let capped = scanCapped;
+  if (scanCapped) ctx.markTruncated(`channels scan capped at ${scanLimit} entries`);
   if (collected.length > limit) {
+    capped = true;
     ctx.markTruncated(`channels capped at ${limit}`);
-    if (!rowGaps.includes("budget-truncated")) rowGaps.push("budget-truncated");
-    return sampleEndpointPreserving(collected, limit);
   }
-  return collected;
+  if (capped && !rowGaps.includes("budget-truncated")) rowGaps.push("budget-truncated");
+  return collected.length > limit ? sampleEndpointPreserving(collected, limit) : collected;
 }
 
 function normalizeStringList(
@@ -1620,12 +1646,13 @@ function normalizeTextAnimation(
   const maxSamples = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
   let capped = false;
   if (Array.isArray(raw.samples)) {
+    const scanLimit = maxSamples * 16;
     const collected: { offset: number; text: string }[] = [];
-    for (const item of raw.samples) {
-      if (!isObject(item)) continue;
+    const scanCapped = scanBoundedArray(raw.samples, scanLimit, (item) => {
+      if (!isObject(item)) return;
       const offset = finiteNumber(item.offset);
-      if (offset === null) continue;
-      if (typeof item.text !== "string") continue;
+      if (offset === null) return;
+      if (typeof item.text !== "string") return;
       collected.push({
         offset: Math.min(1, Math.max(0, offset)),
         text: redactTextField(
@@ -1635,6 +1662,10 @@ function normalizeTextAnimation(
           ctx,
         ),
       });
+    });
+    if (scanCapped) {
+      capped = true;
+      ctx.markTruncated(`text samples scan capped at ${scanLimit} entries`);
     }
     if (collected.length > maxSamples) {
       capped = true;
@@ -1719,13 +1750,14 @@ function normalizeVisualTrack(
   const maxFrames = MOTION_EVIDENCE_LIMITS.maxVisualFrames;
   let capped = false;
   if (Array.isArray(raw.frames)) {
+    const scanLimit = maxFrames * 16;
     const collected: { atMs: number; shotHash: string; meanDelta: number }[] = [];
-    for (const item of raw.frames) {
-      if (!isObject(item)) continue;
+    const scanCapped = scanBoundedArray(raw.frames, scanLimit, (item) => {
+      if (!isObject(item)) return;
       const atMs = nonNegNumber(item.atMs);
       if (atMs === null) {
         ctx.addWarning("motion evidence visual frame atMs missing or invalid; frame dropped");
-        continue;
+        return;
       }
       const shotHash =
         typeof item.shotHash === "string"
@@ -1744,6 +1776,10 @@ function normalizeVisualTrack(
         meanDelta = meanDeltaRaw;
       }
       collected.push({ atMs, shotHash, meanDelta });
+    });
+    if (scanCapped) {
+      capped = true;
+      ctx.markTruncated(`visual frames scan capped at ${scanLimit} entries`);
     }
     if (collected.length > maxFrames) {
       capped = true;
@@ -1812,16 +1848,19 @@ function serializedLength(value: unknown): number {
 
 export function pruneGraphReferences(graph: MotionEvidenceGraph): void {
   const trackIds = new Set(graph.tracks.map((track) => track.id));
-  const triggerIds = new Set(graph.triggers.map((trigger) => trigger.id));
   const sceneIds = new Set(graph.scenes.map((scene) => scene.id));
+  for (let i = graph.triggers.length - 1; i >= 0; i--) {
+    const trigger = graph.triggers[i]!;
+    if (!sceneIds.has(trigger.sceneId)) {
+      graph.triggers.splice(i, 1);
+      continue;
+    }
+    trigger.trackIds = trigger.trackIds.filter((id) => trackIds.has(id));
+  }
+  const triggerIds = new Set(graph.triggers.map((trigger) => trigger.id));
   for (const scene of graph.scenes) {
     scene.triggerIds = scene.triggerIds.filter((id) => triggerIds.has(id));
     scene.trackIds = scene.trackIds.filter((id) => trackIds.has(id));
-  }
-  for (let i = graph.triggers.length - 1; i >= 0; i--) {
-    const trigger = graph.triggers[i]!;
-    trigger.trackIds = trigger.trackIds.filter((id) => trackIds.has(id));
-    if (!sceneIds.has(trigger.sceneId)) trigger.sceneId = "";
   }
   for (const timeline of graph.timelines) {
     timeline.triggerIds = timeline.triggerIds.filter((id) => triggerIds.has(id));
@@ -1993,27 +2032,45 @@ export function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number)
     }
   }
 
-  const collections: unknown[][] = [
-    graph.variants,
-    graph.visualTracks,
-    graph.textAnimations,
-    graph.interactions,
-    graph.timelines,
-    graph.tracks,
-    graph.triggers,
-    graph.scenes,
+  const collectionEntries: { get: () => unknown[]; set: (value: unknown[]) => void }[] = [
+    { get: () => graph.variants, set: (value) => { graph.variants = value as MotionVariant[]; } },
+    { get: () => graph.visualTracks, set: (value) => { graph.visualTracks = value as MotionVisualTrack[]; } },
+    { get: () => graph.textAnimations, set: (value) => { graph.textAnimations = value as MotionTextAnimation[]; } },
+    { get: () => graph.interactions, set: (value) => { graph.interactions = value as MotionInteraction[]; } },
+    { get: () => graph.timelines, set: (value) => { graph.timelines = value as MotionTimelineGroup[]; } },
+    { get: () => graph.tracks, set: (value) => { graph.tracks = value as MotionTrackEvidence[]; } },
+    { get: () => graph.triggers, set: (value) => { graph.triggers = value as MotionTriggerEvidence[]; } },
+    { get: () => graph.scenes, set: (value) => { graph.scenes = value as MotionScene[]; } },
   ];
-  while (over()) {
-    let dropped = false;
-    for (const collection of collections) {
-      if (collection.length > 0) {
-        collection.pop();
-        dropped = true;
+  let guard = 0;
+  while (over() && guard++ < 500) {
+    const anyAboveTwo = collectionEntries.some((entry) => entry.get().length > 2);
+    const threshold = anyAboveTwo ? 2 : 1;
+    let changed = false;
+    for (const entry of collectionEntries) {
+      const items = entry.get();
+      if (items.length > threshold) {
+        const length = items.length;
+        const cap = Math.min(length - 1, Math.max(2, Math.floor(length / 2)));
+        entry.set(sampleEndpointPreserving(items, cap));
+        changed = true;
+      }
+    }
+    if (changed) {
+      pruneGraphReferences(graph);
+      continue;
+    }
+    // Last resort for oversized single entries: drop trailing collections.
+    for (const entry of collectionEntries) {
+      const items = entry.get();
+      if (items.length > 0) {
+        items.pop();
+        changed = true;
         pruneGraphReferences(graph);
         break;
       }
     }
-    if (!dropped) break;
+    if (!changed) break;
   }
 }
 

@@ -136,6 +136,8 @@ describe.skipIf(!available)("motion benchmark fixtures (Chromium)", () => {
       await page.waitForTimeout(100);
       const scroll = await captureScrollEvidence(page, { recorder: session });
       const runtime = await session.read();
+      expect(runtime.gsap.length).toBeGreaterThan(0);
+      expect(runtime.gsap[0]!.childrenTimeBase).toBe("relative");
       const { graph } = buildMotionEvidenceGraph({ scroll, runtime });
 
       const stage = graph.tracks.find((track) => track.selector === "html>body>section")!;

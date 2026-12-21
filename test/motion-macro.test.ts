@@ -7,6 +7,7 @@ import {
   MACRO_LIMITS,
   segmentScenes,
   trimLeadingPrePaintFrames,
+  trimMacroPayload,
 } from "../src/motion-macro.js";
 import type { FilmstripFrame } from "../src/motion-macro.js";
 
@@ -386,6 +387,7 @@ it("samples over-cap filmstrip frames evenly while preserving the first and last
     limitations: [],
   };
   const mainFrame = {};
+  let samplerT0: number | null = null;
   const fakePage: any = {
     context: () => ({
       newCDPSession: async () => ({
@@ -401,7 +403,11 @@ it("samples over-cap filmstrip frames evenly while preserving the first and last
       pageHandlers[event] = handler;
     },
     mainFrame: () => mainFrame,
-    addInitScript: async () => {},
+    addInitScript: async (_fn: unknown, arg: any) => {
+      if (arg && typeof arg === "object" && typeof arg.t0Wall === "number") {
+        samplerT0 = arg.t0Wall;
+      }
+    },
     evaluate: (_fn: unknown, arg: any) => {
       if (arg && typeof arg === "object" && Array.isArray(arg.frames)) {
         return Promise.resolve({ results: [] });
@@ -413,13 +419,21 @@ it("samples over-cap filmstrip frames evenly while preserving the first and last
     },
     goto: async () => {
       pageHandlers["framenavigated"]?.(fakePage.mainFrame());
-      const base = Date.now();
-      for (let i = 0; i < 250; i++) {
-        cdpHandlers["Page.screencastFrame"]?.({
-          data: "AAAA",
-          sessionId: i,
-          metadata: { timestamp: (base + i * 17) / 1000 },
-        });
+      const realNow = Date.now;
+      const base = samplerT0 ?? realNow();
+      let fakeNow = base;
+      Date.now = () => fakeNow;
+      try {
+        for (let i = 0; i < 1000; i++) {
+          fakeNow = base + i * 17;
+          cdpHandlers["Page.screencastFrame"]?.({
+            data: "AAAA",
+            sessionId: i,
+            metadata: { timestamp: fakeNow / 1000 },
+          });
+        }
+      } finally {
+        Date.now = realNow;
       }
     },
     close: async () => {},
@@ -440,11 +454,170 @@ it("samples over-cap filmstrip frames evenly while preserving the first and last
     fps: 60,
   });
   expect(macro.frames.length).toBe(MACRO_LIMITS.maxFrames);
-  expect(macro.frames[0]!.atMs).toBeLessThan(100);
-  expect(macro.frames[macro.frames.length - 1]!.atMs).toBeGreaterThan(4000);
+  const expectedIndices = Array.from({ length: MACRO_LIMITS.maxFrames }, (_, i) =>
+    Math.round((i * 999) / (MACRO_LIMITS.maxFrames - 1)),
+  );
+  expect(macro.frames.map((frame) => Math.round(frame.atMs / 17))).toEqual(expectedIndices);
+  const gapMs = macro.frames.slice(1).map((frame, i) => frame.atMs - macro.frames[i]!.atMs);
+  expect(Math.max(...gapMs)).toBeLessThanOrEqual(5 * 17);
+  expect(macro.frames[macro.frames.length - 1]!.atMs).toBeGreaterThan(16000);
   expect(macro.truncated).toBe(true);
   expect(macro.limitations.some((line) => /frame cap/i.test(line))).toBe(true);
   expect(graph.truncated).toBe(true);
+});
+
+it("trims over-budget macro payload arrays with endpoint-preserving caps", () => {
+  const visual = (id: string, count: number, prefix: string) => ({
+    id,
+    selector: `#${id}`,
+    renderer: "canvas-2d" as const,
+    opaque: true,
+    roi: { x: 0, y: 0, width: 10, height: 10 },
+    frames: Array.from({ length: count }, (_, i) => ({
+      atMs: i * 10,
+      shotHash: `${prefix}${i}`,
+      meanDelta: 0,
+    })),
+    provenance: "visual-inference" as const,
+    confidence: 0.5,
+    gaps: [],
+  });
+  const textAnimation = (id: string, count: number, prefix: string) => ({
+    id,
+    selector: `#${id}`,
+    kind: "counter" as const,
+    samples: Array.from({ length: count }, (_, i) => ({
+      offset: i / (count - 1),
+      text: `${prefix}${i}`,
+    })),
+    provenance: "visual-inference" as const,
+    confidence: 0.5,
+    gaps: [],
+  });
+  const macro: any = {
+    durationMs: 0,
+    frames: [],
+    textSamples: [],
+    svgSamples: [],
+    scenes: [],
+    textAnimations: [textAnimation("mta", 3, "m")],
+    visualTracks: [visual("mv", 3, "mf")],
+    truncated: false,
+    limitations: [],
+  };
+  const graph: any = {
+    version: 1,
+    scenes: [],
+    triggers: [],
+    tracks: [],
+    timelines: [],
+    interactions: [],
+    textAnimations: [textAnimation("gta", 3, "g")],
+    visualTracks: [visual("gv", 3, "gf")],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  };
+  const threeSize = JSON.stringify({ macro, graph }).length;
+  expect(trimMacroPayload(macro, graph, threeSize - 1)).toBe(true);
+  for (const track of [macro.visualTracks[0], graph.visualTracks[0]]) {
+    expect(track.frames).toHaveLength(2);
+    expect(track.frames[0].shotHash).toMatch(/0$/);
+    expect(track.frames[1].shotHash).toMatch(/2$/);
+  }
+  for (const animation of [macro.textAnimations[0], graph.textAnimations[0]]) {
+    expect(animation.samples).toHaveLength(2);
+    expect(animation.samples[0].text).toMatch(/0$/);
+    expect(animation.samples[1].text).toMatch(/2$/);
+  }
+  // A second pressure pass takes len-2 arrays to 1 with truncation.
+  const twoSize = JSON.stringify({ macro, graph }).length;
+  expect(trimMacroPayload(macro, graph, twoSize - 1)).toBe(true);
+  for (const track of [macro.visualTracks[0], graph.visualTracks[0]]) {
+    expect(track.frames).toHaveLength(1);
+  }
+  for (const animation of [macro.textAnimations[0], graph.textAnimations[0]]) {
+    expect(animation.samples).toHaveLength(1);
+  }
+
+  // Odd-length standalone frames (5 -> 2) and graph collections keep both endpoints.
+  const oddMacro: any = {
+    durationMs: 0,
+    frames: Array.from({ length: 5 }, (_, i) => ({
+      atMs: i * 10,
+      scrollY: 0,
+      shotHash: `f${i}`,
+      signature: [],
+      changedFraction: 0,
+    })),
+    textSamples: [],
+    svgSamples: [],
+    scenes: [],
+    textAnimations: [],
+    visualTracks: [],
+    truncated: false,
+    limitations: [],
+  };
+  const oddGraph: any = {
+    version: 1,
+    scenes: [],
+    triggers: [],
+    tracks: [],
+    timelines: [],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  };
+  const oddSize = JSON.stringify({ macro: oddMacro, graph: oddGraph }).length;
+  expect(trimMacroPayload(oddMacro, oddGraph, oddSize - 1)).toBe(true);
+  expect(oddMacro.frames.map((frame: any) => frame.shotHash)).toEqual(["f0", "f4"]);
+
+  const collectionMacro: any = { ...oddMacro, frames: [] };
+  const collectionGraph: any = {
+    ...oddGraph,
+    tracks: Array.from({ length: 3 }, (_, i) => ({
+      id: `t${i}`,
+      selector: `#t${i}`,
+      channels: [],
+      timing: {},
+      provenance: "observed-time-series",
+      confidence: 0.5,
+      gaps: [],
+    })),
+  };
+  const collectionSize = JSON.stringify({ macro: collectionMacro, graph: collectionGraph }).length;
+  expect(trimMacroPayload(collectionMacro, collectionGraph, collectionSize - 1)).toBe(true);
+  expect(collectionGraph.tracks.map((track: any) => track.id)).toEqual(["t0", "t2"]);
+
+  // Dropping a middle scene drops triggers that referenced it and re-prunes timelines.
+  const sceneMacro: any = { ...oddMacro, frames: [] };
+  const sceneGraph: any = {
+    ...oddGraph,
+    scenes: [
+      { id: "s0", label: "zero", startPx: 0, endPx: 100, triggerIds: ["tr0", "tr1"], trackIds: [] },
+      { id: "s1", label: "one", startPx: 0, endPx: 100, triggerIds: ["tr1"], trackIds: [] },
+      { id: "s2", label: "two", startPx: 0, endPx: 100, triggerIds: [], trackIds: [] },
+    ],
+    triggers: [
+      { id: "tr0", sceneId: "s0", selector: "#a", trackIds: [] },
+      { id: "tr1", sceneId: "s1", selector: "#b", trackIds: [] },
+    ],
+    timelines: [{ id: "tl", triggerIds: ["tr0", "tr1"], positionMs: 0, staggerMs: null }],
+  };
+  const sceneSize = JSON.stringify({ macro: sceneMacro, graph: sceneGraph }).length;
+  expect(trimMacroPayload(sceneMacro, sceneGraph, sceneSize - 1)).toBe(true);
+  expect(sceneGraph.scenes.map((scene: any) => scene.id)).toEqual(["s0", "s2"]);
+  const retainedScenes = new Set(sceneGraph.scenes.map((scene: any) => scene.id));
+  for (const trigger of sceneGraph.triggers) expect(retainedScenes.has(trigger.sceneId)).toBe(true);
+  const retainedTriggers = new Set(sceneGraph.triggers.map((trigger: any) => trigger.id));
+  for (const timeline of sceneGraph.timelines) {
+    expect(timeline.triggerIds.every((id: string) => retainedTriggers.has(id))).toBe(true);
+  }
 });
 
 it("returns in bounded time and closes the browser when cleanup calls hang", async () => {

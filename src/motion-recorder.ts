@@ -43,6 +43,7 @@ export interface RawGsapTrigger {
   snap: { points: number[]; direction: string | null; delayMs: number | null } | null;
   timelineId: string | null;
   timelinePositionMs: number | null;
+  childrenTimeBase?: "relative" | "absolute";
   children: {
     selector: string;
     startTimeMs: number;
@@ -2857,6 +2858,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
       snap: snap,
       timelineId: timelineId,
       timelinePositionMs: timelinePositionMs,
+      childrenTimeBase: "relative",
       children: children,
       vars: outVars,
     };
@@ -3427,6 +3429,11 @@ function sanitizeGsapTriggers(
         snap: sanitizeSnap(item.snap, onCap),
         timelineId: typeof item.timelineId === "string" ? sanitizeLabel(item.timelineId, 120) || null : null,
         timelinePositionMs: nonNegNumber(item.timelinePositionMs),
+        ...(item.childrenTimeBase === "absolute"
+          ? { childrenTimeBase: "absolute" as const }
+          : item.childrenTimeBase === "relative"
+            ? { childrenTimeBase: "relative" as const }
+            : {}),
         children,
         vars,
       });

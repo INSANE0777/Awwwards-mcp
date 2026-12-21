@@ -903,6 +903,7 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
           parts.unshift(tag + suffix);
           node = parent;
         }
+        if (node) return "";
         const path = parts.join(">");
         return path.length > maxChars ? "" : path;
       } catch {
@@ -2520,6 +2521,155 @@ function runBoundedCleanup(fn: () => any, ms: number): Promise<boolean> {
   });
 }
 
+const nextTrimCap = (length: number): number =>
+  Math.min(length - 1, Math.max(2, Math.floor(length / 2)));
+
+export function trimMacroPayload(
+  macro: MacroRawCapture,
+  graph: MotionEvidenceGraph,
+  limit: number = MOTION_EVIDENCE_LIMITS.maxPayloadChars,
+): boolean {
+  const size = (): number => {
+    try {
+      return JSON.stringify({ macro, graph }).length;
+    } catch {
+      return 0;
+    }
+  };
+  let trimmed = false;
+  let guard = 0;
+  while (size() > limit && guard++ < 400) {
+    let graphCollectionsTouched = false;
+    const entries: { len: () => number; trim: () => void; graphCollection?: boolean }[] = [
+      ...graph.visualTracks.map((track) => ({
+        len: () => track.frames.length,
+        trim: () => {
+          track.frames = sampleEndpointPreserving(track.frames, nextTrimCap(track.frames.length));
+        },
+      })),
+      ...macro.visualTracks.map((track) => ({
+        len: () => track.frames.length,
+        trim: () => {
+          track.frames = sampleEndpointPreserving(track.frames, nextTrimCap(track.frames.length));
+        },
+      })),
+      ...graph.textAnimations.map((animation) => ({
+        len: () => animation.samples.length,
+        trim: () => {
+          animation.samples = sampleEndpointPreserving(
+            animation.samples,
+            nextTrimCap(animation.samples.length),
+          );
+        },
+      })),
+      ...macro.textAnimations.map((animation) => ({
+        len: () => animation.samples.length,
+        trim: () => {
+          animation.samples = sampleEndpointPreserving(
+            animation.samples,
+            nextTrimCap(animation.samples.length),
+          );
+        },
+      })),
+      {
+        len: () => macro.frames.length,
+        trim: () => {
+          macro.frames = sampleEndpointPreserving(macro.frames, nextTrimCap(macro.frames.length));
+        },
+      },
+      {
+        len: () => macro.textSamples.length,
+        trim: () => {
+          macro.textSamples = sampleEndpointPreserving(
+            macro.textSamples,
+            nextTrimCap(macro.textSamples.length),
+          );
+        },
+      },
+      {
+        len: () => macro.svgSamples.length,
+        trim: () => {
+          macro.svgSamples = sampleEndpointPreserving(
+            macro.svgSamples,
+            nextTrimCap(macro.svgSamples.length),
+          );
+        },
+      },
+      {
+        len: () => graph.tracks.length,
+        graphCollection: true,
+        trim: () => {
+          graph.tracks = sampleEndpointPreserving(graph.tracks, nextTrimCap(graph.tracks.length));
+        },
+      },
+      {
+        len: () => graph.triggers.length,
+        graphCollection: true,
+        trim: () => {
+          graph.triggers = sampleEndpointPreserving(graph.triggers, nextTrimCap(graph.triggers.length));
+        },
+      },
+      {
+        len: () => graph.scenes.length,
+        graphCollection: true,
+        trim: () => {
+          graph.scenes = sampleEndpointPreserving(graph.scenes, nextTrimCap(graph.scenes.length));
+        },
+      },
+      {
+        len: () => graph.textAnimations.length,
+        trim: () => {
+          graph.textAnimations = sampleEndpointPreserving(
+            graph.textAnimations,
+            nextTrimCap(graph.textAnimations.length),
+          );
+        },
+      },
+      {
+        len: () => graph.visualTracks.length,
+        trim: () => {
+          graph.visualTracks = sampleEndpointPreserving(
+            graph.visualTracks,
+            nextTrimCap(graph.visualTracks.length),
+          );
+        },
+      },
+    ];
+    // First pass keeps two endpoints for every >=3-entry list; only once no
+    // list is above two entries do we reduce 2 -> 1.
+    const anyAboveTwo = entries.some((entry) => entry.len() > 2);
+    const threshold = anyAboveTwo ? 2 : 1;
+    let progress = false;
+    for (const entry of entries) {
+      if (entry.len() > threshold) {
+        entry.trim();
+        if (entry.graphCollection) graphCollectionsTouched = true;
+        progress = true;
+      }
+    }
+    if (graphCollectionsTouched) pruneGraphReferences(graph);
+    if (!progress) {
+      graph.tracks = [];
+      graph.triggers = [];
+      graph.interactions = [];
+      graph.timelines = [];
+      graph.textAnimations = [];
+      graph.visualTracks = [];
+      graph.scenes = [];
+      macro.frames = [];
+      macro.textSamples = [];
+      macro.svgSamples = [];
+      macro.scenes = [];
+      macro.textAnimations = [];
+      macro.visualTracks = [];
+      trimmed = true;
+      break;
+    }
+    trimmed = true;
+  }
+  return trimmed;
+}
+
 export async function captureMacroMotion(
   url: string,
   opts?: MacroCaptureOptions,
@@ -2648,22 +2798,9 @@ export async function captureMacroMotion(
     let collecting = false;
     let navigated = false;
     let capReached = false;
-    let frameCapMarked = false;
-    const appendRawFrame = (frame: { atMs: number; data: string; bytes: number }): boolean => {
-      if (rawFrames.length >= MACRO_LIMITS.maxFrames) {
-        const kept = sampleEndpointPreserving(rawFrames, MACRO_LIMITS.maxFrames - 1);
-        const keptBytes = kept.reduce((sum, item) => sum + item.bytes, 0);
-        const previousBytes = rawFrames.reduce((sum, item) => sum + item.bytes, 0);
-        rawFrames = kept;
-        totalBytes = Math.max(0, totalBytes - (previousBytes - keptBytes));
-        if (!frameCapMarked) {
-          frameCapMarked = true;
-          markTruncated(`filmstrip frame cap reached (${MACRO_LIMITS.maxFrames})`);
-        }
-      }
+    const appendRawFrame = (frame: { atMs: number; data: string; bytes: number }): void => {
       rawFrames.push(frame);
       totalBytes += frame.bytes;
-      return true;
     };
     const samplerKey = "__aww_macro_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     const minFrameIntervalMs = Math.ceil(1000 / fps);
@@ -2801,6 +2938,10 @@ export async function captureMacroMotion(
         } catch {
           addLimitation("final screenshot unavailable");
         }
+      }
+      if (rawFrames.length > MACRO_LIMITS.maxFrames) {
+        markTruncated(`filmstrip frame cap reached (${MACRO_LIMITS.maxFrames})`);
+        rawFrames = sampleEndpointPreserving(rawFrames, MACRO_LIMITS.maxFrames);
       }
       const navResult = await Promise.race([
         gotoPromise,
@@ -3141,108 +3282,7 @@ export async function captureMacroMotion(
   // Bound the combined serialized payload.
   try {
     const limit = MOTION_EVIDENCE_LIMITS.maxPayloadChars;
-    const size = (): number => {
-      try {
-        return JSON.stringify({ macro, graph }).length;
-      } catch {
-        return 0;
-      }
-    };
-    let trimmed = false;
-    let guard = 0;
-    while (size() > limit && guard++ < 200) {
-      let progress = false;
-      for (const track of graph.visualTracks) {
-        if (track.frames.length > 1) {
-          track.frames = sampleEndpointPreserving(
-            track.frames,
-            Math.max(1, Math.floor(track.frames.length / 2)),
-          );
-          progress = true;
-        }
-      }
-      if (!progress && macro.frames.length > 1) {
-        macro.frames = sampleEndpointPreserving(
-          macro.frames,
-          Math.max(1, Math.floor(macro.frames.length / 2)),
-        );
-        progress = true;
-      }
-      if (!progress && macro.textSamples.length > 1) {
-        macro.textSamples = sampleEndpointPreserving(
-          macro.textSamples,
-          Math.max(1, Math.floor(macro.textSamples.length / 2)),
-        );
-        progress = true;
-      }
-      if (!progress && macro.svgSamples.length > 1) {
-        macro.svgSamples = sampleEndpointPreserving(
-          macro.svgSamples,
-          Math.max(1, Math.floor(macro.svgSamples.length / 2)),
-        );
-        progress = true;
-      }
-      if (!progress && graph.tracks.length > 1) {
-        graph.tracks = sampleEndpointPreserving(
-          graph.tracks,
-          Math.max(1, Math.floor(graph.tracks.length / 2)),
-        );
-        pruneGraphReferences(graph);
-        progress = true;
-      }
-      if (!progress && graph.triggers.length > 1) {
-        graph.triggers = sampleEndpointPreserving(
-          graph.triggers,
-          Math.max(1, Math.floor(graph.triggers.length / 2)),
-        );
-        pruneGraphReferences(graph);
-        progress = true;
-      }
-      if (!progress && graph.scenes.length > 1) {
-        graph.scenes = sampleEndpointPreserving(
-          graph.scenes,
-          Math.max(1, Math.floor(graph.scenes.length / 2)),
-        );
-        pruneGraphReferences(graph);
-        progress = true;
-      }
-      if (!progress && graph.textAnimations.length > 1) {
-        graph.textAnimations = sampleEndpointPreserving(
-          graph.textAnimations,
-          Math.max(1, Math.floor(graph.textAnimations.length / 2)),
-        );
-        progress = true;
-      }
-      if (!progress && graph.visualTracks.length > 1) {
-        graph.visualTracks = sampleEndpointPreserving(
-          graph.visualTracks,
-          Math.max(1, Math.floor(graph.visualTracks.length / 2)),
-        );
-        progress = true;
-      }
-      if (!progress) {
-        graph.tracks = [];
-        graph.triggers = [];
-        graph.interactions = [];
-        graph.timelines = [];
-        graph.textAnimations = [];
-        graph.visualTracks = [];
-        graph.scenes = [];
-        macro.frames = [];
-        macro.textSamples = [];
-        macro.svgSamples = [];
-        macro.scenes = [];
-        macro.textAnimations = [];
-        macro.visualTracks = [];
-        if (size() <= limit) {
-          trimmed = true;
-          break;
-        }
-        break;
-      }
-      trimmed = true;
-    }
-    if (trimmed) {
+    if (trimMacroPayload(macro, graph, limit)) {
       macro.truncated = true;
       graph.truncated = true;
       if (!graph.gaps.includes("budget-truncated")) graph.gaps.push("budget-truncated");

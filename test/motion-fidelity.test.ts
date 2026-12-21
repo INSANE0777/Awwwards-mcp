@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   ALIGNED_SWEEP_SNIPPET,
+  CHECKPOINT_SNIPPET,
+  INTERACTIVE_DISCOVERY_SNIPPET,
   alignedSweepToScrollRaw,
   compareFilmstripFrames,
   compareMotionEvidence,
@@ -824,6 +826,188 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
       else g.scrollTo = saved.scrollTo;
       if (saved.__name === undefined) delete g.__name;
       else g.__name = saved.__name;
+    }
+  });
+
+  it("drops 65+ deep short-tag chains from aligned sweep candidates instead of partial selectors", async () => {
+    const g = globalThis as any;
+    const saved = {
+      document: g.document,
+      getComputedStyle: g.getComputedStyle,
+      setTimeout: g.setTimeout,
+      clearTimeout: g.clearTimeout,
+      requestAnimationFrame: g.requestAnimationFrame,
+      innerHeight: g.innerHeight,
+      scrollY: g.scrollY,
+      scrollTo: g.scrollTo,
+      __name: g.__name,
+    };
+    const makeChain = (depth: number, leafTag: string) => {
+      const root: any = {
+        tagName: "DIV",
+        parentElement: null,
+        children: [],
+      };
+      let cursor = root;
+      for (let i = 0; i < depth; i++) {
+        const next: any = {
+          tagName: "A",
+          parentElement: cursor,
+          children: [],
+        };
+        cursor.children.push(next);
+        cursor = next;
+      }
+      const leaf: any = {
+        tagName: leafTag,
+        parentElement: cursor,
+        children: [],
+      };
+      cursor.children.push(leaf);
+      return leaf;
+    };
+    try {
+      g.__name = typeof g.__name === "function" ? g.__name : (target: any) => target;
+      const scrollEl = { scrollHeight: 1000, scrollTop: 0 };
+      g.innerHeight = 500;
+      g.scrollY = 0;
+      g.scrollTo = (_x: number, y: number) => {
+        g.scrollY = y;
+        scrollEl.scrollTop = y;
+      };
+      g.setTimeout = (fn: () => void) => {
+        fn();
+        return 1;
+      };
+      g.clearTimeout = () => {};
+      g.requestAnimationFrame = (cb: () => void) => {
+        cb();
+        return 1;
+      };
+      const shallow = makeChain(1, "DIV");
+      const deep = makeChain(65, "DIV");
+      g.document = {
+        scrollingElement: scrollEl,
+        documentElement: scrollEl,
+        body: scrollEl,
+        querySelectorAll: () => [shallow, deep],
+      };
+      g.getComputedStyle = () => ({
+        getPropertyValue: (prop: string) => (prop === "opacity" ? (g.scrollY > 0 ? "0.5" : "1") : ""),
+      });
+      const raw = await (ALIGNED_SWEEP_SNIPPET as any)({
+        fractions: [0, 1],
+        settleMs: 0,
+        maxElements: 10,
+        maxTracks: 10,
+      });
+      expect(raw.tracks.length).toBeGreaterThan(0);
+      const blob = JSON.stringify(raw);
+      expect(blob).not.toMatch(/(?:>?a){12,}>?/i);
+      for (const track of raw.tracks) {
+        expect(track.selector.split(">").length).toBeLessThanOrEqual(64);
+      }
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.setTimeout === undefined) delete g.setTimeout;
+      else g.setTimeout = saved.setTimeout;
+      if (saved.clearTimeout === undefined) delete g.clearTimeout;
+      else g.clearTimeout = saved.clearTimeout;
+      if (saved.requestAnimationFrame === undefined) delete g.requestAnimationFrame;
+      else g.requestAnimationFrame = saved.requestAnimationFrame;
+      if (saved.innerHeight === undefined) delete g.innerHeight;
+      else g.innerHeight = saved.innerHeight;
+      if (saved.scrollY === undefined) delete g.scrollY;
+      else g.scrollY = saved.scrollY;
+      if (saved.scrollTo === undefined) delete g.scrollTo;
+      else g.scrollTo = saved.scrollTo;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
+
+  it("omits deep checkbox/checkpoint selectors and interactive discovery candidates over 64 levels", async () => {
+    const g = globalThis as any;
+    const saved = {
+      document: g.document,
+      setTimeout: g.setTimeout,
+      clearTimeout: g.clearTimeout,
+      requestAnimationFrame: g.requestAnimationFrame,
+      innerHeight: g.innerHeight,
+      scrollY: g.scrollY,
+      scrollTo: g.scrollTo,
+    };
+    const makeChain = (depth: number, leafTag: string) => {
+      const root: any = { tagName: "DIV", parentElement: null, children: [] };
+      let cursor = root;
+      for (let i = 0; i < depth; i++) {
+        const next: any = { tagName: "A", parentElement: cursor, children: [] };
+        cursor.children.push(next);
+        cursor = next;
+      }
+      const leaf: any = {
+        tagName: leafTag,
+        parentElement: cursor,
+        children: [],
+        getBoundingClientRect: () => ({ left: 1, top: 2, width: 10, height: 10 }),
+        getAttribute: () => "",
+        hasAttribute: () => false,
+      };
+      cursor.children.push(leaf);
+      return leaf;
+    };
+    try {
+      const shallow = makeChain(1, "BUTTON");
+      const deep = makeChain(65, "BUTTON");
+      g.setTimeout = (fn: () => void) => {
+        fn();
+        return 1;
+      };
+      g.clearTimeout = () => {};
+      g.requestAnimationFrame = (cb: () => void) => {
+        cb();
+        return 1;
+      };
+      g.innerHeight = 500;
+      g.scrollY = 0;
+      g.scrollTo = (_x: number, y: number) => {
+        g.scrollY = y;
+      };
+      const scrollEl = { scrollHeight: 1000, scrollTop: 0 };
+      g.document = {
+        scrollingElement: scrollEl,
+        documentElement: scrollEl,
+        body: scrollEl,
+        querySelectorAll: (selector?: string) =>
+          selector === "*" ? [shallow, deep] : [shallow, deep],
+      };
+      const checkpoint = await (CHECKPOINT_SNIPPET as any)({ fraction: 1 });
+      expect(checkpoint.rects).toHaveLength(1);
+      expect(checkpoint.rects[0].selector.split(">").length).toBeLessThanOrEqual(64);
+      expect(JSON.stringify(checkpoint)).not.toMatch(/(?:>?a){12,}>?/i);
+
+      const discovered = (INTERACTIVE_DISCOVERY_SNIPPET as any)({ maxCandidates: 6 });
+      expect(discovered.candidates).toHaveLength(1);
+      expect(discovered.candidates[0].selector.split(">").length).toBeLessThanOrEqual(64);
+      expect(JSON.stringify(discovered)).not.toMatch(/(?:>?a){12,}>?/i);
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.setTimeout === undefined) delete g.setTimeout;
+      else g.setTimeout = saved.setTimeout;
+      if (saved.clearTimeout === undefined) delete g.clearTimeout;
+      else g.clearTimeout = saved.clearTimeout;
+      if (saved.requestAnimationFrame === undefined) delete g.requestAnimationFrame;
+      else g.requestAnimationFrame = saved.requestAnimationFrame;
+      if (saved.innerHeight === undefined) delete g.innerHeight;
+      else g.innerHeight = saved.innerHeight;
+      if (saved.scrollY === undefined) delete g.scrollY;
+      else g.scrollY = saved.scrollY;
+      if (saved.scrollTo === undefined) delete g.scrollTo;
+      else g.scrollTo = saved.scrollTo;
     }
   });
 });

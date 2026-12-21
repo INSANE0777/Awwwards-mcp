@@ -983,14 +983,19 @@ function mapRuntimeGsap(
   const rootStartMs = nonNeg(record.timelinePositionMs) ?? 0;
   const triggerId = state.nextId("trigger");
   const childStartRaw = children.map((child) => nonNeg(child.startTimeMs) ?? 0);
-  // Some captures report child.startTimeMs relative to the timeline
-  // (0, 50, ...) while the root record carries its global startTime (~545ms);
-  // others report absolute child times. Subtract the root start only when
-  // every child is at/after it so relative captures keep their local offsets.
+  // The recorder explicitly marks children as timeline-local ("relative");
+  // child.startTime is local to the parent timeline while timelinePositionMs
+  // is the timeline's global start. Legacy/unmarked captures may carry
+  // absolute child times, which are only recognizable when the first child
+  // starts at the timeline root.
+  const recordedBase = record.childrenTimeBase;
   const subtractRootStart =
-    rootStartMs > 0 &&
-    childStartRaw.length > 0 &&
-    childStartRaw.every((start) => start >= rootStartMs - 0.5);
+    recordedBase === "absolute" ||
+    (recordedBase !== "relative" &&
+      rootStartMs > 0 &&
+      childStartRaw.length > 0 &&
+      childStartRaw.every((start) => start >= rootStartMs - 0.5) &&
+      Math.min(...childStartRaw) - rootStartMs <= 2);
   const snap =
     isObject(record.snap) && Array.isArray(record.snap.points)
       ? {

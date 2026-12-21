@@ -228,6 +228,65 @@ describe("buildMotionEvidenceGraph", () => {
     const relativeTracks = relative.tracks;
     expect(relativeTracks.find((track) => track.selector === "html>body>section")!.timelinePositionMs).toBe(0);
     expect(relativeTracks.find((track) => track.selector === "html>body>section>div:nth-of-type(1)")!.timelinePositionMs).toBe(50);
+
+    // A relative timeline whose first child starts at/after the root
+    // timelinePositionMs must keep its local offsets (not subtract root).
+    const lateRelative = buildMotionEvidenceGraph({
+      runtime: {
+        ...emptyRuntime,
+        gsap: [{
+          selector: "html>body>section", scrub: false, pin: false, startPx: 360, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: null, timelinePositionMs: 50,
+          children: [
+            { selector: "html>body>section>div:nth-of-type(1)", startTimeMs: 100, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["clipPath"] },
+            { selector: "html>body>section>div:nth-of-type(2)", startTimeMs: 150, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["opacity"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+      },
+    }).graph;
+    expect(lateRelative.tracks.find((track) => track.selector.endsWith("div:nth-of-type(1)"))!.timelinePositionMs).toBe(100);
+    expect(lateRelative.tracks.find((track) => track.selector.endsWith("div:nth-of-type(2)"))!.timelinePositionMs).toBe(150);
+
+    // The recorder's explicit relative marker wins even when local/global
+    // numbers happen to look absolute.
+    const markedRelative = buildMotionEvidenceGraph({
+      runtime: {
+        ...emptyRuntime,
+        gsap: [{
+          selector: "html>body>section", scrub: false, pin: false, startPx: 360, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: null, timelinePositionMs: 50,
+          childrenTimeBase: "relative",
+          children: [
+            { selector: "html>body>section>div:nth-of-type(1)", startTimeMs: 50, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["clipPath"] },
+            { selector: "html>body>section>div:nth-of-type(2)", startTimeMs: 100, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["opacity"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+      },
+    }).graph;
+    expect(markedRelative.tracks.find((track) => track.selector.endsWith("div:nth-of-type(1)"))!.timelinePositionMs).toBe(50);
+    expect(markedRelative.tracks.find((track) => track.selector.endsWith("div:nth-of-type(2)"))!.timelinePositionMs).toBe(100);
+
+    // Explicitly absolute captures subtract the timeline root even when the
+    // first child starts after it.
+    const markedAbsolute = buildMotionEvidenceGraph({
+      runtime: {
+        ...emptyRuntime,
+        gsap: [{
+          selector: "html>body>section", scrub: false, pin: false, startPx: 360, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: null, timelinePositionMs: 539,
+          childrenTimeBase: "absolute",
+          children: [
+            { selector: "html>body>section>div:nth-of-type(1)", startTimeMs: 589, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["clipPath"] },
+            { selector: "html>body>section>div:nth-of-type(2)", startTimeMs: 639, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["opacity"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+      },
+    }).graph;
+    expect(markedAbsolute.tracks.find((track) => track.selector.endsWith("div:nth-of-type(1)"))!.timelinePositionMs).toBe(50);
+    expect(markedAbsolute.tracks.find((track) => track.selector.endsWith("div:nth-of-type(2)"))!.timelinePositionMs).toBe(100);
   });
 
   it("decomposes WAAPI transform function lists into numeric transform channels", () => {

@@ -252,6 +252,22 @@ describe.skipIf(!available)("macro initial-load capture (Chromium)", () => {
     }
   }, 90_000);
 
+  it("omits text selectors for 65-deep short-tag chains instead of partial paths", async () => {
+    const chain = "<x>".repeat(65) + '<span id="deep">0</span>' + "</x>".repeat(65);
+    const { dir, url } = writeFixture(`<!doctype html><style>body{margin:0}</style>
+      <div id="safe">0</div>${chain}
+      <script>let n=0;setInterval(()=>{document.getElementById("safe").textContent=String(++n);document.getElementById("deep").textContent=String(++n)},40);</script>`);
+    try {
+      const { macro } = await captureMacroMotion(url, { fps: 30, durationMs: 600 });
+      expect(macro.textSamples.length).toBeGreaterThan(0);
+      expect(macro.textSamples.every((sample) => !/(?:>x){12,}/.test(sample.selector))).toBe(true);
+      expect(macro.textAnimations.every((animation) => !/(?:>x){12,}/.test(animation.selector))).toBe(true);
+      expect(JSON.stringify({ textSamples: macro.textSamples, textAnimations: macro.textAnimations })).not.toMatch(/(?:>x){12,}/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   it("returns bounded partial evidence on a hostile main-thread-blocked page", async () => {
     const { dir, url } = writeFixture(`<!doctype html><style>body{margin:0}#curtain{position:fixed;inset:0;background:#e33;animation:c 2s linear forwards}@keyframes c{to{opacity:0}}</style>
       <div id="curtain"></div><div id="count">0</div>
