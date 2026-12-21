@@ -2563,7 +2563,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     let target: any = null;
     try {
       let t = child.targets;
-      if (typeof t === "function") t = t();
+      if (typeof t === "function") t = child.targets();
       if (Array.isArray(t)) target = t.length > 0 ? t[0] : null;
       else target = t;
     } catch {
@@ -2580,7 +2580,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     let startTimeMs = 0;
     try {
       let v = child.startTime;
-      if (typeof v === "function") v = v();
+      if (typeof v === "function") v = child.startTime();
       if (typeof v === "number" && isFinite(v)) {
         startTimeMs = Math.max(0, Math.round(v * 1000 * 100) / 100);
       }
@@ -2590,7 +2590,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     let durationMs: number | null = null;
     try {
       let v = child.duration;
-      if (typeof v === "function") v = v();
+      if (typeof v === "function") v = child.duration();
       if (typeof v === "number" && isFinite(v)) {
         durationMs = Math.max(0, Math.round(v * 1000 * 100) / 100);
       }
@@ -2736,7 +2736,7 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     try {
       if (anim) {
         let st = anim.startTime;
-        if (typeof st === "function") st = st();
+        if (typeof st === "function") st = anim.startTime();
         if (typeof st === "number" && isFinite(st)) {
           timelinePositionMs = Math.max(0, Math.round(st * 1000 * 100) / 100);
         }

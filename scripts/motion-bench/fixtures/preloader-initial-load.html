@@ -5,14 +5,7 @@
 <title>preloader-initial-load</title>
 <style>
   html, body { margin: 0; padding: 0; }
-  body {
-    height: 1200px; background: rgb(248, 250, 252); color: rgb(15, 23, 42); font-family: monospace;
-    animation: ambient 4s ease-in-out infinite alternate;
-  }
-  @keyframes ambient {
-    from { background-color: rgb(248, 250, 252); }
-    to { background-color: rgb(244, 247, 250); }
-  }
+  body { height: 1200px; background: rgb(248, 250, 252); color: rgb(15, 23, 42); font-family: monospace; }
   #page-content { padding: 120px; }
   #preloader {
     position: fixed; inset: 0; z-index: 10; overflow: hidden;
@@ -25,33 +18,20 @@
     60% { opacity: 1; }
     100% { background-color: rgb(30, 41, 59); opacity: 0; }
   }
-  #pre-stripes { position: absolute; inset: 0; display: flex; pointer-events: none; }
-  .stripe {
-    flex: 1; background: rgb(30, 41, 59);
+  #pre-stripes {
+    position: absolute; inset: 0; display: flex; pointer-events: none;
     transform: translateY(0%); transition: transform 420ms ease-out;
   }
-  .stripe:nth-child(2n) { background: rgb(51, 65, 85); }
-  #preloader.run .stripe { transform: translateY(-100%); }
-  .stripe-1 { transition-delay: 0ms; }
-  .stripe-2 { transition-delay: 80ms; }
-  .stripe-3 { transition-delay: 160ms; }
-  .stripe-4 { transition-delay: 240ms; }
-  .stripe-5 { transition-delay: 320ms; }
+  #pre-stripes span { flex: 1; background: rgb(30, 41, 59); }
+  #pre-stripes span:nth-child(2n) { background: rgb(51, 65, 85); }
+  #preloader.run #pre-stripes { transform: translateY(-100%); }
   #pre-title {
     position: relative; z-index: 1; margin: 0;
     font-size: 64px; letter-spacing: 4px; color: rgb(248, 250, 252);
-  }
-  .pre-letter {
-    display: inline-block; opacity: 0; transform: translateY(32px);
+    opacity: 0; transform: translateY(32px);
     transition: opacity 350ms ease-out, transform 350ms ease-out;
   }
-  #preloader.run .pre-letter { opacity: 1; transform: translateY(0px); }
-  .pre-letter:nth-child(1) { transition-delay: 80ms; }
-  .pre-letter:nth-child(2) { transition-delay: 130ms; }
-  .pre-letter:nth-child(3) { transition-delay: 180ms; }
-  .pre-letter:nth-child(4) { transition-delay: 230ms; }
-  .pre-letter:nth-child(5) { transition-delay: 280ms; }
-  .pre-letter:nth-child(6) { transition-delay: 330ms; }
+  #preloader.run #pre-title { opacity: 1; transform: translateY(0px); }
   #pre-mask {
     position: relative; z-index: 1; width: 260px; height: 18px;
     overflow: hidden; border-radius: 9px; background: rgb(30, 41, 59);
@@ -64,30 +44,22 @@
   #preloader.run #pre-mask-line { transform: translateX(0%); }
   #pre-image-stack {
     position: absolute; right: 80px; bottom: 80px; width: 220px; height: 150px;
-  }
-  .pre-card {
-    position: absolute; inset: 0; border-radius: 14px;
     opacity: 0; transform: translateY(40px) scale(0.92);
     transition: opacity 400ms ease-out, transform 400ms ease-out;
   }
-  .pre-card-1 { background: rgb(51, 65, 85); transition-delay: 120ms; }
-  .pre-card-2 { background: rgb(71, 85, 105); transition-delay: 200ms; }
-  .pre-card-3 { background: rgb(100, 116, 139); transition-delay: 280ms; }
-  #preloader.run .pre-card { opacity: 1; transform: translateY(0px) scale(1); }
+  #preloader.run #pre-image-stack { opacity: 1; transform: translateY(0px) scale(1); }
+  .pre-card { position: absolute; inset: 0; border-radius: 14px; }
+  .pre-card-1 { background: rgb(51, 65, 85); transform: translate(18px, 18px); }
+  .pre-card-2 { background: rgb(71, 85, 105); transform: translate(9px, 9px); }
+  .pre-card-3 { background: rgb(100, 116, 139); }
 </style>
 </head>
 <body>
 <div id="preloader" aria-hidden="true">
   <div id="pre-stripes">
-    <span class="stripe stripe-1"></span>
-    <span class="stripe stripe-2"></span>
-    <span class="stripe stripe-3"></span>
-    <span class="stripe stripe-4"></span>
-    <span class="stripe stripe-5"></span>
+    <span></span><span></span><span></span><span></span><span></span>
   </div>
-  <h1 id="pre-title" aria-label="MOTION">
-    <span class="pre-letter">M</span><span class="pre-letter">O</span><span class="pre-letter">T</span><span class="pre-letter"></span><span class="pre-letter"></span><span class="pre-letter"></span>
-  </h1>
+  <h1 id="pre-title" aria-label="MOTION">MOT</h1>
   <div id="pre-mask"><span id="pre-mask-line"></span></div>
   <div id="pre-image-stack">
     <div class="pre-card pre-card-1"></div>
@@ -102,16 +74,10 @@
 <script>
 (function () {
   var preloader = document.getElementById("preloader");
-  var letters = Array.prototype.slice.call(document.querySelectorAll("#pre-title .pre-letter"));
-  var fragments = [
-    ["M", "O", "T", "", "", ""],
-    ["", "", "", "I", "O", "N"],
-    ["M", "O", "T", "I", "O", "N"]
-  ];
+  var title = document.getElementById("pre-title");
+  var fragments = ["MOT", "ION", "MOTION"];
   function setFragment(phase) {
-    for (var i = 0; i < letters.length; i++) {
-      letters[i].textContent = fragments[phase][i];
-    }
+    title.textContent = fragments[phase];
   }
   window.setTimeout(function () {
     preloader.classList.add("run");

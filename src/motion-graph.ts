@@ -786,7 +786,26 @@ function mapRuntimeWaapi(
   channels.splice(MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack);
 
   const rawTiming: Record<string, unknown> = isObject(record.timing) ? record.timing : {};
-  const easing = exactEasingOrUnknown(rawTiming.easing, "runtime-api");
+  let effectiveEasingRaw: unknown = rawTiming.easing;
+  const rawTimingEasing =
+    typeof rawTiming.easing === "string" && rawTiming.easing.trim() ? rawTiming.easing.trim() : null;
+  const keyframeEasings = new Set<string>();
+  for (const rawKf of Array.isArray(record.keyframes) ? record.keyframes : []) {
+    if (!isObject(rawKf)) continue;
+    const kfEase = typeof rawKf.easing === "string" ? rawKf.easing.trim() : "";
+    if (kfEase) keyframeEasings.add(kfEase);
+  }
+  // CSS animations often put ease-out on each keyframe while the effect's
+  // timing.easing reports linear; promote a uniform keyframe easing so timing
+  // metrics see the curve the fixture authored.
+  if (
+    (!rawTimingEasing || /^(?:linear|none)$/i.test(rawTimingEasing)) &&
+    keyframeEasings.size === 1
+  ) {
+    const only = Array.from(keyframeEasings)[0]!;
+    if (!/^(?:linear|none)$/i.test(only)) effectiveEasingRaw = only;
+  }
+  const easing = exactEasingOrUnknown(effectiveEasingRaw, "runtime-api");
   const timing = makeTiming({
     durationMs: rawTiming.durationMs,
     delayMs: rawTiming.delayMs,

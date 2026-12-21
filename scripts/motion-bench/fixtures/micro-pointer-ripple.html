@@ -36,7 +36,7 @@
 <body>
 <main>
   <div id="pointer-zone">
-    <button id="magnet-knob" type="button" data-motion-pointer data-magnetic data-ripple>MAGNET<span id="ripple-ring" aria-hidden="true"></span></button>
+    <div id="magnet-knob" data-motion-pointer data-magnetic data-ripple>MAGNET<span id="ripple-ring" aria-hidden="true"></span></div>
   </div>
 </main>
 <script>
@@ -52,9 +52,13 @@
     var dy = clamp((event.clientY - (rect.top + rect.height / 2)) * 0.25, -18, 18);
     knob.style.transform =
       "translate(" + dx.toFixed(2) + "px, " + dy.toFixed(2) + "px) scale(1.06)";
+    ring.classList.remove("active");
+    void ring.offsetWidth;
+    ring.classList.add("active");
   });
   knob.addEventListener("pointerleave", function () {
     knob.style.transform = "translate(0px, 0px) scale(1)";
+    ring.classList.remove("active");
   });
   knob.addEventListener("pointerdown", function () {
     ring.classList.remove("active");

@@ -1,7 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ANIMWEB_TYPES, MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
+import {
+  ANIMWEB_TYPES,
+  MOTION_BENCH_VIEWPORT,
+  MOTION_FIXTURE_CORPUS,
+} from "../scripts/motion-bench/corpus.js";
 import { structuralSelectorPath } from "../scripts/motion-bench/selectors.js";
 
 const EXPECTED_ANIMWEB_TYPES = [
@@ -42,6 +46,7 @@ const EXPECTED_ANIMWEB_TYPES = [
 
 const FIXTURE_ROOT = join(process.cwd(), "scripts/motion-bench/fixtures");
 const readFixture = (file: string): string => readFileSync(join(FIXTURE_ROOT, file), "utf8");
+const fixtureById = (id: string) => MOTION_FIXTURE_CORPUS.find((f) => f.id === id)!;
 
 describe("motion benchmark corpus", () => {
   it("is self-contained, mapped to all 33 AnimWeb-Bench types, and covers mechanisms", () => {
@@ -75,6 +80,17 @@ describe("motion benchmark corpus", () => {
     }
   });
 
+  it("encodes the desktop viewport and documents it in every fixture note", () => {
+    expect(MOTION_BENCH_VIEWPORT).toEqual({ width: 1440, height: 900 });
+    for (const fixture of MOTION_FIXTURE_CORPUS) {
+      expect(fixture.notes, fixture.id).toContain("1440x900");
+    }
+    for (const fixture of MOTION_FIXTURE_CORPUS) {
+      if ((fixture.expected.triggers ?? []).length === 0 && (fixture.expected.tracks ?? []).length === 0) continue;
+      expect(fixture.notes, fixture.id).toMatch(/px range|range|scroll|viewport/i);
+    }
+  });
+
   it("keeps every fixture offline and free of remote resources or network APIs", () => {
     for (const fixture of MOTION_FIXTURE_CORPUS) {
       const html = readFixture(fixture.file);
@@ -87,12 +103,130 @@ describe("motion benchmark corpus", () => {
     }
   });
 
+  it("has no infinite or indefinite animations left in any fixture", () => {
+    for (const fixture of MOTION_FIXTURE_CORPUS) {
+      const html = readFixture(fixture.file);
+      expect(html, fixture.file).not.toMatch(/\binfinite\b/i);
+      expect(html, fixture.file).not.toMatch(/\bindefinite\b/i);
+      expect(html, fixture.file).not.toMatch(/repeatCount\s*=\s*["']indefinite/i);
+      expect(html, fixture.file).not.toMatch(/animation-iteration-count\s*:\s*infinite/i);
+      if (/repeatCount\s*=/.test(html)) {
+        expect(html, fixture.file).toMatch(/repeatCount\s*=\s*["'](?:1|\d+)["']/);
+      }
+    }
+  });
+
+  it("declares every expected captured track with concrete ground truth", () => {
+    const expectedTrackTargets: Record<string, number> = {
+      "css-scroll-translation": 2,
+      "gsap-pin-snap-stagger": 9,
+      "gsap-enter-reveal": 6,
+      "waapi-hybrid": 1,
+      "js-raf-scroll": 1,
+      "intersection-enter": 2,
+      "inner-scroller": 1,
+      "lenis-like-smooth-scroll": 1,
+      "text-counter-scramble": 0,
+      "svg-line-morph": 1,
+      "canvas-visual-fallback": 0,
+      "micro-hover": 0,
+      "micro-focus-active": 0,
+      "micro-pointer-ripple": 0,
+      "view-transition": 0,
+      "reduced-motion": 1,
+      "grid-tile-3d": 3,
+      "preloader-initial-load": 5,
+    };
+    for (const [id, count] of Object.entries(expectedTrackTargets)) {
+      const fixture = fixtureById(id);
+      expect(fixture, id).toBeTruthy();
+      const declared = (fixture.expected.triggers ?? []).length + (fixture.expected.tracks ?? []).length;
+      expect(declared, id).toBe(count);
+      const queries = [
+        ...(fixture.expected.triggers ?? []),
+        ...(fixture.expected.tracks ?? []),
+      ].map((t) => t.query);
+      expect(new Set(queries).size, `${id} duplicate track/trigger query`).toBe(queries.length);
+    }
+    const pin = fixtureById("gsap-pin-snap-stagger");
+    expect(pin.expected.triggers).toHaveLength(1);
+    expect(pin.expected.triggers![0]).toMatchObject({
+      query: "#pin-stage",
+      kind: "scrub",
+      startPx: 700,
+      endPx: 1600,
+      pin: true,
+      snap: true,
+      snapPoints: [0, 0.25, 0.5, 0.75, 1],
+      durationMs: 1000,
+      easing: "none",
+    });
+    expect(pin.expected.tracks!.map((t) => t.query)).toEqual([
+      "#pin-title",
+      "#pin-mask",
+      "#pin-blur",
+      "#pin-depth",
+      "#tile-1",
+      "#tile-2",
+      "#tile-3",
+      "#tile-4",
+    ]);
+    expect(pin.notes).toMatch(/pin-spacer/);
+
+    const enter = fixtureById("gsap-enter-reveal");
+    expect(enter.expected.triggers![0]).toMatchObject({
+      query: "#reveal-stage",
+      kind: "enter",
+      startPx: 360,
+      endPx: 900,
+      durationMs: 600,
+      easing: "power2.out",
+    });
+    expect(enter.expected.tracks!.map((t) => t.query)).toEqual([
+      "#reveal-mask",
+      "#reveal-tile-1",
+      "#reveal-tile-2",
+      "#reveal-tile-3",
+      "#reveal-tile-4",
+    ]);
+
+    for (const id of ["waapi-hybrid", "preloader-initial-load"]) {
+      const loadTrigger = fixtureById(id).expected.triggers![0]!;
+      expect(loadTrigger.kind, id).toBe("enter");
+      expect(loadTrigger.startPx, id).toBe(0);
+      expect(loadTrigger.endPx, id).toBe(0);
+      expect(loadTrigger.easing, id).toBeTruthy();
+      expect(loadTrigger.durationMs, id).toBeGreaterThan(0);
+    }
+    expect(fixtureById("preloader-initial-load").expected.tracks).toHaveLength(4);
+    expect(fixtureById("grid-tile-3d").expected.tracks!.map((t) => t.query)).toEqual([
+      "#image-stack",
+      "#twinkle-layer",
+    ]);
+    const inner = fixtureById("inner-scroller").expected.triggers![0]!;
+    expect(inner).toMatchObject({
+      query: "#inner-card",
+      startPx: 0,
+      endPx: 1200,
+      pin: true,
+      scrollMode: "element",
+      scrollRootQuery: "#scroller",
+    });
+    expect(fixtureById("lenis-like-smooth-scroll").expected.smoothScroll).toBe(true);
+    expect(fixtureById("reduced-motion").expected.reducedMotion).toBe("none");
+  });
+
   it("declares resolvable ground truth with concrete ranges, timings, channels, actions and renderers", () => {
     for (const fixture of MOTION_FIXTURE_CORPUS) {
       const html = readFixture(fixture.file);
+      const trackGroundTruth = [
+        ...(fixture.expected.triggers ?? []),
+        ...(fixture.expected.tracks ?? []),
+      ];
       const queries = [
-        ...(fixture.expected.triggers ?? []).map((t) => t.query),
+        ...trackGroundTruth.map((t) => t.query),
         ...(fixture.expected.interactions ?? []).map((i) => i.query),
+        ...(fixture.expected.interactions ?? []).flatMap((i) => (i.triggerQuery ? [i.triggerQuery] : [])),
         ...(fixture.expected.textAnimations ?? []).map((t) => t.query),
         ...(fixture.expected.visualTracks ?? []).map((v) => v.query),
       ];
@@ -109,7 +243,7 @@ describe("motion benchmark corpus", () => {
           fixture.expected.visualTracks !== undefined,
         fixture.id,
       ).toBe(true);
-      for (const trigger of fixture.expected.triggers ?? []) {
+      for (const trigger of trackGroundTruth) {
         expect(["scrub", "enter"], fixture.id).toContain(trigger.kind);
         expect(typeof trigger.startPx, fixture.id).toBe("number");
         expect(typeof trigger.endPx, fixture.id).toBe("number");
@@ -120,6 +254,17 @@ describe("motion benchmark corpus", () => {
         if (trigger.kind === "scrub") expect(trigger.startPx!, fixture.id).toBeLessThan(trigger.endPx!);
         if (trigger.tolerancePx !== undefined) expect(trigger.tolerancePx, fixture.id).toBeGreaterThan(0);
         if (trigger.durationMs !== undefined) expect(trigger.durationMs, fixture.id).toBeGreaterThan(0);
+        if (trigger.easing !== undefined) expect(trigger.easing.length, fixture.id).toBeGreaterThan(0);
+        if (trigger.snap === true) {
+          expect(Array.isArray(trigger.snapPoints), `${fixture.id} ${trigger.query}`).toBe(true);
+          const points = trigger.snapPoints!;
+          expect(points.length, fixture.id).toBeGreaterThanOrEqual(2);
+          expect(points, fixture.id).toEqual([...points].sort((a, b) => a - b));
+          expect(points[0], fixture.id).toBeGreaterThanOrEqual(0);
+          expect(points[points.length - 1], fixture.id).toBeLessThanOrEqual(1);
+        } else if (trigger.snapPoints !== undefined) {
+          throw new Error(`${fixture.id} ${trigger.query} has snapPoints without snap:true`);
+        }
         for (const channel of trigger.channels ?? []) {
           expect(channel.property.length, fixture.id).toBeGreaterThan(0);
           expect(channel.samples.length, fixture.id).toBeGreaterThanOrEqual(2);
@@ -162,6 +307,40 @@ describe("motion benchmark corpus", () => {
     }
   });
 
+  it("keeps micro queries on the changed target with explicit triggerQuery and no duplicate interactions", () => {
+    for (const fixture of MOTION_FIXTURE_CORPUS) {
+      const interactions = fixture.expected.interactions ?? [];
+      const keys = interactions.map((i) => `${i.action}|${i.query}|${i.pseudo ?? ""}`);
+      expect(new Set(keys).size, fixture.id).toBe(keys.length);
+      for (const interaction of interactions) {
+        expect(interaction.props.length, `${fixture.id} ${interaction.query}`).toBeGreaterThan(0);
+        if (interaction.query.includes(" ")) {
+          expect(interaction.triggerQuery, `${fixture.id} ${interaction.query}`).toBeTruthy();
+          expect(interaction.triggerQuery!.includes(" "), `${fixture.id} ${interaction.query}`).toBe(false);
+        }
+      }
+    }
+    const hover = fixtureById("micro-hover").expected.interactions!;
+    expect(hover.map((i) => `${i.action}:${i.query}:${i.pseudo ?? ""}`)).toEqual([
+      "hover:#hover-card:",
+      "hover:#hover-card:::before",
+      "hover:#hover-card:::after",
+      "hover:#hover-card span:",
+    ]);
+    const focus = fixtureById("micro-focus-active").expected.interactions!;
+    expect(focus.some((i) => i.query === "#toggle-button span" && i.triggerQuery === "#toggle-button" && i.action === "toggle")).toBe(true);
+    expect(focus.some((i) => i.query === "#toggle-button span" && i.triggerQuery === "#toggle-button" && i.action === "click")).toBe(true);
+    expect(focus.some((i) => i.action === "toggle" && i.query === "#toggle-button" && !i.pseudo)).toBe(false);
+    const pointer = fixtureById("micro-pointer-ripple").expected.interactions!;
+    expect(pointer.some((i) => i.action === "pointer-path" && i.query === "#magnet-knob span" && i.triggerQuery === "#magnet-knob")).toBe(true);
+    expect(pointer.some((i) => i.action === "click")).toBe(false);
+    const vt = fixtureById("view-transition").expected.interactions!;
+    expect(vt.map((i) => `${i.action}:${i.query}`)).toEqual([
+      "focus-visible:#vt-card",
+      "click:#vt-card",
+    ]);
+  });
+
   it("covers all ground-truth feature categories and fixture-specific hooks", () => {
     const fixtures = MOTION_FIXTURE_CORPUS;
     const textKinds = new Set(fixtures.flatMap((f) => (f.expected.textAnimations ?? []).map((t) => t.kind)));
@@ -194,9 +373,12 @@ describe("motion benchmark corpus", () => {
       fixtures.some((f) => f.expected.triggers?.some((t) => t.easing !== undefined && t.durationMs !== undefined)),
     ).toBe(true);
 
-    const pointer = fixtures.find((f) => f.id === "micro-pointer-ripple");
-    expect(pointer).toBeTruthy();
-    expect(readFixture(pointer!.file)).toContain("data-motion-pointer");
+    const textQueries = fixtureById("text-counter-scramble").expected.textAnimations!.map((t) => t.query);
+    expect(new Set(textQueries).size).toBe(textQueries.length);
+    expect(textQueries).toEqual(["#counter", "#scramble", "#typewriter", "#substitution", "#fragmentation"]);
+
+    const pointer = fixtureById("micro-pointer-ripple");
+    expect(readFixture(pointer.file)).toContain("data-motion-pointer");
 
     const reduced = readFixture("reduced-motion.html");
     expect(reduced).toMatch(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
@@ -212,14 +394,22 @@ describe("motion benchmark corpus", () => {
     for (const id of ["counter", "scramble", "typewriter", "substitution", "fragmentation"]) {
       expect(textFixture).toContain(`id="${id}"`);
     }
-    expect(readFixture("canvas-visual-fallback.html")).toContain("getContext(\"2d\")");
+    const canvasFixture = readFixture("canvas-visual-fallback.html");
+    expect(canvasFixture).toContain("getContext(\"2d\")");
+    expect(canvasFixture).toContain("var DURATION = 500");
     expect(readFixture("micro-hover.html")).toMatch(/:hover/);
     expect(readFixture("micro-hover.html")).toMatch(/::before|::after/);
     expect(readFixture("micro-focus-active.html")).toContain(":focus-visible");
     expect(readFixture("micro-focus-active.html")).toContain(":active");
     expect(readFixture("view-transition.html")).toContain("startViewTransition");
-    expect(readFixture("preloader-initial-load.html")).toContain("preloader");
+    const preloaderFixture = readFixture("preloader-initial-load.html");
+    expect(preloaderFixture).toContain("preloader");
+    expect(preloaderFixture).not.toMatch(/ambient/);
+    expect(readFixture("grid-tile-3d.html")).not.toMatch(/twinkle-1|@keyframes twinkle/);
+    const svgFixture = readFixture("svg-line-morph.html");
+    expect(svgFixture).not.toMatch(/repeatCount="indefinite"/);
     expect(readFixture("inner-scroller.html")).toContain("overflow-y: auto");
+    expect(readFixture("waapi-hybrid.html")).not.toMatch(/ambient/);
   });
 });
 

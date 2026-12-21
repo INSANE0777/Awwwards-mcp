@@ -168,6 +168,120 @@ const decompose2d = (a: number, b: number, c: number, d: number, e: number, f: n
   return vars;
 };
 
+const parseLengthPx = (raw: string): number | null => {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?$/i.exec(raw.trim());
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) ? n : null;
+};
+const parseUnitlessNumber = (raw: string): number | null => {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)$/i.exec(raw.trim());
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) ? n : null;
+};
+const parseAngleDeg = (raw: string): number | null => {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|turn|grad)?$/i.exec(
+    raw.trim(),
+  );
+  if (!match) return null;
+  const n = Number(match[1]);
+  if (!Number.isFinite(n)) return null;
+  const unit = (match[2] || "deg").toLowerCase();
+  if (unit === "rad") return (n * 180) / Math.PI;
+  if (unit === "turn") return n * 360;
+  if (unit === "grad") return n * 0.9;
+  return n;
+};
+const multiplyAffine2d = (m: number[], f: number[]): number[] => [
+  m[0]! * f[0]! + m[2]! * f[1]!,
+  m[1]! * f[0]! + m[3]! * f[1]!,
+  m[0]! * f[2]! + m[2]! * f[3]!,
+  m[1]! * f[2]! + m[3]! * f[3]!,
+  m[0]! * f[4]! + m[2]! * f[5]! + m[4]!,
+  m[1]! * f[4]! + m[3]! * f[5]! + m[5]!,
+];
+// Parses common 2D CSS transform function lists into a single affine matrix,
+// then reuses decompose2d so WAAPI string keyframes yield numeric transform
+// channels. Unknown/3D functions return null and stay verbatim.
+const parseTransformFunctionList = (raw: string): GsapVars | null => {
+  const source = raw.trim();
+  let composed = [1, 0, 0, 1, 0, 0];
+  let index = 0;
+  let count = 0;
+  while (index < source.length) {
+    while (index < source.length && /\s/.test(source.charAt(index))) index++;
+    if (index >= source.length) break;
+    const nameMatch = /^([A-Za-z][A-Za-z0-9]*)\(/.exec(source.slice(index));
+    if (!nameMatch) return null;
+    const name = nameMatch[1]!.toLowerCase();
+    const open = index + nameMatch[0].length;
+    const close = source.indexOf(")", open);
+    if (close === -1) return null;
+    const argText = source.slice(open, close);
+    if (argText.indexOf("(") !== -1) return null;
+    const args = argText.trim() === "" ? [] : argText.split(",").map((s) => s.trim());
+    if (args.length === 0 || args.some((arg) => !arg)) return null;
+    let fn: number[] | null = null;
+    if (name === "translate" || name === "translate3d") {
+      if (name === "translate" ? args.length > 2 : args.length !== 3) return null;
+      const tx = parseLengthPx(args[0]!);
+      const ty = args.length > 1 ? parseLengthPx(args[1]!) : 0;
+      const tz = args.length > 2 ? parseLengthPx(args[2]!) : 0;
+      if (tx === null || ty === null || tz === null || Math.abs(tz) > 1e-9) return null;
+      fn = [1, 0, 0, 1, tx, ty];
+    } else if (name === "translatex" || name === "translatey") {
+      if (args.length !== 1) return null;
+      const value = parseLengthPx(args[0]!);
+      if (value === null) return null;
+      fn = name === "translatex" ? [1, 0, 0, 1, value, 0] : [1, 0, 0, 1, 0, value];
+    } else if (name === "scale" || name === "scale3d") {
+      if (name === "scale" ? args.length > 2 : args.length !== 3) return null;
+      const sx = parseUnitlessNumber(args[0]!);
+      const sy = args.length > 1 ? parseUnitlessNumber(args[1]!) : sx;
+      const sz = args.length > 2 ? parseUnitlessNumber(args[2]!) : 1;
+      if (sx === null || sy === null || sz === null || Math.abs(sz - 1) > 1e-9) return null;
+      fn = [sx, 0, 0, sy, 0, 0];
+    } else if (name === "scalex" || name === "scaley") {
+      if (args.length !== 1) return null;
+      const value = parseUnitlessNumber(args[0]!);
+      if (value === null) return null;
+      fn = name === "scalex" ? [value, 0, 0, 1, 0, 0] : [1, 0, 0, value, 0, 0];
+    } else if (name === "rotate" || name === "rotatez") {
+      if (args.length !== 1) return null;
+      const angle = parseAngleDeg(args[0]!);
+      if (angle === null) return null;
+      const rad = (angle * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      fn = [cos, sin, -sin, cos, 0, 0];
+    } else if (name === "skew" || name === "skewx" || name === "skewy") {
+      if (name === "skew" ? args.length > 2 : args.length !== 1) return null;
+      const ax = name === "skewy" ? 0 : parseAngleDeg(args[0]!);
+      const ay =
+        name === "skewy"
+          ? parseAngleDeg(args[0]!)
+          : args.length > 1
+            ? parseAngleDeg(args[1]!)
+            : 0;
+      if (ax === null || ay === null) return null;
+      fn = [
+        1,
+        Math.tan((ay * Math.PI) / 180),
+        Math.tan((ax * Math.PI) / 180),
+        1,
+        0,
+        0,
+      ];
+    }
+    if (!fn) return null;
+    composed = multiplyAffine2d(composed, fn);
+    count++;
+    index = close + 1;
+  }
+  if (count === 0) return null;
+  return decompose2d(composed[0]!, composed[1]!, composed[2]!, composed[3]!, composed[4]!, composed[5]!);
+};
 const parseTransform = (raw: string): GsapVars | null => {
   const matrix = /^matrix\(([^)]*)\)$/i.exec(raw);
   if (matrix) {
@@ -199,7 +313,7 @@ const parseTransform = (raw: string): GsapVars | null => {
     if (!planar) return { transform: raw };
     return decompose2d(n[0]!, n[1]!, n[4]!, n[5]!, n[12]!, n[13]!);
   }
-  return null;
+  return parseTransformFunctionList(raw);
 };
 
 /**

@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   installMotionRecorder,
@@ -36,6 +38,52 @@ describe.skipIf(!available)("motion recorder (Chromium)", () => {
       expect(hostile.opaque.workers).toBeGreaterThanOrEqual(1);
       expect(hostile.opaque.offscreenCanvases).toBeGreaterThanOrEqual(1);
       await session.dispose();
+    } finally { await browser.close(); }
+  }, 60_000);
+
+  it("reads real GSAP ScrollTrigger children/timing with bound methods", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const fixturesDir = join(process.cwd(), "scripts/motion-bench/fixtures");
+      const gsapPath = join(process.cwd(), "node_modules/gsap/dist/gsap.min.js");
+      const scrollTriggerPath = join(process.cwd(), "node_modules/gsap/dist/ScrollTrigger.min.js");
+      const readFixture = async (name: string) => {
+        const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        await page.addInitScript({ path: gsapPath });
+        await page.addInitScript({ path: scrollTriggerPath });
+        const session = await installMotionRecorder(page, { cdp: false });
+        await page.goto(pathToFileURL(join(fixturesDir, name)).href, { waitUntil: "load" });
+        await page.waitForTimeout(100);
+        const capture = await session.read();
+        await session.dispose();
+        await page.close();
+        return capture;
+      };
+
+      const enter = await readFixture("gsap-enter-reveal.html");
+      const enterRow = enter.gsap[0];
+      expect(enterRow, JSON.stringify(enter.limitations)).toBeTruthy();
+      expect(enterRow!.children.length).toBeGreaterThanOrEqual(3);
+      expect(
+        enterRow!.children.some((child) => child.durationMs === 600 && child.ease === "power2.out"),
+        JSON.stringify(enterRow!.children),
+      ).toBe(true);
+      expect(enterRow!.children.every((child) => child.selector.length > 0)).toBe(true);
+      expect(enter.limitations.join(" ")).not.toMatch(/GSAP child .* probe failed/);
+
+      const pin = await readFixture("gsap-pin-snap-stagger.html");
+      const pinRow = pin.gsap[0];
+      expect(pinRow, JSON.stringify(pin.limitations)).toBeTruthy();
+      expect(pinRow!.children.length).toBeGreaterThanOrEqual(6);
+      expect(
+        pinRow!.children.some((child) => child.durationMs === 1000 && child.ease === "none"),
+        JSON.stringify(pinRow!.children),
+      ).toBe(true);
+      expect(pinRow!.snap?.points).toEqual([0, 0.25, 0.5, 0.75, 1]);
+      expect(pinRow!.pin).toBe(true);
+      expect(pinRow!.scrub).toBe(true);
+      expect(pin.limitations.join(" ")).not.toMatch(/GSAP child .* probe failed/);
     } finally { await browser.close(); }
   }, 60_000);
 

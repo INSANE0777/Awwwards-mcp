@@ -19,32 +19,28 @@
     width: 160px; height: 160px; display: flex; align-items: center; justify-content: center;
     background: linear-gradient(135deg, rgb(37, 99, 235), rgb(14, 165, 233));
     border-radius: 16px; font-size: 28px; font-weight: 700;
-    opacity: 0.35; transform: translateZ(-180px) rotateY(0deg);
-    transform-style: preserve-3d; backface-visibility: visible;
+    box-shadow: 0 12px 24px rgba(2, 6, 23, 0.45);
   }
   #image-stack {
     position: absolute; top: 0; right: 0; width: 220px; height: 280px;
     perspective: 700px;
+    opacity: 0.2; transform: translateY(60px) scale(0.9);
   }
   .stack-card {
     position: absolute; inset: 0; border-radius: 16px;
     display: flex; align-items: center; justify-content: center; font-size: 40px;
-    opacity: 0.2; transform: translateY(60px) scale(0.9);
   }
-  .stack-card:nth-child(1) { background: rgb(51, 65, 85); }
-  .stack-card:nth-child(2) { background: rgb(71, 85, 105); }
+  .stack-card:nth-child(1) { background: rgb(51, 65, 85); transform: translate(18px, 18px); }
+  .stack-card:nth-child(2) { background: rgb(71, 85, 105); transform: translate(9px, 9px); }
   .stack-card:nth-child(3) { background: rgb(100, 116, 139); }
-  .twinkle {
-    position: absolute; width: 14px; height: 14px; border-radius: 50%;
-    background: rgb(253, 224, 71);
-    animation: twinkle 900ms ease-in-out 0s 2 alternate both;
-  }
-  .twinkle-1 { left: 240px; top: 380px; }
-  .twinkle-2 { left: 420px; top: 430px; animation-delay: 150ms; }
-  .twinkle-3 { left: 600px; top: 380px; animation-delay: 300ms; }
-  @keyframes twinkle {
-    from { opacity: 0.2; transform: scale(0.8); }
-    to { opacity: 1; transform: scale(1.2); }
+  #twinkle-layer {
+    position: absolute; left: 0; top: 360px; width: 640px; height: 140px;
+    background:
+      radial-gradient(circle at 12% 40%, rgb(253, 224, 71) 0 6px, transparent 7px),
+      radial-gradient(circle at 42% 70%, rgb(253, 224, 71) 0 4px, transparent 5px),
+      radial-gradient(circle at 74% 30%, rgb(253, 224, 71) 0 7px, transparent 8px),
+      radial-gradient(circle at 92% 64%, rgb(253, 224, 71) 0 5px, transparent 6px);
+    opacity: 0.2;
   }
 </style>
 </head>
@@ -62,16 +58,14 @@
       <div class="stack-card">B</div>
       <div class="stack-card">C</div>
     </div>
-    <span class="twinkle twinkle-1"></span>
-    <span class="twinkle twinkle-2"></span>
-    <span class="twinkle twinkle-3"></span>
+    <div id="twinkle-layer" aria-hidden="true"></div>
   </section>
 </main>
 <script>
 (function () {
   var grid = document.getElementById("tile-grid");
-  var tiles = Array.prototype.slice.call(document.querySelectorAll(".tile"));
-  var stack = Array.prototype.slice.call(document.querySelectorAll(".stack-card"));
+  var stack = document.getElementById("image-stack");
+  var twinkle = document.getElementById("twinkle-layer");
   var queued = false;
   function clamp01(value) {
     return value < 0 ? 0 : value > 1 ? 1 : value;
@@ -81,19 +75,10 @@
     var p = clamp01((window.scrollY - 500) / 600);
     grid.style.transform =
       "translateY(" + (80 - 80 * p).toFixed(2) + "px) scale(" + (0.9 + 0.1 * p).toFixed(4) + ")";
-    for (var i = 0; i < tiles.length; i++) {
-      var local = clamp01((p - i * 0.06) / 0.82);
-      tiles[i].style.transform =
-        "translateZ(" + (-180 + 180 * local).toFixed(2) + "px) rotateY(" +
-        (local * 180).toFixed(2) + "deg)";
-      tiles[i].style.opacity = String(0.35 + 0.65 * local);
-    }
-    for (var s = 0; s < stack.length; s++) {
-      var sl = clamp01((p - s * 0.08) / 0.84);
-      stack[s].style.transform =
-        "translateY(" + ((1 - sl) * 60).toFixed(2) + "px) scale(" + (0.9 + 0.1 * sl).toFixed(4) + ")";
-      stack[s].style.opacity = String(0.2 + 0.8 * sl);
-    }
+    stack.style.transform =
+      "translateY(" + ((1 - p) * 60).toFixed(2) + "px) scale(" + (0.9 + 0.1 * p).toFixed(4) + ")";
+    stack.style.opacity = String(0.2 + 0.8 * p);
+    twinkle.style.opacity = String(0.2 + 0.8 * p);
   }
   window.addEventListener("scroll", function () {
     if (!queued) {

@@ -7,11 +7,12 @@
   html, body { margin: 0; padding: 0; height: 100%; }
   body { background: rgb(244, 244, 245); color: rgb(17, 24, 39); font-family: monospace; }
   main { padding: 80px; }
-  button {
+  #focus-button, #press-button, #toggle-button {
     display: block; width: 280px; margin-bottom: 24px; padding: 16px;
     font: inherit; font-size: 18px; text-align: left; cursor: pointer;
     background-color: rgb(255, 255, 255); color: rgb(17, 24, 39);
     border: 2px solid rgb(203, 213, 225); border-radius: 10px;
+    box-sizing: border-box;
   }
   #focus-button {
     outline: 0 solid transparent;
@@ -54,8 +55,8 @@
 </head>
 <body>
 <main>
-  <button id="focus-button" type="button">Focus me</button>
-  <button id="press-button" type="button">Press me</button>
+  <div id="focus-button" tabindex="0">Focus me</div>
+  <div id="press-button">Press me</div>
   <button id="toggle-button" type="button" aria-expanded="false">Toggle panel<span id="toggle-panel">Accordion content</span></button>
 </main>
 <script>

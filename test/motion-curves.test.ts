@@ -130,11 +130,37 @@ describe("decomposeTransformChannels", () => {
     });
   });
 
+  it("decomposes common 2D transform function lists into numeric channels", () => {
+    expect(decomposeTransformChannels("translateX(10px)")).toEqual({
+      "transform.x": 10,
+      "transform.y": 0,
+      "transform.scaleX": 1,
+      "transform.scaleY": 1,
+      "transform.rotate": 0,
+      "transform.skewX": 0,
+    });
+    expect(decomposeTransformChannels("translateX(-80px) scale(1.2)")).toMatchObject({
+      "transform.x": -80,
+      "transform.y": 0,
+      "transform.scaleX": 1.2,
+      "transform.scaleY": 1.2,
+      "transform.rotate": 0,
+    });
+    expect(decomposeTransformChannels("translateY(20px) scale(2) rotate(45deg)")).toMatchObject({
+      "transform.x": 0,
+      "transform.y": 20,
+      "transform.scaleX": 2,
+      "transform.scaleY": 2,
+      "transform.rotate": 45,
+    });
+  });
+
   it("preserves genuine 3D and unparseable transforms verbatim, null for empty/non-string", () => {
     const matrix3d = "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 10, 1)";
     expect(decomposeTransformChannels(matrix3d)).toEqual({ transform: matrix3d });
     expect(decomposeTransformChannels("matrix(1, 2, 3)")).toEqual({ transform: "matrix(1, 2, 3)" });
-    expect(decomposeTransformChannels("translateX(10px)")).toEqual({ transform: "translateX(10px)" });
+    expect(decomposeTransformChannels("translateZ(10px)")).toEqual({ transform: "translateZ(10px)" });
+    expect(decomposeTransformChannels("rotateX(45deg)")).toEqual({ transform: "rotateX(45deg)" });
     expect(decomposeTransformChannels("")).toBeNull();
     expect(decomposeTransformChannels("   ")).toBeNull();
     expect(decomposeTransformChannels(null as any)).toBeNull();

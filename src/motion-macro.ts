@@ -1162,9 +1162,22 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       rectSels.push(sel);
     }
 
+    function isLeafTextElement(el: any): boolean {
+      try {
+        if (typeof el.childElementCount === "number") return el.childElementCount <= 0;
+        const kids = el.children;
+        return !kids || Number(kids.length) === 0;
+      } catch {
+        return false;
+      }
+    }
+
     function addTextEl(el: any): boolean {
       if (state._textCapHit) return false;
       if (!el || el.nodeType !== 1) return false;
+      // Only leaf text nodes are text-animation targets; ancestor containers
+      // are skipped so they never duplicate descendant changes as extra tracks.
+      if (!isLeafTextElement(el)) return false;
       if (containsSensitive(el)) return false;
       const tag = String(el.tagName || "").toLowerCase();
       if (tag === "html" || tag === "body" || tag === "head" || tag === "svg" || tag === "path") return false;

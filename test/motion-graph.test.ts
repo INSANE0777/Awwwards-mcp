@@ -78,6 +78,71 @@ describe("buildMotionEvidenceGraph", () => {
     expect(blank.gaps).toEqual(expect.arrayContaining(["unmeasured-easing", "unmeasured-duration"]));
   });
 
+  it("promotes a uniform non-linear keyframe easing when WAAPI timing easing is linear", () => {
+    const base = {
+      gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+      opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+    };
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        ...base,
+        waapi: [
+          {
+            selector: "html>body>div:nth-of-type(1)", tag: "div", animationName: "curtain",
+            keyframes: [
+              { offset: 0, easing: "ease-out", props: { opacity: "1", backgroundColor: "rgb(1, 2, 3)" } },
+              { offset: 0.6, easing: "ease-out", props: { opacity: "1" } },
+              { offset: 1, easing: "ease-out", props: { opacity: "0", backgroundColor: "rgb(4, 5, 6)" } },
+            ],
+            timing: { durationMs: 900, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "linear" },
+            timeline: "document", timelineRange: null, pseudoElement: null, playState: null,
+          },
+          {
+            selector: "html>body>div:nth-of-type(2)", tag: "div", animationName: "mixed",
+            keyframes: [
+              { offset: 0, easing: "ease-in", props: { opacity: "0" } },
+              { offset: 1, easing: "ease-out", props: { opacity: "1" } },
+            ],
+            timing: { durationMs: 400, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "linear" },
+            timeline: "document", timelineRange: null, pseudoElement: null, playState: null,
+          },
+        ],
+      },
+    });
+    const curtain = graph.tracks.find((t) => t.selector === "html>body>div:nth-of-type(1)")!;
+    expect(curtain.timing.easing).toMatchObject({ normalized: "ease-out", source: "exact" });
+    const curtainTrigger = graph.triggers.find((t) => t.selector === "html>body>div:nth-of-type(1)")!;
+    expect(curtainTrigger.timing.easing.normalized).toBe("ease-out");
+    expect(curtainTrigger.kind).toBe("animation");
+    expect(curtainTrigger.range).toBeNull();
+    const mixed = graph.tracks.find((t) => t.selector === "html>body>div:nth-of-type(2)")!;
+    expect(mixed.timing.easing).toMatchObject({ normalized: "linear", source: "exact" });
+  });
+
+  it("decomposes WAAPI transform function lists into numeric transform channels", () => {
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [{
+          selector: "html>body>main>div:nth-of-type(1)", tag: "div", animationName: null,
+          keyframes: [
+            { offset: 0, easing: "linear", props: { opacity: "0", transform: "translateX(-80px) scale(1.2)" } },
+            { offset: 1, easing: "linear", props: { opacity: "1", transform: "translateX(0px) scale(0.9)" } },
+          ],
+          timing: { durationMs: 600, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "linear" },
+          timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+        }],
+        gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const track = graph.tracks.find((t) => t.selector === "html>body>main>div:nth-of-type(1)")!;
+    const props = track.channels.map((c) => c.property);
+    expect(props).toEqual(expect.arrayContaining(["transform.x", "transform.y", "transform.scaleX", "transform.scaleY", "transform.rotate"]));
+    expect(track.channels.find((c) => c.property === "transform.x")!.keyframes.map((k) => k.value)).toEqual([-80, 0]);
+    expect(track.channels.find((c) => c.property === "transform.scaleX")!.keyframes.map((k) => k.value)).toEqual([1.2, 0.9]);
+    expect(track.channels.find((c) => c.property === "transform.scaleY")!.keyframes.map((k) => k.value)).toEqual([1.2, 0.9]);
+  });
+
   it("maps runtime WAAPI/GSAP, timeline stagger grouping, CDP attach/enrich and renderers", () => {
     const { graph } = buildMotionEvidenceGraph({
       runtime: {

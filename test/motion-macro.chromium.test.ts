@@ -193,6 +193,25 @@ describe.skipIf(!available)("macro initial-load capture (Chromium)", () => {
     }
   }, 90_000);
 
+  it("emits text animations only for leaf changed elements, not ancestor containers", async () => {
+    const { dir, url } = writeFixture(`<!doctype html><style>body{margin:0}</style>
+      <div id="wrap"><span id="leaf">0</span></div>
+      <div id="wrap2"><span id="leaf2">0</span></div>
+      <script>let n=0;setInterval(()=>{document.getElementById("leaf").textContent=String(++n);document.getElementById("leaf2").textContent=String(++n)},40);</script>`);
+    try {
+      const { macro, graph } = await captureMacroMotion(url, { fps: 30, durationMs: 800 });
+      expect(macro.textAnimations.length).toBeGreaterThanOrEqual(1);
+      expect(macro.textAnimations.every((t) => t.kind === "counter")).toBe(true);
+      expect(macro.textAnimations.some((t) => /^html>body>div(:nth-of-type\(\d+\))?>span$/.test(t.selector))).toBe(true);
+      expect(macro.textAnimations.some((t) => /^html>body>div(:nth-of-type\(\d+\))?$/.test(t.selector))).toBe(false);
+      expect(macro.textAnimations.some((t) => t.selector === "html>body")).toBe(false);
+      expect(macro.textSamples.every((s) => !/^html>body>div(:nth-of-type\(\d+\))?$/.test(s.selector))).toBe(true);
+      expect(graph.textAnimations.some((t) => /^html>body>div(:nth-of-type\(\d+\))?>span$/.test(t.selector))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   it("does not truncate a no-renderer page with exactly 40 text candidates", async () => {
     const items = Array.from({ length: 40 }, (_, i) => `<div>item ${i}</div>`).join("");
     const { dir, url } = writeFixture(`<!doctype html><style>body{margin:0}body>div:first-child{width:20px;height:20px;background:#4af;animation:spin 0.5s linear infinite}@keyframes spin{to{transform:translateX(100px)}}</style>${items}`);
