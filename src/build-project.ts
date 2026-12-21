@@ -2672,7 +2672,11 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
   if (authored) warnings.push(...authoredScriptWarnings(split));
   const hasMotionTriggers = motionHasTriggers(manifest);
   add("motion.manifest.json", motionManifestJson(manifest));
-  for (const file of webMotionSkeletons(manifest)) add(file.path, file.content);
+  const motionSkeletons = webMotionSkeletons(manifest);
+  for (const file of motionSkeletons) add(file.path, file.content);
+  const hasMotionCss = motionSkeletons.some(
+    (file) => file.path === "src/animations/motion.initial.css",
+  );
   const sections = split.sections.sections ?? [];
   const attributed = attributeBlocks(split);
   const cssBase = "/"; // astro serves public/ at the site root
@@ -2697,6 +2701,7 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
       add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
       imports.push('import "../styles/site.css";');
     }
+    if (authored && hasMotionCss) imports.push('import "../animations/motion.initial.css";');
     rehost.sections.forEach((_, i) => imports.push(`import ${nn(i)} from "../components/${nn(i)}.astro";`));
     const bodyScripts = authored ? rehost.scripts.filter(keepAuthoredBodyScript) : rehost.scripts;
     const loader = bodyScripts.map(astroRehostLoaderTag).join("\n");
@@ -2737,6 +2742,7 @@ ${authored ? astroMotionScript(i) : ""}`,
     add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
     imports.push('import "../styles/site.css";');
   }
+  if (authored && hasMotionCss) imports.push('import "../animations/motion.initial.css";');
   // astro resolves <SectionNN /> only via frontmatter imports; without these the
   // build fails with "Section01 is not defined" at static-route render time.
   sections.forEach((_, i) => imports.push(`import ${nn(i)} from "../components/${nn(i)}.astro";`));

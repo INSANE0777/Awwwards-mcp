@@ -396,26 +396,48 @@ export function classifyScrollTrack(input: {
     );
     if (distinctForwardPositions.size >= 2 && reverse.length > 0) {
       const finalStyles = forward[forward.length - 1]!.styles;
-      let matchedNonFinal = false;
+      // A scrub must show position-correlated progress on the reverse pass,
+      // not just one intermediate sample (which reverse-on-leave enter tweens
+      // can produce while their time-based animation plays backwards).
+      const matches = new Map<
+        number,
+        { key: number; forwardIndex: number; styles: Record<string, string> }
+      >();
       for (const rev of reverse) {
         const key = observationKey(rev);
-        let matched: ScrollObservation | null = null;
+        let matchedIndex = -1;
         let bestDistance = Infinity;
-        for (const fwd of forward) {
-          const distance = Math.abs(observationKey(fwd) - key);
+        for (let fi = 0; fi < forward.length; fi++) {
+          const distance = Math.abs(observationKey(forward[fi]!) - key);
           if (distance <= 1 && distance < bestDistance) {
             bestDistance = distance;
-            matched = fwd;
+            matchedIndex = fi;
           }
         }
-        if (!matched) continue;
+        if (matchedIndex === -1) continue;
+        const matched = forward[matchedIndex]!;
         if (!styleMapsClose(rev.styles, matched.styles)) continue;
-        if (!styleMapsClose(rev.styles, finalStyles)) {
-          matchedNonFinal = true;
-          break;
-        }
+        if (styleMapsClose(rev.styles, finalStyles)) continue;
+        matches.set(round2(key), {
+          key,
+          forwardIndex: matchedIndex,
+          styles: matched.styles,
+        });
       }
-      scrub = matchedNonFinal;
+      const ordered = Array.from(matches.values()).sort((a, b) => a.key - b.key);
+      if (ordered.length >= 2) {
+        let monotonic = true;
+        let distinctStates = false;
+        let lastIndex = -1;
+        let firstStyles: Record<string, string> | null = null;
+        for (const entry of ordered) {
+          if (entry.forwardIndex < lastIndex) monotonic = false;
+          lastIndex = entry.forwardIndex;
+          if (firstStyles === null) firstStyles = entry.styles;
+          else if (!styleMapsClose(firstStyles, entry.styles)) distinctStates = true;
+        }
+        scrub = monotonic && distinctStates;
+      }
     }
   }
 
@@ -716,6 +738,7 @@ const SCROLL_INIT_SNIPPET = function motionScrollInit(arg: {
       }
       node = parent;
     }
+    if (node) return "";
     const path = parts.join(">");
     return path.length > maxChars ? "" : path;
   }

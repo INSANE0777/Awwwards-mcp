@@ -706,6 +706,22 @@ export function redactMotionSecrets(value: unknown): string {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+// Keep both endpoints (offset 0 / offset 1, first / last frame) and evenly
+// space interior entries when a bounded list exceeds its cap.
+export function sampleEndpointPreserving<T>(items: T[], max: number): T[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const cap = Math.max(0, Math.floor(Number.isFinite(max) ? max : 0));
+  if (cap === 0) return [];
+  if (items.length <= cap) return items.slice();
+  if (cap === 1) return [items[0]!];
+  const out: T[] = [];
+  const last = items.length - 1;
+  for (let i = 0; i < cap; i++) {
+    out.push(items[Math.round((i * last) / (cap - 1))]!);
+  }
+  return out;
+}
+
 const finiteNumber = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
 
@@ -1083,23 +1099,19 @@ function normalizeChannels(
 ): MotionPropertyChannel[] {
   if (!Array.isArray(raw)) return [];
   const limit = MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack;
-  const out: MotionPropertyChannel[] = [];
-  let capped = false;
+  const collected: MotionPropertyChannel[] = [];
   for (let i = 0; i < raw.length; i++) {
-    if (out.length >= limit) {
-      capped = true;
-      break;
-    }
     const item = raw[i];
     if (!isObject(item)) continue;
     const channel = normalizeChannel(item, ctx);
-    if (channel) out.push(channel);
+    if (channel) collected.push(channel);
   }
-  if (capped) {
+  if (collected.length > limit) {
     ctx.markTruncated(`channels capped at ${limit}`);
     if (!rowGaps.includes("budget-truncated")) rowGaps.push("budget-truncated");
+    return sampleEndpointPreserving(collected, limit);
   }
-  return out;
+  return collected;
 }
 
 function normalizeStringList(
@@ -1532,20 +1544,33 @@ function normalizeInteraction(
   const gaps = normalizeGaps(raw.gaps, ctx);
   const channels = normalizeChannels(raw.channels, ctx, gaps);
   let nestedCapped = false;
-  const states: MotionInteractionState[] = [];
+  let states: MotionInteractionState[] = [];
   if (Array.isArray(raw.states)) {
-    for (const item of raw.states) {
-      if (states.length >= MAX_INTERACTION_STATES) {
-        ctx.markTruncated(`interaction states capped at ${MAX_INTERACTION_STATES}`);
-        nestedCapped = true;
-        break;
-      }
+    const collected: MotionInteractionState[] = [];
+    const scanLimit = MAX_INTERACTION_STATES * 16;
+    const count = raw.states.length;
+    const indexes =
+      count <= scanLimit
+        ? Array.from({ length: count }, (_, i) => i)
+        : sampleEndpointPreserving(
+            Array.from({ length: count }, (_, i) => i),
+            scanLimit,
+          );
+    for (const idx of indexes) {
+      const item = raw.states[idx];
       if (!isObject(item)) continue;
       const result = normalizeInteractionState(item, ctx);
       if (result) {
-        states.push(result.state);
+        collected.push(result.state);
         if (result.capped) nestedCapped = true;
       }
+    }
+    if (collected.length > MAX_INTERACTION_STATES) {
+      ctx.markTruncated(`interaction states capped at ${MAX_INTERACTION_STATES}`);
+      nestedCapped = true;
+      states = sampleEndpointPreserving(collected, MAX_INTERACTION_STATES);
+    } else {
+      states = collected;
     }
   }
   if (nestedCapped && !gaps.includes("budget-truncated")) gaps.push("budget-truncated");
@@ -1591,20 +1616,17 @@ function normalizeTextAnimation(
     ctx.addWarning("motion evidence text animation kind invalid; using substitution");
   }
   const gaps = normalizeGaps(raw.gaps, ctx);
-  const samples: { offset: number; text: string }[] = [];
+  let samples: { offset: number; text: string }[] = [];
   const maxSamples = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
   let capped = false;
   if (Array.isArray(raw.samples)) {
+    const collected: { offset: number; text: string }[] = [];
     for (const item of raw.samples) {
-      if (samples.length >= maxSamples) {
-        capped = true;
-        break;
-      }
       if (!isObject(item)) continue;
       const offset = finiteNumber(item.offset);
       if (offset === null) continue;
       if (typeof item.text !== "string") continue;
-      samples.push({
+      collected.push({
         offset: Math.min(1, Math.max(0, offset)),
         text: redactTextField(
           item.text,
@@ -1613,6 +1635,12 @@ function normalizeTextAnimation(
           ctx,
         ),
       });
+    }
+    if (collected.length > maxSamples) {
+      capped = true;
+      samples = sampleEndpointPreserving(collected, maxSamples);
+    } else {
+      samples = collected;
     }
   }
   if (capped) {
@@ -1687,15 +1715,12 @@ function normalizeVisualTrack(
   if (!roiValid) {
     ctx.addWarning("motion evidence visual track ROI missing or invalid; using default bounds");
   }
-  const frames: { atMs: number; shotHash: string; meanDelta: number }[] = [];
+  let frames: { atMs: number; shotHash: string; meanDelta: number }[] = [];
   const maxFrames = MOTION_EVIDENCE_LIMITS.maxVisualFrames;
   let capped = false;
   if (Array.isArray(raw.frames)) {
+    const collected: { atMs: number; shotHash: string; meanDelta: number }[] = [];
     for (const item of raw.frames) {
-      if (frames.length >= maxFrames) {
-        capped = true;
-        break;
-      }
       if (!isObject(item)) continue;
       const atMs = nonNegNumber(item.atMs);
       if (atMs === null) {
@@ -1718,7 +1743,13 @@ function normalizeVisualTrack(
       } else {
         meanDelta = meanDeltaRaw;
       }
-      frames.push({ atMs, shotHash, meanDelta });
+      collected.push({ atMs, shotHash, meanDelta });
+    }
+    if (collected.length > maxFrames) {
+      capped = true;
+      frames = sampleEndpointPreserving(collected, maxFrames);
+    } else {
+      frames = collected;
     }
   }
   if (capped) {
@@ -1779,7 +1810,28 @@ function serializedLength(value: unknown): number {
   }
 }
 
-function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void {
+export function pruneGraphReferences(graph: MotionEvidenceGraph): void {
+  const trackIds = new Set(graph.tracks.map((track) => track.id));
+  const triggerIds = new Set(graph.triggers.map((trigger) => trigger.id));
+  const sceneIds = new Set(graph.scenes.map((scene) => scene.id));
+  for (const scene of graph.scenes) {
+    scene.triggerIds = scene.triggerIds.filter((id) => triggerIds.has(id));
+    scene.trackIds = scene.trackIds.filter((id) => trackIds.has(id));
+  }
+  for (let i = graph.triggers.length - 1; i >= 0; i--) {
+    const trigger = graph.triggers[i]!;
+    trigger.trackIds = trigger.trackIds.filter((id) => trackIds.has(id));
+    if (!sceneIds.has(trigger.sceneId)) trigger.sceneId = "";
+  }
+  for (const timeline of graph.timelines) {
+    timeline.triggerIds = timeline.triggerIds.filter((id) => triggerIds.has(id));
+  }
+  for (let i = graph.timelines.length - 1; i >= 0; i--) {
+    if (graph.timelines[i]!.triggerIds.length === 0) graph.timelines.splice(i, 1);
+  }
+}
+
+export function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void {
   const over = (): boolean => serializedLength(graph) > maxPayload;
   if (!over()) return;
 
@@ -1797,11 +1849,17 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
       keyframeCap = Math.max(keyframeCap, channel.keyframes.length);
     }
   }
+  const originalKeyframes = new Map(
+    channels.map((channel) => [channel, channel.keyframes.slice()] as const),
+  );
   while (keyframeCap > 0 && over()) {
     keyframeCap--;
     for (const channel of channels) {
       if (channel.keyframes.length > keyframeCap) {
-        channel.keyframes = channel.keyframes.slice(0, keyframeCap);
+        channel.keyframes = sampleEndpointPreserving(
+          originalKeyframes.get(channel) ?? channel.keyframes,
+          keyframeCap,
+        );
       }
     }
   }
@@ -1811,14 +1869,28 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
   for (const interaction of graph.interactions) {
     channelCap = Math.max(channelCap, interaction.channels.length);
   }
+  const originalTrackChannels = new Map(
+    graph.tracks.map((track) => [track, track.channels.slice()] as const),
+  );
+  const originalInteractionChannels = new Map(
+    graph.interactions.map((interaction) => [interaction, interaction.channels.slice()] as const),
+  );
   while (channelCap > 0 && over()) {
     channelCap--;
     for (const track of graph.tracks) {
-      if (track.channels.length > channelCap) track.channels = track.channels.slice(0, channelCap);
+      if (track.channels.length > channelCap) {
+        track.channels = sampleEndpointPreserving(
+          originalTrackChannels.get(track) ?? track.channels,
+          channelCap,
+        );
+      }
     }
     for (const interaction of graph.interactions) {
       if (interaction.channels.length > channelCap) {
-        interaction.channels = interaction.channels.slice(0, channelCap);
+        interaction.channels = sampleEndpointPreserving(
+          originalInteractionChannels.get(interaction) ?? interaction.channels,
+          channelCap,
+        );
       }
     }
   }
@@ -1827,11 +1899,17 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
   for (const visualTrack of graph.visualTracks) {
     frameCap = Math.max(frameCap, visualTrack.frames.length);
   }
+  const originalFrames = new Map(
+    graph.visualTracks.map((track) => [track, track.frames.slice()] as const),
+  );
   while (frameCap > 0 && over()) {
     frameCap--;
     for (const visualTrack of graph.visualTracks) {
       if (visualTrack.frames.length > frameCap) {
-        visualTrack.frames = visualTrack.frames.slice(0, frameCap);
+        visualTrack.frames = sampleEndpointPreserving(
+          originalFrames.get(visualTrack) ?? visualTrack.frames,
+          frameCap,
+        );
       }
     }
   }
@@ -1840,11 +1918,17 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
   for (const textAnimation of graph.textAnimations) {
     sampleCap = Math.max(sampleCap, textAnimation.samples.length);
   }
+  const originalSamples = new Map(
+    graph.textAnimations.map((animation) => [animation, animation.samples.slice()] as const),
+  );
   while (sampleCap > 0 && over()) {
     sampleCap--;
     for (const textAnimation of graph.textAnimations) {
       if (textAnimation.samples.length > sampleCap) {
-        textAnimation.samples = textAnimation.samples.slice(0, sampleCap);
+        textAnimation.samples = sampleEndpointPreserving(
+          originalSamples.get(textAnimation) ?? textAnimation.samples,
+          sampleCap,
+        );
       }
     }
   }
@@ -1853,11 +1937,17 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
   for (const interaction of graph.interactions) {
     stateCap = Math.max(stateCap, interaction.states.length);
   }
+  const originalStates = new Map(
+    graph.interactions.map((interaction) => [interaction, interaction.states.slice()] as const),
+  );
   while (stateCap > 0 && over()) {
     stateCap--;
     for (const interaction of graph.interactions) {
       if (interaction.states.length > stateCap) {
-        interaction.states = interaction.states.slice(0, stateCap);
+        interaction.states = sampleEndpointPreserving(
+          originalStates.get(interaction) ?? interaction.states,
+          stateCap,
+        );
       }
     }
   }
@@ -1870,10 +1960,18 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
       snapCap = Math.max(snapCap, trigger.range.snap.points.length);
     }
   }
+  const originalSnapPoints = new Map(
+    snaps.map((snap) => [snap, snap.points.slice()] as const),
+  );
   while (snapCap > 0 && over()) {
     snapCap = Math.floor(snapCap / 2);
     for (const snap of snaps) {
-      if (snap.points.length > snapCap) snap.points = snap.points.slice(0, snapCap);
+      if (snap.points.length > snapCap) {
+        snap.points = sampleEndpointPreserving(
+          originalSnapPoints.get(snap) ?? snap.points,
+          snapCap,
+        );
+      }
     }
   }
 
@@ -1911,6 +2009,7 @@ function trimGraphPayload(graph: MotionEvidenceGraph, maxPayload: number): void 
       if (collection.length > 0) {
         collection.pop();
         dropped = true;
+        pruneGraphReferences(graph);
         break;
       }
     }

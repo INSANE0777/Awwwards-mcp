@@ -4,6 +4,7 @@ import {
   captureMacroMotion,
   inferTextAnimations,
   inferVisualTracks,
+  MACRO_LIMITS,
   segmentScenes,
   trimLeadingPrePaintFrames,
 } from "../src/motion-macro.js";
@@ -369,6 +370,81 @@ it("marks unexpected setup failures partial and closes the browser", async () =>
   expect(graph.truncated).toBe(true);
   expect(graph.gaps).toContain("budget-truncated");
   expect(graph.limitations.some((item) => item.includes("newPage boom"))).toBe(true);
+});
+
+it("samples over-cap filmstrip frames evenly while preserving the first and last frame", async () => {
+  const pageHandlers: Record<string, (...args: any[]) => void> = {};
+  const cdpHandlers: Record<string, (...args: any[]) => void> = {};
+  const samplerResponse = {
+    textSamples: [],
+    svgSamples: [],
+    snapshots: [],
+    candidates: [],
+    svgFallbacks: [],
+    timeOrigin: null,
+    truncated: false,
+    limitations: [],
+  };
+  const mainFrame = {};
+  const fakePage: any = {
+    context: () => ({
+      newCDPSession: async () => ({
+        on: (event: string, handler: (...args: any[]) => void) => {
+          cdpHandlers[event] = handler;
+        },
+        off: () => {},
+        send: async () => undefined,
+        detach: async () => {},
+      }),
+    }),
+    on: (event: string, handler: (...args: any[]) => void) => {
+      pageHandlers[event] = handler;
+    },
+    mainFrame: () => mainFrame,
+    addInitScript: async () => {},
+    evaluate: (_fn: unknown, arg: any) => {
+      if (arg && typeof arg === "object" && Array.isArray(arg.frames)) {
+        return Promise.resolve({ results: [] });
+      }
+      if (arg && typeof arg === "object" && arg.key && Object.keys(arg).length === 1) {
+        return Promise.resolve(samplerResponse);
+      }
+      return Promise.resolve({});
+    },
+    goto: async () => {
+      pageHandlers["framenavigated"]?.(fakePage.mainFrame());
+      const base = Date.now();
+      for (let i = 0; i < 250; i++) {
+        cdpHandlers["Page.screencastFrame"]?.({
+          data: "AAAA",
+          sessionId: i,
+          metadata: { timestamp: (base + i * 17) / 1000 },
+        });
+      }
+    },
+    close: async () => {},
+  };
+  const fakeBrowser = {
+    newPage: async () => fakePage,
+    close: async () => {},
+  };
+  const loader = async () => ({
+    chromium: {
+      launch: async () => fakeBrowser,
+    },
+  });
+  const { macro, graph } = await captureMacroMotion("http://example.invalid", {
+    loader,
+    durationMs: 60,
+    timeoutMs: 1000,
+    fps: 60,
+  });
+  expect(macro.frames.length).toBe(MACRO_LIMITS.maxFrames);
+  expect(macro.frames[0]!.atMs).toBeLessThan(100);
+  expect(macro.frames[macro.frames.length - 1]!.atMs).toBeGreaterThan(4000);
+  expect(macro.truncated).toBe(true);
+  expect(macro.limitations.some((line) => /frame cap/i.test(line))).toBe(true);
+  expect(graph.truncated).toBe(true);
 });
 
 it("returns in bounded time and closes the browser when cleanup calls hang", async () => {

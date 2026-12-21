@@ -5,6 +5,7 @@ import {
   redactMotionLabel,
   redactMotionStyle,
   redactMotionText,
+  trimGraphPayload,
 } from "../src/motion-evidence.js";
 
 const L = MOTION_EVIDENCE_LIMITS;
@@ -643,6 +644,95 @@ describe("motion evidence bounds and defaults", () => {
     expect(graph.truncated).toBe(true);
     expect(graph.gaps).toContain("budget-truncated");
     expect(graph.limitations.length).toBeGreaterThan(0);
+  });
+
+  it("preserves first/last keyframes and uniformly samples when trimming over-budget payloads", () => {
+    const channels = Array.from({ length: L.maxChannelsPerTrack }, () => ({
+      property: "opacity",
+      provenance: "runtime-api",
+      confidence: 0.9,
+      keyframes: Array.from({ length: L.maxKeyframesPerChannel }, (_, k) => ({
+        offset: k / (L.maxKeyframesPerChannel - 1),
+        value: `${k}:${"x".repeat(140)}`,
+      })),
+    }));
+    const tracks = Array.from({ length: L.maxTracks }, (_, i) => ({
+      selector: `html>body>div:nth-of-type(${i + 1})`,
+      channels,
+      provenance: "runtime-api",
+      confidence: 0.9,
+    }));
+    const { graph } = normalizeMotionEvidence({ version: 1, tracks });
+    expect(JSON.stringify(graph).length).toBeLessThanOrEqual(L.maxPayloadChars);
+    const keyframes = graph.tracks[0]!.channels[0]!.keyframes;
+    expect(keyframes.length).toBeGreaterThan(1);
+    expect(keyframes.length).toBeLessThan(L.maxKeyframesPerChannel);
+    expect(String(keyframes[0]!.value)).toMatch(/^0:/);
+    expect(String(keyframes[keyframes.length - 1]!.value)).toMatch(/^23:/);
+    const indices = keyframes.map((frame) => Number(String(frame.value).split(":")[0]));
+    expect(indices[0]).toBe(0);
+    expect(indices[indices.length - 1]).toBe(23);
+    const gaps = indices.slice(1).map((value, i) => value - indices[i]!);
+    expect(gaps.every((gap) => gap > 0)).toBe(true);
+    expect(Math.max(...gaps) - Math.min(...gaps)).toBeLessThanOrEqual(1);
+  });
+
+  it("preserves first/last visual frames and prunes dropped collection references", () => {
+    const visualGraph: any = {
+      version: 1, scenes: [], triggers: [], tracks: [], timelines: [], interactions: [],
+      textAnimations: [], variants: [], truncated: false, gaps: [], limitations: [],
+      visualTracks: [{
+        id: "v1", selector: ".canvas", renderer: "webgl", opaque: true,
+        roi: { x: 0, y: 0, width: 100, height: 100 },
+        frames: Array.from({ length: 10 }, (_, i) => ({ atMs: i * 100, shotHash: `h${i}`, meanDelta: 0 })),
+        provenance: "visual-inference", confidence: 0.5, gaps: [],
+      }],
+    };
+    const fullVisual = JSON.stringify(visualGraph).length;
+    trimGraphPayload(visualGraph, fullVisual - 10);
+    const frames = visualGraph.visualTracks[0].frames;
+    expect(frames.length).toBeLessThan(10);
+    expect(frames[0].atMs).toBe(0);
+    expect(frames[frames.length - 1].atMs).toBe(900);
+    expect(frames.map((frame: any) => frame.atMs / 100)).toEqual(
+      Array.from({ length: frames.length }, (_, i) => Math.round((i * 9) / (frames.length - 1))),
+    );
+
+    const graph: any = {
+      version: 1, truncated: false, gaps: [], limitations: [],
+      tracks: Array.from({ length: 4 }, (_, i) => ({
+        id: `track-${i}`, selector: `#t${i}`, channels: [], timing: {}, provenance: "observed-time-series", confidence: 0.5, gaps: [],
+      })),
+      triggers: Array.from({ length: 4 }, (_, i) => ({
+        id: `trigger-${i}`, sceneId: "scene-1", selector: `#t${i}`, trackIds: [`track-${i}`],
+        mechanism: "unknown", kind: "animation", range: null, timing: {}, provenance: "observed-time-series", confidence: 0.5, gaps: [],
+      })),
+      scenes: [{
+        id: "scene-1", label: "scene", startPx: 0, endPx: 100,
+        triggerIds: ["trigger-0", "trigger-1", "trigger-2", "trigger-3"],
+        trackIds: ["track-0", "track-1", "track-2", "track-3"],
+      }],
+      timelines: [{
+        id: "timeline-1", triggerIds: ["trigger-0", "trigger-1", "trigger-2", "trigger-3"],
+        positionMs: 0, staggerMs: null,
+      }],
+      interactions: [], textAnimations: [], visualTracks: [], variants: [],
+    };
+    const full = JSON.stringify(graph).length;
+    trimGraphPayload(graph, Math.floor(full * 0.45));
+    expect(JSON.stringify(graph).length).toBeLessThanOrEqual(Math.floor(full * 0.45));
+    const trackIds = new Set(graph.tracks.map((track: any) => track.id));
+    const triggerIds = new Set(graph.triggers.map((trigger: any) => trigger.id));
+    for (const trigger of graph.triggers) {
+      expect(trigger.trackIds.every((id: string) => trackIds.has(id))).toBe(true);
+    }
+    for (const scene of graph.scenes) {
+      expect(scene.trackIds.every((id: string) => trackIds.has(id))).toBe(true);
+      expect(scene.triggerIds.every((id: string) => triggerIds.has(id))).toBe(true);
+    }
+    for (const timeline of graph.timelines) {
+      expect(timeline.triggerIds.every((id: string) => triggerIds.has(id))).toBe(true);
+    }
   });
 
   it("dedupes and bounds warnings and emits collection cap warnings once", () => {

@@ -15,7 +15,7 @@ const base = (over: Partial<MotionTrigger> = {}): MotionTrigger => ({
 const cssSimple = (over: Partial<MotionTrigger> = {}): MotionTrigger =>
   base({
     selector: "html>body>div:nth-of-type(1)",
-    mechanism: "css-view-timeline",
+    mechanism: "css-scroll-timeline",
     pin: false,
     snap: null,
     ease: "ease-out",
@@ -86,7 +86,7 @@ it("emits safe initial/reduced-motion CSS and chooses CSS scroll only for simple
   expect(cssScroll.css).toContain("animation: aww-scroll-");
   expect(cssScroll.css).toContain("linear both");
   expect(cssScroll.css).toContain("animation-timing-function: ease-out");
-  expect(cssScroll.css).toContain("animation-timeline: view()");
+  expect(cssScroll.css).toContain("animation-timeline: scroll(root block)");
   expect(cssScroll.css).toContain("animation-range: 100px 900px");
   expect(cssScroll.css).toContain("prefers-reduced-motion: no-preference");
   expect(chooseScrollSynthesisTarget({ ...simple, pin: true })).toBe("gsap");
@@ -95,6 +95,36 @@ it("emits safe initial/reduced-motion CSS and chooses CSS scroll only for simple
   const tokenEased = { ...simple, ease: "power3.out" };
   expect(chooseScrollSynthesisTarget(tokenEased)).toBe("gsap");
   expect(renderCssScrollAnimation(tokenEased)).toBeNull();
+});
+
+it("routes view() timelines to GSAP instead of emitting a wrong absolute view animation-range", () => {
+  const viewTrigger = cssSimple({
+    selector: "#view-box",
+    mechanism: "css-view-timeline",
+    start: 500,
+    end: 700,
+    ease: "linear",
+    keyframes: undefined,
+    channels: [{
+      property: "opacity", provenance: "runtime-api", confidence: 1, gaps: [],
+      keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+    }],
+  });
+  expect(chooseScrollSynthesisTarget(viewTrigger)).toBe("gsap");
+  expect(renderCssScrollAnimation(viewTrigger)).toBeNull();
+  const manifest: MotionManifest = {
+    version: 1, measured: true, sections: [], pageTriggers: [viewTrigger],
+    pageAnimatedSelectors: ["#view-box"], variants: [],
+  } as any;
+  const initial = renderInitialStateCss(manifest);
+  expect(initial).not.toContain("animation-timeline: view()");
+  expect(initial).not.toContain("animation-range: 500px 700px");
+  const web = Object.fromEntries(webMotionSkeletons(manifest).map((f) => [f.path, f.content]));
+  const css = web["src/animations/motion.initial.css"] ?? "";
+  expect(css).not.toContain("animation-timeline: view()");
+  expect(css).not.toContain("animation-range: 500px 700px");
+  expect(web["src/animations/page.js"]).toContain('gsap.timeline({');
+  expect(web["src/animations/page.js"]).toContain('trigger: "#view-box"');
 });
 
 it("classifies exact GSAP tokens, linear/none, and approximate CSS/easing mappings honestly", () => {
@@ -139,7 +169,7 @@ it("emits skeleton initial CSS, warnings, and skips css-scroll only when rendera
   } as any;
   const next = Object.fromEntries(nextMotionSkeletons(manifest).map((f) => [f.path, f.content]));
   expect(next["components/motion.initial.css"]).toContain("opacity: 0");
-  expect(next["components/motion.initial.css"]).toContain("animation-timeline: view()");
+  expect(next["components/motion.initial.css"]).toContain("animation-timeline: scroll(root block)");
   expect(next["components/motion.initial.css"]).toContain("/* css-scroll warning:");
   expect(next["components/motion.initial.css"]).toContain("unmeasured-duration");
   expect(next["components/motion.initial.css"]).not.toMatch(/\*\/<\/style|\/<\/style|<script/);
@@ -246,6 +276,27 @@ it("does not regroup legacy stagger-group triggers or lose ScrollTrigger ranges"
   expect(mismatched).toContain("end: 500");
   expect(mismatched).toContain("start: 600");
   expect(mismatched).toContain("end: 1000");
+});
+
+it("preserves channel keyframe endpoints and even interior spacing when capped in resolveChannels", () => {
+  const keyframes = Array.from({ length: 30 }, (_, i) => ({ offset: i / 29, value: i }));
+  const code = synthesizeTimelineCode(base({
+    scrub: true,
+    motionKind: "scrub",
+    ease: "none",
+    durationMs: null,
+    channels: [{
+      property: "opacity", provenance: "observed-time-series", confidence: 0.8, gaps: [],
+      keyframes,
+    }],
+  }))!;
+  expect(code).toContain('{ opacity: "0" }');
+  expect(code).toContain('opacity: "29"');
+  expect(code).not.toContain('opacity: "30"');
+  // 24 capped keyframes produce 23 chained segments (1 fromTo + 22 .to).
+  expect((code.match(/\.to\(/g) ?? []).length).toBe(22);
+  expect(code).toContain('opacity: "1"');
+  expect(code).not.toContain('opacity: "2"');
 });
 
 it("uses channel explicit easing over trigger easeEvidence and maps enter offsets against full duration", () => {
@@ -493,7 +544,7 @@ it("emits opaque visual-track comments for CSS-only skeletons", () => {
   } as any;
   const next = Object.fromEntries(nextMotionSkeletons(manifest).map((f) => [f.path, f.content]));
   expect(next["components/motion.initial.css"]).toContain("/* opaque-renderer: .canvas (webgl) not recreated */");
-  expect(next["components/motion.initial.css"]).toContain("animation-timeline: view()");
+  expect(next["components/motion.initial.css"]).toContain("animation-timeline: scroll(root block)");
   expect(next["hooks/useSection01Motion.ts"]).toContain("// opaque-renderer: .canvas (webgl) not recreated");
   expect(next["hooks/useSection01Motion.ts"]).not.toContain(".fromTo(");
 });
@@ -552,7 +603,7 @@ it("rejects unbalanced parentheses and brackets in CSS values and selectors", ()
 
 it("adds per-property neutral reduced fallback to standalone CSS-scroll output", () => {
   const trigger = cssSimple({
-    selector: "#css-partial", ease: "linear", keyframes: undefined,
+    selector: "#css-partial", mechanism: "css-scroll-timeline", ease: "linear", keyframes: undefined,
     channels: [
       { property: "opacity", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }] },
       { property: "transform.x", provenance: "gsap-registry", confidence: 1, gaps: [], keyframes: [{ offset: 0, value: 20 }] },
@@ -560,7 +611,7 @@ it("adds per-property neutral reduced fallback to standalone CSS-scroll output",
   });
   expect(chooseScrollSynthesisTarget(trigger)).toBe("css-scroll");
   const rendered = renderCssScrollAnimation(trigger)!;
-  expect(rendered.css).toContain("animation-timeline: view()");
+  expect(rendered.css).toContain("animation-timeline: scroll(root block)");
   const reduceStart = rendered.css.indexOf("@media (prefers-reduced-motion: reduce)");
   expect(reduceStart).toBeGreaterThan(-1);
   const reduceBlock = rendered.css.slice(reduceStart);

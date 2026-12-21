@@ -1,9 +1,13 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { splitBuild } from "../src/build-project.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
 import { installMotionRecorder } from "../src/motion-recorder.js";
+import { buildMotionManifest, normalizeScrollCensus } from "../src/motion-manifest.js";
 import { captureScrollEvidence } from "../src/motion-scroll.js";
+import { webMotionSkeletons } from "../src/motion-skeletons.js";
 
 let available = false;
 try {
@@ -113,6 +117,168 @@ describe.skipIf(!available)("motion benchmark fixtures (Chromium)", () => {
         expect(start).toBeCloseTo(0.35, 2);
         expect(end).toBeCloseTo(1, 2);
       }
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  }, 120_000);
+
+  it("synthesizes gsap-enter-reveal with child timeline offsets, stagger siblings and time-axis tweens", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const fixturePath = join(fixturesDir, "gsap-enter-reveal.html");
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      await page.addInitScript({ path: gsapPath });
+      await page.addInitScript({ path: scrollTriggerPath });
+      const session = await installMotionRecorder(page, { cdp: false });
+      await page.goto(pathToFileURL(fixturePath).href, { waitUntil: "load" });
+      await page.waitForTimeout(100);
+      const scroll = await captureScrollEvidence(page, { recorder: session });
+      const runtime = await session.read();
+      const { graph } = buildMotionEvidenceGraph({ scroll, runtime });
+
+      const stage = graph.tracks.find((track) => track.selector === "html>body>section")!;
+      const mask = graph.tracks.find((track) => track.selector === "html>body>section>div:nth-of-type(1)")!;
+      const tiles = graph.tracks
+        .filter((track) => /section>div:nth-of-type\(2\)>div:nth-of-type\(\d\)$/.test(track.selector))
+        .sort((a, b) => a.selector.localeCompare(b.selector));
+      expect(stage).toBeTruthy();
+      expect(mask).toBeTruthy();
+      expect(tiles).toHaveLength(4);
+      expect(stage.timing.staggerMs).toBeNull();
+      expect(stage.staggerGroup).toBeUndefined();
+      expect(stage.timelinePositionMs).toBe(0);
+      expect(mask.timing.staggerMs).toBeNull();
+      expect(mask.staggerGroup).toBeUndefined();
+      expect(mask.timelinePositionMs).toBeCloseTo(50, 1);
+      expect(new Set(tiles.map((tile) => tile.staggerGroup)).size).toBe(1);
+      expect(tiles[0]!.staggerGroup).toBeTruthy();
+      expect(tiles.map((tile) => tile.staggerIndex)).toEqual([0, 1, 2, 3]);
+      for (const tile of tiles) {
+        expect(tile.timing.staggerMs).toBe(80);
+        expect(tile.timing.durationMs).toBe(690);
+        expect(tile.timing.easing.normalized).toBe("power2.out");
+        expect(tile.timelinePositionMs).toBeCloseTo(100, 1);
+      }
+
+      const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence: graph });
+      if ("error" in parsed) throw new Error(parsed.error);
+      const split = splitBuild(await readFile(fixturePath, "utf8"));
+      const manifest = buildMotionManifest(split, parsed.census);
+      const triggers = [...manifest.pageTriggers, ...manifest.sections.flatMap((section) => section.triggers)];
+      const stageTrigger = triggers.find((trigger) => trigger.selector === "html>body>section")!;
+      const maskTrigger = triggers.find((trigger) => trigger.selector === mask.selector)!;
+      const tileTriggers = tiles.map((tile) => triggers.find((trigger) => trigger.selector === tile.selector)!);
+      expect(stageTrigger.staggerMs).toBeNull();
+      expect(maskTrigger.timelinePositionMs).toBeCloseTo(50, 1);
+      expect(maskTrigger.staggerMs).toBeNull();
+      expect(tileTriggers.map((trigger) => trigger.staggerIndex)).toEqual([0, 1, 2, 3]);
+      expect(new Set(tileTriggers.map((trigger) => trigger.staggerGroup)).size).toBe(1);
+      for (const trigger of tileTriggers) {
+        expect(trigger.timelinePositionMs).toBeCloseTo(100, 1);
+        expect(trigger.staggerMs).toBe(80);
+        expect(trigger.durationMs).toBe(690);
+        expect(trigger.ease).toBe("power2.out");
+      }
+
+      const web = Object.fromEntries(
+        webMotionSkeletons(manifest).map((file) => [file.path, file.content]),
+      );
+      const code = Object.values(web).join("\n");
+      const stageLines = code.split("\n").filter((line) => line.includes('.fromTo("html>body>section",'));
+      expect(stageLines).toHaveLength(1);
+      expect(stageLines[0]).toContain('{ opacity: "1", duration: 0.6, ease: "power2.out" }');
+      const maskLine = code.split("\n").find((line) =>
+        line.includes('.fromTo("html>body>section>div:nth-of-type(1)",'),
+      );
+      expect(maskLine).toBeTruthy();
+      expect(maskLine).toContain("duration: 0.5, ease: \"power2.out\"");
+      expect(maskLine!.trimEnd().endsWith(", 0.05)")).toBe(true);
+      const tileLine = code.split("\n").find((line) =>
+        line.includes('.fromTo("html>body>section>div:nth-of-type(2)>div:nth-of-type(1)",'),
+      );
+      expect(tileLine).toBeTruthy();
+      expect(tileLine).toContain("duration: 0.69, ease: \"power2.out\"");
+      expect(tileLine!.trimEnd().endsWith(", 0.1)")).toBe(true);
+      expect(code).toMatch(/div:nth-of-type\(2\)>div:nth-of-type\(4\)",[^\n]*, 0\.34\)/);
+      await session.dispose();
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  }, 120_000);
+
+  it("synthesizes gsap-pin-snap-stagger as one scrub timeline using child durations and stagger positions", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const fixturePath = join(fixturesDir, "gsap-pin-snap-stagger.html");
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      await page.addInitScript({ path: gsapPath });
+      await page.addInitScript({ path: scrollTriggerPath });
+      const session = await installMotionRecorder(page, { cdp: false });
+      await page.goto(pathToFileURL(fixturePath).href, { waitUntil: "load" });
+      await page.waitForTimeout(100);
+      const scroll = await captureScrollEvidence(page, { recorder: session });
+      const runtime = await session.read();
+      const { graph } = buildMotionEvidenceGraph({ scroll, runtime });
+      const stage = graph.tracks.find((track) => track.selector === "html>body>div:nth-of-type(2)>section")!;
+      const heading = graph.tracks.find((track) =>
+        track.selector.endsWith(">section>h1"),
+      )!;
+      const tiles = graph.tracks
+        .filter((track) => /section>div>div:nth-of-type\(\d\)$/.test(track.selector))
+        .sort((a, b) => a.selector.localeCompare(b.selector));
+      expect(stage.timing.durationMs).toBe(1000);
+      expect(stage.timing.staggerMs).toBeNull();
+      expect(stage.staggerGroup).toBeUndefined();
+      expect(heading.timing.durationMs).toBe(1000);
+      expect(heading.timing.staggerMs).toBeNull();
+      expect(heading.staggerGroup).toBeUndefined();
+      expect(heading.timelinePositionMs).toBe(0);
+      expect(tiles).toHaveLength(2);
+      expect(tiles[0]!.staggerGroup).toBeTruthy();
+      expect(tiles[0]!.staggerGroup).toBe(tiles[1]!.staggerGroup);
+      expect(tiles.map((tile) => tile.staggerIndex)).toEqual([0, 1]);
+      for (const tile of tiles) {
+        expect(tile.timing.durationMs).toBe(500);
+        expect(tile.timing.staggerMs).toBe(100);
+        expect(tile.timelinePositionMs).toBe(200);
+      }
+
+      const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence: graph });
+      if ("error" in parsed) throw new Error(parsed.error);
+      const split = splitBuild(await readFile(fixturePath, "utf8"));
+      const manifest = buildMotionManifest(split, parsed.census);
+      const web = Object.fromEntries(
+        webMotionSkeletons(manifest).map((file) => [file.path, file.content]),
+      );
+      const code = Object.values(web).join("\n");
+      expect((code.match(/gsap\.timeline\(/g) ?? []).length).toBe(1);
+      expect(code).toContain('trigger: "html>body>div:nth-of-type(2)>section"');
+      expect(code).toContain("start: 700");
+      expect(code).toContain("end: 1600");
+      expect(code).toContain("scrub: true");
+      expect(code).toContain("pin: true");
+      expect(code).toContain("snapTo: [0, 0.25, 0.5, 0.75, 1]");
+      const headingLine = code.split("\n").find((line) =>
+        line.includes('.fromTo("html>body>div:nth-of-type(2)>section>h1",'),
+      );
+      expect(headingLine).toBeTruthy();
+      expect(headingLine).toContain("duration: 1");
+      const tile1First = code.split("\n").find((line) =>
+        line.includes('.fromTo("html>body>div:nth-of-type(2)>section>div>div:nth-of-type(1)",'),
+      );
+      const tile2First = code.split("\n").find((line) =>
+        line.includes('.fromTo("html>body>div:nth-of-type(2)>section>div>div:nth-of-type(2)",'),
+      );
+      expect(tile1First).toBeTruthy();
+      expect(tile2First).toBeTruthy();
+      expect(tile1First!.trimEnd().endsWith(", 0.2)")).toBe(true);
+      expect(tile2First!.trimEnd().endsWith(", 0.3)")).toBe(true);
+      expect(tile1First).toContain("duration: 0.012");
+      await session.dispose();
       await page.close();
     } finally {
       await browser.close();

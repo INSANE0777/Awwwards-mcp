@@ -587,4 +587,17 @@ describe("motion benchmark structural selectors", () => {
     const last = kidsWithoutSiblingApi[kidsWithoutSiblingApi.length - 1]!;
     expect(structuralSelectorPath(last)).toBe("");
   });
+
+  it("returns empty when a short-tag chain exceeds 64 levels instead of a partial path", () => {
+    const buildChain = (count: number) => {
+      let cursor = fakeNode("html");
+      for (let i = 1; i < count; i++) cursor = appendChild(cursor, fakeNode("a"));
+      return cursor;
+    };
+    const atCap = structuralSelectorPath(buildChain(64));
+    expect(atCap).not.toBe("");
+    expect(atCap.split(">")).toHaveLength(64);
+    expect(structuralSelectorPath(buildChain(65))).toBe("");
+    expect(structuralSelectorPath(buildChain(66))).toBe("");
+  });
 });

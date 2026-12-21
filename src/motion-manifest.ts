@@ -1060,7 +1060,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
               ? track.staggerIndex
               : undefined;
           const candStaggerMs =
-            track?.timing?.staggerMs ?? trigger?.timing?.staggerMs ?? null;
+            track?.timing !== undefined
+              ? track.timing.staggerMs ?? null
+              : trigger?.timing?.staggerMs ?? null;
           const candMechanism = trigger?.mechanism;
           const candProvenance = trigger?.provenance ?? track?.provenance;
           const candConfidence =

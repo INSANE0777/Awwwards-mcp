@@ -1,9 +1,11 @@
 import {
   MOTION_EVIDENCE_LIMITS,
   normalizeMotionEvidence,
+  pruneGraphReferences,
   redactMotionLabel,
   redactMotionStyle,
   redactMotionText,
+  sampleEndpointPreserving,
   type MotionEvidenceGraph,
   type MotionGapCode,
   type MotionPropertyChannel,
@@ -2646,6 +2648,23 @@ export async function captureMacroMotion(
     let collecting = false;
     let navigated = false;
     let capReached = false;
+    let frameCapMarked = false;
+    const appendRawFrame = (frame: { atMs: number; data: string; bytes: number }): boolean => {
+      if (rawFrames.length >= MACRO_LIMITS.maxFrames) {
+        const kept = sampleEndpointPreserving(rawFrames, MACRO_LIMITS.maxFrames - 1);
+        const keptBytes = kept.reduce((sum, item) => sum + item.bytes, 0);
+        const previousBytes = rawFrames.reduce((sum, item) => sum + item.bytes, 0);
+        rawFrames = kept;
+        totalBytes = Math.max(0, totalBytes - (previousBytes - keptBytes));
+        if (!frameCapMarked) {
+          frameCapMarked = true;
+          markTruncated(`filmstrip frame cap reached (${MACRO_LIMITS.maxFrames})`);
+        }
+      }
+      rawFrames.push(frame);
+      totalBytes += frame.bytes;
+      return true;
+    };
     const samplerKey = "__aww_macro_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     const minFrameIntervalMs = Math.ceil(1000 / fps);
 
@@ -2702,20 +2721,13 @@ export async function captureMacroMotion(
             atMs = Math.round(atMs);
             if (lastAcceptedAtMs !== null && atMs - lastAcceptedAtMs < minFrameIntervalMs) return;
             const bytes = Math.floor((data.length * 3) / 4);
-            if (rawFrames.length >= MACRO_LIMITS.maxFrames) {
-              capReached = true;
-              collecting = false;
-              markTruncated(`filmstrip frame cap reached (${MACRO_LIMITS.maxFrames})`);
-              return;
-            }
             if (totalBytes + bytes > MACRO_LIMITS.maxBytes) {
               capReached = true;
               collecting = false;
               markTruncated(`filmstrip byte cap reached (${MACRO_LIMITS.maxBytes})`);
               return;
             }
-            rawFrames.push({ atMs, data, bytes });
-            totalBytes += bytes;
+            appendRawFrame({ atMs, data, bytes });
             lastAcceptedAtMs = atMs;
           } catch {}
         };
@@ -2778,13 +2790,9 @@ export async function captureMacroMotion(
           if (shot && typeof shot.length === "number" && shot.length > 0) {
             const data = Buffer.from(shot).toString("base64");
             const bytes = shot.length;
-            if (
-              rawFrames.length < MACRO_LIMITS.maxFrames &&
-              totalBytes + bytes <= MACRO_LIMITS.maxBytes
-            ) {
+            if (totalBytes + bytes <= MACRO_LIMITS.maxBytes) {
               const atMs = Math.max(durationMs, lastAcceptedAtMs ?? 0);
-              rawFrames.push({ atMs, data, bytes });
-              totalBytes += bytes;
+              appendRawFrame({ atMs, data, bytes });
               lastAcceptedAtMs = atMs;
             }
           } else {
@@ -3146,40 +3154,70 @@ export async function captureMacroMotion(
       let progress = false;
       for (const track of graph.visualTracks) {
         if (track.frames.length > 1) {
-          track.frames = track.frames.slice(0, Math.max(1, Math.floor(track.frames.length / 2)));
+          track.frames = sampleEndpointPreserving(
+            track.frames,
+            Math.max(1, Math.floor(track.frames.length / 2)),
+          );
           progress = true;
         }
       }
       if (!progress && macro.frames.length > 1) {
-        macro.frames = macro.frames.slice(0, Math.max(1, Math.floor(macro.frames.length / 2)));
+        macro.frames = sampleEndpointPreserving(
+          macro.frames,
+          Math.max(1, Math.floor(macro.frames.length / 2)),
+        );
         progress = true;
       }
       if (!progress && macro.textSamples.length > 1) {
-        macro.textSamples = macro.textSamples.slice(0, Math.max(1, Math.floor(macro.textSamples.length / 2)));
+        macro.textSamples = sampleEndpointPreserving(
+          macro.textSamples,
+          Math.max(1, Math.floor(macro.textSamples.length / 2)),
+        );
         progress = true;
       }
       if (!progress && macro.svgSamples.length > 1) {
-        macro.svgSamples = macro.svgSamples.slice(0, Math.max(1, Math.floor(macro.svgSamples.length / 2)));
+        macro.svgSamples = sampleEndpointPreserving(
+          macro.svgSamples,
+          Math.max(1, Math.floor(macro.svgSamples.length / 2)),
+        );
         progress = true;
       }
       if (!progress && graph.tracks.length > 1) {
-        graph.tracks = graph.tracks.slice(0, Math.max(1, Math.floor(graph.tracks.length / 2)));
+        graph.tracks = sampleEndpointPreserving(
+          graph.tracks,
+          Math.max(1, Math.floor(graph.tracks.length / 2)),
+        );
+        pruneGraphReferences(graph);
         progress = true;
       }
       if (!progress && graph.triggers.length > 1) {
-        graph.triggers = graph.triggers.slice(0, Math.max(1, Math.floor(graph.triggers.length / 2)));
+        graph.triggers = sampleEndpointPreserving(
+          graph.triggers,
+          Math.max(1, Math.floor(graph.triggers.length / 2)),
+        );
+        pruneGraphReferences(graph);
         progress = true;
       }
       if (!progress && graph.scenes.length > 1) {
-        graph.scenes = graph.scenes.slice(0, Math.max(1, Math.floor(graph.scenes.length / 2)));
+        graph.scenes = sampleEndpointPreserving(
+          graph.scenes,
+          Math.max(1, Math.floor(graph.scenes.length / 2)),
+        );
+        pruneGraphReferences(graph);
         progress = true;
       }
       if (!progress && graph.textAnimations.length > 1) {
-        graph.textAnimations = graph.textAnimations.slice(0, Math.max(1, Math.floor(graph.textAnimations.length / 2)));
+        graph.textAnimations = sampleEndpointPreserving(
+          graph.textAnimations,
+          Math.max(1, Math.floor(graph.textAnimations.length / 2)),
+        );
         progress = true;
       }
       if (!progress && graph.visualTracks.length > 1) {
-        graph.visualTracks = graph.visualTracks.slice(0, Math.max(1, Math.floor(graph.visualTracks.length / 2)));
+        graph.visualTracks = sampleEndpointPreserving(
+          graph.visualTracks,
+          Math.max(1, Math.floor(graph.visualTracks.length / 2)),
+        );
         progress = true;
       }
       if (!progress) {

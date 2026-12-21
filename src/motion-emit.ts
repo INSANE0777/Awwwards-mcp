@@ -806,7 +806,10 @@ interface CssScrollCandidate {
 
 const resolveCssScrollCandidate = (trigger: MotionTrigger): CssScrollCandidate | null => {
   if (!trigger || typeof trigger !== "object") return null;
-  if (trigger.mechanism !== "css-scroll-timeline" && trigger.mechanism !== "css-view-timeline") {
+  // view() timelines need named view-range offsets tied to the subject's
+  // geometry; captured start/end are document scroll px, so route them to
+  // GSAP instead of emitting a wrong view() animation-range.
+  if (trigger.mechanism !== "css-scroll-timeline") {
     return null;
   }
   const selector = sanitizeCssSelector(trigger.selector);

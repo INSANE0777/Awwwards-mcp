@@ -2,6 +2,7 @@
 // runnable GSAP + ScrollTrigger timelines. Shared by motion-skeletons.ts and
 // gsap-stub.ts; never touches the DOM, never throws.
 
+import { sampleEndpointPreserving } from "./motion-evidence.js";
 import type {
   MotionEasingEvidence,
   MotionGapCode,
@@ -756,12 +757,19 @@ const resolveChannels = (
 ): { channels: ResolvedChannel[]; truncated: boolean } => {
   const allChannels = Array.isArray(trigger.channels) ? trigger.channels : [];
   let truncated = allChannels.length > MAX_SYNTH_CHANNELS;
+  const selectedChannels =
+    allChannels.length > MAX_SYNTH_CHANNELS
+      ? sampleEndpointPreserving(allChannels, MAX_SYNTH_CHANNELS)
+      : allChannels;
   const out: ResolvedChannel[] = [];
-  for (const channel of allChannels.slice(0, MAX_SYNTH_CHANNELS)) {
+  for (const channel of selectedChannels) {
     if (!channel || typeof channel !== "object" || typeof channel.property !== "string") continue;
     const allFrames = Array.isArray(channel.keyframes) ? channel.keyframes : [];
     if (allFrames.length > MAX_SYNTH_KEYFRAMES) truncated = true;
-    const rawFrames = allFrames.slice(0, MAX_SYNTH_KEYFRAMES);
+    const rawFrames =
+      allFrames.length > MAX_SYNTH_KEYFRAMES
+        ? sampleEndpointPreserving(allFrames, MAX_SYNTH_KEYFRAMES)
+        : allFrames;
     const byOffset = new Map<number, ResolvedChannelFrame>();
     for (const rawFrame of rawFrames) {
       if (!rawFrame || typeof rawFrame !== "object") continue;
@@ -872,7 +880,10 @@ const chainFromLegacyKeyframes = (
 ): { chain: TweenChain; truncated: boolean } | null => {
   const allKeyframes = Array.isArray(trigger.keyframes) ? trigger.keyframes : [];
   const truncated = allKeyframes.length > MAX_SYNTH_LEGACY_KEYFRAMES;
-  const rawKeyframes = allKeyframes.slice(0, MAX_SYNTH_LEGACY_KEYFRAMES);
+  const rawKeyframes =
+    allKeyframes.length > MAX_SYNTH_LEGACY_KEYFRAMES
+      ? sampleEndpointPreserving(allKeyframes, MAX_SYNTH_LEGACY_KEYFRAMES)
+      : allKeyframes;
   if (rawKeyframes.length < 2) return null;
   const frames = rawKeyframes
     .map((kf, index) => {
@@ -948,6 +959,7 @@ const emitChainTweens = (
   baseSec: number,
   indent: string,
   triggerEase: ResolvedEaseInfo,
+  scrubTimeScale: number = 1,
 ): TweenPlan => {
   const lines: string[] = [];
   const commentSet = new Set<string>();
@@ -981,8 +993,8 @@ const emitChainTweens = (
       let duration: number;
       let position: number;
       if (scrub) {
-        duration = Math.max(0.0001, roundNumber(delta, 4));
-        position = roundNumber(baseSec + startOffset, 4);
+        duration = Math.max(0.0001, roundNumber(delta * scrubTimeScale, 4));
+        position = roundNumber(baseSec + startOffset * scrubTimeScale, 4);
       } else {
         duration = Math.max(0.001, roundNumber(durationSec * delta, 4));
         position = roundNumber(baseSec + startOffset * durationSec, 4);
@@ -1160,6 +1172,50 @@ const addPlanHeaderComments = (
   return plan;
 };
 
+const hasReliableTimeAxis = (
+  trigger: SynthesizeTriggerInput,
+  scrub: boolean,
+): boolean => {
+  if (scrub) return false;
+  const rawMs = trigger.durationMs;
+  if (!(typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0)) return false;
+  if (trigger.easeEvidence && typeof trigger.easeEvidence === "object") {
+    const source = trigger.easeEvidence.source;
+    if (source === "exact" || source === "fitted" || source === "none") return true;
+    if (source === "unknown" || source === "default") return false;
+  }
+  return typeof trigger.ease === "string" && trigger.ease.trim().length > 0;
+};
+
+const collapseObservedEndpoints = (channels: MotionPropertyChannel[]): MotionPropertyChannel[] =>
+  channels.map((channel) => {
+    if (!channel || typeof channel !== "object") return channel;
+    const provenance = typeof channel.provenance === "string" ? channel.provenance : "";
+    if (provenance !== "observed-time-series" && provenance !== "visual-inference") return channel;
+    const keyframes = Array.isArray(channel.keyframes)
+      ? channel.keyframes
+          .filter(
+            (frame) =>
+              frame &&
+              typeof frame.offset === "number" &&
+              Number.isFinite(frame.offset) &&
+              (typeof frame.value === "number" || typeof frame.value === "string"),
+          )
+          .slice()
+          .sort((a, b) => Math.min(1, Math.max(0, a.offset)) - Math.min(1, Math.max(0, b.offset)))
+      : [];
+    if (keyframes.length < 2) return channel;
+    const first = keyframes[0]!;
+    const last = keyframes[keyframes.length - 1]!;
+    return {
+      ...channel,
+      keyframes: [
+        { offset: 0, value: first.value },
+        { offset: 1, value: last.value },
+      ],
+    };
+  });
+
 const prepareTweenPlan = (
   trigger: SynthesizeTriggerInput,
   selector: string,
@@ -1168,18 +1224,36 @@ const prepareTweenPlan = (
   const scrub =
     trigger.motionKind === "scrub" ? true : trigger.motionKind === "enter" ? false : trigger.scrub === true;
   const triggerEase = resolveTriggerEase(trigger, scrub);
-  const resolved = resolveChannels(trigger, triggerEase);
+  const effectiveTrigger =
+    !scrub && hasReliableTimeAxis(trigger, scrub) && Array.isArray(trigger.channels)
+      ? { ...trigger, channels: collapseObservedEndpoints(trigger.channels) }
+      : trigger;
+  const resolved = resolveChannels(effectiveTrigger, triggerEase);
   let chains = buildChannelChains(resolved.channels);
   let truncated = resolved.truncated;
   if (chains.length === 0) {
-    const legacy = chainFromLegacyKeyframes(trigger, triggerEase, scrub);
+    const legacy = chainFromLegacyKeyframes(effectiveTrigger, triggerEase, scrub);
     if (!legacy) return null;
     chains = [legacy.chain];
     truncated = truncated || legacy.truncated;
   }
   const baseSec = resolveBaseSeconds(trigger);
   const durationSec = resolveEnterDurationSeconds(trigger);
-  const plan = emitChainTweens(chains, selector, scrub, durationSec, baseSec, indent, triggerEase);
+  const rawDurationMs = trigger.durationMs;
+  const scrubTimeScale =
+    scrub && typeof rawDurationMs === "number" && Number.isFinite(rawDurationMs) && rawDurationMs > 0
+      ? Math.max(0.0001, rawDurationMs / 1000)
+      : 1;
+  const plan = emitChainTweens(
+    chains,
+    selector,
+    scrub,
+    durationSec,
+    baseSec,
+    indent,
+    triggerEase,
+    scrubTimeScale,
+  );
   if (!plan.hasTweens) return null;
   return addPlanHeaderComments(trigger, plan, truncated);
 };
@@ -1279,7 +1353,6 @@ export function synthesizeTimelineGroupCode(
           : null,
       start: clampScrollSig(trigger.start),
       end: clampScrollSig(trigger.end),
-      snap: snapSignature(trigger.snap),
       scrollMode: trigger.scrollMode === "element" ? "element" : "document",
       scrollRoot: scrollRootOf(trigger),
     });
@@ -1288,6 +1361,15 @@ export function synthesizeTimelineGroupCode(
   if (!candidates.every((candidate) => scrollConfigSignature(candidate.trigger) === sharedConfig)) {
     return fallbackPerTrigger();
   }
+  const snapSignatures = new Set(
+    candidates
+      .map((candidate) => {
+        const sig = snapSignature(candidate.trigger.snap);
+        return sig === null ? null : JSON.stringify(sig);
+      })
+      .filter((sig): sig is string => sig !== null),
+  );
+  if (snapSignatures.size > 1) return fallbackPerTrigger();
 
   const usable: { trigger: SynthesizeTriggerInput; selector: string; plan: TweenPlan }[] = [];
   for (const candidate of candidates) {
@@ -1341,7 +1423,12 @@ export function synthesizeTimelineGroupCode(
   const first = ordered[0]!;
   const scrub = first.plan.scrub;
   const allLinear = ordered.every((entry) => entry.plan.allLinear);
-  const stLines = buildEnrichedScrollTriggerLines(first.trigger, first.selector);
+  const snapOwner = ordered.find((entry) => entry.trigger.snap)?.trigger ?? first.trigger;
+  const headerTrigger: SynthesizeTriggerInput =
+    first.trigger.snap || !snapOwner.snap
+      ? first.trigger
+      : { ...first.trigger, snap: snapOwner.snap };
+  const stLines = buildEnrichedScrollTriggerLines(headerTrigger, first.selector);
   const header: string[] = [];
   const comments = new Set<string>();
   for (const entry of ordered) for (const comment of entry.plan.headerComments) comments.add(comment);

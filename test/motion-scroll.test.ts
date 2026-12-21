@@ -62,6 +62,33 @@ it("classifies reverse-scroll hysteresis as scrub vs one-shot enter and detects 
   expect(pinned.pin).toBe(true);
 });
 
+it("requires reverse samples to show position-correlated progress instead of one intermediate value", () => {
+  // A reverse-on-leave enter tween reverses over time; a lone near-initial
+  // value at a matching scroll position must not classify it as scrub.
+  const loneIntermediate = classifyScrollTrack({
+    forward: [obs(0, "0"), obs(200, "0.5"), obs(400, "1")],
+    reverse: [obs(400, "1"), obs(200, "1"), obs(0, "0.03")],
+  });
+  expect(loneIntermediate.kind).toBe("enter");
+  expect(loneIntermediate.startPx).toBe(loneIntermediate.endPx);
+
+  // Two reverse samples that collapse to the same near-initial state do not
+  // demonstrate scroll-linked progress either.
+  const plateau = classifyScrollTrack({
+    forward: [obs(0, "0"), obs(100, "0"), obs(200, "0.5"), obs(400, "1")],
+    reverse: [obs(400, "1"), obs(200, "1"), obs(100, "0.04"), obs(0, "0.02")],
+  });
+  expect(plateau.kind).toBe("enter");
+
+  // Genuine scrub reproduces multiple distinct non-final states across
+  // matching forward/reverse scroll positions.
+  const genuine = classifyScrollTrack({
+    forward: [obs(0, "0"), obs(100, "0.25"), obs(200, "0.5"), obs(300, "0.75"), obs(400, "1")],
+    reverse: [obs(400, "1"), obs(300, "0.75"), obs(200, "0.5"), obs(100, "0.25"), obs(0, "0")],
+  });
+  expect(genuine).toMatchObject({ kind: "scrub", startPx: 0, endPx: 400 });
+});
+
 it("requires fixed/sticky position or scroll-height growth evidence for pin", () => {
   const forward = [obs(200, "0", 20), obs(400, "0.5", 20), obs(600, "1", 20)];
   const reverse = [obs(600, "1", 20), obs(400, "0.5", 20), obs(200, "0", 20)];

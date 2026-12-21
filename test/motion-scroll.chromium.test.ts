@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { captureScrollEvidence } from "../src/motion-scroll.js";
 let available = false;
 try { const { chromium } = await import("playwright"); const b = await chromium.launch(); await b.close(); available = true; } catch {}
@@ -124,5 +128,101 @@ describe.skipIf(!available)("adaptive scroll evidence (Chromium)", () => {
       const opacity = flash!.channels.find((c) => c.property === "opacity")!;
       expect(opacity.samples.some((s) => s.value !== "0")).toBe(true);
     } finally { await browser.close(); }
+  }, 60_000);
+
+  it("keeps reverse-on-leave GSAP enter one-shot while genuine GSAP scrub stays scrub", async () => {
+    const { chromium } = await import("playwright");
+    const root = process.cwd();
+    const gsapPath = join(root, "node_modules/gsap/dist/gsap.min.js");
+    const scrollTriggerPath = join(root, "node_modules/gsap/dist/ScrollTrigger.min.js");
+    const dir = mkdtempSync(join(tmpdir(), "aww-scroll-gsap-"));
+    const htmlPath = join(dir, "reverse-leave.html");
+    writeFileSync(
+      htmlPath,
+      `<!doctype html><html><head><style>
+        html,body{margin:0;padding:0}body{height:3200px;background:#fff}
+        #enter-spacer{height:1000px}
+        #enter-stage{width:500px;height:200px;background:#2563eb;opacity:0}
+        #scrub-spacer{height:600px}
+        #scrub-stage{width:500px;height:200px;background:#f97316;opacity:0}
+      </style></head><body>
+        <div id="enter-spacer"></div><section id="enter-stage">ENTER</section>
+        <div id="scrub-spacer"></div><section id="scrub-stage">SCRUB</section>
+        <div style="height:1200px"></div>
+        <script>
+          const gsap = window.gsap;
+          const ScrollTrigger = window.ScrollTrigger;
+          if (gsap && ScrollTrigger) {
+            gsap.registerPlugin(ScrollTrigger);
+            const enterTl = gsap.timeline({
+              scrollTrigger: {
+                trigger: "#enter-stage",
+                start: "top 80%",
+                end: "top 20%",
+                toggleActions: "play none none reverse",
+              },
+              defaults: { duration: 0.6, ease: "power2.out" },
+            });
+            enterTl.fromTo("#enter-stage", { opacity: 0 }, { opacity: 1 }, 0);
+            const scrubTl = gsap.timeline({
+              scrollTrigger: {
+                trigger: "#scrub-stage",
+                start: "top 80%",
+                end: "top 20%",
+                scrub: true,
+              },
+              defaults: { duration: 1, ease: "none" },
+            });
+            scrubTl.fromTo("#scrub-stage", { opacity: 0, x: 0 }, { opacity: 1, x: 120 }, 0);
+          }
+        </script>
+      </body></html>`,
+    );
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+      await page.addInitScript({ path: gsapPath });
+      await page.addInitScript({ path: scrollTriggerPath });
+      await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "load" });
+      await page.waitForTimeout(100);
+      const raw = await captureScrollEvidence(page, { settleMs: 80, denseMs: 120, maxPositions: 32 });
+      const enterTrack = raw.tracks.find((t) =>
+        t.selector.endsWith(">section:nth-of-type(1)") ||
+        (t.selector.endsWith(">section") && t.channels.some((c) => c.property === "opacity")),
+      );
+      const scrubTrack = raw.tracks.find((t) => t.selector.endsWith(">section:nth-of-type(2)"));
+      expect(enterTrack, JSON.stringify(raw.tracks.map((t) => ({ s: t.selector, kind: t.kind })))).toBeTruthy();
+      expect(scrubTrack, JSON.stringify(raw.tracks.map((t) => ({ s: t.selector, kind: t.kind })))).toBeTruthy();
+      expect(enterTrack!.kind).toBe("enter");
+      expect(enterTrack!.startPx).toBe(enterTrack!.endPx);
+      expect(scrubTrack!.kind).toBe("scrub");
+      expect(scrubTrack!.endPx).toBeGreaterThan(scrubTrack!.startPx);
+    } finally {
+      await browser.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("drops 65+ deep short-tag chains instead of emitting a partial selector", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      let chain = "";
+      for (let i = 0; i < 65; i++) chain += "<x>";
+      chain += '<span id="deep"></span>';
+      for (let i = 0; i < 65; i++) chain += "</x>";
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(
+        `<style>html,body{margin:0}x{display:block}#deep{display:block;width:20px;height:20px;background:red;opacity:0}</style>` +
+          `<div style="height:600px"></div>${chain}<div style="height:1800px"></div>` +
+          `<script>const d=document.getElementById("deep");const apply=()=>{d.style.opacity=String(Math.max(0,Math.min(1,(scrollY-300)/400)))};addEventListener("scroll",apply,{passive:true});apply();</script>`,
+      );
+      const raw = await captureScrollEvidence(page, { settleMs: 60, denseMs: 0, maxPositions: 12 });
+      expect(raw.tracks).toEqual([]);
+      expect(raw.truncated).toBe(true);
+      expect(raw.limitations.some((line) => /selector.*omitted|omitted.*selector|sampleable/i.test(line))).toBe(true);
+    } finally {
+      await browser.close();
+    }
   }, 60_000);
 });

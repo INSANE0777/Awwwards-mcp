@@ -173,6 +173,63 @@ describe("buildMotionEvidenceGraph", () => {
     expect(reversedOpacity.keyframes.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("keeps GSAP child offsets relative to the timeline root and does not leak staggerMs to non-stagger children", () => {
+    const emptyRuntime = {
+      waapi: [], gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+      opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+    };
+    const children = [
+      { selector: "html>body>section", startTimeMs: 539, durationMs: 600, ease: "power2.out", staggerMs: null, props: ["opacity"] },
+      { selector: "html>body>section>div:nth-of-type(1)", startTimeMs: 589, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["clipPath"] },
+      { selector: "html>body>section>div:nth-of-type(2)>div:nth-of-type(1)", startTimeMs: 639, durationMs: 690, ease: "power2.out", staggerMs: 80, props: ["opacity", "y"] },
+    ];
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        ...emptyRuntime,
+        gsap: [{
+          selector: "html>body>section", scrub: false, pin: false, startPx: 360, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: null, timelinePositionMs: 539,
+          children, vars: { ease: "power2.out" },
+        }],
+      },
+    });
+    const bySelector = (selector: string) => graph.tracks.find((track) => track.selector === selector)!;
+    expect(bySelector("html>body>section").timelinePositionMs).toBe(0);
+    expect(bySelector("html>body>section>div:nth-of-type(1)").timelinePositionMs).toBe(50);
+    const tile = bySelector("html>body>section>div:nth-of-type(2)>div:nth-of-type(1)");
+    expect(tile.timelinePositionMs).toBe(100);
+    expect(tile.staggerIndex).toBe(0);
+    expect(tile.timing.staggerMs).toBe(80);
+    for (const selector of ["html>body>section", "html>body>section>div:nth-of-type(1)"]) {
+      const track = bySelector(selector);
+      expect(track.timing.staggerMs).toBeNull();
+      expect(track.staggerGroup).toBeUndefined();
+      expect(track.staggerIndex).toBeUndefined();
+    }
+    const trigger = graph.triggers.find((t) => t.selector === "html>body>section")!;
+    expect(trigger.timelinePositionMs).toBe(0);
+
+    // Relative child startTimes (typical live capture) are preserved even when
+    // the root record carries a non-zero global startTime.
+    const relative = buildMotionEvidenceGraph({
+      runtime: {
+        ...emptyRuntime,
+        gsap: [{
+          selector: "html>body>section", scrub: false, pin: false, startPx: 360, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: null, timelinePositionMs: 545,
+          children: [
+            { selector: "html>body>section", startTimeMs: 0, durationMs: 600, ease: "power2.out", staggerMs: null, props: ["opacity"] },
+            { selector: "html>body>section>div:nth-of-type(1)", startTimeMs: 50, durationMs: 500, ease: "power2.out", staggerMs: null, props: ["clipPath"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+      },
+    }).graph;
+    const relativeTracks = relative.tracks;
+    expect(relativeTracks.find((track) => track.selector === "html>body>section")!.timelinePositionMs).toBe(0);
+    expect(relativeTracks.find((track) => track.selector === "html>body>section>div:nth-of-type(1)")!.timelinePositionMs).toBe(50);
+  });
+
   it("decomposes WAAPI transform function lists into numeric transform channels", () => {
     const { graph } = buildMotionEvidenceGraph({
       runtime: {

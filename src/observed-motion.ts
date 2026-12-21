@@ -271,6 +271,7 @@ export const OBSERVED_MOTION_ROOT_SNIPPET = function (): {
       parts.unshift(tag + suffix);
       node = node.parentElement;
     }
+    if (node) return "";
     const path = parts.join(">");
     return path.length > maxChars ? "" : path;
   }
@@ -614,6 +615,7 @@ export const OBSERVED_MOTION_INIT_SNIPPET = function (arg: {
       parts.unshift(tag + suffix);
       node = node.parentElement;
     }
+    if (node) return "";
     const path = parts.join(">");
     return path.length > maxChars ? "" : path;
   }

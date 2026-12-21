@@ -925,6 +925,16 @@ function secondsToMs(value: unknown): number | null {
   return null;
 }
 
+function gsapSiblingPattern(
+  selector: string,
+): { prefix: string; tag: string; nth: number } | null {
+  const match = /^(.*>)?([a-z][a-z0-9-]*):nth-of-type\((\d+)\)$/i.exec(selector);
+  if (!match) return null;
+  const nth = Number(match[3]);
+  if (!Number.isFinite(nth) || nth < 1) return null;
+  return { prefix: match[1] ?? "", tag: match[2]!.toLowerCase(), nth };
+}
+
 function mapRuntimeGsap(
   state: BuildState,
   record: RawGsapTrigger,
@@ -967,10 +977,20 @@ function mapRuntimeGsap(
     typeof record.timelineId === "string" && record.timelineId.trim()
       ? redactMotionLabel(record.timelineId, MOTION_EVIDENCE_LIMITS.maxLabelChars)
       : undefined;
-  const siblingGroup =
-    children.length > 1 ? timelineId ?? `gsap-timeline-${index + 1}` : undefined;
+  const fallbackGroupId = `gsap-timeline-${index + 1}`;
+  const siblingGroup = children.length > 1 ? timelineId ?? fallbackGroupId : undefined;
   const groupId = timelineId ?? siblingGroup;
+  const rootStartMs = nonNeg(record.timelinePositionMs) ?? 0;
   const triggerId = state.nextId("trigger");
+  const childStartRaw = children.map((child) => nonNeg(child.startTimeMs) ?? 0);
+  // Some captures report child.startTimeMs relative to the timeline
+  // (0, 50, ...) while the root record carries its global startTime (~545ms);
+  // others report absolute child times. Subtract the root start only when
+  // every child is at/after it so relative captures keep their local offsets.
+  const subtractRootStart =
+    rootStartMs > 0 &&
+    childStartRaw.length > 0 &&
+    childStartRaw.every((start) => start >= rootStartMs - 0.5);
   const snap =
     isObject(record.snap) && Array.isArray(record.snap.points)
       ? {
@@ -981,6 +1001,111 @@ function mapRuntimeGsap(
           delayMs: nonNeg(record.snap.delayMs),
         }
       : null;
+  const makeRange = (): NonNullable<MotionTriggerEvidence["range"]> => ({
+    startPx: nonNeg(record.startPx),
+    endPx: nonNeg(record.endPx),
+    scrollMode: "document",
+    pin: record.pin === true,
+    pinSpacingPx: nonNeg(record.pinSpacingPx),
+    scrub: record.scrub === true,
+    snap: snap ? { ...snap, points: snap.points.slice() } : null,
+  });
+
+  interface ChildPlan {
+    child: RawGsapTrigger["children"][number];
+    selector: string;
+    order: number;
+    relMs: number;
+    baseMs: number;
+    ownStaggerMs: number | null;
+    childEasing: ReturnType<typeof exactEasingOrUnknown>;
+    childTiming: MotionTiming;
+    childGaps: MotionGapCode[];
+    staggerGroup?: string;
+    staggerIndex?: number;
+  }
+  interface StaggerGroupInfo {
+    id: string;
+    key: string;
+    baseMs: number;
+    staggerMs: number;
+    durationMs: number | null;
+    easeRaw: string | null;
+    childEasing: ReturnType<typeof exactEasingOrUnknown>;
+    primarySelector: string;
+    members: ChildPlan[];
+  }
+
+  const plans: ChildPlan[] = children
+    .map((child, order) => ({ child, order, selector: safeSelector(child.selector) }))
+    .filter((entry) => entry.selector !== "")
+    .map(({ child, order, selector: childSelector }) => {
+      const childEase = (typeof child.ease === "string" && child.ease) || rawEase || null;
+      const childEasing = exactEasingOrUnknown(childEase, "gsap-registry");
+      const startMs = nonNeg(child.startTimeMs) ?? 0;
+      const relMs = Math.max(
+        0,
+        round(subtractRootStart ? startMs - rootStartMs : startMs, 2),
+      );
+      return {
+        child,
+        selector: childSelector,
+        relMs,
+        baseMs: relMs,
+        ownStaggerMs: nonNeg(child.staggerMs),
+        childEasing,
+        childTiming: makeTiming({
+          durationMs: child.durationMs,
+          staggerMs: nonNeg(child.staggerMs),
+          easing: childEasing,
+        }),
+        childGaps: [] as MotionGapCode[],
+        order,
+      };
+    });
+  for (const plan of plans) {
+    plan.childGaps = withTimingGaps([], plan.childTiming);
+  }
+
+  const staggerGroups: StaggerGroupInfo[] = [];
+  let staggerGroupSeq = 0;
+  const sortedForStagger = plans.slice().sort((a, b) => a.relMs - b.relMs || a.order - b.order);
+  for (const plan of sortedForStagger) {
+    const own = plan.ownStaggerMs;
+    if (own === null || !(own > 0)) continue;
+    const childEase = (typeof plan.child.ease === "string" && plan.child.ease) || rawEase || null;
+    const key = `${own}|${plan.child.durationMs ?? "null"}|${childEase ?? ""}`;
+    let group = staggerGroups.find((candidate) => {
+      if (candidate.key !== key) return false;
+      const diff = plan.relMs - candidate.baseMs;
+      if (diff < -0.01) return false;
+      const ratio = diff / own;
+      return Math.abs(ratio - Math.round(ratio)) <= 0.05;
+    });
+    if (!group) {
+      group = {
+        id: `${groupId ?? fallbackGroupId}-stagger-${++staggerGroupSeq}`,
+        key,
+        baseMs: plan.relMs,
+        staggerMs: own,
+        durationMs: plan.child.durationMs,
+        easeRaw: childEase,
+        childEasing: plan.childEasing,
+        primarySelector: plan.selector,
+        members: [],
+      };
+      staggerGroups.push(group);
+    }
+    const ratio = (plan.relMs - group.baseMs) / own;
+    plan.staggerGroup = group.id;
+    plan.staggerIndex = Math.max(0, Math.round(ratio));
+    plan.baseMs = group.baseMs;
+    group.members.push(plan);
+  }
+
+  const triggerStaggerGroup = plans.find(
+    (plan) => plan.selector === selector && plan.staggerGroup,
+  )?.staggerGroup;
   const trigger: MotionTriggerEvidence = {
     id: triggerId,
     sceneId: "scene-runtime",
@@ -988,57 +1113,72 @@ function mapRuntimeGsap(
     trackIds: [],
     mechanism: "gsap-scrolltrigger",
     kind: record.scrub === true ? "scroll-scrub" : "scroll-enter",
-    range: {
-      startPx: nonNeg(record.startPx),
-      endPx: nonNeg(record.endPx),
-      scrollMode: "document",
-      pin: record.pin === true,
-      pinSpacingPx: nonNeg(record.pinSpacingPx),
-      scrub: record.scrub === true,
-      snap,
-    },
+    range: makeRange(),
     timing,
-    ...(siblingGroup ? { staggerGroup: siblingGroup } : {}),
-    ...(timelineId || groupId ? { timelineId: timelineId ?? groupId } : {}),
-    timelinePositionMs: nonNeg(record.timelinePositionMs),
+    ...(triggerStaggerGroup ? { staggerGroup: triggerStaggerGroup } : {}),
+    ...(groupId ? { timelineId: groupId } : {}),
+    timelinePositionMs: children.length > 0 ? 0 : nonNeg(record.timelinePositionMs),
     provenance: "gsap-registry",
     confidence: 0.95,
     gaps: gaps.slice(),
   };
 
+  const updateExistingTrigger = (
+    target: MotionTriggerEvidence,
+    childTiming: MotionTiming,
+    childGaps: MotionGapCode[],
+    positionMs: number,
+    staggerGroup?: string,
+  ): void => {
+    target.mechanism = "gsap-scrolltrigger";
+    target.kind = record.scrub === true ? "scroll-scrub" : "scroll-enter";
+    const range = makeRange();
+    // Snap is ScrollTrigger-level primary metadata; non-primary child triggers
+    // keep snap null like observed scroll triggers.
+    range.snap = null;
+    target.range = range;
+    target.provenance = "gsap-registry";
+    target.confidence = Math.max(target.confidence, 0.95);
+    target.timing = makeTiming({
+      durationMs: childTiming.durationMs,
+      delayMs: childTiming.delayMs,
+      staggerMs: childTiming.staggerMs,
+      iterations: childTiming.iterations,
+      direction: childTiming.direction,
+      fill: childTiming.fill,
+      easing: childTiming.easing,
+    });
+    const residualGaps = target.gaps.filter(
+      (gap) => gap !== "unmeasured-duration" && gap !== "unmeasured-easing",
+    );
+    target.gaps = withTimingGaps(uniqueGaps(residualGaps, childGaps), target.timing);
+    if (groupId) target.timelineId = groupId;
+    target.timelinePositionMs = positionMs;
+    if (staggerGroup) target.staggerGroup = staggerGroup;
+  };
+
   const childTracks: MotionTrackEvidence[] = [];
-  if (children.length > 0) {
-    children.forEach((child, childIndex) => {
-      const childSelector = safeSelector(child.selector);
-      if (!childSelector) return;
-      const childEase =
-        (typeof child.ease === "string" && child.ease) || rawEase || null;
-      const childEasing = exactEasingOrUnknown(childEase, "gsap-registry");
-      const childTiming = makeTiming({
-        durationMs: child.durationMs,
-        staggerMs: child.staggerMs ?? staggerMs,
-        easing: childEasing,
-      });
-      const childGaps = withTimingGaps([], childTiming);
+  if (plans.length > 0) {
+    for (const plan of plans) {
       const track: MotionTrackEvidence = {
         id: state.nextId("track"),
-        selector: childSelector,
-        channels: gsapChannels(child.props, "gsap-registry", 0.95),
-        timing: childTiming,
-        ...(siblingGroup ? { staggerGroup: siblingGroup } : {}),
-        staggerIndex: childIndex,
-        ...(timelineId || groupId ? { timelineId: timelineId ?? groupId } : {}),
-        timelinePositionMs: nonNeg(child.startTimeMs),
+        selector: plan.selector,
+        channels: gsapChannels(plan.child.props, "gsap-registry", 0.95),
+        timing: plan.childTiming,
+        ...(plan.staggerGroup
+          ? { staggerGroup: plan.staggerGroup, staggerIndex: plan.staggerIndex ?? 0 }
+          : {}),
+        ...(groupId ? { timelineId: groupId } : {}),
+        timelinePositionMs: plan.baseMs,
         provenance: "gsap-registry",
         confidence: 0.95,
-        gaps: childGaps,
+        gaps: plan.childGaps.slice(),
       };
       const mergedTrack = upsertTrack(state, track);
       childTracks.push(mergedTrack);
       runtimeScene.trackIds.push(mergedTrack.id);
-    });
-  }
-  if (childTracks.length === 0) {
+    }
+  } else {
     const varsProps = gsapPropsToChannelProps(
       Object.keys(vars).filter((key) => !GSAP_META_KEYS.has(key)),
     );
@@ -1047,7 +1187,7 @@ function mapRuntimeGsap(
       selector,
       channels: varsProps.map((property) => makeChannel(property, [], "gsap-registry", 0.95, [])),
       timing,
-      ...(timelineId || groupId ? { timelineId: timelineId ?? groupId } : {}),
+      ...(groupId ? { timelineId: groupId } : {}),
       timelinePositionMs: nonNeg(record.timelinePositionMs),
       provenance: "gsap-registry",
       confidence: 0.95,
@@ -1060,6 +1200,67 @@ function mapRuntimeGsap(
   trigger.trackIds = childTracks.map((t) => t.id);
   const mergedTrigger = upsertTrigger(state, trigger);
   runtimeScene.triggerIds.push(mergedTrigger.id);
+
+  for (const plan of plans) {
+    const existingTrigger = state.triggerBySelector.get(plan.selector);
+    if (!existingTrigger || existingTrigger === mergedTrigger) continue;
+    updateExistingTrigger(
+      existingTrigger,
+      plan.childTiming,
+      plan.childGaps,
+      plan.baseMs,
+      plan.staggerGroup,
+    );
+  }
+
+  // A captured stagger tween only records its first target; recover sibling
+  // tracks/triggers from the same structural parent so the whole group keeps
+  // shared timing, stagger indices and timeline position.
+  for (const group of staggerGroups) {
+    const primaryPattern = gsapSiblingPattern(group.primarySelector);
+    if (!primaryPattern) continue;
+    const siblingTiming = makeTiming({
+      durationMs: group.durationMs,
+      staggerMs: group.staggerMs,
+      easing: group.childEasing,
+    });
+    const siblingGaps = withTimingGaps([], siblingTiming);
+    const matched = state.tracks
+      .map((track) => ({ track, pattern: gsapSiblingPattern(track.selector) }))
+      .filter(
+        (entry): entry is { track: MotionTrackEvidence; pattern: { prefix: string; tag: string; nth: number } } =>
+          entry.pattern !== null &&
+          entry.pattern.prefix === primaryPattern.prefix &&
+          entry.pattern.tag === primaryPattern.tag,
+      )
+      .sort((a, b) => a.pattern.nth - b.pattern.nth);
+    matched.forEach(({ track }, siblingIndex) => {
+      const plan = group.members.find((member) => member.selector === track.selector);
+      const timingToUse = plan?.childTiming ?? siblingTiming;
+      const gapsToUse = plan?.childGaps ?? siblingGaps;
+      track.staggerGroup = group.id;
+      track.staggerIndex = siblingIndex;
+      if (groupId) track.timelineId = groupId;
+      track.timelinePositionMs = group.baseMs;
+      track.timing = timingToUse;
+      track.provenance = "gsap-registry";
+      track.confidence = Math.max(track.confidence, 0.95);
+      const residualGaps = track.gaps.filter(
+        (gap) => gap !== "unmeasured-duration" && gap !== "unmeasured-easing",
+      );
+      track.gaps = withTimingGaps(uniqueGaps(residualGaps, gapsToUse), timingToUse);
+      const existingTrigger = state.triggerBySelector.get(track.selector);
+      if (existingTrigger && existingTrigger !== mergedTrigger) {
+        updateExistingTrigger(
+          existingTrigger,
+          timingToUse,
+          gapsToUse,
+          group.baseMs,
+          group.id,
+        );
+      }
+    });
+  }
 
   if (groupId) {
     const existing = timelines.get(groupId);

@@ -104,6 +104,7 @@ export function structuralSelectorPath(el: any): string {
     parts.unshift(tag + suffix);
     node = node.parentElement;
   }
+  if (node) return "";
   const path = parts.join(">");
   return path.length > MAX_SELECTOR_CHARS ? "" : path;
 }
