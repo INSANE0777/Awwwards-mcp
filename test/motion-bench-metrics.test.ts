@@ -15,8 +15,10 @@ import {
 } from "../scripts/motion-bench/metrics.js";
 import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
 import {
+  captureLiveUrl,
   evaluateFilmstripAgainstReference,
   findOffendingFixtureIds,
+  retainCleanupLimitation,
   sanitizeLiveError,
 } from "../scripts/motion-bench/runner.js";
 
@@ -278,6 +280,145 @@ describe("motion benchmark metrics", () => {
       expect(sanitized, secret).not.toContain(secret);
     }
   });
+
+  it("redacts secrets spanning the 300/500-char live-error boundaries before clipping", () => {
+    const user = "u".repeat(70);
+    const pass = "p".repeat(70);
+    const urlCase = new Error(
+      "x".repeat(280) +
+        ` https://${user}:${pass}@host.test/path?token=${"q".repeat(70)}QTAIL#frag` +
+        " y".repeat(180),
+    );
+    const urls = sanitizeLiveError(urlCase);
+    expect(urls.length).toBeLessThanOrEqual(500);
+    for (const secret of ["uuuuuuuuuu", "pppppppppp", "qqqqqqqqqq", "QTAIL", "@host.test", "#frag"]) {
+      expect(urls, secret).not.toContain(secret);
+    }
+    const protocolRelative = sanitizeLiveError(
+      new Error("z".repeat(285) + ` //${user}:${pass}@host.test/a?token=${"r".repeat(60)}RTAIL`),
+    );
+    expect(protocolRelative).not.toContain("pppppppppp");
+    expect(protocolRelative).not.toContain("RTAIL");
+    expect(protocolRelative).not.toContain("@host.test");
+    const quotedBearer = sanitizeLiveError(
+      new Error(
+        "a".repeat(295) +
+          ` Authorization: Bearer "${"S".repeat(160)}QUOTED_TAIL" ` +
+          `accessKey=${"K".repeat(160)}ACCESS_TAIL` +
+          " " +
+          "b".repeat(200),
+      ),
+    );
+    expect(quotedBearer.length).toBeLessThanOrEqual(500);
+    for (const secret of [
+      "SSSSSSSSSS",
+      "QUOTED_TAIL",
+      "KKKKKKKKKK",
+      "ACCESS_TAIL",
+    ]) {
+      expect(quotedBearer, secret).not.toContain(secret);
+    }
+    const beyondCap = sanitizeLiveError(
+      new Error("c".repeat(470) + ` Bearer ${"B".repeat(90)}BEYOND_TAIL`),
+    );
+    expect(beyondCap.length).toBeLessThanOrEqual(500);
+    expect(beyondCap).not.toContain("BBBBBBBBBB");
+    expect(beyondCap).not.toContain("BEYOND_TAIL");
+  });
+
+  it("retains the cleanup-timeout limitation when the limitation list is full", () => {
+    const full = Array.from({ length: 10 }, (_, i) => `limitation ${i}`);
+    const kept = retainCleanupLimitation(full, "cleanup timed out; resources closed best-effort", 10);
+    expect(kept).toHaveLength(10);
+    expect(kept[9]).toBe("cleanup timed out; resources closed best-effort");
+    expect(kept[8]).toBe("limitation 8");
+    expect(kept).not.toContain("limitation 9");
+    const short = retainCleanupLimitation(["one"], "cleanup timed out", 10);
+    expect(short).toEqual(["one", "cleanup timed out"]);
+  });
+
+  it("closes late-resolving guard and browser resources after live stage timeouts", async () => {
+    let guardClosed = 0;
+    let browserClosed = 0;
+    const guard = {
+      proxyUrl: "http://127.0.0.1:1",
+      blocked: () => 0,
+      close: async () => {
+        guardClosed++;
+      },
+    };
+    const fakePlaywright = {
+      chromium: {
+        launch: () =>
+          new Promise((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  newContext: async () => ({ close: async () => undefined }),
+                  close: async () => {
+                    browserClosed++;
+                  },
+                }),
+              1300,
+            ),
+          ),
+      },
+    };
+    const started = Date.now();
+    const result = await captureLiveUrl("https://example.test/", {
+      timeoutMs: 1000,
+      deps: {
+        startGuard: async () => guard as any,
+        loadPlaywright: async () => fakePlaywright,
+      },
+    });
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/timed out|cancel/i);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(browserClosed).toBe(1);
+    expect(guardClosed).toBe(1);
+  }, 10_000);
+
+  it("closes late-resolving context and page resources after live stage timeouts", async () => {
+    let contextClosed = 0;
+    let browserClosed = 0;
+    const fakePlaywright = {
+      chromium: {
+        launch: async () => ({
+          newContext: () =>
+            new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    newPage: async () => ({ close: async () => undefined }),
+                    close: async () => {
+                      contextClosed++;
+                    },
+                  }),
+                1300,
+              ),
+            ),
+          close: async () => {
+            browserClosed++;
+          },
+        }),
+      },
+    };
+    const result = await captureLiveUrl("https://example.test/", {
+      timeoutMs: 1000,
+      deps: {
+        startGuard: async () =>
+          ({ proxyUrl: "http://127.0.0.1:1", blocked: () => 0, close: async () => undefined }) as any,
+        loadPlaywright: async () => fakePlaywright,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/timed out|cancel/i);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(contextClosed).toBe(1);
+    expect(browserClosed).toBe(1);
+  }, 10_000);
 
   it("redacts long headers, tokens and secret pairs from live-mode errors before the 500-char cap", () => {
     const error = new Error(

@@ -194,12 +194,18 @@ describe("audit metadata", () => {
     expect(description).toContain("can mutate DOM state");
     expect(description).toContain("can mutate DOM state, fire handlers, submit forms or navigate");
     expect(description).toContain("authorized to inspect");
-    expect(description).toContain("Proxy/publicOnly request guards remain active");
+    expect(description).toContain("verify_build has no publicOnly option");
+    expect(description).toContain("active only when scene3d is also requested");
+    expect(description).toContain("clicks remain real input regardless");
+    expect(description).not.toContain("Proxy/publicOnly request guards remain active");
     expect(description).toContain("readOnlyHint: false conservatively");
     const motion: string = schemaFor("verify_build").properties.motionFidelity?.description ?? "";
     expect(motion).toContain("WARNING: performs real Playwright hover/focus/click input");
     expect(motion).toContain("mutate DOM state");
     expect(motion).toContain("authorized to inspect");
+    expect(motion).toContain("verify_build has no publicOnly option");
+    expect(motion).toContain("active only when scene3d is also requested");
+    expect(motion).not.toContain("Proxy/publicOnly request guards remain active");
   });
 });
 

@@ -181,17 +181,12 @@ payloads/verdicts stay unchanged):
    Warning: `verify_build` advertises `readOnlyHint: false` on v1 and v2
    conservatively because `motionFidelity=true` performs real Playwright
    hover/focus/click input (no force) and can mutate DOM state, fire handlers,
-   submit forms or navigate; proxy/`publicOnly` request guards remain active
-   when configured, but clicks remain real input. Use it only on URLs you are
-   authorized to inspect; the default `motionFidelity=false` flow stays legacy
+   submit forms or navigate; use it only on URLs you are authorized to inspect.
+   `verify_build` has no `publicOnly` option: the shared DNS/private-IP guard
+   and loopback proxy are active only when `scene3d` is also requested
+   (`motionFidelity` captures then use that proxy), and clicks remain real input
+   regardless. The default `motionFidelity=false` flow stays legacy
    read-only-like.
-   `motionFidelity=true` performs real Playwright hover/focus/click input on
-   reference and build pages (no force), so it can mutate DOM state, fire
-   handlers, submit forms or navigate; use it only on URLs you are authorized
-   to inspect. Proxy/publicOnly request guards remain active when configured,
-   but clicks remain real input. `verify_build` advertises `readOnlyHint: false`
-   on v1 and v2 conservatively; the default `motionFidelity=false` flow stays
-   legacy read-only-like.
 4. Fix and re-verify high-severity deltas. `compact=false` returns the full
    block (up to 25 ranked redacted deltas) and evidence lines; use `compact=true`
    for loop summaries.

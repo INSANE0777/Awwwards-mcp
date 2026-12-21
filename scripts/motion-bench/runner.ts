@@ -433,7 +433,33 @@ export function evaluateFilmstripAgainstReference(
 }
 
 export function sanitizeLiveError(err: unknown): string {
-  return redactMotionText(errorText(err), 500);
+  const raw = (err instanceof Error ? err.message : String(err ?? "")).replace(/\s+/g, " ").trim();
+  return redactMotionText(raw, 500);
+}
+
+export function retainCleanupLimitation(
+  existing: unknown,
+  message: string,
+  max = 10,
+): string[] {
+  const limit = Math.max(1, Math.floor(max));
+  const list = (Array.isArray(existing) ? existing : []).filter(
+    (item): item is string => typeof item === "string" && item.length > 0 && item !== message,
+  );
+  if (list.length >= limit) list[limit - 1] = message;
+  else list.push(message);
+  return list.slice(0, limit);
+}
+
+function appendCleanupMessage(text: string, message: string, max = 500): string {
+  const base = String(text ?? "");
+  if (base.includes(message)) return base.slice(0, max);
+  if (!base) return message.slice(0, max);
+  const sep = "; ";
+  const room = max - message.length - sep.length;
+  if (room <= 0) return message.slice(0, max);
+  if (base.length <= room) return (base + sep + message).slice(0, max);
+  return (base.slice(0, room).trimEnd() + sep + message).slice(0, max);
 }
 
 const LIVE_CAPTURE_TIMEOUT_MS = 60_000;
@@ -1745,9 +1771,14 @@ function readBaselineMetrics(): Partial<BenchMetrics> | undefined {
   }
 }
 
-async function captureLiveUrl(
+export interface LiveCaptureDeps {
+  startGuard?: typeof startPublicNetworkGuard;
+  loadPlaywright?: () => Promise<any>;
+}
+
+export async function captureLiveUrl(
   url: string,
-  opts?: { timeoutMs?: number; signal?: AbortSignal },
+  opts?: { timeoutMs?: number; signal?: AbortSignal; deps?: LiveCaptureDeps },
 ): Promise<Record<string, unknown>> {
   let guard: Awaited<ReturnType<typeof startPublicNetworkGuard>> | null = null;
   let browser: any = null;
@@ -1768,37 +1799,75 @@ async function captureLiveUrl(
   deadline.unref?.();
   const stage = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
     withLiveTimeout(promise, Math.min(ms, timeoutMs), label, controller.signal);
+  const lateCleanup = (promise: Promise<any>, cleanup: (value: any) => unknown): void => {
+    void promise.then(
+      (value) => {
+        try {
+          const pending = cleanup(value);
+          if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+            (pending as Promise<unknown>).catch(() => undefined);
+          }
+        } catch {}
+      },
+      () => undefined,
+    );
+  };
+  const stageWithLateCleanup = async <T>(
+    promise: Promise<T>,
+    ms: number,
+    label: string,
+    cleanup: (value: T) => unknown,
+  ): Promise<T> => {
+    try {
+      return await stage(promise, ms, label);
+    } catch (err) {
+      lateCleanup(promise, cleanup);
+      throw err;
+    }
+  };
   try {
-    guard = await stage(Promise.resolve().then(() => startPublicNetworkGuard(url)), 10_000, "network guard");
+    const startGuard = opts?.deps?.startGuard ?? startPublicNetworkGuard;
+    const guardPromise = Promise.resolve().then(() => startGuard(url));
+    guard = await stageWithLateCleanup(guardPromise, 10_000, "network guard", (lateGuard: any) => {
+      if (lateGuard && !("error" in lateGuard) && typeof lateGuard.close === "function") {
+        return lateGuard.close();
+      }
+      return undefined;
+    });
     if ("error" in guard) {
-      result = { url: redactUrl(url), ok: false, error: guard.error };
+      result = { url: redactUrl(url), ok: false, error: sanitizeLiveError(guard.error) };
       return result;
     }
-    const { chromium } = await stage(import("playwright" as string), 10_000, "playwright import");
-    browser = await stage(
-      Promise.resolve().then(() =>
-        chromium.launch({
-          headless: true,
-          proxy: { server: guard!.proxyUrl, bypass: "<-loopback>" },
-        }),
-      ),
-      15_000,
-      "browser launch",
+    const loadPlaywright = opts?.deps?.loadPlaywright ?? (() => import("playwright" as string));
+    const playwrightPromise = Promise.resolve().then(() => loadPlaywright());
+    const loaded = await stageWithLateCleanup(playwrightPromise, 10_000, "playwright import", () => undefined);
+    const chromium = loaded?.chromium ?? loaded?.default?.chromium;
+    if (!chromium) throw new Error("playwright chromium unavailable");
+    const launchPromise = Promise.resolve().then(() =>
+      chromium.launch({
+        headless: true,
+        proxy: { server: guard!.proxyUrl, bypass: "<-loopback>" },
+      }),
     );
-    context = await stage(
-      Promise.resolve().then(() =>
-        browser.newContext({
-          viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
-        }),
-      ),
-      10_000,
-      "browser context",
+    browser = await stageWithLateCleanup(launchPromise, 15_000, "browser launch", (lateBrowser: any) =>
+      lateBrowser?.close?.(),
     );
-    page = await stage(Promise.resolve().then(() => context.newPage()), 10_000, "page");
-    session = await stage(
-      Promise.resolve().then(() => installMotionRecorder(page, { cdp: true })),
+    const contextPromise = Promise.resolve().then(() =>
+      browser.newContext({
+        viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
+      }),
+    );
+    context = await stageWithLateCleanup(contextPromise, 10_000, "browser context", (lateContext: any) =>
+      lateContext?.close?.(),
+    );
+    const pagePromise = Promise.resolve().then(() => context.newPage());
+    page = await stageWithLateCleanup(pagePromise, 10_000, "page", (latePage: any) => latePage?.close?.());
+    const sessionPromise = Promise.resolve().then(() => installMotionRecorder(page, { cdp: true }));
+    session = await stageWithLateCleanup(
+      sessionPromise,
       10_000,
       "recorder install",
+      (lateSession: any) => lateSession?.dispose?.(),
     );
     const activeSession = session as any;
     await stage(
@@ -1876,11 +1945,10 @@ async function captureLiveUrl(
     if (cleanupTimedOut && result) {
       const message = "cleanup timed out; resources closed best-effort";
       if (result.ok === true) {
-        const existing = Array.isArray(result.limitations) ? result.limitations : [];
-        result.limitations = [...existing, message].slice(0, 10);
+        result.limitations = retainCleanupLimitation(result.limitations, message, 10);
         result.truncated = true;
       } else if (typeof result.error === "string") {
-        result.error = (result.error + "; " + message).slice(0, 500);
+        result.error = appendCleanupMessage(sanitizeLiveError(result.error), message, 500);
       }
     }
   }

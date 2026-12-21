@@ -5289,7 +5289,7 @@ function makeCollector(): Collector {
   };
 }
 
-function addLimitation(col: Collector, message: string): void {
+function addLimitation(col: Collector, message: string, preserve = false): void {
   const clean = redactMotionText(message, MAX_FREE_TEXT).trim();
   if (!clean) return;
   if (col.limitations.includes(clean)) return;
@@ -5297,6 +5297,9 @@ function addLimitation(col: Collector, message: string): void {
     if (!col.truncated) {
       col.truncated = true;
       col.gaps.add("budget-truncated");
+    }
+    if (preserve && col.limitations.length > 0) {
+      col.limitations[col.limitations.length - 1] = clean;
     }
     return;
   }
@@ -5512,7 +5515,8 @@ async function captureMicroInteractionsInternal(
       void launchPromise.then(
         (late: any) => {
           try {
-            late?.close?.();
+            const pending = late?.close?.();
+            if (pending && typeof pending.catch === "function") pending.catch(() => undefined);
           } catch {}
         },
         () => undefined,
@@ -5522,25 +5526,45 @@ async function captureMicroInteractionsInternal(
     try {
       const { width, height, ...contextOpts } = resolveViewport(opts?.viewport ?? "desktop");
       hasTouch = !!contextOpts.hasTouch;
-      page = await withTimeout(
+      const pagePromise = Promise.resolve().then(() =>
         browser.newPage({
           viewport: { width, height },
           ...contextOpts,
           ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
         }),
-        setupTimeout,
-        "browser-page",
       );
+      try {
+        page = await withTimeout(pagePromise, setupTimeout, "browser-page");
+      } catch (err) {
+        void pagePromise.then(
+          (late: any) => {
+            try {
+              const pending = late?.close?.();
+              if (pending && typeof pending.catch === "function") pending.catch(() => undefined);
+            } catch {}
+          },
+          () => undefined,
+        );
+        throw err;
+      }
       try {
         await withTimeout(Promise.resolve(installSnippetShims(page)), evalTimeout, "shims");
       } catch {}
+      const installPromise = Promise.resolve().then(() =>
+        installMotionRecorder(page, { cdp: true }),
+      );
       try {
-        session = await withTimeout(
-          installMotionRecorder(page, { cdp: true }),
-          evalTimeout,
-          "recorder-init",
-        );
+        session = await withTimeout(installPromise, evalTimeout, "recorder-init");
       } catch {
+        void installPromise.then(
+          (late: any) => {
+            try {
+              const pending = late?.dispose?.();
+              if (pending && typeof pending.catch === "function") pending.catch(() => undefined);
+            } catch {}
+          },
+          () => undefined,
+        );
         session = null;
         addLimitation(col, "motion recorder unavailable");
       }
@@ -5677,7 +5701,7 @@ async function captureMicroInteractionsInternal(
       }
       if (cleanupTimedOut) {
         col.truncated = true;
-        addLimitation(col, "cleanup timed out; resources closed best-effort");
+        addLimitation(col, "cleanup timed out; resources closed best-effort", true);
       }
     }
   }

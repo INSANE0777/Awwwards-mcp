@@ -84,6 +84,29 @@ describe.skipIf(!available)("blocked main-thread cleanup (Chromium)", () => {
     expect(counter.browserClosed).toBeGreaterThanOrEqual(1);
   }, 45_000);
 
+  it("bounds observedMotion combined with motionEvidence on a blocked page", async () => {
+    const counter = { browserClosed: 0 };
+    const started = Date.now();
+    const result = await captureScrollCensus(blockedFixture("blocked-observed.html"), {
+      loader: trackingLoader(counter),
+      observedMotion: true,
+      motionEvidence: true,
+      waitStrategy: "load",
+      timeoutMs: 1200,
+    });
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(30_000);
+    expect("error" in result).toBe(false);
+    if ("error" in result) throw new Error(result.error);
+    expect(result.observed).toBeDefined();
+    expect(result.observed!.truncated).toBe(true);
+    expect(result.observed!.limitations.join(" ")).toMatch(/observed motion|timeout|timed out/i);
+    expect(result.evidence).toBeDefined();
+    expect(result.evidence!.truncated).toBe(true);
+    expect(result.evidence!.limitations.join(" ")).toMatch(/timeout|timed out|failed|cleanup|unavailable/i);
+    expect(counter.browserClosed).toBeGreaterThanOrEqual(1);
+  }, 60_000);
+
   it("bounds captureScrollEvidence page evaluates and cleanup on a blocked page", async () => {
     const { chromium } = await import("playwright");
     const browser = await chromium.launch();

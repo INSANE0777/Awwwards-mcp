@@ -7,6 +7,7 @@ import {
   ACQUISITION_HEIGHT,
   reduceScrollCensus,
   captureScrollCensus,
+  redactCensusEvidenceMessage,
   sampleKeyframes,
 } from "../src/census.js";
 import type { RawAnim, ScrollScan, GsapTriggerRow } from "../src/census.js";
@@ -724,5 +725,95 @@ describe("SCRUB_PROBE snippets (direct snippet runs + source locks)", () => {
     expect(step).toContain("selectors.slice(0, 6)");
     expect(step).toContain(".slice(0, 60)");
     expect(step).toContain("querySelector");
+  });
+});
+
+describe("census setup bounds and evidence limitation redaction", () => {
+  it("closes a late-resolving browser after the launch setup timeout", async () => {
+    let closed = 0;
+    const loader = async () => ({
+      chromium: {
+        launch: () =>
+          new Promise((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  newPage: async () => ({ close: async () => undefined }),
+                  close: async () => {
+                    closed++;
+                  },
+                }),
+              1250,
+            ),
+          ),
+      },
+    });
+    const started = Date.now();
+    const result = await captureScrollCensus("https://example.test/", {
+      loader: loader as any,
+      motionEvidence: true,
+      timeoutMs: 500,
+    });
+    expect(Date.now() - started).toBeLessThan(2500);
+    expect("error" in result).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(closed).toBe(1);
+  }, 10_000);
+
+  it("closes a late-resolving page after the newPage setup timeout", async () => {
+    let pageClosed = 0;
+    let browserClosed = 0;
+    const loader = async () => ({
+      chromium: {
+        launch: async () => ({
+          newPage: () =>
+            new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    close: async () => {
+                      pageClosed++;
+                    },
+                  }),
+                1250,
+              ),
+            ),
+          close: async () => {
+            browserClosed++;
+          },
+        }),
+      },
+    });
+    const started = Date.now();
+    const result = await captureScrollCensus("https://example.test/", {
+      loader: loader as any,
+      motionEvidence: true,
+      timeoutMs: 500,
+    });
+    expect(Date.now() - started).toBeLessThan(2500);
+    expect("error" in result).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(pageClosed).toBe(1);
+    expect(browserClosed).toBe(1);
+  }, 10_000);
+
+  it("redacts full credential errors before the 120-char evidence limitation cap", () => {
+    const message =
+      "x".repeat(100) +
+      ` https://user:${"u".repeat(120)}:${"p".repeat(120)}@host.test/path?token=${"q".repeat(120)}TAIL` +
+      ` Authorization: Bearer ${"B".repeat(120)}BEARER_TAIL`;
+    const safe = redactCensusEvidenceMessage(message, 120);
+    expect(safe.length).toBeLessThanOrEqual(120);
+    for (const secret of [
+      "uuuuuuuuuu",
+      "pppppppppp",
+      "qqqqqqqqqq",
+      "TAIL",
+      "BBBBBBBBBB",
+      "BEARER_TAIL",
+      "@host.test",
+    ]) {
+      expect(safe, secret).not.toContain(secret);
+    }
   });
 });

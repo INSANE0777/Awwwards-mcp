@@ -192,3 +192,41 @@ it("bounds install, read, reset and dispose when page evaluations never resolve"
   await session.dispose();
   expect(Date.now() - disposeStarted).toBeLessThan(2500);
 }, 15_000);
+
+it("disposes a late-resolving CDP session after the attach timeout", async () => {
+  let detached = 0;
+  let resolved = false;
+  const cdp = {
+    async send() {
+      return {};
+    },
+    on() {},
+    async detach() {
+      detached++;
+    },
+  };
+  const page = {
+    context() {
+      return {
+        newCDPSession: () =>
+          new Promise((resolve) =>
+            setTimeout(() => {
+              resolved = true;
+              resolve(cdp);
+            }, 2150),
+          ),
+      };
+    },
+    async addInitScript() {},
+    async evaluate() {
+      return undefined;
+    },
+  };
+  const started = Date.now();
+  const session = await installMotionRecorder(page as any, { cdp: true });
+  expect(Date.now() - started).toBeLessThan(3200);
+  expect(session.cdp).toBeNull();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(resolved).toBe(true);
+  expect(detached).toBe(1);
+}, 8_000);

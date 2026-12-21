@@ -176,7 +176,10 @@ describe("tool annotations", () => {
     expect(legacy).toContain("real Playwright hover/focus/click input on reference and build pages");
     expect(legacy).toContain("can mutate DOM state, fire handlers, submit forms or navigate");
     expect(legacy).toContain("authorized to inspect");
-    expect(legacy).toContain("Proxy/publicOnly request guards remain active");
+    expect(legacy).toContain("verify_build has no publicOnly option");
+    expect(legacy).toContain("active only when scene3d is also requested");
+    expect(legacy).toContain("clicks remain real input regardless");
+    expect(legacy).not.toContain("Proxy/publicOnly request guards remain active");
     expect(legacy).not.toContain("readOnlyHint: true");
     const v2 = readFileSync(join(__dirname, "../src/v2/retained.ts"), "utf8");
     const start = v2.search(/ctx\.tool\(\s*"verify_build"/);
@@ -188,7 +191,10 @@ describe("tool annotations", () => {
     expect(block).toContain("real Playwright hover/focus/click input on reference and build pages");
     expect(block).toContain("can mutate DOM state");
     expect(block).toContain("authorized to inspect");
-    expect(block).toContain("Proxy/publicOnly request guards remain active when configured");
+    expect(block).toContain("verify_build has no publicOnly option");
+    expect(block).toContain("active only when scene3d is also requested");
+    expect(block).toContain("clicks remain real input regardless");
+    expect(block).not.toContain("Proxy/publicOnly request guards remain active");
     expect(block).not.toContain("readOnlyHint: true");
   });
 });

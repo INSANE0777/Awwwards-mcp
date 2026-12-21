@@ -122,6 +122,34 @@ describe("capture error safety", () => {
     expect(out.limitations.join(" ")).toContain("timeout");
     expect(JSON.stringify(out)).not.toMatch(/SECRET|CUSTOMER|data-token/);
   });
+
+  it("retains the cleanup-timeout limitation when page and browser disposal hang", async () => {
+    const fakePage = {
+      addInitScript: async () => {},
+      evaluate: () => new Promise(() => {}),
+      goto: async () => {},
+      waitForTimeout: async () => {},
+      locator: () => ({}),
+      mouse: { move: async () => {}, down: async () => {}, up: async () => {} },
+      close: () => new Promise(() => {}),
+    };
+    const { captureMicroInteractions } = await import("../src/micro-interactions.js");
+    const started = Date.now();
+    const out = await captureMicroInteractions("https://example.com/page", {
+      timeoutMs: 60,
+      loader: async () => ({
+        chromium: {
+          launch: async () => ({
+            newPage: async () => fakePage,
+            close: () => new Promise(() => {}),
+          }),
+        },
+      }),
+    });
+    expect(Date.now() - started).toBeLessThan(6000);
+    expect(out.truncated).toBe(true);
+    expect(out.limitations.join(" ")).toContain("cleanup timed out");
+  }, 12_000);
 });
 
 const hoverBody = (): HoverCensus => ({

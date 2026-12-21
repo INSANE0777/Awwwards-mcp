@@ -3811,13 +3811,25 @@ export async function installMotionRecorder(
     if (!clockOk) extraLimitations.push("clock-unavailable");
   }
   if (opts?.cdp) {
+    const attachPromise = Promise.resolve().then(() => attachCdpAnimations(page, RECORDER_MAX_CDP));
     try {
       cdpSession = await withRecorderTimeout(
-        attachCdpAnimations(page, RECORDER_MAX_CDP),
+        attachPromise,
         RECORDER_OP_TIMEOUT_MS,
         "CDP animation attach",
       );
     } catch {
+      void attachPromise.then(
+        (lateSession) => {
+          try {
+            const pending = lateSession?.dispose?.();
+            if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+              (pending as Promise<unknown>).catch(() => undefined);
+            }
+          } catch {}
+        },
+        () => undefined,
+      );
       cdpSession = null;
     }
     cdpAttached = cdpSession !== null;
