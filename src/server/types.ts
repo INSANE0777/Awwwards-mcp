@@ -661,7 +661,7 @@ export interface Handlers {
   }): Promise<ToolResponse>;
   analyze_network_capture(args: { path: string; top?: number }): Promise<ToolResponse>;
   verify_flow(args: VerifyFlowArgs): Promise<ToolResponse>;
-  verify_build(args: { buildUrl: string; referenceUrl: string; waitStrategy?: WaitStrategy; viewport?: ViewportName; domDiff?: boolean; scene3d?: Scene3dVerifyOptions; fidelity?: boolean; compact?: boolean; signal?: AbortSignal }): Promise<ToolResponse>;
+  verify_build(args: { buildUrl: string; referenceUrl: string; waitStrategy?: WaitStrategy; viewport?: ViewportName; domDiff?: boolean; scene3d?: Scene3dVerifyOptions; fidelity?: boolean; motionFidelity?: boolean; compact?: boolean; signal?: AbortSignal }): Promise<ToolResponse>;
   capture_component(args: {
     url: string;
     selector?: string;

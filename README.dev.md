@@ -99,7 +99,7 @@ including a synthetic side-by-side `playwright` / `ffmpeg-static` import.
 | `micro-interactions.ts` | ~6,095 | Real-input micro-interaction capture for `analyze_hover_census { interactions: true }`: candidate discovery from CSS pseudo rules + interactive controls, bounded probes for hover (pointer path), focus-visible, active/press, click, toggle and pointer-path with rest/acting/settled/leaving/reverse states, descendants, `::before`/`::after`, CSS/WAAPI/GSAP/js-raf mechanisms, reverse timing and View Transition detection; caps 24 candidates/24 descendants/90 samples/1200 ms/60 interactions; in-page/host redaction and cleanup. |
 | `micro-synthesis.ts` | ~2,745 | Pure deterministic micro-interaction synthesis: chooses CSS, WAAPI or GSAP, renders runnable snippets + reduced-motion CSS from captured interactions with validated/escaped untrusted selectors and styles; no DOM. |
 | `motion-macro.ts` | ~3,124 | Library/benchmark macro timeline capture (`captureMacroMotion`): bounded filmstrip frames in memory (30/60 fps, default 8 s/max 15 s, max 240 frames/24 MB), scene segmentation (min 120 ms, max 40), text animation classification (counter/scramble/typewriter/substitution/fragmentation), SVG stroke samples, and opaque visual-track inference (canvas-2d/webgl/lottie/rive/video) with redaction; not a new MCP tool. |
-| `motion-fidelity.ts` | ~3,453 | Pure comparator + aligned `verify_build` motion gate (`motionFidelity`): matched viewport/scroll (12 fractions)/time (4 filmstrip frames)/interaction checkpoints, nullable metrics/deltas/aligned/limitations, filmstrip frame similarity/component delta, 120 s default deadline (600 s max), 3 s close grace and cancellation; failures degrade to `inconclusive`. |
+| `motion-fidelity.ts` | ~3,453 | Pure comparator + aligned `verify_build` motion gate (`motionFidelity`): matched viewport/scroll (12 fractions)/time (4 filmstrip frames)/interaction checkpoints, `metrics` with nullable metric values (`visual` may be null), `deltas`/`aligned`/`limitations`, filmstrip frame similarity/component delta, 120 s default deadline (600 s max), 3 s close grace and cancellation; failures degrade to `inconclusive`. |
 | `motion-emit.ts` | ~1,144 | Deterministic CSS emitter for evidence trigger/channel rows (first/final keyframes, easing evidence → CSS timing functions, reduced-motion helpers) used by motion skeletons. |
 | `hover-census.ts` | ~865 | `:hover` rule extraction + computed-style diff sampling; derives each rule's trigger selector (part before `:hover`), dedupes triggers and queries matching DOM elements across the page (caps 120 triggers / 120 scanned nodes / 4 per trigger per turn), filters triggers to visible, non-zero-rect and non-near-zero-opacity elements (own/ancestor opacity ≤0.05 skipped, ancestor walk bounded at 16), labels up to 20 candidates round-robin, samples before/after diffs for 13 watched props + transition timing, captures additive descendant `targets` (≤40 rows per candidate, hidden/display:none/visibility-hidden/zero-rect baselines included and count toward the cap, pure visibility reveals report all `HOVER_PROPS`, label mismatches never fall back to index), unions descendant changes into `changedProps`, records `activeAnims`/`styleTrail`, skips hover on touch with a note, and reports `skippedSheets`. Powers `analyze_hover_census`. |
 | `bundle-forensics.ts` | ~310 | Bundle forensics: bounded chunk fetch (`<script src>` + inline `<script>` + modulepreload/preload-as-script hints; ≤40 chunks, 10MB, 1 req/s rate limit, 15 s AbortController timeout on page + chunk fetches), save + sha1 hash, keyword grep, optional lazy webcrack unpack (per-chunk degrade); powers `analyze_bundle`. The opt-in import graph is a one-pass statement scanner (declarations up to 8 KB, `;`/quotes/parens end a pending declaration) instead of lazy cross-statement regexes, so long binding lists resolve and adversarial bundles cannot backtrack. |
@@ -150,10 +150,12 @@ payloads/verdicts stay unchanged):
    CSS/WAAPI/GSAP/js-raf mechanisms, reverse timing and View Transition
    detection. Macro filmstrip/text/opaque visual tracks (`motion-macro.ts`) and
    micro synthesis (`micro-synthesis.ts`) are library/benchmark paths, not new
-   MCP tools. Every evidence node carries provenance (`runtime-api` / `cdp` /
-   `gsap-registry` / `observed-time-series` / `visual-inference`), bounded
-   confidence and explicit gaps; unmeasured values stay null/gapped, never
-   fabricated. Cross-origin frames, workers, OffscreenCanvas/WebGL, closed
+   MCP tools. Triggers, tracks, channels, interactions, textAnimations and
+   visualTracks carry provenance (`runtime-api` / `cdp` / `gsap-registry` /
+   `observed-time-series` / `visual-inference`), bounded confidence and
+   explicit gaps; variants carry gaps; scenes/timelines are structural; the
+   top-level graph carries gaps/limitations; unmeasured values stay
+   null/gapped, never fabricated. Cross-origin frames, workers, OffscreenCanvas/WebGL, closed
    shadow roots, video and Lottie/Rive internal trees are not instrumentable
    and surface as gaps or visual tracks.
 2. Manifest/synthesis. `build_motion_manifest` consumes the census plus its
@@ -168,15 +170,17 @@ payloads/verdicts stay unchanged):
    runs the aligned motion gate (12 scroll fractions, 4 filmstrip frames,
    matched time/interaction samples, up to 6 interaction candidates, 500
    elements, 60 tracks; 120 s default budget, 600 s max) and appends a separate
-   evidence-only `motionFidelity` block + evidence line: `status`, nullable
-   metrics (`triggerRange`, `trajectory`, `timing`, `placement` including
-   pin/snap matches, `interactions`, `visual`), up to 25 ranked redacted
-   `deltas` and `aligned` counts/viewport/limitations. Failures, cancellation
+   evidence-only `motionFidelity` block + evidence line: `status`, `metrics`
+   with nullable metric values (`triggerRange`, `trajectory`, `timing`,
+   `placement` including pin/snap matches, `interactions`, `visual` which may
+   be null), up to 25 ranked redacted `deltas` and `aligned`
+   counts/viewport/limitations. Failures, cancellation
    and deadlines return `inconclusive`; legacy `overall`/`verdict`/`bands`/
    `motion` fingerprints never change. `compact=true` keeps legacy keys and
    summarizes `motionFidelity` to `{status, trajectoryRms, missing, extra}`.
-4. Fix and re-verify high-severity deltas. `compact=false` returns all evidence
-   lines/deltas; use `compact=true` for loop summaries.
+4. Fix and re-verify high-severity deltas. `compact=false` returns the full
+   block (up to 25 ranked redacted deltas) and evidence lines; use `compact=true`
+   for loop summaries.
 5. Benchmark gate. `npm run motion:bench -- --check` runs 18 deterministic
    local Chromium fixtures at 1440×900, writes ignored reports under
    `.motion-bench/` (`summary.md`, `latest.json`), and evaluates thresholds in
