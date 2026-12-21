@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>text-counter-scramble</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    height: 900px; background: rgb(15, 23, 42); color: rgb(248, 250, 252); font-family: monospace;
+    animation: ambient 4s ease-in-out infinite alternate;
+  }
+  @keyframes ambient {
+    from { background-color: rgb(15, 23, 42); }
+    to { background-color: rgb(17, 25, 45); }
+  }
+  main { padding: 80px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; }
+  .text-box {
+    min-height: 96px; padding: 20px; box-sizing: border-box;
+    background: rgb(30, 41, 59); border-radius: 14px; font-size: 28px;
+    display: flex; align-items: center;
+  }
+  #counter { color: rgb(56, 189, 248); }
+  #fragmentation span { display: inline-block; opacity: 0.15; transform: translateY(18px); }
+  #fragmentation span:empty { opacity: 0; }
+</style>
+</head>
+<body>
+<main>
+  <div id="counter" class="text-box">0</div>
+  <div id="scramble" class="text-box">SCRAMBLE</div>
+  <div id="typewriter" class="text-box"></div>
+  <div id="substitution" class="text-box">LOADING</div>
+  <div id="fragmentation" class="text-box" aria-label="FRAGMENT">
+    <span>F</span><span>R</span><span>A</span><span>G</span><span></span><span></span><span></span><span></span>
+  </div>
+</main>
+<script>
+(function () {
+  var counter = document.getElementById("counter");
+  var scramble = document.getElementById("scramble");
+  var typewriter = document.getElementById("typewriter");
+  var substitution = document.getElementById("substitution");
+  var fragSpans = Array.prototype.slice.call(
+    document.getElementById("fragmentation").querySelectorAll("span")
+  );
+  var start = performance.now() + 300;
+  var scrambleFinal = "MOTION BENCH";
+  var scrambleChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#%";
+  var typeFinal = "DETERMINISTIC MOTION";
+  var substitutionSeq = ["LOADING", "CAPTURING", "MEASURING", "VERIFIED"];
+  var fragGroups = [
+    ["F", "R", "A", "G", "", "", "", ""],
+    ["", "", "", "", "M", "E", "N", "T"],
+    ["F", "R", "A", "G", "M", "E", "N", "T"]
+  ];
+  var fragPhase = -1;
+
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+
+  function setFragPhase(phase) {
+    if (phase === fragPhase) return;
+    fragPhase = phase;
+    for (var i = 0; i < fragSpans.length; i++) {
+      fragSpans[i].textContent = fragGroups[phase][i];
+    }
+  }
+
+  function frame(now) {
+    var elapsed = Math.max(0, now - start);
+    // 300ms hold (start is in the future) keeps the initial state stable.
+
+    var pc = clamp01(elapsed / 1200);
+    counter.textContent = String(Math.round(1000 * pc));
+
+    var ps = clamp01(elapsed / 1000);
+    var scrambled = "";
+    for (var i = 0; i < scrambleFinal.length; i++) {
+      var ch = scrambleFinal[i];
+      if (ch === " ") {
+        scrambled += " ";
+        continue;
+      }
+      var revealAt = ((i + 1) / scrambleFinal.length) * 0.7;
+      if (ps >= revealAt) {
+        scrambled += ch;
+      } else {
+        var pool = scrambleChars.split(ch).join("");
+        var frameIndex = Math.floor(elapsed / 50);
+        scrambled += pool[(i * 7 + frameIndex * 13) % pool.length];
+      }
+    }
+    scramble.textContent = scrambled;
+
+    var pt = clamp01(elapsed / 1200);
+    typewriter.textContent = typeFinal.slice(0, Math.floor(typeFinal.length * pt));
+
+    var idx = Math.min(substitutionSeq.length - 1, Math.floor(elapsed / 300));
+    substitution.textContent = substitutionSeq[idx];
+
+    var phase = elapsed < 450 ? 0 : elapsed < 900 ? 1 : 2;
+    setFragPhase(phase);
+    var phaseStart = phase === 0 ? 0 : phase === 1 ? 450 : 900;
+    var phaseDur = phase === 2 ? 500 : 450;
+    var localPhase = clamp01((elapsed - phaseStart) / phaseDur);
+    var group = fragGroups[phase];
+    var visibleIndex = 0;
+    for (var s = 0; s < fragSpans.length; s++) {
+      if (!group[s]) {
+        fragSpans[s].style.opacity = "0";
+        fragSpans[s].style.transform = "translateY(12px)";
+        continue;
+      }
+      var local = clamp01((localPhase - visibleIndex * 0.1) / 0.7);
+      var eased = 1 - Math.pow(1 - local, 2);
+      fragSpans[s].style.opacity = String(0.15 + 0.85 * eased);
+      fragSpans[s].style.transform = "translateY(" + ((1 - eased) * 18).toFixed(2) + "px)";
+      visibleIndex++;
+    }
+
+    if (elapsed < 1450) {
+      requestAnimationFrame(frame);
+    } else {
+      setFragPhase(2);
+      counter.textContent = "1000";
+      scramble.textContent = scrambleFinal;
+      typewriter.textContent = typeFinal;
+      substitution.textContent = "VERIFIED";
+      for (var t = 0; t < fragSpans.length; t++) {
+        fragSpans[t].style.opacity = "1";
+        fragSpans[t].style.transform = "translateY(0px)";
+      }
+    }
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

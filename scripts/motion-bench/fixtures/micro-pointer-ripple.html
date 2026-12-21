@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>micro-pointer-ripple</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body { background: rgb(15, 23, 42); color: rgb(248, 250, 252); font-family: monospace; }
+  main { padding: 100px; }
+  #pointer-zone {
+    position: relative; width: 360px; height: 240px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgb(30, 41, 59); border-radius: 18px; overflow: hidden;
+  }
+  #magnet-knob {
+    position: relative; z-index: 1; width: 176px; height: 64px;
+    border: 0; border-radius: 16px; cursor: pointer;
+    background: rgb(249, 115, 22); color: rgb(17, 17, 17);
+    font: 700 18px monospace;
+    transform: translate(0px, 0px) scale(1);
+    transition: transform 120ms ease-out;
+  }
+  #ripple-ring {
+    position: absolute; left: 50%; top: 50%; width: 120px; height: 120px;
+    margin: -60px 0 0 -60px; border-radius: 50%;
+    border: 3px solid rgb(56, 189, 248); pointer-events: none;
+    opacity: 0; transform: scale(0.2);
+  }
+  @keyframes rippleExpand {
+    from { transform: scale(0.2); opacity: 0.85; }
+    to { transform: scale(2.4); opacity: 0.02; }
+  }
+  #ripple-ring.active { animation: rippleExpand 480ms ease-out both; }
+</style>
+</head>
+<body>
+<main>
+  <div id="pointer-zone">
+    <button id="magnet-knob" type="button" data-motion-pointer data-magnetic data-ripple>MAGNET<span id="ripple-ring" aria-hidden="true"></span></button>
+  </div>
+</main>
+<script>
+(function () {
+  var knob = document.getElementById("magnet-knob");
+  var ring = document.getElementById("ripple-ring");
+  function clamp(value, min, max) {
+    return value < min ? min : value > max ? max : value;
+  }
+  knob.addEventListener("pointermove", function (event) {
+    var rect = knob.getBoundingClientRect();
+    var dx = clamp((event.clientX - (rect.left + rect.width / 2)) * 0.25, -18, 18);
+    var dy = clamp((event.clientY - (rect.top + rect.height / 2)) * 0.25, -18, 18);
+    knob.style.transform =
+      "translate(" + dx.toFixed(2) + "px, " + dy.toFixed(2) + "px) scale(1.06)";
+  });
+  knob.addEventListener("pointerleave", function () {
+    knob.style.transform = "translate(0px, 0px) scale(1)";
+  });
+  knob.addEventListener("pointerdown", function () {
+    ring.classList.remove("active");
+    void ring.offsetWidth;
+    ring.classList.add("active");
+  });
+})();
+</script>
+</body>
+</html>

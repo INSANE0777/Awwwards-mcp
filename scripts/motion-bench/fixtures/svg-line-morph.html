@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>svg-line-morph</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { position: relative; height: 3000px; background: rgb(248, 250, 252); font-family: monospace; }
+  #svg-stage {
+    position: absolute; top: 900px; left: 100px; width: 480px; height: 300px;
+    background: rgb(255, 255, 255); border-radius: 16px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  }
+</style>
+</head>
+<body>
+<main>
+  <svg id="svg-stage" viewBox="0 0 480 300" width="480" height="300" role="img" aria-label="SVG line morph">
+    <path id="line-path" d="M20 250 C 140 40, 340 40, 460 250" fill="none" stroke="#111111" stroke-width="6" stroke-linecap="round" stroke-dasharray="700" stroke-dashoffset="700" />
+    <path id="logo-path" fill="#2563eb" d="M190 120 L240 60 L290 120 Z">
+      <animate attributeName="d" dur="1.6s" repeatCount="indefinite" values="M190 120 L240 60 L290 120 Z;M200 110 L240 40 L280 110 Z;M190 120 L240 60 L290 120 Z" />
+    </path>
+    <circle id="radial-dot" cx="90" cy="80" r="4" fill="#f97316">
+      <animate attributeName="r" dur="1.6s" repeatCount="indefinite" values="4;44;4" />
+    </circle>
+  </svg>
+</main>
+<script>
+(function () {
+  var path = document.getElementById("line-path");
+  var queued = false;
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+  function apply() {
+    queued = false;
+    var p = clamp01((window.scrollY - 500) / 500);
+    path.style.strokeDashoffset = String(700 * (1 - p));
+  }
+  window.addEventListener("scroll", function () {
+    if (!queued) {
+      queued = true;
+      requestAnimationFrame(apply);
+    }
+  }, { passive: true });
+  apply();
+})();
+</script>
+</body>
+</html>
