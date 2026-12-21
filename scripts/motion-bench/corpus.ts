@@ -370,7 +370,7 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
           channels: [
             lerpChannel("transform.x", -100, 200),
             ...scaleChannels(0.8, 1.2),
-            channelFn("transform.rotate", (t) => Math.sin(t * Math.PI * 6) * 8),
+            channelFn("transform.rotate", (t) => Math.sin(t * Math.PI * 2) * 8),
           ],
         },
       ],

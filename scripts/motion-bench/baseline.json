@@ -1,0 +1,484 @@
+{
+  "schemaVersion": 1,
+  "mode": "legacy",
+  "ref": "d62436364061044685046867cf97243d96a27216",
+  "generatedAt": "2026-12-21T01:37:44.074Z",
+  "metrics": {
+    "fixtures": 18,
+    "triggerStartMeanErrorPx": 90.27272727272727,
+    "triggerEndMeanErrorPx": 108.81818181818181,
+    "triggerP95ErrorPx": 316.3999999999999,
+    "scrubEnterAccuracy": 0.5833333333333334,
+    "pinRecall": 0,
+    "pinPrecision": 0,
+    "snapRecall": 0,
+    "durationMeanErrorMs": null,
+    "durationP95ErrorMs": null,
+    "easingCurveRms": null,
+    "trajectoryRmsMean": null,
+    "trajectoryRmsP95": null,
+    "velocityCorrelationMean": null,
+    "trackRecall": 0.8125,
+    "trackPrecision": 0.8125,
+    "extraTracksPerFixture": 0.2777777777777778,
+    "filmstripFrameSimilarity": null,
+    "visualComponentDeltaPx": null,
+    "microPropertyRecall": 0.24489797959183676,
+    "microReverseRecall": 0,
+    "payloadBytesP95": 4276.399999999994,
+    "runtimeMsP95": 3961.45,
+    "inPageLongTaskMsP95": 0
+  },
+  "fixtures": [
+    {
+      "fixture": "css-scroll-translation",
+      "mode": "legacy",
+      "runtimeMs": 3949,
+      "payloadBytes": 1722,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 321,
+        "triggerEndMeanErrorPx": 121,
+        "triggerP95ErrorPx": 311,
+        "scrubEnterAccuracy": 0,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 1722,
+        "runtimeMsP95": 3949,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy trigger #box kind expected scrub got enter"
+      ],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "observed keyframes compressed to at most 6 per track",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "gsap-pin-snap-stagger",
+      "mode": "legacy",
+      "runtimeMs": 3616,
+      "payloadBytes": 3324,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 229,
+        "triggerEndMeanErrorPx": 50,
+        "triggerP95ErrorPx": 220.05,
+        "scrubEnterAccuracy": 1,
+        "pinRecall": 0,
+        "pinPrecision": 0,
+        "snapRecall": 0,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 3324,
+        "runtimeMsP95": 3616,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy trigger #pin-stage snap unavailable"
+      ],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "gsap-enter-reveal",
+      "mode": "legacy",
+      "runtimeMs": 3665,
+      "payloadBytes": 3668,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 81,
+        "triggerEndMeanErrorPx": 343,
+        "triggerP95ErrorPx": 329.9,
+        "scrubEnterAccuracy": 0,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 3668,
+        "runtimeMsP95": 3665,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy trigger #reveal-stage kind expected enter got scrub"
+      ],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "waapi-hybrid",
+      "mode": "legacy",
+      "runtimeMs": 2133,
+      "payloadBytes": 350,
+      "longTaskMs": 0,
+      "metrics": {
+        "scrubEnterAccuracy": 0,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 0,
+        "trackPrecision": 0,
+        "payloadBytesP95": 350,
+        "runtimeMsP95": 2133,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy missing trigger #waapi-card",
+        "legacy trigger #waapi-card kind expected enter got missing",
+        "legacy macro tracks unavailable and counted as missing"
+      ],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable",
+        "legacy path: macro/text/visual capture unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "js-raf-scroll",
+      "mode": "legacy",
+      "runtimeMs": 3635,
+      "payloadBytes": 1233,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 100,
+        "triggerEndMeanErrorPx": 50,
+        "triggerP95ErrorPx": 97.5,
+        "scrubEnterAccuracy": 1,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 1233,
+        "runtimeMsP95": 3635,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "intersection-enter",
+      "mode": "legacy",
+      "runtimeMs": 3590,
+      "payloadBytes": 1145,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 24,
+        "triggerEndMeanErrorPx": 169,
+        "triggerP95ErrorPx": 161.75,
+        "scrubEnterAccuracy": 0,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 1145,
+        "runtimeMsP95": 3590,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy trigger #io-card kind expected enter got scrub"
+      ],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "inner-scroller",
+      "mode": "legacy",
+      "runtimeMs": 3664,
+      "payloadBytes": 1326,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 0,
+        "triggerEndMeanErrorPx": 0,
+        "triggerP95ErrorPx": 0,
+        "scrubEnterAccuracy": 1,
+        "pinRecall": 0,
+        "pinPrecision": 0,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 1326,
+        "runtimeMsP95": 3664,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "observed keyframes compressed to at most 6 per track",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "lenis-like-smooth-scroll",
+      "mode": "legacy",
+      "runtimeMs": 3532,
+      "payloadBytes": 1041,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 74,
+        "triggerEndMeanErrorPx": 129,
+        "triggerP95ErrorPx": 126.25,
+        "scrubEnterAccuracy": 1,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 1041,
+        "runtimeMsP95": 3532,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "observed keyframes compressed to at most 6 per track",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "text-counter-scramble",
+      "mode": "legacy",
+      "runtimeMs": 469,
+      "payloadBytes": 350,
+      "longTaskMs": 0,
+      "metrics": {
+        "extraTracksPerFixture": 0,
+        "payloadBytesP95": 350,
+        "runtimeMsP95": 469,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable",
+        "legacy path: macro/text/visual capture unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "svg-line-morph",
+      "mode": "legacy",
+      "runtimeMs": 3598,
+      "payloadBytes": 737,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 50,
+        "triggerEndMeanErrorPx": 50,
+        "triggerP95ErrorPx": 50,
+        "scrubEnterAccuracy": 1,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 737,
+        "runtimeMsP95": 3598,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "canvas-visual-fallback",
+      "mode": "legacy",
+      "runtimeMs": 416,
+      "payloadBytes": 350,
+      "longTaskMs": 0,
+      "metrics": {
+        "extraTracksPerFixture": 0,
+        "payloadBytesP95": 350,
+        "runtimeMsP95": 416,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable",
+        "legacy path: macro/text/visual capture unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "micro-hover",
+      "mode": "legacy",
+      "runtimeMs": 4032,
+      "payloadBytes": 976,
+      "longTaskMs": 0,
+      "metrics": {
+        "microPropertyRecall": 0.923077,
+        "microReverseRecall": 0,
+        "extraTracksPerFixture": 0,
+        "payloadBytesP95": 976,
+        "runtimeMsP95": 4032,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "legacy path: hover census before/after styles only; no reverse, dense channels or timing/easing"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "micro-focus-active",
+      "mode": "legacy",
+      "runtimeMs": 2953,
+      "payloadBytes": 231,
+      "longTaskMs": 0,
+      "metrics": {
+        "microPropertyRecall": 0,
+        "microReverseRecall": 0,
+        "extraTracksPerFixture": 0,
+        "payloadBytesP95": 231,
+        "runtimeMsP95": 2953,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy hover census found no hover-reactive candidates"
+      ],
+      "gaps": [
+        "legacy path: hover census before/after styles only; no reverse, dense channels or timing/easing"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "micro-pointer-ripple",
+      "mode": "legacy",
+      "runtimeMs": 2954,
+      "payloadBytes": 233,
+      "longTaskMs": 0,
+      "metrics": {
+        "microPropertyRecall": 0,
+        "microReverseRecall": 0,
+        "extraTracksPerFixture": 0,
+        "payloadBytesP95": 233,
+        "runtimeMsP95": 2954,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy hover census found no hover-reactive candidates"
+      ],
+      "gaps": [
+        "legacy path: hover census before/after styles only; no reverse, dense channels or timing/easing"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "view-transition",
+      "mode": "legacy",
+      "runtimeMs": 2950,
+      "payloadBytes": 228,
+      "longTaskMs": 0,
+      "metrics": {
+        "microPropertyRecall": 0,
+        "microReverseRecall": 0,
+        "extraTracksPerFixture": 0,
+        "payloadBytesP95": 228,
+        "runtimeMsP95": 2950,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy hover census found no hover-reactive candidates"
+      ],
+      "gaps": [
+        "legacy path: hover census before/after styles only; no reverse, dense channels or timing/easing",
+        "legacy path: macro/text/visual capture unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "reduced-motion",
+      "mode": "legacy",
+      "runtimeMs": 3595,
+      "payloadBytes": 819,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 21,
+        "triggerEndMeanErrorPx": 57,
+        "triggerP95ErrorPx": 55.2,
+        "scrubEnterAccuracy": 1,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 819,
+        "runtimeMsP95": 3595,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "grid-tile-3d",
+      "mode": "legacy",
+      "runtimeMs": 3649,
+      "payloadBytes": 7724,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 93,
+        "triggerEndMeanErrorPx": 121,
+        "triggerP95ErrorPx": 119.6,
+        "scrubEnterAccuracy": 1,
+        "extraTracksPerFixture": 0,
+        "trackRecall": 1,
+        "trackPrecision": 1,
+        "payloadBytesP95": 7724,
+        "runtimeMsP95": 3649,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "observed keyframes compressed to at most 6 per track",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable"
+      ],
+      "truncated": false
+    },
+    {
+      "fixture": "preloader-initial-load",
+      "mode": "legacy",
+      "runtimeMs": 3628,
+      "payloadBytes": 3279,
+      "longTaskMs": 0,
+      "metrics": {
+        "triggerStartMeanErrorPx": 0,
+        "triggerEndMeanErrorPx": 107,
+        "triggerP95ErrorPx": 101.65,
+        "scrubEnterAccuracy": 0,
+        "extraTracksPerFixture": 5,
+        "trackRecall": 0,
+        "trackPrecision": 0,
+        "payloadBytesP95": 3279,
+        "runtimeMsP95": 3628,
+        "inPageLongTaskMsP95": 0
+      },
+      "failures": [
+        "legacy trigger #preloader kind expected enter got scrub",
+        "legacy macro tracks unavailable and counted as missing"
+      ],
+      "gaps": [
+        "computed styles sampled only at bounded scroll positions; canvas/WebGL internals, easing, duration and pinning are not measured",
+        "legacy path: timing, easing, dense trajectory channels and snap metadata unavailable",
+        "legacy path: macro/text/visual capture unavailable"
+      ],
+      "truncated": false
+    }
+  ]
+}

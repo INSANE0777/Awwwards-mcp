@@ -195,6 +195,9 @@ jobs:
       - name: Real-Chromium fixture smoke
         if: needs.changes.outputs.code != 'false' && matrix.browser
         run: npm run test:browser
+      - name: Motion learning benchmark gate
+        if: needs.changes.outputs.code != 'false' && matrix.browser
+        run: npm run motion:bench -- --check
       - run: npm run registry:gate
         if: needs.changes.outputs.code != 'false'
       - run: npm run protocol:smoke
