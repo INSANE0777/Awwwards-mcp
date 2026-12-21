@@ -93,6 +93,7 @@ const RECORDER_MAX_LIMITATIONS = MOTION_EVIDENCE_LIMITS.maxLimitations;
 export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
   key: string;
   maxRecords: number;
+  maxMutations?: number;
 }): void {
   const g = globalThis as any;
   // tsx/esbuild keepNames can inject bare __name() calls into serialized
@@ -124,6 +125,14 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
   const maxRecords = Math.max(
     1,
     Math.min(800, Math.floor(Number(arg && arg.maxRecords) || 800)),
+  );
+  const maxMutationsRaw = Math.floor(Number(arg && arg.maxMutations));
+  const maxMutations = Math.max(
+    1,
+    Math.min(
+      20_000,
+      Number.isFinite(maxMutationsRaw) && maxMutationsRaw > 0 ? maxMutationsRaw : 200,
+    ),
   );
 
   function scrubBareUrl(value: any): string {
@@ -472,6 +481,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
 
   const state: any = {
     maxRecords: maxRecords,
+    maxMutations: maxMutations,
     invocations: [],
     io: [],
     mutations: [],
@@ -1368,10 +1378,14 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
           }
           const atMs = nowMs();
           forEachState(function (s) {
+            const cap =
+              s && typeof s.maxMutations === "number" && s.maxMutations > 0
+                ? Math.floor(s.maxMutations)
+                : 200;
             pushBounded(
               s,
               "mutations",
-              200,
+              cap,
               { kind: kind, selector: selector, atMs: atMs },
               "mutation events",
             );
@@ -1382,8 +1396,20 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
         try {
           const list = records || [];
           const total = Math.max(0, Math.floor(Number(list.length) || 0));
-          if (total > 200) markAllStates("mutation events capped at 200");
-          const limit = Math.min(total, 200);
+          let batchCap = 200;
+          forEachState(function (s) {
+            if (
+              s &&
+              typeof s.maxMutations === "number" &&
+              s.maxMutations > batchCap
+            ) {
+              batchCap = Math.floor(s.maxMutations);
+            }
+          });
+          if (total > batchCap) {
+            markAllStates("mutation events capped at " + batchCap);
+          }
+          const limit = Math.min(total, batchCap);
           for (let i = 0; i < limit; i++) processRecord(list[i]);
         } catch {}
       }
@@ -1533,6 +1559,7 @@ export const MOTION_RECORDER_INIT_SNIPPET = function motionRecorderInit(arg: {
 export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
   key: string;
   maxRecords: number;
+  maxMutations?: number;
 }): RawRuntimeCapture {
   const g = globalThis as any;
   try {
@@ -1555,6 +1582,14 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
   const maxRecords = Math.max(
     1,
     Math.min(800, Math.floor(Number(arg && arg.maxRecords) || 800)),
+  );
+  const maxMutationsRaw = Math.floor(Number(arg && arg.maxMutations));
+  const maxMutations = Math.max(
+    1,
+    Math.min(
+      20_000,
+      Number.isFinite(maxMutationsRaw) && maxMutationsRaw > 0 ? maxMutationsRaw : 200,
+    ),
   );
   const out: any = {
     waapi: [],
@@ -1945,7 +1980,16 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
 
   try {
     out.io = copyBounded(state && state.io, 120, "IntersectionObserver records");
-    out.mutations = copyBounded(state && state.mutations, 200, "mutation events");
+    out.mutations = copyBounded(
+      state && state.mutations,
+      Math.max(
+        maxMutations,
+        state && typeof state.maxMutations === "number" && state.maxMutations > 0
+          ? Math.floor(state.maxMutations)
+          : 200,
+      ),
+      "mutation events",
+    );
     out.viewTransitions = copyBounded(
       state && state.viewTransitions,
       40,
@@ -3393,7 +3437,11 @@ function sanitizeGsapTriggers(
   return out;
 }
 
-function sanitizeRuntimeCapture(raw: unknown, maxRecords: number): RawRuntimeCapture {
+function sanitizeRuntimeCapture(
+  raw: unknown,
+  maxRecords: number,
+  maxMutations = 200,
+): RawRuntimeCapture {
   const source = isRecord(raw) ? raw : {};
   const limitations: string[] = [];
   let truncated = false;
@@ -3476,10 +3524,20 @@ function sanitizeRuntimeCapture(raw: unknown, maxRecords: number): RawRuntimeCap
       io.push({ selector, threshold, rootMargin });
     }
 
+    const mutationCap =
+      Number.isFinite(maxMutations) && maxMutations > 0
+        ? Math.min(20_000, Math.max(1, Math.floor(maxMutations)))
+        : 200;
     const rawMutations = Array.isArray(source.mutations) ? source.mutations : [];
-    if (rawMutations.length > 200) markCap("mutation events capped at 200");
+    if (rawMutations.length > mutationCap) {
+      markCap(`mutation events capped at ${mutationCap}`);
+    }
     const mutations: RawRuntimeCapture["mutations"] = [];
-    for (let i = 0; i < rawMutations.length && mutations.length < 200; i++) {
+    for (
+      let i = 0;
+      i < rawMutations.length && mutations.length < mutationCap;
+      i++
+    ) {
       const row = rawMutations[i];
       if (!isRecord(row)) continue;
       const kind = typeof row.kind === "string" ? sanitizeLabel(row.kind, 40) : "";
@@ -3696,9 +3754,19 @@ export async function installMotionClock(page: any): Promise<boolean> {
 
 export async function installMotionRecorder(
   page: any,
-  opts?: { cdp?: boolean; clock?: boolean; maxRecords?: number },
+  opts?: { cdp?: boolean; clock?: boolean; maxRecords?: number; maxMutations?: number },
 ): Promise<MotionRecorderSession> {
   const maxRecords = clampMaxRecords(opts?.maxRecords);
+  const maxMutationsRaw = Number(opts?.maxMutations);
+  const maxMutations = Math.max(
+    1,
+    Math.min(
+      20_000,
+      Number.isFinite(maxMutationsRaw) && maxMutationsRaw > 0
+        ? Math.floor(maxMutationsRaw)
+        : 200,
+    ),
+  );
   const key = makeRecorderKey();
   const extraLimitations: string[] = [];
   let cdpSession: CdpAnimationSession | null = null;
@@ -3721,7 +3789,11 @@ export async function installMotionRecorder(
   let initFailed = false;
   try {
     if (page && typeof page.addInitScript === "function") {
-      await page.addInitScript(MOTION_RECORDER_INIT_SNIPPET, { key, maxRecords });
+      await page.addInitScript(MOTION_RECORDER_INIT_SNIPPET, {
+        key,
+        maxRecords,
+        maxMutations,
+      });
     } else {
       initFailed = true;
     }
@@ -3730,7 +3802,11 @@ export async function installMotionRecorder(
   }
   try {
     if (page && typeof page.evaluate === "function") {
-      await page.evaluate(MOTION_RECORDER_INIT_SNIPPET, { key, maxRecords });
+      await page.evaluate(MOTION_RECORDER_INIT_SNIPPET, {
+        key,
+        maxRecords,
+        maxMutations,
+      });
     } else {
       initFailed = true;
     }
@@ -3750,7 +3826,11 @@ export async function installMotionRecorder(
       let readError = "";
       try {
         if (page && typeof page.evaluate === "function") {
-          raw = await page.evaluate(MOTION_RECORDER_READ_SNIPPET, { key, maxRecords });
+          raw = await page.evaluate(MOTION_RECORDER_READ_SNIPPET, {
+            key,
+            maxRecords,
+            maxMutations,
+          });
         } else {
           readError = "page.evaluate unavailable";
         }
@@ -3762,7 +3842,7 @@ export async function installMotionRecorder(
           readError = "recorder read failed";
         }
       }
-      const capture = sanitizeRuntimeCapture(raw, maxRecords);
+      const capture = sanitizeRuntimeCapture(raw, maxRecords, maxMutations);
       try {
         if (readError) {
           capture.truncated = true;

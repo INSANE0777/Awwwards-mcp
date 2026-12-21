@@ -157,6 +157,96 @@ export function nextRefinementProbes(
   return probes;
 }
 
+function numericComponents(value: string): number[] {
+  const out: number[] = [];
+  const re = /-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi;
+  let match: RegExpExecArray | null = null;
+  while ((match = re.exec(value)) !== null) {
+    const n = Number(match[0]);
+    if (Number.isFinite(n)) out.push(n);
+  }
+  return out;
+}
+
+// Adaptive interior probes for oscillatory channels (e.g. multi-cycle scroll
+// shakes): coarse boundary refinement alone aliases periodic values. Detect
+// direction reversals across numeric components, then bisect wide gaps inside
+// the dynamic range until they reach the requested gap budget.
+export function nextOscillationProbes(
+  entries: { y: number; value: string }[],
+  opts?: { tolerancePx?: number; maxGapPx?: number; maxProbes?: number },
+): number[] {
+  if (!Array.isArray(entries) || entries.length < 3) return [];
+  const tolerance = Math.max(0, finiteNumber(opts?.tolerancePx) ?? SCROLL_EVIDENCE_LIMITS.tolerancePx);
+  const targetGap = Math.max(
+    tolerance * 2,
+    finiteNumber(opts?.maxGapPx) ?? tolerance * 4,
+  );
+  const cap = Math.max(
+    0,
+    Math.floor(
+      finiteNumber(opts?.maxProbes) ?? SCROLL_EVIDENCE_LIMITS.maxProbes,
+    ),
+  );
+  if (cap === 0) return [];
+  const sorted = entries
+    .map((entry) => ({ y: finiteNumber(entry?.y), value: String(entry?.value ?? "") }))
+    .filter((entry): entry is { y: number; value: string } => entry.y !== null)
+    .sort((a, b) => a.y - b.y);
+  if (sorted.length < 3) return [];
+  const components = sorted.map((entry) => numericComponents(entry.value));
+  const width = components[0]!.length;
+  if (width === 0 || components.some((list) => list.length !== width)) return [];
+
+  const eps = (span: number): number => Math.max(1e-9, span * 0.02);
+  let reversals = 0;
+  let firstChange = sorted.length;
+  let lastChange = -1;
+  for (let c = 0; c < width; c++) {
+    const values = components.map((list) => list[c]!);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min;
+    if (span <= 1e-9) continue;
+    const threshold = eps(span);
+    let lastSign = 0;
+    let localReversals = 0;
+    for (let i = 1; i < values.length; i++) {
+      const diff = values[i]! - values[i - 1]!;
+      if (Math.abs(diff) > threshold) {
+        if (i < firstChange) firstChange = i;
+        if (i > lastChange) lastChange = i;
+      }
+      if (Math.abs(diff) <= threshold) continue;
+      const sign = diff > 0 ? 1 : -1;
+      if (lastSign !== 0 && sign !== lastSign) localReversals++;
+      lastSign = sign;
+    }
+    if (localReversals > reversals) reversals = localReversals;
+  }
+  if (reversals < 2 || lastChange < firstChange) return [];
+  const startIdx = Math.max(0, firstChange - 1);
+  const endIdx = Math.min(sorted.length - 1, lastChange);
+  const existing = new Set(sorted.map((entry) => entry.y));
+  const probes: number[] = [];
+  for (let i = startIdx; i < endIdx && probes.length < cap; i++) {
+    const left = sorted[i]!;
+    const right = sorted[i + 1]!;
+    const gap = right.y - left.y;
+    if (gap <= targetGap) continue;
+    let mid = Math.round((left.y + right.y) / 2);
+    if (mid <= left.y || mid >= right.y) {
+      mid = Math.floor((left.y + right.y) / 2);
+      if (mid <= left.y || mid >= right.y) mid = Math.ceil((left.y + right.y) / 2);
+      if (mid <= left.y || mid >= right.y) continue;
+    }
+    if (existing.has(mid)) continue;
+    existing.add(mid);
+    probes.push(mid);
+  }
+  return probes;
+}
+
 export function reconcileScrollBounds(
   initialMaxPx: number,
   observedMaxPx: number,
@@ -1735,6 +1825,54 @@ export async function captureScrollEvidence(
       .sort((a, b) => a - b);
   };
 
+  const computeOscillationProbes = (): number[] => {
+    const samples = sortedForwardSamples();
+    if (samples.length < 3) return [];
+    const activeIdx = new Set<number>();
+    for (const sample of samples) {
+      for (const idx of sample.rows.keys()) activeIdx.add(idx);
+    }
+    const probes = new Set<number>();
+    for (const idx of Array.from(activeIdx).sort((a, b) => a - b)) {
+      if (!candidates[idx]) continue;
+      const base = nodeBaselines.get(idx);
+      if (!base) continue;
+      const entries = reconstructForward(idx, samples, base);
+      if (entries.length < 3) continue;
+      for (const prop of SCROLL_EVIDENCE_PROPS) {
+        const baselineValue = base[prop] ?? "";
+        let changed = false;
+        for (const entry of entries) {
+          if (!styleValuesEqual(entry.styles[prop] ?? "", baselineValue)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) continue;
+        const series = entries.map((entry) => ({
+          y: entry.sample.y,
+          value: entry.styles[prop] ?? "",
+        }));
+        for (const probe of nextOscillationProbes(series, {
+          tolerancePx,
+          maxProbes: maxProbes,
+        })) {
+          probes.add(probe);
+        }
+      }
+    }
+    const maxY = Math.max(0, effectiveMaxPx || initialMaxPx);
+    return Array.from(probes)
+      .filter(
+        (probe) =>
+          Number.isFinite(probe) &&
+          probe >= 0 &&
+          probe <= maxY &&
+          !forwardSamples.has(probe),
+      )
+      .sort((a, b) => a - b);
+  };
+
   const appendRangeExtension = async (): Promise<void> => {
     if (stopSweep) return;
     const samples = sortedForwardSamples();
@@ -2202,24 +2340,25 @@ export async function captureScrollEvidence(
       if (effectiveMaxPx > latestMaxY + 1) await appendRangeExtension();
       if (stopSweep) break;
       const requested = computeRefinementProbes();
-      if (requested.length === 0) break;
-      const positionBudget = Math.max(0, maxPositions - forwardSamples.size);
-      const probeBudget = Math.max(0, maxProbes - probesUsed);
-      const budget = Math.max(0, Math.min(positionBudget, probeBudget));
+      const requestedOscillation = computeOscillationProbes();
+      if (requested.length === 0 && requestedOscillation.length === 0) break;
+      let positionBudget = Math.max(0, maxPositions - forwardSamples.size);
+      let probeBudget = Math.max(0, maxProbes - probesUsed);
+      let budget = Math.max(0, Math.min(positionBudget, probeBudget));
       if (budget <= 0) {
         markGlobalBudget(
           `scroll refinement capped at ${maxPositions} positions / ${maxProbes} probes; sweep incomplete`,
         );
         break;
       }
-      const toSample = requested.slice(0, budget);
+      const boundaryToSample = requested.slice(0, budget);
       if (requested.length > budget) {
         markGlobalBudget(
           `scroll refinement capped at ${maxPositions} positions / ${maxProbes} probes; sweep incomplete`,
         );
       }
       let sampledAny = false;
-      for (const probeY of toSample) {
+      for (const probeY of boundaryToSample) {
         const sample = await runSample(probeY, false);
         if (!sample) break;
         forwardSamples.set(sample.y, sample);
@@ -2227,6 +2366,32 @@ export async function captureScrollEvidence(
         probesUsed++;
         sampledAny = true;
         if (stopSweep) break;
+      }
+      if (!stopSweep && requestedOscillation.length > 0) {
+        positionBudget = Math.max(0, maxPositions - forwardSamples.size);
+        probeBudget = Math.max(0, maxProbes - probesUsed);
+        const remaining = Math.max(0, Math.min(positionBudget, probeBudget));
+        if (remaining > 0) {
+          const oscillationToSample = requestedOscillation.slice(0, remaining);
+          if (requestedOscillation.length > remaining) {
+            markGlobalBudget(
+              `scroll oscillation refinement capped at ${maxPositions} positions / ${maxProbes} probes; sweep incomplete`,
+            );
+          }
+          for (const probeY of oscillationToSample) {
+            const sample = await runSample(probeY, false);
+            if (!sample) break;
+            forwardSamples.set(sample.y, sample);
+            probeYs.add(sample.y);
+            probesUsed++;
+            sampledAny = true;
+            if (stopSweep) break;
+          }
+        } else if (requested.length === 0 || sampledAny) {
+          markGlobalBudget(
+            `scroll oscillation refinement capped at ${maxPositions} positions / ${maxProbes} probes; sweep incomplete`,
+          );
+        }
       }
       if (!sampledAny) break;
     }

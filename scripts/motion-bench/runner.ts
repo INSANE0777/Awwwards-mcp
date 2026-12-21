@@ -14,23 +14,29 @@ import {
 import { structuralSelectorPath } from "./selectors.js";
 import {
   MOTION_BENCH_THRESHOLDS,
+  aggregateDenominators,
   aggregateFixtureResults,
-  evaluateBenchThresholds,
+  gateBenchMetrics,
   p95,
   type BenchMetricKey,
   type BenchMetrics,
+  type FixtureFailure,
   type ThresholdFailure,
 } from "./metrics.js";
 import { captureScrollEvidence } from "../../src/motion-scroll.js";
 import { installMotionRecorder } from "../../src/motion-recorder.js";
 import { buildMotionEvidenceGraph } from "../../src/motion-graph.js";
-import { captureMacroMotion } from "../../src/motion-macro.js";
+import { captureMacroMotion, type FilmstripFrame } from "../../src/motion-macro.js";
 import { captureMicroInteractions } from "../../src/micro-interactions.js";
 import { captureObservedMotion, type ObservedMotionTrack } from "../../src/observed-motion.js";
 import { captureHoverCensus } from "../../src/hover-census.js";
 import { sampleEasing, fitEasing } from "../../src/motion-curves.js";
 import { compareFilmstripFrames } from "../../src/motion-fidelity.js";
-import { redactUrl, startPublicNetworkGuard } from "../../src/public-net.js";
+import {
+  redactUrl,
+  redactUrlsInText,
+  startPublicNetworkGuard,
+} from "../../src/public-net.js";
 import type {
   MotionEvidenceGraph,
   MotionPropertyChannel,
@@ -45,6 +51,7 @@ export interface BenchFixtureResult {
   payloadBytes: number;
   longTaskMs: number;
   metrics: Partial<BenchMetrics>;
+  denominators: Partial<Record<BenchMetricKey, number>>;
   failures: string[];
   gaps: string[];
   truncated: boolean;
@@ -57,7 +64,12 @@ export interface MotionBenchReport {
   ref: string;
   fixtures: BenchFixtureResult[];
   metrics: BenchMetrics;
-  thresholds: { passed: boolean; failures: ThresholdFailure[] };
+  denominators: Partial<Record<BenchMetricKey, number>>;
+  thresholds: {
+    passed: boolean;
+    failures: ThresholdFailure[];
+    fixtureFailures: FixtureFailure[];
+  };
   baseline?: Partial<BenchMetrics>;
   live?: unknown[];
 }
@@ -65,24 +77,146 @@ export interface MotionBenchReport {
 const ROOT = process.cwd();
 const FIXTURE_DIR = join(ROOT, "scripts/motion-bench/fixtures");
 const BASELINE_PATH = join(ROOT, "scripts/motion-bench/baseline.json");
+const FILMSTRIP_REFERENCE_PATH = join(ROOT, "scripts/motion-bench/filmstrip-reference.json");
 const GSAP_PATH = join(ROOT, "node_modules/gsap/dist/gsap.min.js");
 const SCROLL_TRIGGER_PATH = join(ROOT, "node_modules/gsap/dist/ScrollTrigger.min.js");
 const PATH_FN_SOURCE = structuralSelectorPath.toString();
 
 const LONG_TASK_SNIPPET = `(() => {
+  const g = globalThis;
+  const fail = (message) => {
+    try {
+      if (typeof g.__benchReportLongTaskError === "function") {
+        Promise.resolve(g.__benchReportLongTaskError(String(message))).catch(() => {});
+      }
+    } catch {}
+  };
   try {
-    if (typeof PerformanceObserver !== "function") return;
-    const obs = new PerformanceObserver((list) => {
+    if (
+      typeof g.PerformanceObserver !== "function" ||
+      !Array.isArray(g.PerformanceObserver.supportedEntryTypes) ||
+      g.PerformanceObserver.supportedEntryTypes.indexOf("longtask") === -1
+    ) {
+      g.__benchLongTaskSupported = false;
+      fail("PerformanceObserver longtask entry type unsupported");
+      return;
+    }
+    g.__benchLongTaskSupported = true;
+    const obs = new g.PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         const duration = Number(entry.duration) || 0;
-        if (duration > 0 && typeof window.__benchReportLongTask === "function") {
-          try { Promise.resolve(window.__benchReportLongTask(duration)).catch(() => {}); } catch {}
+        if (duration > 0 && typeof g.__benchReportLongTask === "function") {
+          try {
+            Promise.resolve(g.__benchReportLongTask(duration)).catch((err) => {
+              fail("long-task report failed: " + String(err));
+            });
+          } catch (err) {
+            fail("long-task report threw: " + String(err));
+          }
         }
       }
     });
     obs.observe({ entryTypes: ["longtask"] });
-  } catch {}
+  } catch (err) {
+    try { g.__benchLongTaskSupported = false; } catch {}
+    fail("long-task observer setup failed: " + String(err));
+  }
 })();`;
+
+export interface LongTaskTracker {
+  tasks: number[];
+  issues: string[];
+  probe: { exercised: boolean };
+}
+
+export function createLongTaskTracker(): LongTaskTracker {
+  return { tasks: [], issues: [], probe: { exercised: false } };
+}
+
+function addLongTaskIssue(tracker: LongTaskTracker, message: unknown): void {
+  const clean = String(message ?? "").replace(/\s+/g, " ").trim().slice(0, 240);
+  if (clean && !tracker.issues.includes(clean)) tracker.issues.push(clean);
+}
+
+export async function instrumentContextForLongTasks(
+  context: any,
+  tracker: LongTaskTracker,
+): Promise<void> {
+  try {
+    await context.exposeFunction("__benchReportLongTask", (ms: number) => {
+      if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) tracker.tasks.push(ms);
+    });
+  } catch (err) {
+    addLongTaskIssue(tracker, "exposeFunction __benchReportLongTask failed: " + errorText(err));
+  }
+  try {
+    await context.exposeFunction("__benchReportLongTaskError", (message: string) => {
+      addLongTaskIssue(tracker, message);
+    });
+  } catch (err) {
+    addLongTaskIssue(tracker, "exposeFunction __benchReportLongTaskError failed: " + errorText(err));
+  }
+  try {
+    await context.exposeFunction("__benchProbeLongTask", () => {
+      tracker.probe.exercised = true;
+    });
+  } catch (err) {
+    addLongTaskIssue(tracker, "exposeFunction __benchProbeLongTask failed: " + errorText(err));
+  }
+  try {
+    await context.addInitScript(LONG_TASK_SNIPPET);
+  } catch (err) {
+    addLongTaskIssue(tracker, "long-task init script install failed: " + errorText(err));
+  }
+}
+
+export async function verifyLongTaskInstrumentation(
+  page: any,
+  tracker: LongTaskTracker,
+): Promise<void> {
+  try {
+    const status = await page.evaluate(async () => {
+      const g = globalThis as any;
+      const supportedEntry =
+        typeof PerformanceObserver === "function" &&
+        Array.isArray((PerformanceObserver as any).supportedEntryTypes) &&
+        (PerformanceObserver as any).supportedEntryTypes.includes("longtask");
+      const binding = typeof g.__benchReportLongTask === "function";
+      const errorBinding = typeof g.__benchReportLongTaskError === "function";
+      const probeBinding = typeof g.__benchProbeLongTask === "function";
+      let probed = false;
+      if (probeBinding) {
+        try {
+          await g.__benchProbeLongTask();
+          probed = true;
+        } catch {
+          probed = false;
+        }
+      }
+      return {
+        supportedEntry,
+        observerReady: g.__benchLongTaskSupported === true,
+        binding,
+        errorBinding,
+        probeBinding,
+        probed,
+      };
+    });
+    if (!status.supportedEntry) {
+      addLongTaskIssue(tracker, "PerformanceObserver longtask entry type unsupported");
+    }
+    if (!status.observerReady) {
+      addLongTaskIssue(tracker, "long-task observer did not initialise");
+    }
+    if (!status.binding) addLongTaskIssue(tracker, "long-task report binding missing");
+    if (!status.errorBinding) addLongTaskIssue(tracker, "long-task error binding missing");
+    if (!status.probeBinding || !status.probed) {
+      addLongTaskIssue(tracker, "long-task binding probe failed");
+    }
+  } catch (err) {
+    addLongTaskIssue(tracker, "long-task verification failed: " + errorText(err));
+  }
+}
 
 type MetricBag = {
   metrics: Partial<BenchMetrics>;
@@ -126,6 +260,180 @@ function attachAggregation(
     configurable: false,
     writable: false,
   });
+}
+
+export interface FilmstripReferenceFrame {
+  fraction: number;
+  atMs?: number;
+  signature: number[];
+  rects?: { selector: string; x: number; y: number; width: number; height: number }[];
+}
+
+export interface FilmstripReferenceFixture {
+  durationMs?: number;
+  frames?: FilmstripReferenceFrame[];
+}
+
+interface FilmstripReferenceFile {
+  schemaVersion?: number;
+  generator?: string;
+  fixtures?: Record<string, FilmstripReferenceFixture>;
+}
+
+let filmstripReferenceCache: FilmstripReferenceFile | null | undefined;
+
+function loadFilmstripReference(): FilmstripReferenceFile | null {
+  if (filmstripReferenceCache !== undefined) return filmstripReferenceCache;
+  try {
+    filmstripReferenceCache = JSON.parse(
+      readFileSync(FILMSTRIP_REFERENCE_PATH, "utf8"),
+    ) as FilmstripReferenceFile;
+  } catch {
+    filmstripReferenceCache = null;
+  }
+  return filmstripReferenceCache;
+}
+
+function signatureMeanAbsDiff(a: number[], b: number[]): number {
+  const n = Math.min(64, a.length, b.length);
+  if (n <= 0) return 1;
+  let diff = 0;
+  for (let i = 0; i < n; i++) {
+    diff += Math.abs((Number(a[i]) || 0) - (Number(b[i]) || 0));
+  }
+  return diff / n;
+}
+
+function signatureStats(signature: number[]): { mean: number; spread: number } {
+  const values = signature.slice(0, 64).map((v) => (Number.isFinite(Number(v)) ? Number(v) : 0));
+  if (values.length === 0) return { mean: 0, spread: 0 };
+  let sum = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const value of values) {
+    sum += value;
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  return { mean: sum / values.length, spread: max - min };
+}
+
+function isBlankSignature(signature: number[]): boolean {
+  const { mean, spread } = signatureStats(signature);
+  return (mean <= 0.01 && spread <= 0.01) || (mean >= 0.99 && spread <= 0.01);
+}
+
+function maxFrameSignatureChange(frames: { signature: number[] }[]): number {
+  let maxChange = 0;
+  for (let i = 0; i < frames.length; i++) {
+    for (let j = i + 1; j < frames.length; j++) {
+      const change = signatureMeanAbsDiff(frames[i]!.signature, frames[j]!.signature);
+      if (change > maxChange) maxChange = change;
+    }
+  }
+  return maxChange;
+}
+
+export function evaluateFilmstripAgainstReference(
+  reference: FilmstripReferenceFixture | undefined | null,
+  capturedFrames: FilmstripFrame[] | { atMs: number; signature: number[]; rects?: any[] }[],
+  durationMs: number,
+): {
+  frameSimilarity: number | null;
+  componentDeltaPx: number | null;
+  failures: string[];
+  maxReferenceChange: number | null;
+  maxCapturedChange: number | null;
+  nonBlank: boolean;
+} {
+  const failures: string[] = [];
+  const duration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 1;
+  const rawRef = Array.isArray(reference?.frames) ? reference!.frames! : [];
+  const refFrames = rawRef
+    .filter((frame) => Array.isArray(frame.signature) && frame.signature.length > 0)
+    .map((frame) => ({
+      ...frame,
+      fraction: Number.isFinite(frame.fraction)
+        ? Math.min(1, Math.max(0, frame.fraction))
+        : Math.min(1, Math.max(0, (Number(frame.atMs) || 0) / duration)),
+    }))
+    .sort((a, b) => a.fraction - b.fraction);
+  if (refFrames.length < 2) {
+    failures.push("filmstrip reference data missing or empty");
+    return {
+      frameSimilarity: null,
+      componentDeltaPx: null,
+      failures,
+      maxReferenceChange: null,
+      maxCapturedChange: null,
+      nonBlank: false,
+    };
+  }
+  const maxReferenceChange = maxFrameSignatureChange(refFrames);
+  const caps = (Array.isArray(capturedFrames) ? capturedFrames : [])
+    .filter((frame) => Array.isArray(frame.signature) && frame.signature.length > 0)
+    .map((frame) => ({
+      atMs: Number(frame.atMs) || 0,
+      fraction: Math.min(1, Math.max(0, (Number(frame.atMs) || 0) / duration)),
+      signature: frame.signature,
+      rects: Array.isArray((frame as any).rects) ? (frame as any).rects : [],
+    }));
+  if (caps.length === 0) {
+    failures.push("filmstrip capture returned no frames");
+    return {
+      frameSimilarity: null,
+      componentDeltaPx: null,
+      failures,
+      maxReferenceChange,
+      maxCapturedChange: null,
+      nonBlank: false,
+    };
+  }
+  const maxCapturedChange = maxFrameSignatureChange(caps);
+  let blankReference = false;
+  for (const frame of refFrames) if (isBlankSignature(frame.signature)) blankReference = true;
+  let blankCaptured = false;
+  for (const frame of caps) if (isBlankSignature(frame.signature)) blankCaptured = true;
+  if (blankReference) failures.push("filmstrip reference contains a blank frame");
+  if (blankCaptured) failures.push("filmstrip capture contains a blank frame");
+  if (maxReferenceChange < 0.005) {
+    failures.push("filmstrip reference has no expected temporal change");
+  }
+  const requiredChange = Math.min(0.01, Math.max(0.002, maxReferenceChange * 0.5));
+  if (maxCapturedChange < requiredChange) {
+    failures.push(
+      `filmstrip temporal change missing (max ${maxCapturedChange.toFixed(4)} < ${requiredChange.toFixed(4)})`,
+    );
+  }
+  const pairedRef: any[] = [];
+  const pairedCap: any[] = [];
+  for (const refFrame of refFrames) {
+    let best = caps[0]!;
+    let bestDistance = Infinity;
+    for (const capFrame of caps) {
+      const distance = Math.abs(capFrame.fraction - refFrame.fraction);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = capFrame;
+      }
+    }
+    const index = pairedRef.length;
+    pairedRef.push({ ...refFrame, atMs: index });
+    pairedCap.push({ ...best, atMs: index });
+  }
+  const comparison = compareFilmstripFrames(pairedRef, pairedCap, { maxFrames: 32 });
+  return {
+    frameSimilarity: comparison.frameSimilarity,
+    componentDeltaPx: comparison.componentDeltaPx,
+    failures,
+    maxReferenceChange,
+    maxCapturedChange,
+    nonBlank: !blankReference && !blankCaptured,
+  };
+}
+
+export function sanitizeLiveError(err: unknown): string {
+  return redactUrlsInText(errorText(err)).slice(0, 500);
 }
 
 function hasGsap(fixture: MotionFixtureSpec): boolean {
@@ -181,22 +489,26 @@ function expectedQueryList(fixture: MotionFixtureSpec): string[] {
   return uniqueStrings(out);
 }
 
-function instrumentedChromium(chromium: any, longTasks: number[]): any {
+function instrumentedChromium(chromium: any, tracker: LongTaskTracker): any {
   return {
     async launch(launchOptions?: any) {
       const browser = await chromium.launch(launchOptions);
       return {
         async newPage(pageOptions?: any) {
           const context = await browser.newContext(pageOptions);
+          await instrumentContextForLongTasks(context, tracker);
+          const page = await context.newPage();
           try {
-            await context.exposeFunction("__benchReportLongTask", (ms: number) => {
-              if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) longTasks.push(ms);
-            });
-          } catch {}
-          try {
-            await context.addInitScript(LONG_TASK_SNIPPET);
-          } catch {}
-          return context.newPage();
+            const originalGoto = page.goto.bind(page);
+            page.goto = async (...args: any[]) => {
+              const result = await originalGoto(...args);
+              await verifyLongTaskInstrumentation(page, tracker);
+              return result;
+            };
+          } catch (err) {
+            addLongTaskIssue(tracker, "long-task goto hook install failed: " + errorText(err));
+          }
+          return page;
         },
         async close() {
           try {
@@ -421,11 +733,9 @@ function pearsonVelocity(expected: number[], captured: number[]): number {
   return Math.max(-1, Math.min(1, corr));
 }
 
-type VisualRect = { x: number; y: number; width: number; height: number };
-
 interface NewExtras {
-  filmstripCompare: { frameSimilarity: number | null; componentDeltaPx: number | null } | null;
-  visualRects: Record<string, VisualRect>;
+  filmstripReference?: FilmstripReferenceFixture | null;
+  macroFrames: FilmstripFrame[];
 }
 
 function computeNewMetrics(
@@ -724,41 +1034,70 @@ function computeNewMetrics(
     }
   }
 
-  if (fixture.expected.filmstrip && extras.filmstripCompare?.frameSimilarity != null) {
-    metrics.filmstripFrameSimilarity = round6(extras.filmstripCompare.frameSimilarity);
+  let filmstripEvaluation: ReturnType<typeof evaluateFilmstripAgainstReference> | null = null;
+  if (fixture.expected.filmstrip) {
+    filmstripEvaluation = evaluateFilmstripAgainstReference(
+      extras.filmstripReference,
+      extras.macroFrames,
+      fixture.expected.filmstrip.maxDurationMs,
+    );
+    for (const failure of filmstripEvaluation.failures) failures.push(failure);
     weights.filmstripFrameSimilarity = 1;
+    metrics.filmstripFrameSimilarity =
+      filmstripEvaluation.frameSimilarity === null
+        ? null
+        : round6(filmstripEvaluation.frameSimilarity);
   }
 
   if ((fixture.expected.visualTracks?.length ?? 0) > 0) {
     const deltas: number[] = [];
+    let visualFailure = false;
+    if (filmstripEvaluation && filmstripEvaluation.componentDeltaPx !== null) {
+      deltas.push(filmstripEvaluation.componentDeltaPx);
+    } else {
+      visualFailure = true;
+      failures.push("filmstrip component geometry missing");
+    }
+    const referenceFrames = Array.isArray(extras.filmstripReference?.frames)
+      ? extras.filmstripReference!.frames!
+      : [];
     for (const exp of fixture.expected.visualTracks ?? []) {
       const selector = resolve(exp.query);
       const visual = graph.visualTracks.find((track) => track.selector === selector);
-      const rect = extras.visualRects[selector];
       if (!visual) {
+        visualFailure = true;
         failures.push(`missing visual track ${exp.query}`);
         continue;
       }
       if (visual.renderer !== exp.renderer) {
+        visualFailure = true;
         failures.push(`visual renderer ${exp.query} expected ${exp.renderer} got ${visual.renderer}`);
       }
-      if (!rect) {
-        failures.push(`missing DOM rect for visual track ${exp.query}`);
+      let refRect: { x: number; y: number; width: number; height: number } | null = null;
+      for (const frame of referenceFrames) {
+        const rect = (frame.rects ?? []).find((candidate) => candidate.selector === selector);
+        if (rect) {
+          refRect = rect;
+          break;
+        }
+      }
+      if (!refRect) {
+        visualFailure = true;
+        failures.push(`missing reference component geometry for visual track ${exp.query}`);
         continue;
       }
       deltas.push(
         Math.max(
-          Math.abs(visual.roi.x - rect.x),
-          Math.abs(visual.roi.y - rect.y),
-          Math.abs(visual.roi.width - rect.width),
-          Math.abs(visual.roi.height - rect.height),
+          Math.abs(visual.roi.x - refRect.x),
+          Math.abs(visual.roi.y - refRect.y),
+          Math.abs(visual.roi.width - refRect.width),
+          Math.abs(visual.roi.height - refRect.height),
         ),
       );
     }
-    if (deltas.length > 0) {
-      metrics.visualComponentDeltaPx = round6(mean(deltas));
-      weights.visualComponentDeltaPx = deltas.length;
-    }
+    weights.visualComponentDeltaPx = 1;
+    metrics.visualComponentDeltaPx =
+      visualFailure || deltas.length === 0 ? null : round6(mean(deltas));
   }
 
   for (const exp of fixture.expected.textAnimations ?? []) {
@@ -904,12 +1243,11 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
   const url = pathToFileURL(join(FIXTURE_DIR, fixture.file)).href;
   const failures: string[] = [];
   const gaps: string[] = [];
-  const longTasks: number[] = [];
+  const tracker = createLongTaskTracker();
   let truncated = false;
   let graph: MotionEvidenceGraph | null = null;
   let selectorMap: Record<string, string> = {};
-  let visualRects: Record<string, VisualRect> = {};
-  let filmstripCompare: { frameSimilarity: number | null; componentDeltaPx: number | null } | null = null;
+  let macroFrames: FilmstripFrame[] = [];
   let macroScenesCount = 0;
   const addGap = (message: unknown): void => {
     const clean = String(message ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
@@ -925,22 +1263,19 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
       const context = await browser.newContext({
         viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
       });
-      try {
-        await context.exposeFunction("__benchReportLongTask", (ms: number) => {
-          if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) longTasks.push(ms);
-        });
-      } catch {}
-      try {
-        await context.addInitScript(LONG_TASK_SNIPPET);
-      } catch {}
+      await instrumentContextForLongTasks(context, tracker);
       const page = await context.newPage();
       if (hasGsap(fixture)) {
         await page.addInitScript({ path: GSAP_PATH });
         await page.addInitScript({ path: SCROLL_TRIGGER_PATH });
       }
-      const session = await installMotionRecorder(page, { cdp: true });
+      const session = await installMotionRecorder(page, {
+        cdp: true,
+        maxMutations: 5000,
+      });
       try {
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
+        await verifyLongTaskInstrumentation(page, tracker);
         await page.waitForTimeout(120);
         selectorMap = {
           ...selectorMap,
@@ -976,23 +1311,14 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
   if (needsMacro) {
     const duration = fixture.expected.filmstrip?.maxDurationMs ?? 1500;
     try {
-      const loader = async () => ({ chromium: instrumentedChromium(chromium, longTasks) });
+      const loader = async () => ({ chromium: instrumentedChromium(chromium, tracker) });
       const primary = await captureMacroMotion(url, { durationMs: duration, loader });
       graph = primary.graph;
+      macroFrames = Array.isArray(primary.macro.frames) ? primary.macro.frames.slice() : [];
       macroScenesCount = primary.macro.scenes.length;
       truncated = truncated || primary.macro.truncated || primary.graph.truncated;
       for (const limitation of primary.macro.limitations ?? []) addGap(limitation);
       for (const limitation of primary.graph.limitations ?? []) addGap(limitation);
-      try {
-        const reference = await captureMacroMotion(url, { durationMs: duration, loader });
-        filmstripCompare = compareFilmstripFrames(
-          reference.macro.frames,
-          primary.macro.frames,
-        );
-        for (const limitation of reference.macro.limitations ?? []) addGap(limitation);
-      } catch (err) {
-        addGap(`filmstrip reference capture failed: ${errorText(err)}`);
-      }
     } catch (err) {
       addGap(`macro capture failed: ${errorText(err)}`);
       truncated = true;
@@ -1002,7 +1328,7 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
   let microResult: Awaited<ReturnType<typeof captureMicroInteractions>> | null = null;
   if (needsMicro) {
     try {
-      const loader = async () => ({ chromium: instrumentedChromium(chromium, longTasks) });
+      const loader = async () => ({ chromium: instrumentedChromium(chromium, tracker) });
       microResult = await captureMicroInteractions(url, { loader });
       truncated = truncated || microResult.truncated;
       for (const limitation of microResult.limitations ?? []) addGap(limitation);
@@ -1042,9 +1368,7 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
     : [];
   const expectedQueries = expectedQueryList(fixture);
   const needsResolutionPage =
-    !needsScroll ||
-    microSelectors.some((selector) => !(selector in selectorMap)) ||
-    (fixture.expected.visualTracks?.length ?? 0) > 0;
+    !needsScroll || microSelectors.some((selector) => !(selector in selectorMap));
   if (needsResolutionPage) {
     const browser = await chromium.launch({ headless: true });
     try {
@@ -1060,47 +1384,6 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
       await page.waitForTimeout(100);
       const queries = uniqueStrings([...expectedQueries, ...microSelectors]);
       selectorMap = { ...selectorMap, ...(await resolveQueriesInPage(page, queries)) };
-      if ((fixture.expected.visualTracks?.length ?? 0) > 0) {
-        visualRects = await page.evaluate(
-          ({ list, pathFn }: { list: string[]; pathFn: string }) => {
-            const g = globalThis as any;
-            if (typeof g.__name !== "function") g.__name = (fn: any) => fn;
-            let resolve: ((el: any) => string) | null = null;
-            try {
-              resolve = new Function("el", `return (${pathFn})(el)`) as (el: any) => string;
-            } catch {
-              resolve = null;
-            }
-            const out: Record<string, { x: number; y: number; width: number; height: number }> = {};
-            for (const query of list) {
-              let el: any = null;
-              try {
-                el = document.querySelector(query);
-              } catch {
-                el = null;
-              }
-              if (!el) continue;
-              let selector = query;
-              try {
-                const structural = resolve ? resolve(el) : "";
-                if (structural) selector = structural;
-              } catch {}
-              const rect = el.getBoundingClientRect();
-              out[selector] = {
-                x: Number(rect.x) || 0,
-                y: Number(rect.y) || 0,
-                width: Number(rect.width) || 0,
-                height: Number(rect.height) || 0,
-              };
-            }
-            return out;
-          },
-          {
-            list: (fixture.expected.visualTracks ?? []).map((visual) => visual.query),
-            pathFn: PATH_FN_SOURCE,
-          },
-        );
-      }
       await context.close();
     } catch (err) {
       addGap(`selector resolution failed: ${errorText(err)}`);
@@ -1111,8 +1394,11 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
     }
   }
 
-  if (fixture.expected.filmstrip && needsMacro && macroScenesCount > 0) {
-    if (macroScenesCount < fixture.expected.filmstrip.minScenes) {
+  if (fixture.expected.filmstrip) {
+    if (needsMacro && macroScenesCount < fixture.expected.filmstrip.minScenes) {
+      failures.push(
+        `filmstrip scenes ${macroScenesCount} < expected minScenes ${fixture.expected.filmstrip.minScenes}`,
+      );
       addGap(
         `filmstrip scenes ${macroScenesCount} < expected minScenes ${fixture.expected.filmstrip.minScenes}`,
       );
@@ -1123,19 +1409,39 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
     fixture,
     graph,
     selectorMap,
-    { filmstripCompare, visualRects },
+    {
+      filmstripReference: fixture.expected.filmstrip
+        ? loadFilmstripReference()?.fixtures?.[fixture.id] ?? null
+        : null,
+      macroFrames,
+    },
     failures,
     gaps,
   );
+  // Capture-level truncation flags fail the fixture. Downstream channel keyframe
+  // caps still surface as graph gaps (budget-truncated) without hiding capture.
+  if (truncated) failures.push("evidence capture marked truncated");
+  if (!tracker.probe.exercised && tracker.issues.length === 0) {
+    addLongTaskIssue(tracker, "long-task instrumentation probe was not exercised");
+  }
+  let longTaskMs = 0;
+  bag.weights.inPageLongTaskMsP95 = 1;
+  if (tracker.issues.length > 0) {
+    for (const issue of tracker.issues) {
+      addGap(`long-task instrumentation: ${issue}`);
+      failures.push(`long-task instrumentation: ${issue}`);
+    }
+    bag.metrics.inPageLongTaskMsP95 = null;
+  } else {
+    longTaskMs = tracker.tasks.length > 0 ? round6(Math.max(...tracker.tasks)) : 0;
+    bag.metrics.inPageLongTaskMsP95 = longTaskMs;
+  }
   const runtimeMs = Math.max(1, Math.round(performance.now() - t0));
-  const longTaskMs = longTasks.length > 0 ? round6(Math.max(...longTasks)) : 0;
   const payloadBytes = Buffer.byteLength(JSON.stringify(graph), "utf8");
   bag.metrics.payloadBytesP95 = payloadBytes;
   bag.weights.payloadBytesP95 = 1;
   bag.metrics.runtimeMsP95 = runtimeMs;
   bag.weights.runtimeMsP95 = 1;
-  bag.metrics.inPageLongTaskMsP95 = longTaskMs;
-  bag.weights.inPageLongTaskMsP95 = 1;
 
   const result: BenchFixtureResult = {
     fixture: fixture.id,
@@ -1144,6 +1450,7 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
     payloadBytes,
     longTaskMs,
     metrics: bag.metrics,
+    denominators: { ...bag.weights },
     failures: uniqueStrings(failures),
     gaps: uniqueStrings(gaps),
     truncated,
@@ -1152,13 +1459,30 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
   return result;
 }
 
+function addLegacyStudioFailures(
+  fixture: MotionFixtureSpec,
+  failures: string[],
+): void {
+  for (const text of fixture.expected.textAnimations ?? []) {
+    failures.push(`legacy missing text animation ${text.query} (${text.kind})`);
+  }
+  for (const visual of fixture.expected.visualTracks ?? []) {
+    failures.push(`legacy missing visual track ${visual.query} (${visual.renderer})`);
+  }
+  if (fixture.expected.filmstrip) {
+    failures.push(
+      `legacy missing filmstrip (minScenes ${fixture.expected.filmstrip.minScenes})`,
+    );
+  }
+}
+
 async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureResult> {
   const t0 = performance.now();
   const { chromium } = await import("playwright" as string);
   const url = pathToFileURL(join(FIXTURE_DIR, fixture.file)).href;
   const failures: string[] = [];
   const gaps: string[] = [];
-  const longTasks: number[] = [];
+  const tracker = createLongTaskTracker();
   const weights: Partial<Record<BenchMetricKey, number>> = {};
   const samples: Partial<Record<BenchMetricKey, number[]>> = {};
   let metrics: Partial<BenchMetrics> = {};
@@ -1177,7 +1501,7 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
     ).length;
     let census: any = null;
     try {
-      const loader = async () => ({ chromium: instrumentedChromium(chromium, longTasks) });
+      const loader = async () => ({ chromium: instrumentedChromium(chromium, tracker) });
       census = await captureHoverCensus(url, { loader });
     } catch (err) {
       failures.push(`legacy hover census failed: ${errorText(err)}`);
@@ -1244,14 +1568,7 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
       const context = await browser.newContext({
         viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
       });
-      try {
-        await context.exposeFunction("__benchReportLongTask", (ms: number) => {
-          if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) longTasks.push(ms);
-        });
-      } catch {}
-      try {
-        await context.addInitScript(LONG_TASK_SNIPPET);
-      } catch {}
+      await instrumentContextForLongTasks(context, tracker);
       const page = await context.newPage();
       if (hasGsap(fixture)) {
         await page.addInitScript({ path: GSAP_PATH });
@@ -1259,6 +1576,7 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
       }
       try {
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
+        await verifyLongTaskInstrumentation(page, tracker);
         selectorMap = await resolveQueriesInPage(page, expectedQueryList(fixture));
         if (fixture.mechanisms.includes("waapi")) await page.waitForTimeout(1200);
         observed = await captureObservedMotion(page, { steps: 15 });
@@ -1290,14 +1608,28 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
     if (observed?.truncated) truncated = true;
   }
 
+  addLegacyStudioFailures(fixture, failures);
+  if (truncated) failures.push("legacy evidence capture marked truncated");
+  if (!tracker.probe.exercised && tracker.issues.length === 0) {
+    addLongTaskIssue(tracker, "long-task instrumentation probe was not exercised");
+  }
+  let longTaskMs = 0;
+  weights.inPageLongTaskMsP95 = 1;
+  if (tracker.issues.length > 0) {
+    for (const issue of tracker.issues) {
+      gaps.push(`long-task instrumentation: ${issue}`);
+      failures.push(`long-task instrumentation: ${issue}`);
+    }
+    metrics.inPageLongTaskMsP95 = null;
+  } else {
+    longTaskMs = tracker.tasks.length > 0 ? round6(Math.max(...tracker.tasks)) : 0;
+    metrics.inPageLongTaskMsP95 = longTaskMs;
+  }
   const runtimeMs = Math.max(1, Math.round(performance.now() - t0));
-  const longTaskMs = longTasks.length > 0 ? round6(Math.max(...longTasks)) : 0;
   metrics.payloadBytesP95 = payloadBytes;
   weights.payloadBytesP95 = 1;
   metrics.runtimeMsP95 = runtimeMs;
   weights.runtimeMsP95 = 1;
-  metrics.inPageLongTaskMsP95 = longTaskMs;
-  weights.inPageLongTaskMsP95 = 1;
 
   const result: BenchFixtureResult = {
     fixture: fixture.id,
@@ -1306,6 +1638,7 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
     payloadBytes,
     longTaskMs,
     metrics,
+    denominators: { ...weights },
     failures: uniqueStrings(failures),
     gaps: uniqueStrings(gaps),
     truncated,
@@ -1403,7 +1736,7 @@ async function captureLiveUrl(url: string): Promise<Record<string, unknown>> {
       } catch {}
     }
   } catch (err) {
-    return { url: redactUrl(url), ok: false, error: errorText(err) };
+    return { url: redactUrl(url), ok: false, error: sanitizeLiveError(err) };
   } finally {
     try {
       if (browser) await browser.close();
@@ -1433,7 +1766,19 @@ export async function runMotionBench(opts?: {
     results.push(await runBenchFixture(fixture, { mode }));
   }
   const metrics = aggregateFixtureResults(results);
-  const thresholds = evaluateBenchThresholds(metrics);
+  const denominators = aggregateDenominators(results);
+  const fixtureFailures: FixtureFailure[] = results.flatMap((result) =>
+    result.failures.map((message) => ({ fixture: result.fixture, message })),
+  );
+  const gate = gateBenchMetrics(metrics, fixtureFailures);
+  const thresholds = {
+    passed: gate.passed,
+    failures: gate.failures.map((failure) => ({
+      ...failure,
+      fixtures: findOffendingFixtureIds(results, failure),
+    })),
+    fixtureFailures: gate.fixtureFailures,
+  };
   const baseline = readBaselineMetrics();
   let live: unknown[] | undefined;
   if (opts?.liveUrls && opts.liveUrls.length > 0) {
@@ -1450,8 +1795,43 @@ export async function runMotionBench(opts?: {
     ref: resolveRef(),
     fixtures: results,
     metrics,
+    denominators,
     thresholds,
     ...(baseline ? { baseline } : {}),
     ...(live ? { live } : {}),
   };
+}
+
+export function findOffendingFixtureIds(
+  results: Pick<BenchFixtureResult, "fixture" | "metrics">[],
+  failure: ThresholdFailure,
+): string[] {
+  const ids: string[] = [];
+  for (const result of results) {
+    const raw = result.metrics[failure.metric];
+    const hasKey = Object.prototype.hasOwnProperty.call(result.metrics, failure.metric);
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      if (hasKey && failure.actual === null) ids.push(result.fixture);
+      continue;
+    }
+    if (failure.direction === "max") {
+      if (raw > failure.threshold) ids.push(result.fixture);
+      continue;
+    }
+    if (raw < failure.threshold) {
+      ids.push(result.fixture);
+      continue;
+    }
+    const samples = (result as any).__aggregation?.samples?.[failure.metric];
+    if (
+      Array.isArray(samples) &&
+      failure.actual === null &&
+      samples.some((sample: unknown) =>
+        typeof sample === "number" && Number.isFinite(sample) && sample < failure.threshold,
+      )
+    ) {
+      ids.push(result.fixture);
+    }
+  }
+  return uniqueStrings(ids);
 }

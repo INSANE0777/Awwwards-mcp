@@ -31,7 +31,7 @@
   }
   function applyAt(y) {
     var p = clamp01((y - 500) / 700);
-    var angle = Math.sin(p * Math.PI * 2) * 8;
+    var angle = Math.sin(p * Math.PI * 6) * 8;
     panel.style.transform =
       "translateX(" + (-100 + 300 * p).toFixed(2) + "px) scale(" +
       (0.8 + 0.4 * p).toFixed(4) + ") rotate(" + angle.toFixed(3) + "deg)";

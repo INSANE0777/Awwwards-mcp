@@ -5,6 +5,7 @@ import {
   classifyScrollTrack,
   detectSmoothScrollLag,
   detectSnap,
+  nextOscillationProbes,
   nextRefinementProbes,
   reconcileScrollBounds,
 } from "../src/motion-scroll.js";
@@ -20,6 +21,26 @@ const obs = (
 it("bisects change brackets down to the px tolerance and stops", () => {
   expect(nextRefinementProbes([{ y: 0, changed: false }, { y: 400, changed: true }], 12)).toEqual([200]);
   expect(nextRefinementProbes([{ y: 0, changed: false }, { y: 8, changed: true }], 12)).toEqual([]);
+});
+
+it("proposes interior oscillation probes for multi-cycle channels without aliasing", () => {
+  const ys = [0,185,376,456,478,490,531,566,757,948,1139,1205,1329,1520,1711,1902,2093];
+  const entries = ys.map((y) => {
+    const p = Math.min(1, Math.max(0, (y - 500) / 700));
+    const angle = Math.sin(p * Math.PI * 6) * 8;
+    return { y, value: `matrix(1, 0, 0, 1, 0, 0) rotate(${angle.toFixed(3)}deg)` };
+  });
+  const probes = nextOscillationProbes(entries, { tolerancePx: 12, maxGapPx: 48 });
+  expect(probes.length).toBeGreaterThan(0);
+  expect(probes.every((probe) => probe > 490 && probe < 1205)).toBe(true);
+  expect(probes.every((probe) => Number.isInteger(probe))).toBe(true);
+  expect(probes.some((probe) => probe >= 700 && probe <= 1000)).toBe(true);
+  expect(
+    nextOscillationProbes(
+      [0, 500, 1000, 1500].map((y) => ({ y, value: `matrix(1, 0, 0, 1, ${y}, 0)` })),
+      { tolerancePx: 12, maxGapPx: 48 },
+    ),
+  ).toEqual([]);
 });
 
 it("classifies reverse-scroll hysteresis as scrub vs one-shot enter and detects pin", () => {

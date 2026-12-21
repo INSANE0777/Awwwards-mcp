@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { runMotionBench } from "./motion-bench/runner.js";
-import { formatSummary } from "./motion-bench/metrics.js";
+import { formatSummary, validateCliOptions } from "./motion-bench/metrics.js";
 
 interface CliOptions {
   legacy: boolean;
@@ -81,9 +81,8 @@ function writeJson(path: string, value: unknown): void {
 
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
-  if (opts.writeBaseline && !opts.legacy) {
-    throw new Error("--write-baseline requires --legacy (measured PR #121 baseline path)");
-  }
+  const validation = validateCliOptions(opts);
+  if (validation) throw new Error(validation);
   const cwd = process.cwd();
   const report = await runMotionBench({
     mode: opts.legacy ? "legacy" : "new",
@@ -106,6 +105,7 @@ async function main(): Promise<void> {
       ref: report.ref,
       generatedAt: report.generatedAt,
       metrics: report.metrics,
+      denominators: report.denominators,
       fixtures: report.fixtures,
     };
     writeJson(join(cwd, "scripts", "motion-bench", "baseline.json"), baseline);
@@ -115,24 +115,16 @@ async function main(): Promise<void> {
 
   if (opts.check && !report.thresholds.passed) {
     for (const failure of report.thresholds.failures) {
-      const offending = report.fixtures
-        .filter((fixture) => {
-          const value = fixture.metrics[failure.metric];
-          if (typeof value !== "number" || !Number.isFinite(value)) {
-            return failure.actual === null;
-          }
-          return failure.direction === "max"
-            ? value > failure.threshold
-            : value < failure.threshold;
-        })
-        .map((fixture) => fixture.fixture);
       const fallback = report.fixtures
         .filter((fixture) => failure.metric in fixture.metrics)
         .map((fixture) => fixture.fixture);
-      const ids = offending.length > 0 ? offending : fallback;
+      const ids = failure.fixtures && failure.fixtures.length > 0 ? failure.fixtures : fallback;
       console.error(
         `FAIL ${failure.metric} actual=${failure.actual === null ? "null" : failure.actual} threshold=${failure.threshold} (${failure.direction}) fixtures=${ids.join(",") || "none"}`,
       );
+    }
+    for (const fixtureFailure of report.thresholds.fixtureFailures ?? []) {
+      console.error(`FAIL fixture ${fixtureFailure.fixture}: ${fixtureFailure.message}`);
     }
     process.exitCode = 1;
   }

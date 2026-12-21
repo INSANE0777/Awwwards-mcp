@@ -61,6 +61,13 @@ export interface ThresholdFailure {
   actual: number | null;
   threshold: number;
   direction: BenchMetricDirection;
+  /** Offending fixture ids derived from per-fixture metrics/samples. */
+  fixtures?: string[];
+}
+
+export interface FixtureFailure {
+  fixture: string;
+  message: string;
 }
 
 export const BENCH_METRIC_DIRECTIONS: Record<BenchMetricKey, BenchMetricDirection> = {
@@ -188,6 +195,7 @@ interface FixtureAggregation {
 
 interface FixtureResultLike {
   metrics?: Partial<BenchMetrics>;
+  denominators?: Partial<Record<BenchMetricKey, number>>;
   __aggregation?: FixtureAggregation;
 }
 
@@ -207,6 +215,25 @@ export function p95(values: number[]): number | null {
   return percentile(values, 0.95);
 }
 
+function fixtureDenominator(
+  result: FixtureResultLike,
+  key: BenchMetricKey,
+  requireSerialized: boolean,
+): number | null {
+  const serialized = result?.denominators?.[key];
+  if (requireSerialized) {
+    return typeof serialized === "number" && Number.isFinite(serialized) && serialized > 0
+      ? serialized
+      : null;
+  }
+  if (typeof serialized === "number" && Number.isFinite(serialized) && serialized > 0) {
+    return serialized;
+  }
+  const weight = result?.__aggregation?.weights?.[key];
+  if (typeof weight === "number" && Number.isFinite(weight) && weight > 0) return weight;
+  return null;
+}
+
 export function aggregateFixtureResults(
   results: (FixtureResultLike & { fixture?: string })[],
 ): BenchMetrics {
@@ -217,35 +244,110 @@ export function aggregateFixtureResults(
   for (const key of MEAN_METRICS) {
     let weightedSum = 0;
     let weightSum = 0;
+    let applicableMissing = false;
     for (const result of list) {
+      const denominator = fixtureDenominator(result, key, false);
       const raw = result?.metrics?.[key];
-      if (typeof raw !== "number" || !Number.isFinite(raw)) continue;
-      const weight = result?.__aggregation?.weights?.[key];
-      const w = typeof weight === "number" && Number.isFinite(weight) ? weight : 1;
-      if (w <= 0) continue;
+      if (typeof raw !== "number" || !Number.isFinite(raw)) {
+        if (
+          denominator !== null &&
+          result?.metrics &&
+          Object.prototype.hasOwnProperty.call(result.metrics, key)
+        ) {
+          applicableMissing = true;
+        }
+        continue;
+      }
+      const w = denominator ?? 1;
       weightedSum += raw * w;
       weightSum += w;
     }
-    out[key] = weightSum > 0 ? weightedSum / weightSum : null;
+    out[key] = applicableMissing || weightSum <= 0 ? null : weightedSum / weightSum;
   }
 
   for (const key of P95_METRICS) {
     const values: number[] = [];
+    let applicableMissing = false;
     for (const result of list) {
+      const denominator = fixtureDenominator(result, key, false);
+      const raw = result?.metrics?.[key];
       const samples = result?.__aggregation?.samples?.[key];
+      if (typeof raw !== "number" || !Number.isFinite(raw)) {
+        if (
+          denominator !== null ||
+          (result?.metrics &&
+            Object.prototype.hasOwnProperty.call(result.metrics, key))
+        ) {
+          applicableMissing = true;
+        }
+        continue;
+      }
       if (Array.isArray(samples) && samples.length > 0) {
         for (const sample of samples) {
           if (typeof sample === "number" && Number.isFinite(sample)) values.push(sample);
         }
         continue;
       }
-      const raw = result?.metrics?.[key];
-      if (typeof raw === "number" && Number.isFinite(raw)) values.push(raw);
+      values.push(raw);
     }
-    out[key] = percentile(values, 0.95);
+    out[key] = applicableMissing ? null : percentile(values, 0.95);
   }
 
   return out;
+}
+
+export function aggregateDenominators(
+  results: (FixtureResultLike & { fixture?: string })[],
+): Partial<Record<BenchMetricKey, number>> {
+  const out: Partial<Record<BenchMetricKey, number>> = {};
+  const list = Array.isArray(results) ? results : [];
+  for (const key of [...MEAN_METRICS, ...P95_METRICS]) {
+    let total = 0;
+    for (const result of list) {
+      const raw = result?.metrics?.[key];
+      let denominator = fixtureDenominator(result, key, false);
+      if (denominator === null) {
+        if (typeof raw === "number" && Number.isFinite(raw)) denominator = 1;
+        else if (
+          result?.metrics &&
+          Object.prototype.hasOwnProperty.call(result.metrics, key)
+        ) {
+          denominator = 0;
+        }
+      }
+      if (denominator !== null && denominator > 0) total += denominator;
+    }
+    if (total > 0) out[key] = total;
+  }
+  return out;
+}
+
+export function validateCliOptions(opts: {
+  legacy: boolean;
+  writeBaseline: boolean;
+  fixture?: string;
+  check?: boolean;
+}): string | null {
+  if (opts.writeBaseline && !opts.legacy) {
+    return "--write-baseline requires --legacy (measured PR #121 baseline path)";
+  }
+  if (opts.writeBaseline && opts.fixture) {
+    return "--write-baseline cannot be combined with --fixture (baseline must cover the full corpus)";
+  }
+  return null;
+}
+
+export function gateBenchMetrics(
+  metrics: BenchMetrics,
+  fixtureFailures: FixtureFailure[] = [],
+): { passed: boolean; failures: ThresholdFailure[]; fixtureFailures: FixtureFailure[] } {
+  const evaluated = evaluateBenchThresholds(metrics);
+  const clean = Array.isArray(fixtureFailures) ? fixtureFailures : [];
+  return {
+    passed: evaluated.passed && clean.length === 0,
+    failures: evaluated.failures,
+    fixtureFailures: clean,
+  };
 }
 
 export interface SummaryFixture {
@@ -257,6 +359,7 @@ export interface SummaryFixture {
   truncated: boolean;
   failures: string[];
   gaps: string[];
+  denominators?: Partial<Record<BenchMetricKey, number>>;
 }
 
 export interface SummaryReport {
@@ -266,7 +369,12 @@ export interface SummaryReport {
   ref?: string;
   fixtures: SummaryFixture[];
   metrics: BenchMetrics;
-  thresholds: { passed: boolean; failures: ThresholdFailure[] };
+  denominators?: Partial<Record<BenchMetricKey, number>>;
+  thresholds: {
+    passed: boolean;
+    failures: ThresholdFailure[];
+    fixtureFailures?: FixtureFailure[];
+  };
   baseline?: Partial<BenchMetrics>;
   live?: unknown[];
 }
@@ -291,21 +399,25 @@ export function formatSummary(report: SummaryReport): string {
   lines.push("");
 
   const comparison = report.baseline ? compareToBaseline(report.metrics, report.baseline) : null;
-  if (report.thresholds.failures.length > 0) {
+  const fixtureFailures = report.thresholds.fixtureFailures ?? [];
+  if (report.thresholds.failures.length > 0 || fixtureFailures.length > 0) {
     lines.push("## Threshold failures");
     lines.push("");
     for (const failure of report.thresholds.failures) {
       lines.push(
-        `- ${failure.metric}: actual=${fmtNumber(failure.actual)} threshold=${failure.threshold} (${failure.direction})`,
+        `- ${failure.metric}: actual=${fmtNumber(failure.actual)} threshold=${failure.threshold} (${failure.direction}) fixtures=${failure.fixtures?.join(",") || "none"}`,
       );
+    }
+    for (const failure of fixtureFailures) {
+      lines.push(`- fixture ${failure.fixture}: ${failure.message}`);
     }
     lines.push("");
   }
 
   lines.push("## Metrics");
   lines.push("");
-  lines.push("| Metric | Actual | Threshold | Direction | Status | Baseline |");
-  lines.push("| --- | --- | --- | --- | --- | --- |");
+  lines.push("| Metric | Actual | Threshold | Direction | Denominator | Status | Baseline |");
+  lines.push("| --- | --- | --- | --- | ---: | --- | --- |");
   for (const key of METRIC_KEYS) {
     const actual = report.metrics[key];
     const threshold = MOTION_BENCH_THRESHOLDS[key];
@@ -315,8 +427,9 @@ export function formatSummary(report: SummaryReport): string {
       Number.isFinite(actual) &&
       (direction === "max" ? actual <= threshold : actual >= threshold);
     const base = report.baseline?.[key];
+    const denominator = report.denominators?.[key];
     lines.push(
-      `| ${key} | ${fmtNumber(actual)} | ${threshold} | ${direction} | ${ok ? "PASS" : "FAIL"} | ${fmtNumber(base)} |`,
+      `| ${key} | ${fmtNumber(actual)} | ${threshold} | ${direction} | ${fmtNumber(denominator)} | ${ok ? "PASS" : "FAIL"} | ${fmtNumber(base)} |`,
     );
   }
   lines.push("");
@@ -338,6 +451,19 @@ export function formatSummary(report: SummaryReport): string {
     lines.push(
       `| ${fixture.fixture} | ${fixture.mode} | ${fmtNumber(fixture.runtimeMs)} | ${fmtNumber(fixture.payloadBytes)} | ${fmtNumber(fixture.longTaskMs)} | ${fixture.truncated ? "yes" : "no"} | ${fixture.failures.length} | ${fixture.gaps.length} |`,
     );
+  }
+  if (report.fixtures.some((fixture) => fixture.denominators && Object.keys(fixture.denominators).length > 0)) {
+    lines.push("");
+    lines.push("## Denominators");
+    lines.push("");
+    lines.push("| Fixture | Denominators |");
+    lines.push("| --- | --- |");
+    for (const fixture of report.fixtures) {
+      const entries = Object.entries(fixture.denominators ?? {})
+        .filter(([, value]) => typeof value === "number" && Number.isFinite(value))
+        .map(([key, value]) => `${key}=${value}`);
+      lines.push(`| ${fixture.fixture} | ${entries.join("; ") || "none"} |`);
+    }
   }
   if (report.fixtures.some((f) => f.failures.length > 0 || f.gaps.length > 0)) {
     lines.push("");

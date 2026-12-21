@@ -1,13 +1,24 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   MOTION_BENCH_THRESHOLDS,
+  aggregateDenominators,
   aggregateFixtureResults,
   compareToBaseline,
   emptyBenchMetrics,
   evaluateBenchThresholds,
   formatSummary,
+  gateBenchMetrics,
+  validateCliOptions,
   type BenchMetrics,
 } from "../scripts/motion-bench/metrics.js";
+import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
+import {
+  evaluateFilmstripAgainstReference,
+  findOffendingFixtureIds,
+  sanitizeLiveError,
+} from "../scripts/motion-bench/runner.js";
 
 const passing: BenchMetrics = {
   fixtures: 18,
@@ -135,21 +146,202 @@ describe("motion benchmark metrics", () => {
 
   it("formats a markdown summary with failures, baseline comparison and fixture table", () => {
     const failed = evaluateBenchThresholds({ ...passing, trackRecall: 0.5 });
+    const fixtureFailure = { fixture: "micro-hover", message: "missing interaction" };
     const text = formatSummary({
       mode: "new",
       ref: "abc123",
       generatedAt: "2026-01-01T00:00:00.000Z",
       fixtures: [
-        { fixture: "css-scroll-translation", mode: "new", runtimeMs: 1000, payloadBytes: 100, longTaskMs: 0, truncated: false, failures: [], gaps: [] },
+        {
+          fixture: "css-scroll-translation",
+          mode: "new",
+          runtimeMs: 1000,
+          payloadBytes: 100,
+          longTaskMs: 0,
+          truncated: false,
+          failures: [],
+          gaps: [],
+          denominators: { trackRecall: 2 },
+        },
       ],
       metrics: { ...passing, trackRecall: 0.5 },
-      thresholds: failed,
+      denominators: { trackRecall: 2 },
+      thresholds: {
+        ...failed,
+        passed: false,
+        failures: failed.failures.map((failure) => ({ ...failure, fixtures: ["css-scroll-translation"] })),
+        fixtureFailures: [fixtureFailure],
+      },
       baseline: { ...passing, trackRecall: 0.4 },
     });
     expect(text).toContain("# Motion Benchmark Summary");
     expect(text).toContain("Thresholds: FAIL");
     expect(text).toContain("trackRecall");
+    expect(text).toContain("fixtures=css-scroll-translation");
+    expect(text).toContain("fixture micro-hover: missing interaction");
     expect(text).toContain("css-scroll-translation");
     expect(text).toContain("Improved: trackRecall");
+    expect(text).toContain("Denominators");
+    expect(text).toContain("trackRecall=2");
+  });
+
+  it("serializes denominators and treats applicable null fixture metrics as failures, not skipped", () => {
+    const fixtureA = {
+      fixture: "a",
+      metrics: { triggerStartMeanErrorPx: 4, inPageLongTaskMsP95: null as number | null },
+      denominators: { triggerStartMeanErrorPx: 2, inPageLongTaskMsP95: 1 },
+    };
+    const fixtureB = {
+      fixture: "b",
+      metrics: { triggerStartMeanErrorPx: 10 },
+      denominators: { triggerStartMeanErrorPx: 1 },
+    };
+    const roundTrip = JSON.parse(JSON.stringify([fixtureA, fixtureB]));
+    expect(roundTrip[0].denominators).toEqual({ triggerStartMeanErrorPx: 2, inPageLongTaskMsP95: 1 });
+    const aggregated = aggregateFixtureResults(roundTrip);
+    expect(aggregated.triggerStartMeanErrorPx).toBeCloseTo(6, 5);
+    expect(aggregated.inPageLongTaskMsP95).toBeNull();
+    expect(aggregateDenominators(roundTrip)).toMatchObject({
+      triggerStartMeanErrorPx: 3,
+      inPageLongTaskMsP95: 1,
+    });
+  });
+
+  it("fails the gate on per-fixture failures even when aggregate thresholds pass", () => {
+    expect(gateBenchMetrics(passing, []).passed).toBe(true);
+    const gated = gateBenchMetrics(passing, [{ fixture: "text-counter-scramble", message: "missing text animation" }]);
+    expect(gated.passed).toBe(false);
+    expect(gated.failures).toEqual([]);
+    expect(gated.fixtureFailures).toEqual([
+      { fixture: "text-counter-scramble", message: "missing text animation" },
+    ]);
+  });
+
+  it("rejects partial baseline writes and non-legacy baseline writes", () => {
+    expect(validateCliOptions({ legacy: true, writeBaseline: true })).toBeNull();
+    expect(validateCliOptions({ legacy: true, writeBaseline: true, fixture: "css-scroll-translation" })).toMatch(/--fixture/);
+    expect(validateCliOptions({ legacy: false, writeBaseline: true })).toMatch(/--legacy/);
+    expect(validateCliOptions({ legacy: false, writeBaseline: false, fixture: "x" })).toBeNull();
+  });
+
+  it("derives offending fixture ids for threshold failures", () => {
+    const results = [
+      { fixture: "a", metrics: { triggerStartMeanErrorPx: 20 } },
+      { fixture: "b", metrics: { triggerStartMeanErrorPx: 2, inPageLongTaskMsP95: null } },
+    ];
+    expect(
+      findOffendingFixtureIds(results, {
+        metric: "triggerStartMeanErrorPx",
+        actual: 20,
+        threshold: 8,
+        direction: "max",
+      }),
+    ).toEqual(["a"]);
+    expect(
+      findOffendingFixtureIds(results, {
+        metric: "inPageLongTaskMsP95",
+        actual: null,
+        threshold: 200,
+        direction: "max",
+      }),
+    ).toEqual(["b"]);
+  });
+
+  it("redacts credentials and query tokens from live-mode errors", () => {
+    const sanitized = sanitizeLiveError(
+      new Error("page.goto failed at https://user:secret@example.com/path?token=abc123 for page"),
+    );
+    expect(sanitized).not.toContain("user:secret");
+    expect(sanitized).not.toContain("token=abc123");
+  });
+
+  it("validates filmstrip against deterministic reference frame data (never self-comparison)", () => {
+    const reference = {
+      durationMs: 1000,
+      frames: [
+        { fraction: 0, signature: new Array(64).fill(0.2), rects: [{ selector: "x", x: 0, y: 0, width: 10, height: 10 }] },
+        { fraction: 1, signature: new Array(64).fill(0.8), rects: [{ selector: "x", x: 0, y: 0, width: 10, height: 10 }] },
+      ],
+    };
+    const good = evaluateFilmstripAgainstReference(
+      reference,
+      [
+        { atMs: 0, signature: new Array(64).fill(0.2), rects: [{ selector: "x", x: 0, y: 0, width: 10, height: 10 }] },
+        { atMs: 1000, signature: new Array(64).fill(0.8), rects: [{ selector: "x", x: 0, y: 0, width: 10, height: 10 }] },
+      ],
+      1000,
+    );
+    expect(good.failures).toEqual([]);
+    expect(good.frameSimilarity).toBe(1);
+    expect(good.componentDeltaPx).toBe(0);
+
+    const partial = evaluateFilmstripAgainstReference(
+      reference,
+      [
+        { atMs: 0, signature: new Array(64).fill(0.2), rects: [{ selector: "x", x: 3, y: 0, width: 10, height: 10 }] },
+        { atMs: 1000, signature: new Array(64).fill(0.2), rects: [{ selector: "x", x: 3, y: 0, width: 10, height: 10 }] },
+      ],
+      1000,
+    );
+    expect(partial.failures.some((f) => /temporal change/i.test(f))).toBe(true);
+    expect(partial.componentDeltaPx).toBe(3);
+
+    const blank = evaluateFilmstripAgainstReference(
+      reference,
+      [
+        { atMs: 0, signature: new Array(64).fill(0) },
+        { atMs: 1000, signature: new Array(64).fill(0) },
+      ],
+      1000,
+    );
+    expect(blank.failures.some((f) => /blank frame/i.test(f))).toBe(true);
+
+    const wrongOrder = evaluateFilmstripAgainstReference(
+      reference,
+      [
+        { atMs: 0, signature: new Array(64).fill(0.8) },
+        { atMs: 1000, signature: new Array(64).fill(0.2) },
+      ],
+      1000,
+    );
+    expect(wrongOrder.frameSimilarity).toBeLessThan(0.5);
+
+    const missingReference = evaluateFilmstripAgainstReference(undefined, [], 1000);
+    expect(missingReference.frameSimilarity).toBeNull();
+    expect(missingReference.failures.some((f) => /reference/i.test(f))).toBe(true);
+  });
+
+  it("keeps the lenis fixture at 3 shake cycles and the committed filmstrip reference deterministic", () => {
+    const fixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === "lenis-like-smooth-scroll")!;
+    const html = readFileSync(join(process.cwd(), "scripts/motion-bench/fixtures", fixture.file), "utf8");
+    expect(html).toContain("Math.sin(p * Math.PI * 6) * 8");
+    const rotate = fixture.expected.triggers![0]!.channels!.find((c) => c.property === "transform.rotate")!;
+    const quarter = rotate.samples.find((s) => Math.abs(s.offset - 0.25) < 1e-9)!;
+    expect(quarter.value).toBeCloseTo(-8, 3);
+    const reference = JSON.parse(
+      readFileSync(join(process.cwd(), "scripts/motion-bench/filmstrip-reference.json"), "utf8"),
+    );
+    for (const filmstripFixture of MOTION_FIXTURE_CORPUS.filter((f) => f.expected.filmstrip)) {
+      const entry = reference.fixtures?.[filmstripFixture.id];
+      expect(entry, filmstripFixture.id).toBeTruthy();
+      expect(entry.frames.length, filmstripFixture.id).toBeGreaterThanOrEqual(2);
+      expect(entry.generator).toBeUndefined();
+    }
+    expect(reference.generator).not.toMatch(/captureMacroMotion/);
+  });
+
+  it("records the measured legacy baseline with denominators and legacy text/visual failures", () => {
+    const baseline = JSON.parse(
+      readFileSync(join(process.cwd(), "scripts/motion-bench/baseline.json"), "utf8"),
+    );
+    expect(baseline.schemaVersion).toBe(1);
+    expect(baseline.mode).toBe("legacy");
+    expect(baseline.fixtures).toHaveLength(18);
+    expect(baseline.denominators).toBeTruthy();
+    expect(baseline.fixtures.every((f: any) => f.denominators && typeof f.denominators === "object")).toBe(true);
+    const text = baseline.fixtures.find((f: any) => f.fixture === "text-counter-scramble");
+    const canvas = baseline.fixtures.find((f: any) => f.fixture === "canvas-visual-fallback");
+    expect(text.failures.some((m: string) => /text animation/i.test(m))).toBe(true);
+    expect(canvas.failures.some((m: string) => /visual track/i.test(m))).toBe(true);
   });
 });
