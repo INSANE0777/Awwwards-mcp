@@ -727,6 +727,7 @@ export interface Handlers {
   build_motion_manifest(args: {
     bands: unknown;
     scrollCensus: unknown;
+    evidence?: unknown;
     sections?: { label: string; selector?: string }[];
   }): Promise<ToolResponse>;
   build_project(args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string; motion?: string; authored?: boolean }): Promise<ToolResponse>;

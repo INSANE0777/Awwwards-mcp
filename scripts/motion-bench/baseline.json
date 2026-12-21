@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "mode": "legacy",
-  "ref": "71c6f450cb1d23772fe3484806276538b6007cc8",
-  "generatedAt": "2026-12-21T02:12:53.541Z",
+  "ref": "35f5be016449ee273cfe17373ea9dfaa23a40fca",
+  "generatedAt": "2026-12-21T02:34:15.633Z",
   "metrics": {
     "fixtures": 18,
-    "triggerStartMeanErrorPx": 107.54545454545455,
-    "triggerEndMeanErrorPx": 108.45454545454545,
-    "triggerP95ErrorPx": 337.9999999999999,
+    "triggerStartMeanErrorPx": 116,
+    "triggerEndMeanErrorPx": 118.27272727272727,
+    "triggerP95ErrorPx": 337.2999999999999,
     "scrubEnterAccuracy": 0.6666666666666666,
     "pinRecall": 0,
     "pinPrecision": 0,
@@ -25,8 +25,8 @@
     "visualComponentDeltaPx": null,
     "microPropertyRecall": 0.24489797959183676,
     "microReverseRecall": 0,
-    "payloadBytesP95": 4301.049999999994,
-    "runtimeMsP95": 4325.85,
+    "payloadBytesP95": 4276.399999999994,
+    "runtimeMsP95": 3957.8500000000004,
     "inPageLongTaskMsP95": 0
   },
   "denominators": {
@@ -50,7 +50,7 @@
     {
       "fixture": "css-scroll-translation",
       "mode": "legacy",
-      "runtimeMs": 3972,
+      "runtimeMs": 3946,
       "payloadBytes": 2082,
       "longTaskMs": 0,
       "metrics": {
@@ -63,7 +63,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 2082,
-        "runtimeMsP95": 3972
+        "runtimeMsP95": 3946
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -88,13 +88,13 @@
     {
       "fixture": "gsap-pin-snap-stagger",
       "mode": "legacy",
-      "runtimeMs": 3605,
-      "payloadBytes": 2717,
+      "runtimeMs": 3661,
+      "payloadBytes": 3324,
       "longTaskMs": 0,
       "metrics": {
-        "triggerStartMeanErrorPx": 243,
+        "triggerStartMeanErrorPx": 229,
         "triggerEndMeanErrorPx": 50,
-        "triggerP95ErrorPx": 233.35,
+        "triggerP95ErrorPx": 220.05,
         "scrubEnterAccuracy": 1,
         "pinRecall": 0,
         "pinPrecision": 0,
@@ -103,8 +103,8 @@
         "trackRecall": 1,
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
-        "payloadBytesP95": 2717,
-        "runtimeMsP95": 3605
+        "payloadBytesP95": 3324,
+        "runtimeMsP95": 3661
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -133,8 +133,8 @@
     {
       "fixture": "gsap-enter-reveal",
       "mode": "legacy",
-      "runtimeMs": 3573,
-      "payloadBytes": 3697,
+      "runtimeMs": 3661,
+      "payloadBytes": 3668,
       "longTaskMs": 0,
       "metrics": {
         "triggerStartMeanErrorPx": 81,
@@ -145,8 +145,8 @@
         "trackRecall": 1,
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
-        "payloadBytesP95": 3697,
-        "runtimeMsP95": 3573
+        "payloadBytesP95": 3668,
+        "runtimeMsP95": 3661
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -172,7 +172,7 @@
     {
       "fixture": "waapi-hybrid",
       "mode": "legacy",
-      "runtimeMs": 1615,
+      "runtimeMs": 1639,
       "payloadBytes": 350,
       "longTaskMs": 0,
       "metrics": {
@@ -182,7 +182,7 @@
         "trackPrecision": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 350,
-        "runtimeMsP95": 1615
+        "runtimeMsP95": 1639
       },
       "denominators": {
         "scrubEnterAccuracy": 1,
@@ -209,7 +209,7 @@
     {
       "fixture": "js-raf-scroll",
       "mode": "legacy",
-      "runtimeMs": 4311,
+      "runtimeMs": 3577,
       "payloadBytes": 1233,
       "longTaskMs": 0,
       "metrics": {
@@ -222,7 +222,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 1233,
-        "runtimeMsP95": 4311
+        "runtimeMsP95": 3577
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -246,7 +246,7 @@
     {
       "fixture": "intersection-enter",
       "mode": "legacy",
-      "runtimeMs": 3661,
+      "runtimeMs": 3631,
       "payloadBytes": 1146,
       "longTaskMs": 0,
       "metrics": {
@@ -259,7 +259,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 1146,
-        "runtimeMsP95": 3661
+        "runtimeMsP95": 3631
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -285,7 +285,7 @@
     {
       "fixture": "inner-scroller",
       "mode": "legacy",
-      "runtimeMs": 3543,
+      "runtimeMs": 3644,
       "payloadBytes": 1326,
       "longTaskMs": 0,
       "metrics": {
@@ -300,7 +300,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 1326,
-        "runtimeMsP95": 3543
+        "runtimeMsP95": 3644
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -327,20 +327,20 @@
     {
       "fixture": "lenis-like-smooth-scroll",
       "mode": "legacy",
-      "runtimeMs": 4410,
-      "payloadBytes": 1039,
+      "runtimeMs": 3520,
+      "payloadBytes": 1042,
       "longTaskMs": 0,
       "metrics": {
         "triggerStartMeanErrorPx": 71,
-        "triggerEndMeanErrorPx": 125,
-        "triggerP95ErrorPx": 122.3,
+        "triggerEndMeanErrorPx": 126,
+        "triggerP95ErrorPx": 123.25,
         "scrubEnterAccuracy": 1,
         "extraTracksPerFixture": 0,
         "trackRecall": 1,
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
-        "payloadBytesP95": 1039,
-        "runtimeMsP95": 4410
+        "payloadBytesP95": 1042,
+        "runtimeMsP95": 3520
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -365,14 +365,14 @@
     {
       "fixture": "text-counter-scramble",
       "mode": "legacy",
-      "runtimeMs": 415,
+      "runtimeMs": 404,
       "payloadBytes": 350,
       "longTaskMs": 0,
       "metrics": {
         "extraTracksPerFixture": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 350,
-        "runtimeMsP95": 415
+        "runtimeMsP95": 404
       },
       "denominators": {
         "extraTracksPerFixture": 1,
@@ -397,7 +397,7 @@
     {
       "fixture": "svg-line-morph",
       "mode": "legacy",
-      "runtimeMs": 3656,
+      "runtimeMs": 3507,
       "payloadBytes": 737,
       "longTaskMs": 0,
       "metrics": {
@@ -410,7 +410,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 737,
-        "runtimeMsP95": 3656
+        "runtimeMsP95": 3507
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -434,14 +434,14 @@
     {
       "fixture": "canvas-visual-fallback",
       "mode": "legacy",
-      "runtimeMs": 408,
+      "runtimeMs": 405,
       "payloadBytes": 350,
       "longTaskMs": 0,
       "metrics": {
         "extraTracksPerFixture": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 350,
-        "runtimeMsP95": 408
+        "runtimeMsP95": 405
       },
       "denominators": {
         "extraTracksPerFixture": 1,
@@ -463,7 +463,7 @@
     {
       "fixture": "micro-hover",
       "mode": "legacy",
-      "runtimeMs": 4058,
+      "runtimeMs": 4025,
       "payloadBytes": 976,
       "longTaskMs": 0,
       "metrics": {
@@ -472,7 +472,7 @@
         "extraTracksPerFixture": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 976,
-        "runtimeMsP95": 4058
+        "runtimeMsP95": 4025
       },
       "denominators": {
         "microPropertyRecall": 13,
@@ -491,7 +491,7 @@
     {
       "fixture": "micro-focus-active",
       "mode": "legacy",
-      "runtimeMs": 3049,
+      "runtimeMs": 2906,
       "payloadBytes": 231,
       "longTaskMs": 0,
       "metrics": {
@@ -500,7 +500,7 @@
         "extraTracksPerFixture": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 231,
-        "runtimeMsP95": 3049
+        "runtimeMsP95": 2906
       },
       "denominators": {
         "microPropertyRecall": 18,
@@ -521,7 +521,7 @@
     {
       "fixture": "micro-pointer-ripple",
       "mode": "legacy",
-      "runtimeMs": 2950,
+      "runtimeMs": 3821,
       "payloadBytes": 233,
       "longTaskMs": 0,
       "metrics": {
@@ -530,7 +530,7 @@
         "extraTracksPerFixture": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 233,
-        "runtimeMsP95": 2950
+        "runtimeMsP95": 3821
       },
       "denominators": {
         "microPropertyRecall": 13,
@@ -551,7 +551,7 @@
     {
       "fixture": "view-transition",
       "mode": "legacy",
-      "runtimeMs": 2899,
+      "runtimeMs": 2914,
       "payloadBytes": 228,
       "longTaskMs": 0,
       "metrics": {
@@ -560,7 +560,7 @@
         "extraTracksPerFixture": 0,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 228,
-        "runtimeMsP95": 2899
+        "runtimeMsP95": 2914
       },
       "denominators": {
         "microPropertyRecall": 5,
@@ -584,7 +584,7 @@
     {
       "fixture": "reduced-motion",
       "mode": "legacy",
-      "runtimeMs": 3605,
+      "runtimeMs": 3586,
       "payloadBytes": 819,
       "longTaskMs": 0,
       "metrics": {
@@ -597,7 +597,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 819,
-        "runtimeMsP95": 3605
+        "runtimeMsP95": 3586
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -621,7 +621,7 @@
     {
       "fixture": "grid-tile-3d",
       "mode": "legacy",
-      "runtimeMs": 3823,
+      "runtimeMs": 3580,
       "payloadBytes": 7724,
       "longTaskMs": 0,
       "metrics": {
@@ -634,7 +634,7 @@
         "trackPrecision": 1,
         "inPageLongTaskMsP95": 0,
         "payloadBytesP95": 7724,
-        "runtimeMsP95": 3823
+        "runtimeMsP95": 3580
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,
@@ -659,20 +659,20 @@
     {
       "fixture": "preloader-initial-load",
       "mode": "legacy",
-      "runtimeMs": 3581,
-      "payloadBytes": 3281,
+      "runtimeMs": 3787,
+      "payloadBytes": 3264,
       "longTaskMs": 0,
       "metrics": {
-        "triggerStartMeanErrorPx": 0,
-        "triggerEndMeanErrorPx": 107,
-        "triggerP95ErrorPx": 101.65,
+        "triggerStartMeanErrorPx": 107,
+        "triggerEndMeanErrorPx": 214,
+        "triggerP95ErrorPx": 208.65,
         "scrubEnterAccuracy": 0,
         "extraTracksPerFixture": 5,
         "trackRecall": 0,
         "trackPrecision": 0,
         "inPageLongTaskMsP95": 0,
-        "payloadBytesP95": 3281,
-        "runtimeMsP95": 3581
+        "payloadBytesP95": 3264,
+        "runtimeMsP95": 3787
       },
       "denominators": {
         "triggerStartMeanErrorPx": 1,

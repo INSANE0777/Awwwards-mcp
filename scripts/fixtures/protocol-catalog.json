@@ -225,7 +225,7 @@
         {
           "name": "analyze_hover_census",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -973,7 +973,7 @@
         {
           "name": "analyze_hover_census",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true

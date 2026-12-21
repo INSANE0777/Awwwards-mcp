@@ -88,8 +88,19 @@ including a synthetic side-by-side `playwright` / `ffmpeg-static` import.
 | `a11y.ts` | ~640 | Evidence-only accessibility census. `A11Y_SNIPPET` (function declarations + `globalThis`, no arrows, re-serializable) samples ≤200 visible text nodes with computed colour + the element-first background stack (backgroundColor + computed opacity per ancestor, ≤20 layers), images (≤300), heading ladder, focusables + stylesheet `outline:none` rules (≤5000 rules, cross-origin sheets counted blocked), unlabeled controls (≤200) and lang/title. `reduceA11y` is pure: samples under any ancestor opacity group (<0.999) are skipped and counted in `coverage.skippedOpacityGroups` — never approximated, because opacity applies to text as well as backgrounds. Fully opaque chains composite bottom-up over the white canvas (`compositeBackground`/`contrastRatioOverLayers`/`contrastRatio` exported; `hasOpacityGroup` rejects opacity groups) before computing WCAG ratios; background images, gradients and pseudo-elements are not modelled, so contrast stays heuristic there. `analyzeAccessibility` accepts http(s) only, uses the lazy playwright loader (45 s goto + 3 s settle, desktop 1440×900 profile by default (mobile 390×844 with viewport: "mobile")) and always stamps `heuristic: true` + "Evidence only — not a WCAG pass/fail". Powers `analyze_accessibility`. |
 | `census.ts` | ~863 | per-element scroll/SVG motion census (snippet + reducer + capture) plus the opt-in `observedMotion` phase (runs before `preScroll` inside the same browser session so one-shot reveals are still live; compact drops observed and adds `observedNote`); powers `analyze_scroll_map`. |
 | `observed-motion.ts` | ~1715 | Generic scroll-motion observer (structural census-identical selectors, in-page/host URL+data redaction, bounded node scan + host caps for tampered page arrays, anchor-aligned scrub startPx, partial-sweep endPx kept at the last change, full ancestor-chain (64-level bound) structural selectors with 4096-bound sibling indexing (overlong paths skipped + flagged), full-input redaction before clipping, document/inner-scroller modes): bounded scroll sweep over document/body/inner scrollers sampling 14 computed style props for up to 800 candidates; init/step/cleanup page snippets, change-only step payloads, pure `reduceObservedMotion` (tracks, compressed keyframes, scrub/enter heuristic, stagger/shared-range groups, caps/limitations), `captureObservedMotion` orchestration with scroll/marker cleanup. |
-| `motion-manifest.ts` | ~919 | Motion manifest core (includes bounded observed scroll tracks/groups normalization, scrollMode/scrollRoot propagation, full-input tail-redacting normalization with safe CSS prop/style keys, duplicate-preserving pin/scrub merge and trigger synthesis fields): `normalizeScrollCensus` validates/normalizes an `analyze_scroll_map` payload (bounded rows, skipped-row warnings, accepts a `{scrollCensus}` dump) and `buildMotionManifest` attributes census triggers to split sections by unique id/class tokens (structural `section:nth-of-type` fallback, page-level when ambiguous). `scaffoldMotionManifest` is the pure `build_motion_manifest` tool core: bands (+ optional section overrides) become tag/id/class-only skeleton sections — no markup, so DOM initial-state hints are empty — and returns `{manifest, measured:false, note}` or `{error}`, never throws. |
+| `motion-manifest.ts` | ~1,360 | Motion manifest core (includes bounded observed scroll tracks/groups normalization, scrollMode/scrollRoot propagation, full-input tail-redacting normalization with safe CSS prop/style keys, duplicate-preserving pin/scrub merge and trigger synthesis fields): `normalizeScrollCensus` validates/normalizes an `analyze_scroll_map` payload (bounded rows, skipped-row warnings, accepts a `{scrollCensus}` dump) and `buildMotionManifest` attributes census triggers to split sections by unique id/class tokens (structural `section:nth-of-type` fallback, page-level when ambiguous). It also normalizes the optional motion-evidence graph (in `scrollCensus.evidence` or top-level `evidence`), redacts/clamps it, maps triggers to `channels`/`keyframes`/`snap`/`easeEvidence`/`provenance`/`confidence`/`gaps`, and attaches `manifest.evidence`/`variants`; legacy manifests without evidence stay unchanged. `scaffoldMotionManifest` is the pure `build_motion_manifest` tool core: bands (+ optional section overrides) become tag/id/class-only skeleton sections — no markup, so DOM initial-state hints are empty — and returns `{manifest, measured:false, note}` or `{error}`, never throws. |
 | `motion-synthesis.ts` | ~338 | Pure GSAP synthesis: computed-style snapshots to GSAP vars (identity `transform:none`, determinant-signed negative scale, skewX, planar `matrix()`/`matrix3d()` decomposition, genuine 3D `matrix3d()` preserved verbatim, kebab->camelCase), `synthesizeTimelineCode` runnable scrub/enter timelines with scrollTrigger start/end/scrub/pin, progress-proportional fromTo/to segments, zero-range fallback, guarded element-mode `scroller` runtime lookup (window fallback), and `<`-safe literals; guarded element-mode `scroller` is emitted only by build_project motion-skeletons; gsap-stub maps inner-scroller captures to window scroll (uses synthesis without scroller). |
+| `motion-evidence.ts` | ~1,945 | Bounded `motion-evidence-v1` graph types + normalization/redaction: `MOTION_EVIDENCE_LIMITS` (40 scenes, 120 triggers, 60 tracks, 16 channels/track, 24 keyframes/channel, 60 interactions, 40 text animations, 20 visual tracks/24 frames, 40 timelines, 2M payload chars, 200/160/120/300-char text bounds, 30 limitations), provenance/gap/mechanism enums, full-input URL/opaque-scheme/secret/relative-tail redaction before clipping, `trimGraphPayload` budget trimming, and lenient `normalizeMotionEvidence` with warnings (never throws). |
+| `motion-recorder.ts` | ~3,896 | In-page runtime recorder installed before navigation: WAAPI/GSAP registry hooks, runtime snapshot reads, CDP Animation session bridge, and sanitize/dedupe/caps for WAAPI and GSAP records; cleanup and session read/dispose. Pairs with `motion-cdp.ts`. |
+| `motion-cdp.ts` | ~475 | CDP Animation domain session: enables events, captures bounded created/started/updated/canceled rows with redacted labels/styles, and exposes bounded seek/pause plus idempotent dispose. |
+| `motion-scroll.ts` | ~2,460 | Adaptive scroll evidence sampler: 12-step coarse sweep with midpoint refinement (up to 32 probes/40 positions), dense rAF settle sampling (180 ms), reverse hysteresis pass, pure scrub/enter, pin/pin-spacing, snap and smooth-scroll lag classification with bounds reconciliation (`reconcileScrollBounds`); caps 60 tracks/16 channels, 1.5× scroll growth guard; document/inner-scroller modes and cleanup. |
+| `motion-curves.ts` | ~909 | Pure curve helpers: adaptive numeric channel keyframes (≤16 keyframes, 0.01 error tolerance), cubic-bezier/easing fitting and recovery (≤0.04 RMS over 33 samples), and transform matrix decomposition into property channels; never throws. |
+| `motion-graph.ts` | ~1,651 | Pure evidence-graph builder: merges scroll, runtime/GSAP, CDP, micro-interaction and macro inputs into one normalized v1 graph (scenes, triggers, tracks/channels, timelines, interactions, text animations, visual tracks, variants, gaps, limitations), computes provenance/confidence, dedupes attributes, and projects legacy keyframes (`legacyKeyframesFromTrack`). |
+| `micro-interactions.ts` | ~6,095 | Real-input micro-interaction capture for `analyze_hover_census { interactions: true }`: candidate discovery from CSS pseudo rules + interactive controls, bounded probes for hover (pointer path), focus-visible, active/press, click, toggle and pointer-path with rest/acting/settled/leaving/reverse states, descendants, `::before`/`::after`, CSS/WAAPI/GSAP/js-raf mechanisms, reverse timing and View Transition detection; caps 24 candidates/24 descendants/90 samples/1200 ms/60 interactions; in-page/host redaction and cleanup. |
+| `micro-synthesis.ts` | ~2,745 | Pure deterministic micro-interaction synthesis: chooses CSS, WAAPI or GSAP, renders runnable snippets + reduced-motion CSS from captured interactions with validated/escaped untrusted selectors and styles; no DOM. |
+| `motion-macro.ts` | ~3,124 | Library/benchmark macro timeline capture (`captureMacroMotion`): bounded filmstrip frames in memory (30/60 fps, default 8 s/max 15 s, max 240 frames/24 MB), scene segmentation (min 120 ms, max 40), text animation classification (counter/scramble/typewriter/substitution/fragmentation), SVG stroke samples, and opaque visual-track inference (canvas-2d/webgl/lottie/rive/video) with redaction; not a new MCP tool. |
+| `motion-fidelity.ts` | ~3,453 | Pure comparator + aligned `verify_build` motion gate (`motionFidelity`): matched viewport/scroll (12 fractions)/time (4 filmstrip frames)/interaction checkpoints, nullable metrics/deltas/aligned/limitations, filmstrip frame similarity/component delta, 120 s default deadline (600 s max), 3 s close grace and cancellation; failures degrade to `inconclusive`. |
+| `motion-emit.ts` | ~1,144 | Deterministic CSS emitter for evidence trigger/channel rows (first/final keyframes, easing evidence → CSS timing functions, reduced-motion helpers) used by motion skeletons. |
 | `hover-census.ts` | ~865 | `:hover` rule extraction + computed-style diff sampling; derives each rule's trigger selector (part before `:hover`), dedupes triggers and queries matching DOM elements across the page (caps 120 triggers / 120 scanned nodes / 4 per trigger per turn), filters triggers to visible, non-zero-rect and non-near-zero-opacity elements (own/ancestor opacity ≤0.05 skipped, ancestor walk bounded at 16), labels up to 20 candidates round-robin, samples before/after diffs for 13 watched props + transition timing, captures additive descendant `targets` (≤40 rows per candidate, hidden/display:none/visibility-hidden/zero-rect baselines included and count toward the cap, pure visibility reveals report all `HOVER_PROPS`, label mismatches never fall back to index), unions descendant changes into `changedProps`, records `activeAnims`/`styleTrail`, skips hover on touch with a note, and reports `skippedSheets`. Powers `analyze_hover_census`. |
 | `bundle-forensics.ts` | ~310 | Bundle forensics: bounded chunk fetch (`<script src>` + inline `<script>` + modulepreload/preload-as-script hints; ≤40 chunks, 10MB, 1 req/s rate limit, 15 s AbortController timeout on page + chunk fetches), save + sha1 hash, keyword grep, optional lazy webcrack unpack (per-chunk degrade); powers `analyze_bundle`. The opt-in import graph is a one-pass statement scanner (declarations up to 8 KB, `;`/quotes/parens end a pending declaration) instead of lazy cross-statement regexes, so long binding lists resolve and adversarial bundles cannot backtrack. |
 | `verify-build.ts` | ~1080 | Motion fingerprint + band-map compare + verdict; powers `verify_build`. The aegon-port build-side evidence pass fetches the build page's raw HTML once (polite UA, 15 s abort) and appends two trailing evidence lines — `perf: fps=… dropped=… longTasks=… thrash=… (measured)` (6 s live measurement via `perf-live.ts`) and `anti-patterns: <n> (worst: <rule>)` (`scanAntiPatterns` on `{html}`). Evidence only: any failure degrades to one line and never gates score or verdict; DI knobs `perfFn`/`rulesFn`/`fetchFn` keep offline tests Chrome-free. When `scene3d` is requested it first creates one shared DNS/private-IP guard and loopback proxy and preflights both URLs; a private/loopback, non-http(s) or unverifiable URL returns an unavailable report with no request, and the same proxy covers every legacy acquisition plus the static HTML read. It then forwards the pack id, build selector and tolerances to `scene-verify.ts` after the legacy score is final; a gate error becomes an inconclusive `scene3d` block and never changes `overall`/`verdict`. Optional `fidelity: true` runs `verifyFidelity` (`fidelity.ts`) after the legacy score and appends a separate `fidelity` evidence block/line (matched visible text/media blocks, blockMatch/text/position/overlap/size/color/style metrics, deltas, viewport pixel diff); gate errors become `inconclusive` and never change `overall`/`verdict`. |
@@ -119,6 +130,68 @@ including a synthetic side-by-side `playwright` / `ffmpeg-static` import.
 The `pose3d.ts` / `pose-stub.ts` pair (added with the `capture_pose_3d` /
 `build_pose_stub` tools) follows the census module conventions: self-contained
 in-page snippet, pure reducer/renderer, injectable loader, DI-fakes-only tests.
+
+## Motion learning, fidelity verification and benchmark
+
+Render-feedback workflow (all new options are opt-in and additive; legacy
+payloads/verdicts stay unchanged):
+
+1. Capture evidence. `analyze_scroll_map { url, motionEvidence: true }` runs
+   the adaptive scroll sweep (coarse sweep + midpoint refinement, dense settle
+   sampling, reverse hysteresis; scrub/enter, pin, snap and smooth-scroll lag)
+   plus a runtime recorder installed before navigation (WAAPI, GSAP registry,
+   CDP Animation events), returning an additive `evidence` v1 graph
+   (`scenes`, `triggers`, `tracks`/`channels`/`keyframes`, `timelines`,
+   `interactions`, `textAnimations`, `visualTracks`, `variants`, `gaps`,
+   `limitations`). Use `analyze_hover_census { url, interactions: true,
+   actions? }` for real-input micro interactions (hover pointer path,
+   focus-visible, active/press, click, toggle, pointer-path) with
+   rest/acting/settled/leaving/reverse states, descendants, `::before`/`::after`,
+   CSS/WAAPI/GSAP/js-raf mechanisms, reverse timing and View Transition
+   detection. Macro filmstrip/text/opaque visual tracks (`motion-macro.ts`) and
+   micro synthesis (`micro-synthesis.ts`) are library/benchmark paths, not new
+   MCP tools. Every evidence node carries provenance (`runtime-api` / `cdp` /
+   `gsap-registry` / `observed-time-series` / `visual-inference`), bounded
+   confidence and explicit gaps; unmeasured values stay null/gapped, never
+   fabricated. Cross-origin frames, workers, OffscreenCanvas/WebGL, closed
+   shadow roots, video and Lottie/Rive internal trees are not instrumentable
+   and surface as gaps or visual tracks.
+2. Manifest/synthesis. `build_motion_manifest` consumes the census plus its
+   optional `evidence` graph (`scrollCensus.evidence` or top-level `evidence`)
+   and emits `motion.manifest.json` with `manifest.evidence`, `variants`, and
+   trigger `channels`/`keyframes`/`snap`/`easeEvidence`/`provenance`/
+   `confidence`/`gaps`; `build_gsap_stub` and `build_project --motion
+   --authored` synthesize runnable GSAP/ScrollTrigger timelines (plus reduced-
+   motion CSS where the evidence carries it). Legacy manifest output without
+   evidence stays unchanged.
+3. Verify. `verify_build { buildUrl, referenceUrl, motionFidelity: true }`
+   runs the aligned motion gate (12 scroll fractions, 4 filmstrip frames,
+   matched time/interaction samples, up to 6 interaction candidates, 500
+   elements, 60 tracks; 120 s default budget, 600 s max) and appends a separate
+   evidence-only `motionFidelity` block + evidence line: `status`, nullable
+   metrics (`triggerRange`, `trajectory`, `timing`, `placement` including
+   pin/snap matches, `interactions`, `visual`), up to 25 ranked redacted
+   `deltas` and `aligned` counts/viewport/limitations. Failures, cancellation
+   and deadlines return `inconclusive`; legacy `overall`/`verdict`/`bands`/
+   `motion` fingerprints never change. `compact=true` keeps legacy keys and
+   summarizes `motionFidelity` to `{status, trajectoryRms, missing, extra}`.
+4. Fix and re-verify high-severity deltas. `compact=false` returns all evidence
+   lines/deltas; use `compact=true` for loop summaries.
+5. Benchmark gate. `npm run motion:bench -- --check` runs 18 deterministic
+   local Chromium fixtures at 1440×900, writes ignored reports under
+   `.motion-bench/` (`summary.md`, `latest.json`), and evaluates thresholds in
+   `scripts/motion-bench/metrics.ts` (trigger start/end mean and p95 error px,
+   scrub/enter accuracy, pin/snap recall/precision, duration/easing errors,
+   trajectory RMS/velocity correlation, track recall/precision/extra tracks,
+   filmstrip frame similarity/component delta px, micro property/reverse
+   recall, payload bytes p95, runtime ms p95, in-page long-task ms p95) plus
+   per-fixture failures. Thresholds must not be lowered. The measured legacy
+   baseline is `scripts/motion-bench/baseline.json` (committed; regenerate on a
+   new HEAD with `npm run motion:bench -- --legacy --write-baseline`, never
+   hand-edit). `--legacy` runs the pre-existing observed-motion/hover path;
+   `--live [urls]` (or `AWWWARDS_MOTION_LIVE_URLS`) adds unthresholded,
+   redacted live-page evidence and is never part of CI. CI runs `npm run
+   motion:bench -- --check`.
 
 ## Search semantics (read before touching `src/server/handlers/awards.ts`)
 
@@ -201,6 +274,7 @@ npm run build   # once before npm test: protocol-catalog spawns dist/cli.js
 npm test        # offline, vitest, fixtures only — no network
 npm run smoke   # manual live smoke test (test/live-smoke.ts)
 npm run protocol:smoke  # needs Chromium: core validates one real verify_build
+npm run motion:bench -- --check  # needs Chromium: deterministic motion benchmark + thresholds
 ```
 
 `protocol:smoke` accepts an explicit candidate CLI (`node scripts/protocol-smoke.mjs dist/cli.js`)
@@ -293,6 +367,7 @@ one-release fallback; the canonical `AWWWARDS_MCP_*` value wins.
 | `scripts/enrich-styles.mjs` | Phase-1 style-classification experiment via a self-hosted simple-jev classifier (spec: `docs/superpowers/specs/2026-09-20-jev-style-enrichment-design.md`). |
 | `scripts/make-demo.mjs` | Builds the README demo assets. |
 | `scripts/record-scrollthrough.mjs` | The validated recording script `motion.ts` was ported from. |
+| `scripts/motion-bench.ts` + `scripts/motion-bench/*` | `npm run motion:bench -- [--legacy] [--check] [--fixture <id>] [--live [urls]] [--json <path>] [--write-baseline]` — 18 deterministic Chromium fixtures at 1440×900, metrics/thresholds (`metrics.ts`), measured baseline (`baseline.json`), ignored `.motion-bench/` reports; CI runs `--check`. |
 | `scripts/pack-smoke.mjs` | `npm run pack:smoke` — packs, installs into a temp global prefix, runs all four bins and the side-by-side browser layout (CI, after build). |
 
 ## Skills & showcase

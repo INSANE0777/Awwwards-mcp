@@ -84,7 +84,7 @@ export function registerAnalyzeScrollMap(ctx: ToolContext): void {
       motionEvidence: z.boolean().default(false)
         .describe("opt-in measured motion evidence graph: runs the adaptive scroll evidence sweep plus runtime WAAPI/GSAP/CDP recorder and returns an additive evidence graph (scenes, triggers, tracks/channels, timelines, interactions, text animations, visual tracks, variants, gaps, limitations) with provenance/confidence; adds seconds. compact=true drops motion evidence - use compact=false for manifest v1 evidence"),
       compact: z.boolean().optional()
-        .describe("token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; all numerics and triggers stay. It cannot feed build_gsap_stub/build_motion_manifest (anims[] is omitted) — use compact=false for that handoff. observed motion (when requested) is also dropped"),
+        .describe("token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; all numerics and triggers stay. It cannot feed build_gsap_stub/build_motion_manifest (anims[] is omitted) — use compact=false for that handoff. observed motion (when requested) is dropped with observedNote and motion evidence is dropped with evidenceNote"),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     (args: any) => asMcpResult(ctx.handlers.analyze_scroll_map(args)),
