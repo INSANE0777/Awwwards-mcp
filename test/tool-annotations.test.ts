@@ -156,4 +156,13 @@ describe("tool annotations", () => {
     expect(v2).toContain("readOnlyHint: false");
     expect(v2).toContain("recording branch can click interactive elements and submit their forms");
   });
+
+  it("registers v2 analyze_motion as non-read-only because hover interactions performs real input", () => {
+    const v2 = readFileSync(join(__dirname, "../src/v2/analyze-motion.ts"), "utf8");
+    expect(v2).toContain("readOnlyHint: false");
+    expect(v2).toContain("not read-only when enabled");
+    expect(v2).toContain("mutate DOM state");
+    expect(v2).toContain("motionEvidence");
+    expect(v2).toContain("interactions");
+  });
 });

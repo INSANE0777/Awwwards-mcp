@@ -276,6 +276,7 @@ describe("analyzeMotionRequestSchema", () => {
         viewport: "mobile",
         reducedMotion: true,
         scrubProbe: true,
+        motionEvidence: true,
         compact: true,
       }),
     ).toEqual({
@@ -285,6 +286,7 @@ describe("analyzeMotionRequestSchema", () => {
       viewport: "mobile",
       reducedMotion: true,
       scrubProbe: true,
+      motionEvidence: true,
       compact: true,
     });
 
@@ -303,6 +305,31 @@ describe("analyzeMotionRequestSchema", () => {
       reducedMotion: false,
       compact: false,
     });
+
+    const allActions = [
+      "hover",
+      "focus-visible",
+      "active",
+      "press",
+      "click",
+      "toggle",
+      "pointer-path",
+    ];
+    expect(
+      analyzeMotionRequestSchema.parse({
+        kind: "hover",
+        url: page,
+        interactions: true,
+        actions: allActions,
+      }),
+    ).toEqual({
+      kind: "hover",
+      url: page,
+      viewport: "desktop",
+      reducedMotion: false,
+      interactions: true,
+      actions: allActions,
+    });
   });
 
   it("rejects a valid-looking payload with a foreign branch field", () => {
@@ -315,6 +342,36 @@ describe("analyzeMotionRequestSchema", () => {
     if (!parsed.success) {
       expect(parsed.error.issues.some((issue) => issue.code === "unrecognized_keys")).toBe(true);
     }
+
+    const crossBranch = [
+      { kind: "hover", url: page, motionEvidence: true },
+      { kind: "hover", url: page, observedMotion: true },
+      { kind: "scroll", url: page, interactions: true },
+      { kind: "scroll", url: page, actions: ["hover"] },
+      { kind: "dna", url, actions: ["hover"] },
+      { kind: "dna", url, evidence: {} },
+      { kind: "hover", url: page, evidence: {} },
+    ];
+    for (const input of crossBranch) {
+      const result = analyzeMotionRequestSchema.safeParse(input);
+      expect(result.success, JSON.stringify(input)).toBe(false);
+      if (!result.success) {
+        expect(
+          result.error.issues.some((issue) => issue.code === "unrecognized_keys"),
+          JSON.stringify(input),
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("rejects invalid hover actions", () => {
+    const invalid = analyzeMotionRequestSchema.safeParse({
+      kind: "hover",
+      url: page,
+      interactions: true,
+      actions: ["hover", "scroll"],
+    });
+    expect(invalid.success).toBe(false);
   });
 
   it("rejects an array form, an all form and an extra top-level key", () => {
@@ -398,6 +455,7 @@ describe("runAnalyzeMotion", () => {
         reducedMotion: true,
         scrubProbe: true,
         observedMotion: true,
+        motionEvidence: true,
         compact: true,
       }),
     );
@@ -408,6 +466,8 @@ describe("runAnalyzeMotion", () => {
         url: page,
         waitStrategy: "networkidle",
         compact: true,
+        interactions: true,
+        actions: ["hover", "focus-visible", "click"],
       }),
     );
 
@@ -419,6 +479,7 @@ describe("runAnalyzeMotion", () => {
       reducedMotion: true,
       scrubProbe: true,
       observedMotion: true,
+      motionEvidence: true,
       compact: true,
     });
     expect(handlers.analyze_hover_census).toHaveBeenCalledWith({
@@ -427,6 +488,28 @@ describe("runAnalyzeMotion", () => {
       viewport: "desktop",
       reducedMotion: false,
       compact: true,
+      interactions: true,
+      actions: ["hover", "focus-visible", "click"],
+    });
+  });
+
+  it("forwards hover interactions and actions when defined", async () => {
+    const handlers = motionHandlers();
+    await runAnalyzeMotion(
+      handlers as any,
+      analyzeMotionRequestSchema.parse({
+        kind: "hover",
+        url: page,
+        interactions: true,
+        actions: ["toggle", "pointer-path"],
+      }),
+    );
+    expect(handlers.analyze_hover_census).toHaveBeenCalledWith({
+      url: page,
+      viewport: "desktop",
+      reducedMotion: false,
+      interactions: true,
+      actions: ["toggle", "pointer-path"],
     });
   });
 });
@@ -1221,7 +1304,7 @@ describe("registerInspectPage", () => {
 });
 
 describe("registerAnalyzeMotion", () => {
-  it("registers analyze_motion with read-only annotations and dispatches", async () => {
+  it("registers analyze_motion as non-read-only with warning and dispatches", async () => {
     const ctx = fakeCtx(motionHandlers());
 
     registerAnalyzeMotion(ctx);
@@ -1233,9 +1316,13 @@ describe("registerAnalyzeMotion", () => {
     expect(description).toContain("exactly one");
     expect(description).toContain("cached corpus");
     expect(description).toContain("live");
+    expect(description).toContain("motionEvidence");
+    expect(description).toContain("interactions");
+    expect(description).toContain("mutate DOM state");
+    expect(description).toContain("not read-only");
     expect(schema).toBe(analyzeMotionInputSchema);
     expect(annotations).toEqual({
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
       openWorldHint: true,

@@ -320,6 +320,7 @@ describe("Atlas annotations", () => {
     { name: "search_references", annotations: { readOnlyHint: true } },
     { name: "get_reference", annotations: { readOnlyHint: true } },
     { name: "get_index", annotations: { readOnlyHint: true } },
+    { name: "analyze_motion", annotations: { readOnlyHint: false } },
     { name: "capture_page", annotations: { readOnlyHint: false } },
   ];
 

@@ -649,7 +649,7 @@
         {
           "name": "analyze_motion",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true
@@ -1437,7 +1437,7 @@
         {
           "name": "analyze_motion",
           "annotations": {
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
             "openWorldHint": true

@@ -211,7 +211,7 @@ Constraints:
 | `capture_page` | `request.kind: "atlas"` with the `capture_atlas` fields inline | `capture_atlas` |
 | `export_evidence_pack` | a new flat tool, not a branch | `export_evidence_pack` |
 
-Old branches keep their existing response shapes. New branches use the Atlas envelope. Mixed v2 groups keep conservative annotations: `search_references`, `get_reference` and `get_index` stay read-only; `capture_page` is already non-read-only because its recording branch can interact with a page. A branch validating is not proof that the flag is on — with the flag off it returns `FEATURE_DISABLED`.
+Old branches keep their existing response shapes. New branches use the Atlas envelope. Mixed v2 groups keep conservative annotations: `search_references`, `get_reference` and `get_index` stay read-only; `capture_page` is non-read-only because its recording branch can interact with a page, and `analyze_motion` is non-read-only because its opt-in hover `interactions: true` branch performs real input. A branch validating is not proof that the flag is on — with the flag off it returns `FEATURE_DISABLED`.
 
 ### CLI actions
 

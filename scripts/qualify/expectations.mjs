@@ -223,6 +223,7 @@ export const V2_ANNOTATION_EXPECTATIONS = Object.freeze({
   search_references: Object.freeze({ readOnlyHint: true }),
   get_reference: Object.freeze({ readOnlyHint: true }),
   get_index: Object.freeze({ readOnlyHint: true }),
+  analyze_motion: Object.freeze({ readOnlyHint: false }),
   capture_page: Object.freeze({ readOnlyHint: false }),
 });
 
