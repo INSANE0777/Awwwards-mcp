@@ -28,7 +28,10 @@ describe.skipIf(!available)("macro initial-load capture (Chromium)", () => {
       const counter = macro.textAnimations.find((t) => t.kind === "counter");
       expect(counter).toBeTruthy();
       expect(counter!.samples.length).toBeLessThanOrEqual(24);
-      expect(counter!.gaps).toContain("budget-truncated");
+      // Sample counts depend on browser cadence under load; deterministic cap truncation is covered offline.
+      if (counter!.samples.length >= 24) {
+        expect(counter!.gaps).toContain("budget-truncated");
+      }
       expect(macro.visualTracks.some((t) => t.renderer === "canvas-2d" && t.opaque)).toBe(true);
       expect(macro.truncated).toBe(true);
       expect(graph.truncated).toBe(true);

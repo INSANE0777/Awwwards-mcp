@@ -218,7 +218,8 @@ export const ATLAS_ANNOTATION_EXPECTATIONS = Object.freeze({
 });
 
 // Mixed v2 groups keep conservative annotations covering every branch. Adding
-// the capture branch to capture_page makes that group non-read-only.
+// the capture branch to capture_page, or the opt-in interactions=true branch
+// (real Playwright input) to analyze_motion, makes those groups non-read-only.
 export const V2_ANNOTATION_EXPECTATIONS = Object.freeze({
   search_references: Object.freeze({ readOnlyHint: true }),
   get_reference: Object.freeze({ readOnlyHint: true }),
