@@ -74,9 +74,9 @@ describe.skipIf(!available)("macro initial-load capture (Chromium)", () => {
       <div id="opaque">blob:https://user:pass@host/TOKEN_SECRET data:text/plain,DATA_SECRET filesystem:https://host/FS_SECRET view-source:https://host/VS_SECRET</div>
       <div id="keys">private_key: PRIVATE_SECRET_XYZ secret_key=SECRET_KEY_VALUE ssh_key: SSH_SECRET accessKey=AK_SECRET encryptionKey: ENC_SECRET Bearer abc12 Basic YQ==</div>
       <div id="wrap">VISIBLE_OK <input type="password" value="PW_SECRET"><input id="plain" value="INPUT_SECRET"><textarea>TA_SECRET</textarea><span contenteditable="true">CE_SECRET</span><script>window.__secret="SCRIPT_SECRET";</script><style>.y{content:"STYLE_SECRET"}</style><noscript>NOSCRIPT_SECRET</noscript><template>TEMPLATE_SECRET</template></div>
-      <script>let n=0;setInterval(()=>{document.getElementById("safe").textContent=String(++n)},40);window.__run="RUN_SECRET";</script>`);
+      <script>let n=0;const safe=document.getElementById("safe");function tick(){safe.textContent=String(++n);requestAnimationFrame(tick);}requestAnimationFrame(tick);window.__run="RUN_SECRET";</script>`);
     try {
-      const { macro, graph } = await captureMacroMotion(url, { fps: 30, durationMs: 900 });
+      const { macro, graph } = await captureMacroMotion(url, { fps: 30, durationMs: 2000 });
       const blob = JSON.stringify({ macro, graph });
       const textBlob = JSON.stringify({
         textSamples: macro.textSamples,

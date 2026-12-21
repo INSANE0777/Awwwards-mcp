@@ -2602,6 +2602,7 @@ export async function captureMacroMotion(
     let lastAcceptedAtMs: number | null = null;
     let totalBytes = 0;
     let collecting = false;
+    let navigated = false;
     let capReached = false;
     const samplerKey = "__aww_macro_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     const minFrameIntervalMs = Math.ceil(1000 / fps);
@@ -2613,6 +2614,14 @@ export async function captureMacroMotion(
         ...contextOpts,
         ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
       });
+      try {
+        // Ignore screencast frames from the previous document before navigation commits.
+        page.on("framenavigated", (frame: any) => {
+          try {
+            if (frame === page.mainFrame()) navigated = true;
+          } catch {}
+        });
+      } catch {}
 
       try {
         recorder = await installMotionRecorder(page, { cdp: true, clock: false });
@@ -2632,7 +2641,7 @@ export async function captureMacroMotion(
                 Promise.resolve(cdp.send("Page.screencastFrameAck", { sessionId: sid })).catch(() => {});
               } catch {}
             }
-            if (!collecting || capReached) return;
+            if (!collecting || !navigated || capReached) return;
             const data = params && typeof params.data === "string" ? params.data : "";
             if (!data) return;
             const nowWall = Date.now();
@@ -2831,8 +2840,33 @@ export async function captureMacroMotion(
       if (snap && snap.rects.length > 0) frame.rects = snap.rects;
       return frame;
     });
-    frames.sort((a, b) => a.atMs - b.atMs);
-    macro.frames = frames;
+    // Drop leading uniform pre-paint snapshots so scene segmentation starts on page content.
+    const blankSignature = (signature: number[]): boolean => {
+      if (signature.length === 0) return true;
+      let sum = 0;
+      let min = 1;
+      let max = 0;
+      for (const value of signature) {
+        const clamped = clamp01(finiteNumber(value) ?? 0);
+        sum += clamped;
+        if (clamped < min) min = clamped;
+        if (clamped > max) max = clamped;
+      }
+      const mean = sum / signature.length;
+      const spread = max - min;
+      return (mean <= 0.01 && spread <= 0.01) || (mean >= 0.99 && spread <= 0.01);
+    };
+    let firstContent = 0;
+    while (
+      firstContent < frames.length - 1 &&
+      decodedByIndex.has(firstContent) &&
+      blankSignature(frames[firstContent]!.signature)
+    ) {
+      firstContent++;
+    }
+    const visibleFrames = firstContent > 0 ? frames.slice(firstContent) : frames;
+    visibleFrames.sort((a, b) => a.atMs - b.atMs);
+    macro.frames = visibleFrames;
   } catch (err) {
     markTruncated("frame analysis failed: " + errorText(err));
   }
