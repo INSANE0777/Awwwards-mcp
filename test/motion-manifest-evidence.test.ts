@@ -135,6 +135,8 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   );
   expect(matching).toHaveLength(1);
   const trigger = matching[0]!;
+  expect(trigger.start).toBe(100);
+  expect(trigger.end).toBe(900);
   expect(trigger.pin).toBe(true);
   expect(trigger.scrollTriggerSelector).toBe("#hero");
   expect(trigger.snap?.points).toEqual([0, 0.5, 1]);
@@ -142,6 +144,102 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   const code = synthesizeTimelineCode(trigger)!;
   expect(code).toContain('trigger: "#hero"');
   expect(code).not.toContain('trigger: "#hero .card"');
+});
+
+it("prefers the GSAP parent trigger when a child trigger references the shared track first", () => {
+  const timing = {
+    durationMs: 600,
+    delayMs: 0,
+    staggerMs: null,
+    iterations: 1,
+    direction: "normal",
+    fill: "both",
+    easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 },
+  };
+  const evidence = {
+    version: 1,
+    scenes: [],
+    triggers: [{
+      id: "trg-child",
+      sceneId: "scene-2",
+      selector: "#hero .card",
+      trackIds: ["trk-1"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-enter",
+      range: {
+        startPx: 300,
+        endPx: 700,
+        scrollMode: "document",
+        pin: false,
+        pinSpacingPx: null,
+        scrub: false,
+        snap: null,
+      },
+      timing,
+      provenance: "observed-time-series",
+      confidence: 0.6,
+      gaps: [],
+    }, {
+      id: "trg-parent",
+      sceneId: "scene-1",
+      selector: "#hero",
+      trackIds: ["trk-1"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-scrub",
+      range: {
+        startPx: 100,
+        endPx: 900,
+        scrollMode: "document",
+        pin: true,
+        pinSpacingPx: 500,
+        scrub: true,
+        snap: { points: [0, 1], direction: null, delayMs: null },
+      },
+      timing,
+      timelineId: "tl-parent",
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    tracks: [{
+      id: "trk-1",
+      selector: "#hero .card",
+      channels: [{
+        property: "opacity",
+        keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+        provenance: "gsap-registry",
+        confidence: 0.95,
+        gaps: [],
+      }],
+      timing,
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    timelines: [],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  } as any;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const all = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)];
+  const matching = all.filter((t) => t.selector === "#hero .card");
+  expect(matching).toHaveLength(1);
+  expect(matching[0]).toMatchObject({
+    start: 100,
+    end: 900,
+    pin: true,
+    scrollTriggerSelector: "#hero",
+    timelineId: "tl-parent",
+  });
+  expect(matching[0]!.snap?.points).toEqual([0, 1]);
+  expect(all.some((t) => t.selector === "#hero")).toBe(false);
 });
 
 it("keeps distinct ScrollTriggers sharing a track id separate", () => {

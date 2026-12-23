@@ -981,9 +981,39 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         if (typeof rawTrigger.selector !== "string" || rawTrigger.selector === "") continue;
         validTriggers.push(rawTrigger);
       }
+      const triggerParentRank = (trigger: MotionTriggerEvidence): number => {
+        let score = 0;
+        const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
+        if (trackIds.length > 1) score += 4;
+        if (
+          trackIds.some((id) => {
+            const track = typeof id === "string" ? trackById.get(id) : undefined;
+            return track !== undefined && track.selector !== trigger.selector;
+          })
+        ) {
+          score += 10;
+        }
+        if (trigger.mechanism === "gsap-scrolltrigger") score += 2;
+        if (trigger.range?.snap) score += 6;
+        if (trigger.range?.pin) score += 5;
+        if (
+          typeof trigger.range?.pinSpacingPx === "number" &&
+          Number.isFinite(trigger.range.pinSpacingPx)
+        ) {
+          score += 3;
+        }
+        if (typeof trigger.timelineId === "string" && trigger.timelineId.trim()) score += 2;
+        return score;
+      };
+      // A GSAP parent ScrollTrigger targeting child tracks must claim shared
+      // tracks before child/scroll triggers so parent range/snap stay attached.
+      const orderedTriggers = validTriggers
+        .map((trigger, index) => ({ trigger, index, score: triggerParentRank(trigger) }))
+        .sort((a, b) => b.score - a.score || a.index - b.index)
+        .map((entry) => entry.trigger);
       const usedTracks = new Set<MotionTrackEvidence>();
       const candidates: { trigger: MotionTriggerEvidence | null; track: MotionTrackEvidence | null }[] = [];
-      for (const trigger of validTriggers) {
+      for (const trigger of orderedTriggers) {
         const attached: MotionTrackEvidence[] = [];
         if (Array.isArray(trigger.trackIds)) {
           for (const id of trigger.trackIds) {
@@ -1203,9 +1233,18 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           const candHasRange = candStart !== null || candEnd !== null;
           const candCollapsed =
             typeof candStart === "number" && typeof candEnd === "number" && candEnd <= candStart;
+          // Metadata-only child triggers merge into the parent-owned trigger;
+          // keep the parent's ScrollTrigger range/snap/spacing/owner intact.
+          const preserveParentScrollConfig =
+            referencedOwner !== undefined &&
+            (Boolean(referencedOwner.scrollTriggerSelector) ||
+              referencedOwner.pin === true ||
+              (referencedOwner.snap !== null && referencedOwner.snap !== undefined) ||
+              (typeof referencedOwner.pinSpacingPx === "number" &&
+                Number.isFinite(referencedOwner.pinSpacingPx)));
           let finalStart = existingStart;
           let finalEnd = existingEnd;
-          if (candHasRange && !(candCollapsed && existingNonZero)) {
+          if (!preserveParentScrollConfig && candHasRange && !(candCollapsed && existingNonZero)) {
             finalStart = candStart ?? existingStart;
             finalEnd = candEnd ?? existingEnd;
           }
@@ -1230,14 +1269,16 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           if (finalProps !== undefined) base.props = finalProps;
           base.motionKind = finalScrub ? "scrub" : "enter";
           if (candStaggerGroup) base.staggerGroup = candStaggerGroup;
-          if (candScrollMode === "element") {
-            base.scrollMode = "element";
-            if (candScrollRoot) base.scrollRoot = candScrollRoot;
-          } else if (candScrollMode === "document") {
-            base.scrollMode = "document";
-            delete base.scrollRoot;
+          if (!preserveParentScrollConfig) {
+            if (candScrollMode === "element") {
+              base.scrollMode = "element";
+              if (candScrollRoot) base.scrollRoot = candScrollRoot;
+            } else if (candScrollMode === "document") {
+              base.scrollMode = "document";
+              delete base.scrollRoot;
+            }
+            if (scrollTriggerSelector) base.scrollTriggerSelector = scrollTriggerSelector;
           }
-          if (scrollTriggerSelector) base.scrollTriggerSelector = scrollTriggerSelector;
           if (
             track &&
             (channels.length > 0 ||
@@ -1253,9 +1294,11 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           if (candStaggerIndex !== undefined) base.staggerIndex = candStaggerIndex;
           if (candStaggerMs !== null) base.staggerMs = candStaggerMs;
           else if (base.staggerMs === undefined) base.staggerMs = null;
-          if (candSnap !== null || base.snap === undefined) base.snap = candSnap;
-          if (candPinSpacing !== null || base.pinSpacingPx === undefined) {
-            base.pinSpacingPx = candPinSpacing;
+          if (!preserveParentScrollConfig) {
+            if (candSnap !== null || base.snap === undefined) base.snap = candSnap;
+            if (candPinSpacing !== null || base.pinSpacingPx === undefined) {
+              base.pinSpacingPx = candPinSpacing;
+            }
           }
           if (easing) base.easeEvidence = easing;
           if (candProvenance) base.provenance = candProvenance;
