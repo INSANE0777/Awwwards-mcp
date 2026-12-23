@@ -694,17 +694,16 @@ function runBoundedCensusCleanup(fn: () => any, ms: number): Promise<boolean> {
 }
 
 /**
- * Shared motion-evidence budget: old 8-10s default ceiling, extended only by
- * an explicit timeoutMs opt-in above 10s. Reduced-motion is not a separate
- * budget; all evidence stages draw from this one deadline.
+ * Shared motion-evidence budget: 35s default from call start so setup +
+ * navigation/settle + a normal adaptive scroll sweep + the paired reduced
+ * observation fit under load. Explicit `timeoutMs` is honored (small values
+ * keep the old 8s floor, large values are capped at 45s). Reduced-motion is
+ * not a separate budget; all evidence stages draw from this one deadline.
  */
 export function motionEvidenceBudgetMs(timeoutMs?: number): number {
-  const evalTimeoutMs = Math.max(500, Math.min(timeoutMs ?? 10_000, 10_000));
-  const explicitOptIn =
-    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 10_000
-      ? Math.min(timeoutMs, 45_000)
-      : null;
-  return explicitOptIn ?? Math.max(evalTimeoutMs, 8000);
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs)) return 35_000;
+  const evalTimeoutMs = Math.max(500, Math.min(timeoutMs, 10_000));
+  return Math.min(45_000, Math.max(evalTimeoutMs, 8000, timeoutMs));
 }
 
 export async function captureScrollCensus(

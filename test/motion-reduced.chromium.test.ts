@@ -96,6 +96,27 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
     }
   }, 90_000);
 
+  it("defaults to a shared budget that completes baseline scroll + reduced observation without timeoutMs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aww-reduced-default-"));
+    try {
+      const file = join(dir, "reduce-default.html");
+      writeFileSync(file, fixturePage(2400, "reduce"));
+      const result = await captureScrollCensus(pathToFileURL(file).href, {
+        motionEvidence: true,
+        waitStrategy: "load",
+      });
+      if ("error" in result) throw new Error(result.error);
+      const graph = result.evidence!;
+      expect(graph.tracks.length).toBeGreaterThan(0);
+      expect(graph.triggers.length).toBeGreaterThan(0);
+      expect(graph.variants).toHaveLength(1);
+      expect(graph.variants[0]!.motion).not.toBe("unknown");
+      expect(graph.truncated).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   it("keeps static pages honest with zero-count motion none", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aww-reduced-static-"));
     try {

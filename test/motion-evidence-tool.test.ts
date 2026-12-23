@@ -163,10 +163,11 @@ describe("captureScrollCensus motionEvidence wiring", () => {
     expect(harness.calls).toContain("recorder-cleanup");
   });
 
-  it("keeps the old 8-10s shared motion-evidence budget and only extends on explicit >10s opt-in", () => {
-    expect(motionEvidenceBudgetMs(undefined)).toBe(10_000);
+  it("defaults the shared motion-evidence budget to 35s and honors explicit timeoutMs with an 8s floor/45s cap", () => {
+    expect(motionEvidenceBudgetMs(undefined)).toBe(35_000);
     expect(motionEvidenceBudgetMs(1200)).toBe(8000);
     expect(motionEvidenceBudgetMs(5000)).toBe(8000);
+    expect(motionEvidenceBudgetMs(10_000)).toBe(10_000);
     expect(motionEvidenceBudgetMs(30_000)).toBe(30_000);
     expect(motionEvidenceBudgetMs(999_999)).toBe(45_000);
   });
