@@ -1039,6 +1039,69 @@ describe("motion evidence bounds and defaults", () => {
     expect(graph.truncated).toBe(true);
   });
 
+  it("enforces the 16-64 value visual signature bounds", () => {
+    const normalizeWithLength = (length: number) =>
+      normalizeMotionEvidence({
+        version: 1,
+        visualTracks: [{
+          id: "v1",
+          selector: "#canvas",
+          renderer: "canvas-2d",
+          roi: { x: 0, y: 0, width: 10, height: 10 },
+          provenance: "visual-inference",
+          frames: [{
+            atMs: 0,
+            shotHash: "h",
+            meanDelta: 0,
+            signature: Array.from({ length }, () => 0.5),
+          }],
+        }],
+      }).graph;
+    for (const length of [1, 15]) {
+      const graph = normalizeWithLength(length);
+      expect(graph.visualTracks[0]!.frames[0]!.signature).toBeUndefined();
+      expect(graph.truncated).toBe(false);
+      expect(graph.gaps).not.toContain("budget-truncated");
+    }
+    for (const length of [16, 64]) {
+      const graph = normalizeWithLength(length);
+      expect(graph.visualTracks[0]!.frames[0]!.signature).toHaveLength(length);
+      expect(graph.truncated).toBe(false);
+    }
+    const capped = normalizeWithLength(65);
+    expect(capped.visualTracks[0]!.frames[0]!.signature).toHaveLength(64);
+    expect(capped.truncated).toBe(true);
+    expect(capped.gaps).toContain("budget-truncated");
+    expect(capped.limitations.some((line) => /signatures capped at 64/.test(line))).toBe(true);
+  });
+
+  it("normalizes truncated evidence graphs idempotently", () => {
+    const once = normalizeMotionEvidence({
+      version: 1,
+      visualTracks: [{
+        id: "v1",
+        selector: "#canvas",
+        renderer: "canvas-2d",
+        roi: { x: 0, y: 0, width: 10, height: 10 },
+        provenance: "visual-inference",
+        frames: [{
+          atMs: 0,
+          shotHash: "h",
+          meanDelta: 0,
+          signature: Array.from({ length: 65 }, () => 0.5),
+        }],
+      }],
+    }).graph;
+    expect(once.truncated).toBe(true);
+    const twice = normalizeMotionEvidence(once).graph;
+    expect(twice).toEqual(once);
+
+    const marked = normalizeMotionEvidence({ version: 1, truncated: true }).graph;
+    expect(marked.truncated).toBe(true);
+    expect(marked.limitations.some((line) => /marked truncated/.test(line))).toBe(true);
+    expect(normalizeMotionEvidence(marked).graph).toEqual(marked);
+  });
+
   it("prunes dangling timelineIds when their timelines disappear", () => {
     const graph: any = {
       version: 1, truncated: false, gaps: [], limitations: [],

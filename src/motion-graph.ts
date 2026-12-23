@@ -388,6 +388,7 @@ interface BuildState {
   limitations: string[];
   conflictKeys: Set<string>;
   nextId: (prefix: string) => string;
+  markTruncated: (message: string) => void;
 }
 
 function noteConflict(
@@ -1059,7 +1060,20 @@ function mapRuntimeGsap(
       }
     }
     if (out.length === 0) return null;
-    if (!out.includes(fallbackSelector)) out.unshift(fallbackSelector);
+    if (!out.includes(fallbackSelector)) {
+      out.unshift(fallbackSelector);
+      if (out.length > 40) out.length = 40;
+    }
+    const targetCount = finiteNumber(child.targetCount);
+    const declaredCount = Math.max(
+      Array.isArray(child.targetSelectors) ? child.targetSelectors.length : 0,
+      targetCount === null ? 0 : Math.floor(targetCount),
+    );
+    if (declaredCount > out.length) {
+      state.markTruncated(
+        `GSAP child targets truncated to ${out.length} of ${declaredCount}`,
+      );
+    }
     return out;
   };
 
@@ -1301,10 +1315,7 @@ function mapRuntimeGsap(
           const targetSelector = targets[targetIndex]!;
           if (seenTargets.has(targetSelector)) continue;
           seenTargets.add(targetSelector);
-          const index =
-            targets.length === 1 && plan.staggerIndex !== undefined
-              ? plan.staggerIndex
-              : entries.length;
+          const index = Math.max(0, plan.staggerIndex ?? 0) + targetIndex;
           entries.push({ selector: targetSelector, plan, index });
         }
       }
@@ -1582,24 +1593,31 @@ export function buildMotionEvidenceGraph(input: MotionGraphInput): {
   const warnings: string[] = [];
   try {
     let seq = 0;
-    const state: BuildState = {
-      tracks: [],
-      triggers: [],
-      trackBySelector: new Map(),
-      triggerBySelector: new Map(),
-      limitations: [],
-      conflictKeys: new Set(),
-      nextId: (prefix) => `${prefix}-${++seq}`,
-    };
-    const scrollScene = { triggerIds: [] as string[], trackIds: [] as string[] };
-    const runtimeScene = { triggerIds: [] as string[], trackIds: [] as string[] };
-    const cdpScene = { triggerIds: [] as string[], trackIds: [] as string[] };
-    const timelines = new Map<string, MotionTimelineGroup>();
     const graphGaps = new Set<MotionGapCode>();
     const addGraphGap = (gap: MotionGapCode): void => {
       graphGaps.add(gap);
     };
     let truncated = false;
+    const stateLimitations: string[] = [];
+    const markGraphTruncated = (message: string): void => {
+      truncated = true;
+      addGraphGap("budget-truncated");
+      if (message && !stateLimitations.includes(message)) stateLimitations.push(message);
+    };
+    const state: BuildState = {
+      tracks: [],
+      triggers: [],
+      trackBySelector: new Map(),
+      triggerBySelector: new Map(),
+      limitations: stateLimitations,
+      conflictKeys: new Set(),
+      nextId: (prefix) => `${prefix}-${++seq}`,
+      markTruncated: markGraphTruncated,
+    };
+    const scrollScene = { triggerIds: [] as string[], trackIds: [] as string[] };
+    const runtimeScene = { triggerIds: [] as string[], trackIds: [] as string[] };
+    const cdpScene = { triggerIds: [] as string[], trackIds: [] as string[] };
+    const timelines = new Map<string, MotionTimelineGroup>();
 
     const scroll = source.scroll;
     if (isObject(scroll)) {

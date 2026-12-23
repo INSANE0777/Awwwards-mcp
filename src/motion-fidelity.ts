@@ -9,6 +9,8 @@ import { CAPTURE_INSTALL_HINT } from "./capture.js";
 import { diffRgbaYiq } from "./fidelity.js";
 import {
   MOTION_EVIDENCE_LIMITS,
+  MOTION_VISUAL_SIGNATURE_MAX_VALUES,
+  MOTION_VISUAL_SIGNATURE_MIN_VALUES,
   redactMotionLabel,
   redactMotionStyle,
   redactMotionText,
@@ -814,14 +816,14 @@ const visualFrameSignature = (frame: Record<string, any>): number[] | null => {
     : Array.isArray(frame.frameSignature)
       ? frame.frameSignature
       : [];
-  if (raw.length === 0) return null;
+  if (raw.length < MOTION_VISUAL_SIGNATURE_MIN_VALUES) return null;
   const out = raw
-    .slice(0, 256)
+    .slice(0, MOTION_VISUAL_SIGNATURE_MAX_VALUES)
     .map((v) => {
       const n = typeof v === "number" ? v : Number(v);
       return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
     });
-  return out.length > 0 ? out : null;
+  return out.length >= MOTION_VISUAL_SIGNATURE_MIN_VALUES ? out : null;
 };
 
 function compareVisualTrackFrames(

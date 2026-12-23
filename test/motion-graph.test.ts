@@ -339,6 +339,61 @@ describe("buildMotionEvidenceGraph", () => {
     expect(secondTrigger!.timelinePositionMs).toBe(100);
   });
 
+  it("offsets explicit stagger targets by each tween's plan stagger index", () => {
+    const section = "html>body>section";
+    const targets = [1, 2, 3, 4].map((i) => `${section}>div:nth-of-type(${i})`);
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [], gsap: [{
+          selector: section, scrub: false, pin: false, startPx: 0, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: "tl-multi", timelinePositionMs: 0,
+          children: [
+            { selector: targets[0]!, targetSelectors: [targets[0]!, targets[1]!], targetCount: 2, startTimeMs: 0, durationMs: 600, ease: "power2.out", staggerMs: 100, props: ["opacity"] },
+            { selector: targets[2]!, targetSelectors: [targets[2]!, targets[3]!], targetCount: 2, startTimeMs: 100, durationMs: 600, ease: "power2.out", staggerMs: 100, props: ["opacity"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+        io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const tracks = targets.map((selector) => graph.tracks.find((t) => t.selector === selector)!);
+    expect(tracks.map((track) => track.staggerIndex)).toEqual([0, 1, 1, 2]);
+    expect(tracks.every((track) => track.staggerGroup && track.timing.staggerMs === 100)).toBe(true);
+  });
+
+  it("caps recorded stagger targets after fallback insertion and marks targetCount truncation", () => {
+    const section = "html>body>section";
+    const fallback = `${section}>div:nth-of-type(1)`;
+    const targetSelectors = Array.from(
+      { length: 40 },
+      (_, i) => `${section}>div:nth-of-type(${i + 2})`,
+    );
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [], gsap: [{
+          selector: section, scrub: false, pin: false, startPx: 0, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: "tl-cap", timelinePositionMs: 0,
+          children: [{
+            selector: fallback, targetSelectors, targetCount: 41, startTimeMs: 0,
+            durationMs: 600, ease: "power2.out", staggerMs: 100, props: ["opacity"],
+          }],
+          vars: { ease: "power2.out" },
+        }],
+        io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const targetTracks = graph.tracks.filter((track) => track.selector.startsWith(`${section}>div`));
+    expect(targetTracks).toHaveLength(40);
+    expect(targetTracks.some((track) => track.selector === fallback)).toBe(true);
+    expect(targetTracks.some((track) => track.selector.endsWith("div:nth-of-type(41)"))).toBe(false);
+    expect(graph.triggers.filter((trigger) => trigger.selector.startsWith(`${section}>div`))).toHaveLength(40);
+    expect(graph.truncated).toBe(true);
+    expect(graph.gaps).toContain("budget-truncated");
+    expect(graph.limitations.some((line) => /GSAP child targets truncated to 40 of 41/.test(line))).toBe(true);
+  });
+
   it("decomposes WAAPI transform function lists into numeric transform channels", () => {
     const { graph } = buildMotionEvidenceGraph({
       runtime: {
@@ -468,6 +523,7 @@ describe("buildMotionEvidenceGraph", () => {
   });
 
   it("merges macro visual tracks into matching runtime renderer tracks with unique ids", () => {
+    const signature = Array.from({ length: 16 }, (_, i) => i / 100);
     const { graph } = buildMotionEvidenceGraph({
       runtime: {
         waapi: [], gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [],
@@ -481,7 +537,7 @@ describe("buildMotionEvidenceGraph", () => {
           {
             id: "visual-1", selector: "html>body>canvas", renderer: "unknown", opaque: true,
             roi: { x: 1, y: 2, width: 100, height: 50 },
-            frames: [{ atMs: 0, shotHash: "h0", meanDelta: 0, signature: [0.1, 0.2] }],
+            frames: [{ atMs: 0, shotHash: "h0", meanDelta: 0, signature }],
             provenance: "visual-inference", confidence: 0.4, gaps: ["opaque-renderer"],
           },
           {
@@ -499,7 +555,7 @@ describe("buildMotionEvidenceGraph", () => {
     expect(canvas.id).toBe("visual-1");
     expect(canvas.renderer).toBe("webgl");
     expect(canvas.frames).toHaveLength(1);
-    expect(canvas.frames[0]!.signature).toEqual([0.1, 0.2]);
+    expect(canvas.frames[0]!.signature).toEqual(signature);
     expect(canvas.gaps.filter((gap) => gap === "opaque-renderer")).toHaveLength(1);
     const video = graph.visualTracks.find((track) => track.selector === "html>body>video")!;
     expect(video.id).not.toBe("visual-1");

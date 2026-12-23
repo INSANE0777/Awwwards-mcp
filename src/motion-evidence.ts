@@ -1,6 +1,8 @@
 import { redactCssUrls, redactUrlsInText } from "./public-net.js";
 
 export const MOTION_EVIDENCE_VERSION = 1 as const;
+export const MOTION_VISUAL_SIGNATURE_MIN_VALUES = 16;
+export const MOTION_VISUAL_SIGNATURE_MAX_VALUES = 64;
 export const MOTION_EVIDENCE_LIMITS = {
   maxScenes: 40, maxTriggers: 120, maxTracks: 60, maxChannelsPerTrack: 16,
   maxKeyframesPerChannel: 24, maxInteractions: 60, maxTextAnimations: 40,
@@ -1865,16 +1867,18 @@ function normalizeVisualTrack(
         : Array.isArray(item.frameSignature)
           ? item.frameSignature
           : null;
-      if (rawSignature && rawSignature.length > 0) {
+      if (rawSignature && rawSignature.length >= MOTION_VISUAL_SIGNATURE_MIN_VALUES) {
         const bounded: number[] = [];
-        const limit = Math.min(rawSignature.length, 64);
+        const limit = Math.min(rawSignature.length, MOTION_VISUAL_SIGNATURE_MAX_VALUES);
         for (let k = 0; k < limit; k++) {
           const value = finiteNumber(rawSignature[k]);
           const clamped = value === null ? 0 : Math.min(1, Math.max(0, value));
           bounded.push(Math.round(clamped * 10000) / 10000);
         }
-        if (rawSignature.length > 64) signatureTruncated = true;
-        if (bounded.length > 0) signature = bounded;
+        if (rawSignature.length > MOTION_VISUAL_SIGNATURE_MAX_VALUES) {
+          signatureTruncated = true;
+        }
+        if (bounded.length >= MOTION_VISUAL_SIGNATURE_MIN_VALUES) signature = bounded;
       }
       collected.push({
         atMs,
@@ -2278,7 +2282,18 @@ function normalizeMotionEvidenceInner(raw: unknown): { graph: MotionEvidenceGrap
     markTruncated(`limitations capped at ${maxLimitations}`);
   }
   if (source.truncated === true) {
-    markTruncated("motion evidence input was marked truncated");
+    truncated = true;
+    addGap("budget-truncated");
+    if (limitations.length === 0) {
+      const marker = redactMotionText(
+        "motion evidence input was marked truncated",
+        MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
+      );
+      if (marker) {
+        addLimitation(marker);
+        addWarning(marker);
+      }
+    }
   }
 
   const scenes = normalizeCollection(

@@ -1361,6 +1361,8 @@ describe("verifyMotionFidelity validation and failure handling", () => {
 });
 
 describe("compareMotionEvidence visual tracks, text animations, scenes and CDP", () => {
+  const signature16 = (a: number, b: number, c: number): number[] =>
+    Array.from({ length: 16 }, (_, i) => (i === 0 ? a : i === 1 ? b : i === 2 ? c : 0));
   const visualTrack = (over: Record<string, unknown> = {}) => ({
     id: "vt1",
     selector: "#fx",
@@ -1368,8 +1370,8 @@ describe("compareMotionEvidence visual tracks, text animations, scenes and CDP",
     opaque: true,
     roi: { x: 10, y: 20, width: 120, height: 80 },
     frames: [
-      { atMs: 0, shotHash: "h0", meanDelta: 0, signature: [0.1, 0.2, 0.3] },
-      { atMs: 500, shotHash: "h1", meanDelta: 0.2, signature: [0.3, 0.4, 0.5] },
+      { atMs: 0, shotHash: "h0", meanDelta: 0, signature: signature16(0.1, 0.2, 0.3) },
+      { atMs: 500, shotHash: "h1", meanDelta: 0.2, signature: signature16(0.3, 0.4, 0.5) },
     ],
     provenance: "visual-inference",
     confidence: 0.8,
@@ -1421,8 +1423,8 @@ describe("compareMotionEvidence visual tracks, text animations, scenes and CDP",
     const changedTrack = visualTrack({
       renderer: "webgl",
       frames: [
-        { atMs: 0, shotHash: "x0", meanDelta: 0, signature: [0.9, 0.2, 0.3] },
-        { atMs: 500, shotHash: "x1", meanDelta: 0.45, signature: [0.9, 0.4, 0.5] },
+        { atMs: 0, shotHash: "x0", meanDelta: 0, signature: signature16(0.9, 0.2, 0.3) },
+        { atMs: 500, shotHash: "x1", meanDelta: 0.45, signature: signature16(0.9, 0.4, 0.5) },
       ],
     }) as any;
     changed.visualTracks = [changedTrack];
@@ -1460,6 +1462,34 @@ describe("compareMotionEvidence visual tracks, text animations, scenes and CDP",
     expect(noFramesDiff.metrics.visualTracks!.frameSimilarity).toBeNull();
     expect(noFramesDiff.metrics.visualTracks!.maxFrameDelta).toBeNull();
     expect(noFramesDiff.limitations.some((line) => /no captured frames/i.test(line))).toBe(true);
+  });
+
+  it("drops short visual signatures and caps long ones for direct callers", () => {
+    const graphWithSignature = (signature: number[], shotHash = "same") => {
+      const graph = emptyGraph();
+      graph.visualTracks = [visualTrack({
+        frames: [{ atMs: 0, shotHash, meanDelta: 0, signature }],
+      }) as any];
+      return graph;
+    };
+    const similarityFor = (refSignature: number[], buildSignature: number[]) =>
+      compareMotionEvidenceDetailed(
+        graphWithSignature(refSignature),
+        graphWithSignature(buildSignature),
+      ).metrics.visualTracks!.frameSimilarity!;
+    for (const length of [1, 15]) {
+      const refSignature = Array.from({ length }, () => 0.1);
+      const buildSignature = Array.from({ length }, () => 0.9);
+      expect(similarityFor(refSignature, buildSignature)).toBeCloseTo(1, 5);
+    }
+    for (const length of [16, 64]) {
+      const refSignature = Array.from({ length }, () => 0.1);
+      const buildSignature = Array.from({ length }, () => 0.9);
+      expect(similarityFor(refSignature, buildSignature)).toBeLessThan(1);
+    }
+    const ref65 = Array.from({ length: 65 }, () => 0.1);
+    const build65 = [...Array.from({ length: 64 }, () => 0.1), 0.9];
+    expect(similarityFor(ref65, build65)).toBeCloseTo(1, 5);
   });
 
   it("compares text animations by selector, kind, final text and sample sequence", () => {
