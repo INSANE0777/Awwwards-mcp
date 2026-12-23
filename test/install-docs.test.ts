@@ -382,7 +382,7 @@ describe("install documentation", () => {
       "`build` (project/stubs/manifest/stack), `shortlist` (discovery/evidence/dossier), `atlas` (ingest/collector/search/components/states/evidence packs), `probe` (declarative page probe, computed dump, WebGL program capture)",
     );
     expect(dev).toContain("50-method `Handlers` object");
-    expect(dev).toContain("`shortlist/` | ~1,020");
+    expect(dev).toContain("`shortlist/` | ~1,269");
     expect(dev).toContain(
       "The 41 historical `tool()` / `registerTool()` registrations",
     );

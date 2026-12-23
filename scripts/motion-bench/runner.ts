@@ -1956,13 +1956,13 @@ async function runNewFixture(
   truncated = truncated || graph.truncated;
 
   // Paired reduced-motion observation runs once on the final merged graph
-  // counts for every fixture (scroll, macro and micro alike).
-  let reducedBrowser: any = null;
+  // counts for every fixture (scroll, macro and micro alike). Instrument the
+  // reduced-motion browser through instrumentedChromium so its long tasks are
+  // included in the fixture's long-task samples (same tracker as other phases).
   try {
-    reducedBrowser = await chromium.launch({ headless: true });
     const reduced = await captureReducedMotionVariant({
       url,
-      browser: reducedBrowser,
+      loader: async () => ({ chromium: instrumentedChromium(chromium, tracker) }),
       baseline: {
         trackCount: graph.tracks.length,
         triggerCount: graph.triggers.length,
@@ -2001,12 +2001,6 @@ async function runNewFixture(
     addGap(`reduced-motion benchmark observation failed: ${errorText(err)}`);
     addGap("reduced-motion variant gap: verification-partial");
     validateReducedMotionVariant(fixture.expected.reducedMotion, missingVariant, failures);
-  } finally {
-    if (reducedBrowser) {
-      try {
-        await reducedBrowser.close();
-      } catch {}
-    }
   }
   opts?.onGraph?.(graph);
 
@@ -2027,12 +2021,14 @@ async function runNewFixture(
       const context = await browser.newContext({
         viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
       });
+      await instrumentContextForLongTasks(context, tracker);
       const page = await context.newPage();
       if (hasGsap(fixture)) {
         await page.addInitScript({ path: GSAP_PATH });
         await page.addInitScript({ path: SCROLL_TRIGGER_PATH });
       }
       await page.goto(url, { waitUntil: "load", timeout: 30000 });
+      await verifyLongTaskInstrumentation(page, tracker);
       await page.waitForTimeout(100);
       const queries = uniqueStrings([...expectedQueries, ...microSelectors]);
       selectorMap = { ...selectorMap, ...(await resolveQueriesInPage(page, queries)) };

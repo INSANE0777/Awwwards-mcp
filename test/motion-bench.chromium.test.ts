@@ -92,6 +92,82 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
     }
   }, 60_000);
 
+  it("instruments the paired reduced-motion observation context for long tasks", async () => {
+    const fixturePath = join(process.cwd(), "scripts", "motion-bench", "fixtures", "_reduced-longtask-test.html");
+    writeFileSync(
+      fixturePath,
+      `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0}body{height:2400px;background:#fff}</style></head><body><main><div id="noop">ok</div></main><script>
+      if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        setTimeout(function () {
+          var end = performance.now() + 260;
+          while (performance.now() < end) {}
+        }, 10);
+      }
+      </script></body></html>`,
+    );
+    try {
+      const fixture = {
+        id: "_reduced-longtask-test",
+        file: "_reduced-longtask-test.html",
+        animwebTypes: ["Fade In"],
+        mechanisms: ["css-scroll"],
+        expected: {},
+      };
+      const result = await runBenchFixture(fixture as any, { mode: "new" });
+      expect(result.longTaskSamples).toBeGreaterThanOrEqual(1);
+      expect(result.longTaskMs).toBeGreaterThanOrEqual(200);
+      expect(
+        result.failures.some((failure) =>
+          /fixture _reduced-longtask-test metric inPageLongTaskMsP95 value \d+ exceeds per-fixture ceiling 200/.test(
+            failure,
+          ),
+        ),
+      ).toBe(true);
+      expect(result.failures.some((failure) => /long-task instrumentation/.test(failure))).toBe(false);
+    } finally {
+      try {
+        unlinkSync(fixturePath);
+      } catch {}
+    }
+  }, 120_000);
+
+  it("instruments the selector-resolution context for long tasks", async () => {
+    const fixturePath = join(process.cwd(), "scripts", "motion-bench", "fixtures", "_resolution-longtask-test.html");
+    writeFileSync(
+      fixturePath,
+      `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0}body{height:2400px;background:#fff}</style></head><body><main><div id="noop">ok</div></main><script>
+      if (!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
+        var end = performance.now() + 260;
+        while (performance.now() < end) {}
+      }
+      </script></body></html>`,
+    );
+    try {
+      const fixture = {
+        id: "_resolution-longtask-test",
+        file: "_resolution-longtask-test.html",
+        animwebTypes: ["Fade In"],
+        mechanisms: ["css-scroll"],
+        expected: {},
+      };
+      const result = await runBenchFixture(fixture as any, { mode: "new" });
+      expect(result.longTaskSamples).toBeGreaterThanOrEqual(1);
+      expect(result.longTaskMs).toBeGreaterThanOrEqual(200);
+      expect(
+        result.failures.some((failure) =>
+          /fixture _resolution-longtask-test metric inPageLongTaskMsP95 value \d+ exceeds per-fixture ceiling 200/.test(
+            failure,
+          ),
+        ),
+      ).toBe(true);
+      expect(result.failures.some((failure) => /long-task instrumentation/.test(failure))).toBe(false);
+    } finally {
+      try {
+        unlinkSync(fixturePath);
+      } catch {}
+    }
+  }, 120_000);
+
   it("merges scroll and macro evidence for a fixture that needs both instead of overwriting scroll results", async () => {
     const base = MOTION_FIXTURE_CORPUS.find((f) => f.id === "grid-tile-3d")!;
     const combined = {

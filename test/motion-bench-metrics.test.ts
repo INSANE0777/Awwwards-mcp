@@ -192,7 +192,7 @@ describe("motion benchmark metrics", () => {
       baseline: { ...passing, trackRecall: 0.4 },
     });
     expect(text).toContain("# Motion Benchmark Summary");
-    expect(text).toContain("Thresholds: FAIL");
+    expect(text).toContain("Thresholds: FAIL (1 threshold failure, 1 fixture/tool failure)");
     expect(text).toContain("trackRecall");
     expect(text).toContain("fixtures=css-scroll-translation");
     expect(text).toContain("fixture micro-hover: missing interaction");
@@ -240,8 +240,46 @@ describe("motion benchmark metrics", () => {
     });
     expect(text).toContain("Baseline integrity: OK");
     expect(text).toContain("raw long-task samples: 3");
-    expect(text).toContain("Tool-path observations (not thresholded; excluded from library p95/baseline)");
+    expect(text).toContain(
+      "Thresholds: PASS (0 threshold failures, 0 fixture/tool failures)",
+    );
+    expect(text).toContain(
+      "Tool-path observations (runtime/bytes not thresholded or compared; contract failures fail gate)",
+    );
+    expect(text).toContain(
+      "tool validity/contract failures are included in fixture/tool failures and fail the gate",
+    );
     expect(text).toContain("| css-scroll-translation | analyze_scroll_map | tool | 4321 | 9876 | yes | 0 |");
+  });
+
+  it("reports fixture/tool failures in the FAIL status count when numeric thresholds all pass", () => {
+    const text = formatSummary({
+      mode: "new",
+      fixtures: [],
+      metrics: passing,
+      thresholds: {
+        passed: false,
+        failures: [],
+        fixtureFailures: [
+          { fixture: "tool:micro-hover", message: "interactions payload invalid: interactions[] missing" },
+        ],
+      },
+      toolObservations: [
+        {
+          fixture: "micro-hover",
+          tool: "analyze_hover_census",
+          workload: "tool",
+          runtimeMs: 100,
+          responseBytes: 200,
+          ok: false,
+          failures: ["interactions payload invalid: interactions[] missing"],
+          evidence: { interactions: 0, valid: false },
+        },
+      ],
+    });
+    expect(text).toContain("Thresholds: FAIL (0 threshold failures, 1 fixture/tool failure)");
+    expect(text).toContain("fixture tool:micro-hover: interactions payload invalid");
+    expect(text).toContain("tool failure micro-hover (analyze_hover_census)");
   });
 
   it("serializes denominators and treats applicable null fixture metrics as failures, not skipped", () => {

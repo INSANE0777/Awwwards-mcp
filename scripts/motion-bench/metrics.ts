@@ -550,13 +550,15 @@ export function formatSummary(report: SummaryReport): string {
       `- Baseline integrity: ${report.baselineIntegrity.ok ? "OK" : "STALE"}${report.baselineIntegrity.ok ? "" : ` (${report.baselineIntegrity.message ?? "corpus hash mismatch"})`}`,
     );
   }
+  const fixtureFailures = report.thresholds.fixtureFailures ?? [];
+  const thresholdFailureCount = report.thresholds.failures.length;
+  const fixtureFailureCount = fixtureFailures.length;
   lines.push(
-    `- Thresholds: ${report.thresholds.passed ? "PASS" : "FAIL"} (${report.thresholds.failures.length} failures)`,
+    `- Thresholds: ${report.thresholds.passed ? "PASS" : "FAIL"} (${thresholdFailureCount} threshold failure${thresholdFailureCount === 1 ? "" : "s"}, ${fixtureFailureCount} fixture/tool failure${fixtureFailureCount === 1 ? "" : "s"})`,
   );
   lines.push("");
 
   const comparison = report.baseline ? compareToBaseline(report.metrics, report.baseline) : null;
-  const fixtureFailures = report.thresholds.fixtureFailures ?? [];
   if (report.thresholds.failures.length > 0 || fixtureFailures.length > 0) {
     lines.push("## Threshold failures");
     lines.push("");
@@ -641,7 +643,13 @@ export function formatSummary(report: SummaryReport): string {
   }
   if (report.toolObservations && report.toolObservations.length > 0) {
     lines.push("");
-    lines.push("## Tool-path observations (not thresholded; excluded from library p95/baseline)");
+    lines.push(
+      "## Tool-path observations (runtime/bytes not thresholded or compared; contract failures fail gate)",
+    );
+    lines.push("");
+    lines.push(
+      "Tool runtime and response bytes are excluded from library p95/baseline comparisons; tool validity/contract failures are included in fixture/tool failures and fail the gate.",
+    );
     lines.push("");
     lines.push("| Fixture | Tool | Workload | Runtime ms | Response bytes | Valid | Failures |");
     lines.push("| --- | --- | --- | ---: | ---: | --- | --- |");
