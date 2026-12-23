@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildProject, emitAstro, emitVite, splitBuild } from "../src/build-project.js";
@@ -98,7 +100,7 @@ describe("micro synthesis skeleton wiring", () => {
     const registry = web["src/animations/registry.js"] ?? "";
     expect(css).toContain(":hover");
     expect(css).toContain("300ms");
-    expect(css).toContain("prefers-reduced-motion: reduce");
+    expect(css.match(/@media \(prefers-reduced-motion: reduce\)/g) ?? []).toHaveLength(1);
     expect(js).toContain("export function initMicroInteractions()");
     expect(js).toContain("prefers-reduced-motion");
     expect(js).toContain("pointermove");
@@ -137,9 +139,11 @@ describe("micro synthesis skeleton wiring", () => {
     );
     expect(next["components/MotionRoot.tsx"]).toContain("initMicroInteractions()");
     expect(JSON.parse(next["package.json"]!).dependencies.gsap).toBeDefined();
-    // When Next wraps sections in <main>, micro selectors are remapped too.
+    // When Next wraps sections in <main>, micro CSS and JS selectors are remapped too.
     const remapped = byPath(nextMotionSkeletons(manifest, { wrapInMain: true }));
     expect(remapped["components/motion.initial.css"]).toContain("html>body>main>section:nth-of-type(1)");
+    expect(remapped["components/motion.interactions.ts"]).toContain("html>body>main>section:nth-of-type(1)");
+    expect(remapped["components/motion.interactions.ts"]).not.toContain('"html>body>section:nth-of-type(1)"');
 
     // buildProject emits the same artifacts on disk for all authored targets.
     const { mkdtempSync, rmSync, readFileSync: readFs, existsSync } = await import("node:fs");
@@ -175,14 +179,102 @@ describe("micro synthesis skeleton wiring", () => {
     }
   });
 
-  it("leaves legacy skeleton outputs unchanged when there are no interactions", () => {
+  it("does not declare GSAP for CSS-only micro interactions", () => {
+    const html = readFileSync(join(FIXTURES, "sample4.html"), "utf8").replace(
+      '<script src="vendor/gsap.min.js"></script>',
+      "",
+    );
+    const split = splitBuild(html);
+    const evidence = buildMotionEvidenceGraph({ interactions: [cssInteraction] }).graph;
+    const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    expect(motionNeedsGsap(manifest)).toBe(false);
+    const web = byPath(webMotionSkeletons(manifest));
+    expect(web["src/animations/motion.initial.css"]).toContain(":hover");
+    expect(web["src/animations/motion.initial.css"]?.match(/@media \(prefers-reduced-motion: reduce\)/g) ?? []).toHaveLength(1);
+    expect(web["src/animations/motion.interactions.js"]).toBeUndefined();
+    for (const emitted of [
+      emitVite(split, "", "x", { manifest, authored: true }),
+      emitAstro(split, "", "x", { manifest, authored: true }),
+      emitNext(split, "", "x", { manifest, authored: true }),
+    ]) {
+      const pkg = JSON.parse(byPath(emitted.files)["package.json"] ?? "{}");
+      expect(pkg.dependencies?.gsap).toBeUndefined();
+    }
+  });
+
+  it("leaves legacy skeleton outputs byte-unchanged when there are no interactions", () => {
     const split = splitBuild(readFileSync(join(FIXTURES, "sample4.html"), "utf8"));
     const manifest = buildMotionManifest(split);
     const web = byPath(webMotionSkeletons(manifest));
     expect(web["src/animations/motion.interactions.js"]).toBeUndefined();
+    expect(web["src/animations/registry.js"]).toBe(
+      `// Ordered registry: page motion first, then sections in document order; each returns a cleanup.\n` +
+        `import { initPageMotion } from "./page.js";\n` +
+        `import { initSection01 } from "./section01.js";\n` +
+        `import { initSection02 } from "./section02.js";\n` +
+        `import { initSection03 } from "./section03.js";\n\n` +
+        `const SECTIONS = [initPageMotion, initSection01, initSection02, initSection03];\n\n` +
+        `export function initAnimations() {\n` +
+        `  const cleanups = SECTIONS.map((init) => init());\n` +
+        `  return () => cleanups.forEach((cleanup) => cleanup());\n` +
+        `}\n`,
+    );
     expect(web["src/animations/registry.js"]).not.toContain("initMicroInteractions");
     const next = byPath(nextMotionSkeletons(manifest));
     expect(next["components/motion.interactions.ts"]).toBeUndefined();
     expect(next["components/MotionRoot.tsx"] ?? "").not.toContain("initMicroInteractions");
+  });
+
+  it("builds an authored Vite project with synthesized micro modules", async () => {
+    const viteBin = join(process.cwd(), "node_modules", "vite", "bin", "vite.js");
+    if (!existsSync(viteBin)) return;
+    const manifest = manifestWithInteractions();
+    const dir = mkdtempSync(join(tmpdir(), "aww-micro-vite-"));
+    try {
+      const out = join(dir, "app");
+      const censusPath = join(dir, "census.json");
+      writeFileSync(censusPath, JSON.stringify({
+        anims: [],
+        gsapTriggers: [],
+        scrubCurves: [],
+        evidence: manifest.evidence,
+      }));
+      const res = await buildProject({
+        html: join(FIXTURES, "sample4.html"),
+        target: "vite",
+        out,
+        motion: censusPath,
+        authored: true,
+      });
+      if ("error" in res) throw new Error(res.error);
+      // Offline stand-in for the declared gsap dependency.
+      const gsap = join(out, "node_modules", "gsap");
+      mkdirSync(gsap, { recursive: true });
+      writeFileSync(
+        join(gsap, "package.json"),
+        JSON.stringify({ name: "gsap", version: "3.0.0", type: "module", main: "index.js", exports: { ".": "./index.js", "./ScrollTrigger": "./ScrollTrigger.js" } }),
+      );
+      writeFileSync(
+        join(gsap, "index.js"),
+        "const gsap = { registerPlugin() {}, context(fn) { fn(); return { revert() {} }; }, set() {}, to() {} };\nexport default gsap;\nexport { gsap };\n",
+      );
+      writeFileSync(join(gsap, "ScrollTrigger.js"), "export const ScrollTrigger = { refresh() {} };\n");
+      execFileSync(process.execPath, [viteBin, "build", "--logLevel", "warn"], { cwd: out, stdio: "pipe" });
+      const dist = join(out, "dist");
+      const assets = readdirSync(join(dist, "assets"));
+      const cssFile = assets.find((name) => name.endsWith(".css"));
+      const jsFile = assets.find((name) => name.endsWith(".js"));
+      expect(cssFile).toBeTruthy();
+      expect(jsFile).toBeTruthy();
+      const css = readFileSync(join(dist, "assets", cssFile!), "utf8");
+      const js = readFileSync(join(dist, "assets", jsFile!), "utf8");
+      expect(css).toContain(":hover");
+      expect(css).toContain("prefers-reduced-motion:reduce");
+      expect(js).toContain("pointermove");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

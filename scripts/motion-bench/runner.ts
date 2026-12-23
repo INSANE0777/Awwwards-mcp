@@ -37,7 +37,11 @@ import {
   redactUrl,
   startPublicNetworkGuard,
 } from "../../src/public-net.js";
-import { normalizeMotionEvidence, redactMotionText } from "../../src/motion-evidence.js";
+import {
+  normalizeMotionEvidence,
+  pruneGraphReferences,
+  redactMotionText,
+} from "../../src/motion-evidence.js";
 import type {
   MotionEvidenceGraph,
   MotionInteraction,
@@ -567,6 +571,25 @@ function needsMacroCapture(fixture: MotionFixtureSpec): boolean {
   return hasMacroExpected(fixture);
 }
 
+/** Validate the paired reduced-motion variant against fixture ground truth. */
+export function validateReducedMotionVariant(
+  expected: MotionFixtureSpec["expected"]["reducedMotion"],
+  variant: MotionVariant | null | undefined,
+  failures: string[],
+): void {
+  if (!variant) {
+    failures.push(
+      expected
+        ? `reduced-motion variant missing (expected ${expected})`
+        : "reduced-motion variant missing",
+    );
+    return;
+  }
+  if (expected && variant.motion !== expected) {
+    failures.push(`reduced-motion variant ${variant.motion} != expected ${expected}`);
+  }
+}
+
 const emptyEvidenceGraph = (): MotionEvidenceGraph =>
   normalizeMotionEvidence({ version: 1 }).graph;
 
@@ -581,8 +604,20 @@ export function mergeMotionEvidenceGraphs(
   overlayInput: MotionEvidenceGraph | null | undefined,
 ): MotionEvidenceGraph {
   const base = baseInput && typeof baseInput === "object" ? baseInput : emptyEvidenceGraph();
+  const finalize = (graph: MotionEvidenceGraph): MotionEvidenceGraph => {
+    const normalized = normalizeMotionEvidence(graph).graph;
+    pruneGraphReferences(normalized);
+    const timelineIds = new Set(normalized.timelines.map((timeline) => timeline.id));
+    for (const track of normalized.tracks) {
+      if (track.timelineId && !timelineIds.has(track.timelineId)) delete track.timelineId;
+    }
+    for (const trigger of normalized.triggers) {
+      if (trigger.timelineId && !timelineIds.has(trigger.timelineId)) delete trigger.timelineId;
+    }
+    return normalized;
+  };
   if (!overlayInput || typeof overlayInput !== "object") {
-    return normalizeMotionEvidence(base).graph;
+    return finalize(base);
   }
   const merged: MotionEvidenceGraph = {
     version: 1,
@@ -622,6 +657,22 @@ export function mergeMotionEvidenceGraphs(
     limitations: base.limitations.slice(),
   };
 
+  // Map overlay timeline ids first so tracks/triggers copied below never keep a stale id.
+  const usedTimelineIds = new Set(merged.timelines.map((timeline) => timeline.id));
+  const timelineIdMap = new Map<string, string>();
+  for (const timeline of overlayInput.timelines ?? []) {
+    let id = timeline.id;
+    if (usedTimelineIds.has(id)) {
+      let n = 2;
+      while (usedTimelineIds.has(`${id}-m${n}`)) n++;
+      id = `${id}-m${n}`;
+    }
+    usedTimelineIds.add(id);
+    timelineIdMap.set(timeline.id, id);
+  }
+  const mapTimelineId = (value: string | undefined): string | undefined =>
+    value ? timelineIdMap.get(value) ?? value : value;
+
   const usedTrackIds = new Set(merged.tracks.map((track) => track.id));
   const trackIdMap = new Map<string, string>();
   const baseTrackBySelector = new Map<string, string>();
@@ -643,9 +694,11 @@ export function mergeMotionEvidenceGraphs(
     usedTrackIds.add(id);
     trackIdMap.set(track.id, id);
     baseTrackBySelector.set(track.selector, id);
+    const mappedTimelineId = mapTimelineId(track.timelineId);
     merged.tracks.push({
       ...track,
       id,
+      ...(mappedTimelineId ? { timelineId: mappedTimelineId } : {}),
       channels: track.channels.map((channel) => ({
         ...channel,
         keyframes: channel.keyframes.map((kf) => ({ ...kf })),
@@ -675,9 +728,14 @@ export function mergeMotionEvidenceGraphs(
       .map((id) => trackIdMap.get(id) ?? id)
       .filter((id) => usedTrackIds.has(id));
     const key = triggerKey(trigger);
-    const existing = baseTriggerByKey.get(key);
-    if (existing) {
-      triggerIdMap.set(trigger.id, existing);
+    const existingId = baseTriggerByKey.get(key);
+    if (existingId) {
+      triggerIdMap.set(trigger.id, existingId);
+      const existingTrigger = merged.triggers.find((item) => item.id === existingId);
+      if (existingTrigger) {
+        existingTrigger.trackIds = Array.from(new Set([...existingTrigger.trackIds, ...mappedTrackIds]));
+        existingTrigger.gaps = Array.from(new Set([...existingTrigger.gaps, ...trigger.gaps]));
+      }
       continue;
     }
     let id = trigger.id;
@@ -689,9 +747,11 @@ export function mergeMotionEvidenceGraphs(
     usedTriggerIds.add(id);
     triggerIdMap.set(trigger.id, id);
     baseTriggerByKey.set(key, id);
+    const mappedTimelineId = mapTimelineId(trigger.timelineId);
     merged.triggers.push({
       ...trigger,
       id,
+      ...(mappedTimelineId ? { timelineId: mappedTimelineId } : {}),
       trackIds: mappedTrackIds,
       timing: { ...trigger.timing, easing: { ...trigger.timing.easing } },
       range: trigger.range
@@ -732,18 +792,10 @@ export function mergeMotionEvidenceGraphs(
     merged.scenes.push(mappedScene);
   }
 
-  const usedTimelineIds = new Set(merged.timelines.map((timeline) => timeline.id));
   for (const timeline of overlayInput.timelines ?? []) {
-    let id = timeline.id;
-    if (usedTimelineIds.has(id)) {
-      let n = 2;
-      while (usedTimelineIds.has(`${id}-m${n}`)) n++;
-      id = `${id}-m${n}`;
-    }
-    usedTimelineIds.add(id);
     const mapped: MotionTimelineGroup = {
       ...timeline,
-      id,
+      id: timelineIdMap.get(timeline.id) ?? timeline.id,
       triggerIds: Array.from(
         new Set(timeline.triggerIds.map((tid) => triggerIdMap.get(tid) ?? tid).filter((tid) => usedTriggerIds.has(tid))),
       ),
@@ -847,7 +899,7 @@ export function mergeMotionEvidenceGraphs(
     new Set([...(base.limitations ?? []), ...(overlayInput.limitations ?? [])]),
   ).slice(0, 30);
 
-  return normalizeMotionEvidence(merged).graph;
+  return finalize(merged);
 }
 
 function expectedQueryList(fixture: MotionFixtureSpec): string[] {
@@ -1614,7 +1666,10 @@ function computeLegacyScrollMetrics(
   return metrics;
 }
 
-async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureResult> {
+async function runNewFixture(
+  fixture: MotionFixtureSpec,
+  opts?: { onGraph?: (graph: MotionEvidenceGraph) => void },
+): Promise<BenchFixtureResult> {
   const t0 = performance.now();
   const { chromium } = await import("playwright" as string);
   const url = pathToFileURL(join(FIXTURE_DIR, fixture.file)).href;
@@ -1667,39 +1722,6 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
         for (const limitation of scroll.limitations ?? []) addGap(limitation);
         for (const limitation of runtime.limitations ?? []) addGap(limitation);
         for (const warning of built.warnings ?? []) addGap(warning);
-        try {
-          const reduced = await captureReducedMotionVariant({
-            url,
-            browser,
-            baseline: {
-              trackCount: graph.tracks.length,
-              triggerCount: graph.triggers.length,
-              interactionCount: graph.interactions.length,
-            },
-            viewport: "desktop",
-            waitStrategy: "load",
-            timeoutMs: 6000,
-            initScriptPaths: hasGsap(fixture) ? [GSAP_PATH, SCROLL_TRIGGER_PATH] : [],
-          });
-          graph.variants = [reduced.variant];
-          for (const limitation of reduced.limitations) addGap(limitation);
-          if (reduced.variant.motion === "unknown" && !graph.gaps.includes("verification-partial")) {
-            graph.gaps.push("verification-partial");
-          }
-        } catch (err) {
-          addGap(`reduced-motion benchmark observation failed: ${errorText(err)}`);
-          graph.variants = [
-            {
-              kind: "reducedMotion",
-              value: "prefers-reduced-motion: reduce",
-              motion: "unknown",
-              trackCount: 0,
-              triggerCount: 0,
-              interactionCount: 0,
-              gaps: ["verification-partial"],
-            },
-          ];
-        }
       } finally {
         try {
           await session.dispose();
@@ -1760,6 +1782,59 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
 
   if (!graph) graph = buildMotionEvidenceGraph({}).graph;
   truncated = truncated || graph.truncated;
+
+  // Paired reduced-motion observation runs once on the final merged graph
+  // counts for every fixture (scroll, macro and micro alike).
+  let reducedBrowser: any = null;
+  try {
+    reducedBrowser = await chromium.launch({ headless: true });
+    const reduced = await captureReducedMotionVariant({
+      url,
+      browser: reducedBrowser,
+      baseline: {
+        trackCount: graph.tracks.length,
+        triggerCount: graph.triggers.length,
+        interactionCount: graph.interactions.length,
+      },
+      viewport: "desktop",
+      waitStrategy: "load",
+      settleMs: 120,
+      timeoutMs: 10_000,
+      initScriptPaths: hasGsap(fixture) ? [GSAP_PATH, SCROLL_TRIGGER_PATH] : [],
+    });
+    graph.variants = [reduced.variant];
+    // Reduced-observation incompleteness is reported through variant/graph/result
+    // gaps and expected.reducedMotion validation rather than flipping the whole
+    // fixture's primary capture truncation flag (which covers scroll/macro/micro).
+    for (const gap of reduced.variant.gaps) {
+      if (!graph.gaps.includes(gap)) graph.gaps.push(gap);
+      addGap(`reduced-motion variant gap: ${gap}`);
+    }
+    for (const limitation of reduced.limitations) addGap(limitation);
+    validateReducedMotionVariant(fixture.expected.reducedMotion, reduced.variant, failures);
+  } catch (err) {
+    const missingVariant: MotionVariant = {
+      kind: "reducedMotion",
+      value: "prefers-reduced-motion: reduce",
+      motion: "unknown",
+      trackCount: 0,
+      triggerCount: 0,
+      interactionCount: 0,
+      gaps: ["verification-partial"],
+    };
+    graph.variants = [missingVariant];
+    graph.gaps = Array.from(new Set([...graph.gaps, "verification-partial"]));
+    addGap(`reduced-motion benchmark observation failed: ${errorText(err)}`);
+    addGap("reduced-motion variant gap: verification-partial");
+    validateReducedMotionVariant(fixture.expected.reducedMotion, missingVariant, failures);
+  } finally {
+    if (reducedBrowser) {
+      try {
+        await reducedBrowser.close();
+      } catch {}
+    }
+  }
+  opts?.onGraph?.(graph);
 
   const microSelectors = microResult
     ? uniqueStrings(
@@ -2052,10 +2127,10 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
 
 export async function runBenchFixture(
   fixture: MotionFixtureSpec,
-  opts?: { mode?: "new" | "legacy" },
+  opts?: { mode?: "new" | "legacy"; onGraph?: (graph: MotionEvidenceGraph) => void },
 ): Promise<BenchFixtureResult> {
   const mode = opts?.mode === "legacy" ? "legacy" : "new";
-  return mode === "legacy" ? runLegacyFixture(fixture) : runNewFixture(fixture);
+  return mode === "legacy" ? runLegacyFixture(fixture) : runNewFixture(fixture, opts);
 }
 
 function resolveRef(): string {

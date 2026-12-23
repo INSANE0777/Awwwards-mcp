@@ -95,6 +95,35 @@ describe.skipIf(!available)("motion fidelity (Chromium)", () => {
     }
   }, 180_000);
 
+  it("captures bounded macro evidence so text and visual track metrics are populated", async () => {
+    const fixture = (name: string) =>
+      pathToFileURL(join(process.cwd(), "scripts", "motion-bench", "fixtures", name)).href;
+    const text = await verifyMotionFidelity({
+      referenceUrl: fixture("text-counter-scramble.html"),
+      buildUrl: fixture("text-counter-scramble.html"),
+    });
+    expect(text.status).toBe("comparable");
+    expect(text.metrics.textAnimations).not.toBeNull();
+    expect(text.metrics.textAnimations!.matched).toBeGreaterThanOrEqual(1);
+    expect(text.metrics.textAnimations!.missing).toBe(0);
+    expect(text.metrics.textAnimations!.kindMatches).toBeGreaterThanOrEqual(1);
+    expect(text.metrics.textAnimations!.sequenceSimilarity).not.toBeNull();
+
+    const canvas = await verifyMotionFidelity({
+      referenceUrl: fixture("canvas-visual-fallback.html"),
+      buildUrl: fixture("canvas-visual-fallback.html"),
+    });
+    expect(canvas.status).toBe("comparable");
+    expect(canvas.metrics.visualTracks).not.toBeNull();
+    expect(canvas.metrics.visualTracks!.matched).toBeGreaterThanOrEqual(1);
+    expect(canvas.metrics.visualTracks!.missing).toBe(0);
+    expect(canvas.metrics.visualTracks!.frameSimilarity).not.toBeNull();
+    expect(canvas.metrics.visualTracks!.frameSimilarity!).toBeGreaterThanOrEqual(0);
+    expect(canvas.metrics.visualTracks!.frameSimilarity!).toBeLessThanOrEqual(1);
+    expect(canvas.metrics.visualTracks!.maxFrameDelta).not.toBeNull();
+    expect(canvas.deltas.some((d) => d.kind === "missing-track")).toBe(false);
+  }, 180_000);
+
   it("probes click interactions and reports state deltas", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aww-mfid-click-"));
     const ref = join(dir, "ref.html");

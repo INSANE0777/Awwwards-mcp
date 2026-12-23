@@ -54,6 +54,7 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
       const result = await captureScrollCensus(pathToFileURL(file).href, {
         motionEvidence: true,
         waitStrategy: "load",
+        timeoutMs: 30_000,
       });
       if ("error" in result) throw new Error(result.error);
       const graph = result.evidence!;
@@ -70,7 +71,7 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 90_000);
 
   it("records motion same and reduced-motion-absent when reduce does not change the animation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aww-reduced-same-"));
@@ -80,6 +81,7 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
       const result = await captureScrollCensus(pathToFileURL(file).href, {
         motionEvidence: true,
         waitStrategy: "load",
+        timeoutMs: 30_000,
       });
       if ("error" in result) throw new Error(result.error);
       const graph = result.evidence!;
@@ -92,7 +94,7 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 90_000);
 
   it("keeps static pages honest with zero-count motion none", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aww-reduced-static-"));
@@ -102,6 +104,7 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
       const result = await captureScrollCensus(pathToFileURL(file).href, {
         motionEvidence: true,
         waitStrategy: "load",
+        timeoutMs: 30_000,
       });
       if ("error" in result) throw new Error(result.error);
       const graph = result.evidence!;
@@ -115,5 +118,5 @@ describe.skipIf(!available)("reduced-motion variant capture (Chromium)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 90_000);
 });

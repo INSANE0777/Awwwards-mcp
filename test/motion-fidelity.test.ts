@@ -1291,7 +1291,31 @@ describe("compareMotionEvidence visual tracks, text animations, scenes and CDP",
     noTiming.scenes = [scene({ startMs: null, endMs: null, startPx: null, endPx: null }) as any];
     const noTimingDiff = compareMotionEvidenceDetailed(noTiming, structuredClone(noTiming));
     expect(noTimingDiff.metrics.scenes!.timingDeltaMs).toBeNull();
-    expect(noTimingDiff.limitations.some((line) => /timing metadata/i.test(line))).toBe(true);
+    expect(noTimingDiff.limitations.some((line) => /timing metadata unavailable on both sides/i.test(line))).toBe(true);
+    expect(noTimingDiff.limitations.some((line) => /reference side|build side/i.test(line))).toBe(false);
+
+    const timedRef = emptyGraph();
+    timedRef.scenes = [scene() as any];
+    const untimedBuild = emptyGraph();
+    untimedBuild.scenes = [scene({ startMs: null, endMs: null, startPx: null, endPx: null }) as any];
+    const buildMissing = compareMotionEvidenceDetailed(timedRef, untimedBuild);
+    expect(buildMissing.metrics.scenes!.timingDeltaMs).toBeNull();
+    expect(buildMissing.limitations.some((line) => /unavailable on the build side/i.test(line))).toBe(true);
+    expect(buildMissing.limitations.some((line) => /both sides/i.test(line))).toBe(false);
+    expect(buildMissing.limitations.some((line) => /skipped for 4 field/i.test(line))).toBe(true);
+
+    const refMissing = compareMotionEvidenceDetailed(untimedBuild, timedRef);
+    expect(refMissing.limitations.some((line) => /unavailable on the reference side/i.test(line))).toBe(true);
+    expect(refMissing.limitations.some((line) => /both sides/i.test(line))).toBe(false);
+
+    const timeOnlyRef = emptyGraph();
+    timeOnlyRef.scenes = [scene({ startPx: null, endPx: null }) as any];
+    const partialBuild = emptyGraph();
+    partialBuild.scenes = [scene({ startMs: 0, endMs: null, startPx: null, endPx: null }) as any];
+    const partialDiff = compareMotionEvidenceDetailed(timeOnlyRef, partialBuild);
+    expect(partialDiff.limitations.some((line) => /unavailable on the build side/i.test(line))).toBe(true);
+    expect(partialDiff.limitations.some((line) => /unavailable on both sides/i.test(line))).toBe(true);
+    expect(partialDiff.limitations.some((line) => /skipped for 3 field/i.test(line))).toBe(true);
   });
 
   it("compares CDP-only animation evidence from graph build through comparison", () => {

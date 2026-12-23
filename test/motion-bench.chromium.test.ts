@@ -1,3 +1,5 @@
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
 import {
@@ -91,16 +93,99 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
       ...base,
       mechanisms: [...base.mechanisms, "macro"],
     };
-    const result = await runBenchFixture(combined, { mode: "new" });
+    let seenGraph: any = null;
+    const result = await runBenchFixture(combined, { mode: "new", onGraph: (g) => { seenGraph = g; } });
     // Scroll metrics survive the macro capture pass.
     expect(result.metrics.trackRecall).toBe(1);
     expect(result.metrics.trackPrecision).toBe(1);
     expect(result.metrics.scrubEnterAccuracy).toBe(1);
     expect(result.metrics.extraTracksPerFixture).toBeLessThanOrEqual(1);
     expect(result.metrics.trajectoryRmsMean).not.toBeNull();
+    expect(seenGraph.tracks.length).toBe(7);
+    expect(seenGraph.triggers.length).toBeGreaterThan(0);
+    expect(seenGraph.variants).toHaveLength(1);
     expect(result.failures).toEqual([]);
     expect(result.truncated).toBe(false);
-  }, 180_000);
+  }, 240_000);
+
+  it("combines scroll triggers with macro text/visual tracks and validates the reduced variant", async () => {
+    const fixturePath = join(process.cwd(), "scripts", "motion-bench", "fixtures", "_combined-batch-c-test.html");
+    const baseHtml = readFileSync(
+      join(process.cwd(), "scripts", "motion-bench", "fixtures", "canvas-visual-fallback.html"),
+      "utf8",
+    );
+    const html = baseHtml
+      .replace("body { height: 900px;", "body { height: 3200px;")
+      .replace(
+        '<main>\n  <canvas id="fx-canvas" width="1440" height="900"></canvas>\n</main>',
+        `<main>
+  <canvas id="fx-canvas" width="1440" height="900"></canvas>
+  <div id="counter" style="position:fixed;top:10px;left:10px;z-index:2;font:24px monospace;color:#fff">0</div>
+  <div id="scroll-box" style="position:absolute;top:400px;left:160px;width:120px;height:80px;background:#e33;z-index:2"></div>
+</main>
+<script>
+const sb=document.getElementById("scroll-box");
+addEventListener("scroll",()=>{const p=Math.max(0,Math.min(1,(scrollY-100)/600));sb.style.transform="translateX("+(p*200)+"px)";sb.style.opacity=String(0.3+0.7*p);},{passive:true});
+const c=document.getElementById("counter");
+const st=performance.now();
+let lastStep=-1;
+function raf(now){const step=Math.min(10,Math.floor((now-st)/80));if(step!==lastStep){lastStep=step;c.textContent=String(step*10);}if(step<10)requestAnimationFrame(raf);}
+requestAnimationFrame(raf);
+</script>`,
+      );
+    writeFileSync(fixturePath, html);
+    try {
+      const combined = {
+        id: "_combined-batch-c-test",
+        file: "_combined-batch-c-test.html",
+        animwebTypes: ["Translation", "Numeric Counter Animation"],
+        mechanisms: ["js-raf", "css-scroll", "macro", "canvas"],
+        expected: {
+          triggers: [{ query: "#scroll-box", kind: "scrub" as const, startPx: 100, endPx: 700, tolerancePx: 32, easing: "linear" }],
+          textAnimations: [{ query: "#counter", kind: "counter" as const }],
+        },
+      };
+      let seenGraph: any = null;
+      const result = await runBenchFixture(combined as any, { mode: "new", onGraph: (g) => { seenGraph = g; } });
+      expect(seenGraph).toBeTruthy();
+      expect(seenGraph.tracks.length).toBeGreaterThan(0);
+      expect(seenGraph.triggers.length).toBeGreaterThan(0);
+      expect(seenGraph.textAnimations.length).toBeGreaterThan(0);
+      expect(seenGraph.visualTracks.length).toBeGreaterThan(0);
+      expect(seenGraph.variants).toHaveLength(1);
+      expect(result.metrics.trackRecall).toBe(1);
+      expect(result.metrics.extraTracksPerFixture).toBeLessThanOrEqual(1);
+      expect(result.gaps).toEqual(expect.arrayContaining(["reduced-motion variant gap: reduced-motion-absent"]));
+      expect(seenGraph.gaps).toContain("reduced-motion-absent");
+      expect(result.failures).toEqual([]);
+    } finally {
+      try {
+        unlinkSync(fixturePath);
+      } catch {}
+    }
+  }, 240_000);
+
+  it("produces a reduced-motion variant for non-scroll fixtures and fails expected mismatches", async () => {
+    const waapi = MOTION_FIXTURE_CORPUS.find((f) => f.id === "waapi-hybrid")!;
+    let waapiGraph: any = null;
+    const waapiResult = await runBenchFixture(waapi, { mode: "new", onGraph: (g) => { waapiGraph = g; } });
+    expect(waapiGraph.variants).toHaveLength(1);
+    expect(waapiGraph.variants[0]!.value).toBe("prefers-reduced-motion: reduce");
+    expect(waapiResult.failures).toEqual([]);
+
+    const reduced = MOTION_FIXTURE_CORPUS.find((f) => f.id === "reduced-motion")!;
+    let reducedGraph: any = null;
+    const okResult = await runBenchFixture(reduced, { mode: "new", onGraph: (g) => { reducedGraph = g; } });
+    expect(reducedGraph.variants[0]!.motion).toBe("none");
+    expect(okResult.failures).toEqual([]);
+
+    const mismatched = {
+      ...reduced,
+      expected: { ...reduced.expected, reducedMotion: "same" as const },
+    };
+    const bad = await runBenchFixture(mismatched, { mode: "new" });
+    expect(bad.failures.some((f) => /reduced-motion variant none != expected same/.test(f))).toBe(true);
+  }, 240_000);
 
   it("records legacy failures for expected text and visual fallback fixtures", async () => {
     const textFixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === "text-counter-scramble")!;

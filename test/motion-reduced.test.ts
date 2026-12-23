@@ -67,6 +67,19 @@ describe("summarizeReducedMotionVariant", () => {
     expect(alreadyReduced.triggerCount).toBe(1);
   });
 
+  it("treats truncated or incomplete observations as unknown with verification-partial", () => {
+    const incomplete = summarizeReducedMotionVariant(
+      baseline({ trackCount: 2, triggerCount: 1 }),
+      baseline(),
+      { incomplete: true },
+    );
+    expect(incomplete.motion).toBe("unknown");
+    expect(incomplete.gaps).toContain("verification-partial");
+    expect(incomplete.trackCount).toBe(0);
+    expect(incomplete.triggerCount).toBe(0);
+    expect(incomplete.interactionCount).toBe(0);
+  });
+
   it("keeps interaction-only baselines unknown instead of claiming none", () => {
     const variant = summarizeReducedMotionVariant(
       baseline({ interactionCount: 3 }),

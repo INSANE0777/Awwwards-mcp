@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HandlerContext } from "../src/server/context.js";
 import { analyze_scroll_map } from "../src/server/handlers/motion.js";
-import { captureScrollCensus } from "../src/census.js";
+import { captureScrollCensus, motionEvidenceBudgetMs } from "../src/census.js";
 import type { ScrollCensus, ScrollScan } from "../src/census.js";
 import type { MotionEvidenceGraph } from "../src/motion-evidence.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
@@ -161,5 +161,74 @@ describe("captureScrollCensus motionEvidence wiring", () => {
     expect(evidenceIndex).toBeGreaterThanOrEqual(0);
     expect(prescrollIndex).toBeGreaterThan(evidenceIndex);
     expect(harness.calls).toContain("recorder-cleanup");
+  });
+
+  it("keeps the old 8-10s shared motion-evidence budget and only extends on explicit >10s opt-in", () => {
+    expect(motionEvidenceBudgetMs(undefined)).toBe(10_000);
+    expect(motionEvidenceBudgetMs(1200)).toBe(8000);
+    expect(motionEvidenceBudgetMs(5000)).toBe(8000);
+    expect(motionEvidenceBudgetMs(30_000)).toBe(30_000);
+    expect(motionEvidenceBudgetMs(999_999)).toBe(45_000);
+  });
+
+  it("pairs the reduced observation with baseline waitStrategy/settle and reducedMotion context", async () => {
+    const scan: ScrollScan = {
+      anims: [],
+      smilSelectors: [],
+      nativeTimelines: [],
+      gsapTriggers: [],
+      gsapRegistryTotal: 0,
+      startHeight: 5000,
+      documentHeight: 5000,
+    };
+    const events: Array<Record<string, unknown>> = [];
+    let pageIndex = 0;
+    const makePage = () => {
+      const index = pageIndex++;
+      return {
+        addInitScript: async () => {},
+        goto: async (_url: string, gotoOpts: any) => {
+          events.push({ index, kind: "goto", waitUntil: gotoOpts?.waitUntil });
+        },
+        waitForTimeout: async (ms: number) => {
+          events.push({ index, kind: "wait", ms });
+        },
+        evaluate: async (fn: unknown) => {
+          const src = String(fn);
+          if (src.includes("delete g.__aww_rec_states")) return undefined;
+          if (src.includes("getAnimations")) return scan;
+          if (src.includes("const step = 450")) return { scrollRoot: null, scrollHeight: 5000, clientHeight: 1000 };
+          if (src.includes("removeMarkers") && src.includes("MAX_SIBLING_STEPS")) return 5000;
+          if (src.includes("documentElement")) return 5000;
+          return undefined;
+        },
+        close: async () => {},
+      };
+    };
+    const loader = async () => ({
+      chromium: {
+        launch: async () => ({
+          newPage: async (opts: any) => {
+            events.push({ kind: "new-page", opts });
+            return makePage();
+          },
+          close: async () => {},
+        }),
+      },
+    });
+    const result = await captureScrollCensus("https://example.com", {
+      loader,
+      motionEvidence: true,
+      timeoutMs: 30_000,
+    });
+    if ("error" in result) throw new Error(result.error);
+    const newPages = events.filter((e) => e.kind === "new-page");
+    expect(newPages).toHaveLength(2);
+    expect(newPages[0]!.opts).not.toHaveProperty("reducedMotion");
+    expect(newPages[1]!.opts).toMatchObject({ reducedMotion: "reduce" });
+    const gotos = events.filter((e) => e.kind === "goto");
+    expect(gotos.map((e) => e.waitUntil)).toEqual(["networkidle", "networkidle"]);
+    const reducedWaits = events.filter((e) => e.kind === "wait" && e.index === 1).map((e) => e.ms);
+    expect(reducedWaits).toContain(3000);
   });
 });

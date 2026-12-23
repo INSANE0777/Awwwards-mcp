@@ -22,6 +22,8 @@ export interface ReducedMotionCounts {
 export interface ReducedMotionVariantResult {
   variant: MotionVariant;
   limitations: string[];
+  /** True when the observation failed, timed out or was truncated/incomplete. */
+  truncated: boolean;
 }
 
 export interface ReducedMotionCaptureOptions {
@@ -39,9 +41,9 @@ export interface ReducedMotionCaptureOptions {
   initScriptPaths?: string[];
   /** True when the baseline itself was captured under reduced motion. */
   baselineReducedMotion?: boolean;
-  /** Bounded scroll sweep depth for the paired observation (default 4). */
+  /** Optional scroll sweep position cap; defaults to captureScrollEvidence's normal sweep. */
   maxPositions?: number;
-  /** Initial settle before the paired sweep (default 250 ms). */
+  /** Initial settle before the paired sweep (default 250 ms, clamped 0..3000). */
   settleMs?: number;
 }
 
@@ -56,7 +58,7 @@ const uniqueGaps = (gaps: MotionGapCode[]): MotionGapCode[] => Array.from(new Se
 export function summarizeReducedMotionVariant(
   baseline: ReducedMotionCounts,
   observed: ReducedMotionCounts | null,
-  opts?: { baselineReducedMotion?: boolean; failed?: boolean },
+  opts?: { baselineReducedMotion?: boolean; failed?: boolean; incomplete?: boolean },
 ): MotionVariant {
   const base: ReducedMotionCounts = {
     trackCount: count(baseline?.trackCount),
@@ -86,7 +88,7 @@ export function summarizeReducedMotionVariant(
     };
   }
 
-  if (opts?.failed || !observed) {
+  if (opts?.failed || opts?.incomplete || !observed) {
     gaps.push("verification-partial");
     return {
       kind: "reducedMotion",
@@ -183,12 +185,28 @@ function lateCleanup(promise: Promise<any>, cleanup: (value: any) => unknown): v
  * any failure or timeout degrades to `motion: "unknown"` with an honest gap
  * and limitation while respecting the overall budget and cleanup.
  */
+const FAILURE_LIMITATION_RE =
+  /failed|unavailable|timeout|timed out|cleanup|missing|error|WAAPI records capped|GSAP records capped|recorder.*truncated|recorder limitations capped/i;
+
 export async function captureReducedMotionVariant(
   opts: ReducedMotionCaptureOptions,
 ): Promise<ReducedMotionVariantResult> {
   const budget = Math.max(1000, Math.min(12_000, Math.floor(opts.timeoutMs ?? 6000)));
   const startedAt = Date.now();
-  const remaining = (): number => Math.max(200, budget - (Date.now() - startedAt));
+  const remaining = (): number => budget - (Date.now() - startedAt);
+  const stageTimeout = <T>(label: string, start: () => Promise<T> | T): Promise<T> => {
+    const left = remaining();
+    if (left <= 0) {
+      return Promise.reject(new Error(label + " timed out: budget exhausted"));
+    }
+    let promise: Promise<T>;
+    try {
+      promise = Promise.resolve(start());
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return withTimeout(promise, left, label);
+  };
   const limitations: string[] = [];
   const addLimitation = (message: unknown): void => {
     const clean = redactMotionText(String(message ?? ""), 240).trim();
@@ -199,6 +217,7 @@ export async function captureReducedMotionVariant(
     return {
       variant: summarizeReducedMotionVariant(opts.baseline, null, { failed: true }),
       limitations,
+      truncated: true,
     };
   };
 
@@ -210,6 +229,7 @@ export async function captureReducedMotionVariant(
       limitations: [
         "baseline motion evidence was already captured with prefers-reduced-motion: reduce; reduced-motion variant remains unknown",
       ],
+      truncated: false,
     };
   }
   if (!opts.url || typeof opts.url !== "string") {
@@ -223,113 +243,104 @@ export async function captureReducedMotionVariant(
     let browser = opts.browser;
     if (!browser) {
       const loader = opts.loader ?? (() => import("playwright" as string));
-      const loaded = await withTimeout(Promise.resolve().then(() => loader()), remaining(), "playwright loader");
+      const loaded = await stageTimeout("playwright loader", () => loader());
       const chromium = loaded?.chromium ?? loaded?.default?.chromium;
       if (!chromium) throw new Error("playwright chromium unavailable");
-      const launchPromise = Promise.resolve().then(() =>
-        chromium.launch(
-          opts.proxyServer
-            ? { proxy: { server: opts.proxyServer, bypass: "<-loopback>" } }
-            : {},
-        ),
-      );
+      let launchPromise: Promise<any> | null = null;
       try {
-        ownedBrowser = await withTimeout(launchPromise, remaining(), "reduced-motion browser launch");
+        ownedBrowser = await stageTimeout("reduced-motion browser launch", () => {
+          launchPromise = Promise.resolve().then(() =>
+            chromium.launch(
+              opts.proxyServer
+                ? { proxy: { server: opts.proxyServer, bypass: "<-loopback>" } }
+                : {},
+            ),
+          );
+          return launchPromise;
+        });
       } catch (err) {
-        lateCleanup(launchPromise, (lateBrowser: any) => lateBrowser?.close?.());
+        if (launchPromise) lateCleanup(launchPromise, (lateBrowser: any) => lateBrowser?.close?.());
         throw err;
       }
       browser = ownedBrowser;
     }
 
     const { width, height, ...contextOpts } = resolveViewport(opts.viewport ?? "desktop");
-    const pagePromise = Promise.resolve().then(() =>
-      browser.newPage({
-        viewport: { width, height },
-        ...contextOpts,
-        reducedMotion: "reduce" as const,
-      }),
-    );
+    let pagePromise: Promise<any> | null = null;
     try {
-      page = await withTimeout(pagePromise, remaining(), "reduced-motion page");
+      page = await stageTimeout("reduced-motion page", () => {
+        pagePromise = Promise.resolve().then(() =>
+          browser.newPage({
+            viewport: { width, height },
+            ...contextOpts,
+            reducedMotion: "reduce" as const,
+          }),
+        );
+        return pagePromise;
+      });
     } catch (err) {
-      lateCleanup(pagePromise, (latePage: any) => latePage?.close?.());
+      if (pagePromise) lateCleanup(pagePromise, (latePage: any) => latePage?.close?.());
       throw err;
     }
 
+    if (remaining() <= 0) throw new Error("reduced-motion snippet shims timed out: budget exhausted");
     try {
-      await withTimeout(
-        Promise.resolve().then(() => installSnippetShims(page)),
-        remaining(),
-        "reduced-motion snippet shims",
-      );
+      await stageTimeout("reduced-motion snippet shims", () => installSnippetShims(page));
     } catch {
       addLimitation("snippet shim install timed out in reduced-motion observation");
     }
 
-    const initPromise = Promise.resolve().then(() => installMotionRecorder(page, { cdp: true }));
+    let initPromise: Promise<any> | null = null;
     try {
-      session = await withTimeout(initPromise, remaining(), "reduced-motion recorder install");
+      session = await stageTimeout("reduced-motion recorder install", () => {
+        initPromise = Promise.resolve().then(() => installMotionRecorder(page, { cdp: true }));
+        return initPromise;
+      });
     } catch (err) {
-      lateCleanup(initPromise, (lateSession: any) => lateSession?.dispose?.());
+      if (initPromise) lateCleanup(initPromise, (lateSession: any) => lateSession?.dispose?.());
       throw err;
     }
 
     for (const path of Array.isArray(opts.initScriptPaths) ? opts.initScriptPaths.slice(0, 8) : []) {
       if (!path) continue;
+      if (remaining() <= 0) throw new Error("reduced-motion init script timed out: budget exhausted");
       try {
-        await withTimeout(
-          Promise.resolve().then(() => page.addInitScript({ path })),
-          remaining(),
-          "reduced-motion init script",
-        );
+        await stageTimeout("reduced-motion init script", () => page.addInitScript({ path }));
       } catch {
+        if (remaining() <= 0) throw new Error("reduced-motion init script timed out: budget exhausted");
         addLimitation("init script install failed in reduced-motion observation");
       }
     }
 
-    const gotoMs = Math.min(remaining(), 30_000);
-    await withTimeout(
-      Promise.resolve().then(() =>
-        page.goto(opts.url, {
-          waitUntil: opts.waitStrategy ?? "load",
-          timeout: gotoMs,
-        }),
-      ),
-      gotoMs + 500,
-      "reduced-motion navigation",
+    const gotoMs = Math.max(1, Math.min(remaining(), 30_000));
+    await stageTimeout("reduced-motion navigation", () =>
+      page.goto(opts.url, {
+        waitUntil: opts.waitStrategy ?? "load",
+        timeout: gotoMs,
+      }),
     );
-    const settleMs = Math.max(0, Math.min(2000, Math.floor(opts.settleMs ?? 250)));
+    const settleMs = Math.max(0, Math.min(3000, Math.floor(opts.settleMs ?? 250)));
     if (settleMs > 0) {
+      if (remaining() <= 0) throw new Error("reduced-motion settle timed out: budget exhausted");
       try {
-        await withTimeout(
-          Promise.resolve().then(() => page.waitForTimeout(settleMs)),
-          remaining(),
-          "reduced-motion settle",
-        );
+        await stageTimeout("reduced-motion settle", () => page.waitForTimeout(settleMs));
       } catch {
-        /* settle is best effort; the sweep still runs if the page responds */
+        if (remaining() <= 0) throw new Error("reduced-motion settle timed out: budget exhausted");
+        addLimitation("reduced-motion settle timed out; observation is partial");
       }
     }
 
-    const maxPositions = Math.max(2, Math.min(6, Math.floor(opts.maxPositions ?? 4)));
-    const scrollRaw = await withTimeout(
-      Promise.resolve().then(() =>
-        captureScrollEvidence(page, {
-          recorder: session,
-          settleMs: 60,
-          denseMs: 0,
-          maxPositions,
-        }),
-      ),
-      remaining(),
-      "reduced-motion scroll sweep",
+    const scrollRaw = await stageTimeout("reduced-motion scroll sweep", () =>
+      captureScrollEvidence(page, {
+        recorder: session,
+        settleMs: 60,
+        denseMs: 0,
+        ...(opts.maxPositions !== undefined
+          ? { maxPositions: Math.max(2, Math.min(40, Math.floor(opts.maxPositions))) }
+          : {}),
+      }),
     );
-    const runtime = await withTimeout(
-      Promise.resolve().then(() => session!.read()),
-      remaining(),
-      "reduced-motion recorder read",
-    );
+    const runtime = await stageTimeout("reduced-motion recorder read", () => session!.read());
     const cdpEvents = session?.cdp?.events ?? [];
     const graph = buildMotionEvidenceGraph({
       scroll: scrollRaw,
@@ -344,31 +355,54 @@ export async function captureReducedMotionVariant(
     if (count(opts.baseline.interactionCount) > 0) {
       addLimitation("micro interactions were not re-probed under reduced motion");
     }
-    if (scrollRaw.truncated) {
-      addLimitation("reduced-motion scroll sweep was truncated");
+    const scrollLimitations = Array.isArray(scrollRaw.limitations) ? scrollRaw.limitations : [];
+    const runtimeLimitations = Array.isArray(runtime?.limitations) ? runtime.limitations : [];
+    const failureLimitations = [...scrollLimitations, ...runtimeLimitations].filter(
+      (item): item is string => typeof item === "string" && FAILURE_LIMITATION_RE.test(item),
+    );
+    // A runtime-only truncation with zero observed motion cannot justify "none";
+    // a benign mutation cap alongside observed scroll tracks is not a failure.
+    const runtimeTruncatedWithoutMotion =
+      runtime?.truncated === true && graph.tracks.length === 0 && graph.triggers.length === 0;
+    const incomplete =
+      scrollRaw.truncated === true ||
+      runtimeTruncatedWithoutMotion ||
+      failureLimitations.length > 0;
+    if (incomplete) {
+      addLimitation("reduced-motion observation incomplete; variant reported as unknown");
+      if (scrollRaw.truncated === true) {
+        addLimitation("reduced-motion scroll sweep was truncated");
+      }
+      for (const item of failureLimitations.slice(0, 4)) addLimitation(item);
     }
     return {
-      variant: summarizeReducedMotionVariant(opts.baseline, observed),
+      variant: summarizeReducedMotionVariant(opts.baseline, observed, { incomplete }),
       limitations,
+      truncated: incomplete,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return failedResult("reduced-motion observation failed: " + message);
   } finally {
-    if (session) {
-      try {
-        await runBoundedCleanup(() => session!.dispose(), CLEANUP_MS);
-      } catch {}
-    }
-    if (page) {
-      try {
-        await runBoundedCleanup(() => page.close(), CLEANUP_MS);
-      } catch {}
-    }
-    if (ownedBrowser) {
-      try {
-        await runBoundedCleanup(() => ownedBrowser.close(), CLEANUP_MS);
-      } catch {}
+    // Parallel cleanup under one bounded timeout so cleanup cannot add 3x sequential seconds.
+    const cleanupTasks: Promise<void>[] = [];
+    if (session) cleanupTasks.push(runBoundedCleanup(() => session!.dispose(), CLEANUP_MS));
+    if (page) cleanupTasks.push(runBoundedCleanup(() => page.close(), CLEANUP_MS));
+    if (ownedBrowser) cleanupTasks.push(runBoundedCleanup(() => ownedBrowser.close(), CLEANUP_MS));
+    if (cleanupTasks.length > 0) {
+      const cleanupBudget = Math.max(50, Math.min(CLEANUP_MS, Math.max(0, remaining())));
+      let settled = false;
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, cleanupBudget);
+        timer.unref?.();
+        Promise.allSettled(cleanupTasks).then(done, done);
+      });
     }
   }
 }

@@ -693,6 +693,20 @@ function runBoundedCensusCleanup(fn: () => any, ms: number): Promise<boolean> {
   });
 }
 
+/**
+ * Shared motion-evidence budget: old 8-10s default ceiling, extended only by
+ * an explicit timeoutMs opt-in above 10s. Reduced-motion is not a separate
+ * budget; all evidence stages draw from this one deadline.
+ */
+export function motionEvidenceBudgetMs(timeoutMs?: number): number {
+  const evalTimeoutMs = Math.max(500, Math.min(timeoutMs ?? 10_000, 10_000));
+  const explicitOptIn =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 10_000
+      ? Math.min(timeoutMs, 45_000)
+      : null;
+  return explicitOptIn ?? Math.max(evalTimeoutMs, 8000);
+}
+
 export async function captureScrollCensus(
   url: string,
   opts?: {
@@ -718,8 +732,13 @@ export async function captureScrollCensus(
   let evidenceRecorder: import("./motion-recorder.js").MotionRecorderSession | null = null;
   let result: ScrollCensus | { error: string } | null = null;
   let cleanupTimedOut = false;
+  const startedAt = Date.now();
   const evalTimeoutMs = Math.max(500, Math.min(opts?.timeoutMs ?? 10_000, 10_000));
   const setupTimeoutMs = Math.max(1000, Math.min(opts?.timeoutMs ?? 5000, 5000));
+  // Motion-evidence stages share one deadline from the start of census.
+  const evidenceBudgetMs = motionEvidenceBudgetMs(opts?.timeoutMs);
+  const evidenceDeadlineAt = startedAt + evidenceBudgetMs;
+  const remainingEvidenceMs = (): number => evidenceDeadlineAt - Date.now();
   const extraEvidenceLimitations: string[] = [];
   const cleanEvidenceMessage = (message: unknown, max = 300): string =>
     redactCensusEvidenceMessage(message, max);
@@ -913,22 +932,22 @@ export async function captureScrollCensus(
         try {
           if (evidenceSetupError) throw new Error(evidenceSetupError);
           if (!evidenceModules || !evidenceRecorder) throw new Error("motion evidence modules unavailable");
-          const scrollEvidenceBudgetMs = Math.min(
-            Math.max(evalTimeoutMs, 25_000),
-            Math.max(1500, opts?.timeoutMs ?? 45_000),
-          );
+          const scrollLeftMs = remainingEvidenceMs();
+          if (scrollLeftMs <= 0) throw new Error("motion evidence deadline exceeded before scroll capture");
           partialScroll = await withCensusTimeout(
             Promise.resolve(
               evidenceModules.scroll.captureScrollEvidence(page, {
                 recorder: evidenceRecorder,
               }),
             ),
-            scrollEvidenceBudgetMs,
+            Math.max(100, scrollLeftMs),
             "scroll evidence",
           );
+          const runtimeLeftMs = remainingEvidenceMs();
+          if (runtimeLeftMs <= 0) throw new Error("motion evidence deadline exceeded before recorder read");
           const runtime = await withCensusTimeout(
             Promise.resolve(evidenceRecorder.read()),
-            Math.max(evalTimeoutMs, 3000),
+            Math.max(100, runtimeLeftMs),
             "recorder read",
           );
           const cdp = evidenceRecorder.cdp?.events ?? [];
@@ -945,8 +964,13 @@ export async function captureScrollCensus(
           }).graph;
           let variants: import("./motion-evidence.js").MotionVariant[] = [];
           const reducedLimitations: string[] = [];
+          let reducedTruncated = false;
+          const reducedLeftMs = remainingEvidenceMs();
           try {
-            const reducedBudget = Math.min(Math.max(opts?.timeoutMs ?? 6000, 2000), 6000);
+            if (reducedLeftMs < 500) {
+              throw new Error("motion evidence deadline exceeded before reduced-motion observation");
+            }
+            const reducedBudget = Math.min(reducedLeftMs, 12_000);
             const reduced = await withCensusTimeout(
               Promise.resolve(
                 evidenceModules.reduced.captureReducedMotionVariant({
@@ -958,18 +982,21 @@ export async function captureScrollCensus(
                     interactionCount: baseGraph.interactions.length,
                   },
                   ...(opts?.viewport ? { viewport: opts.viewport } : {}),
-                  ...(opts?.waitStrategy ? { waitStrategy: opts.waitStrategy } : {}),
+                  waitStrategy: opts?.waitStrategy ?? "networkidle",
+                  settleMs: 3000,
                   ...(opts?.proxyServer ? { proxyServer: opts.proxyServer } : {}),
                   ...(opts?.reducedMotion ? { baselineReducedMotion: true } : {}),
                   timeoutMs: reducedBudget,
                 }),
               ),
-              reducedBudget + 1000,
+              reducedBudget,
               "reduced motion variant",
             );
             variants = [reduced.variant];
             reducedLimitations.push(...reduced.limitations);
+            reducedTruncated = reduced.truncated === true;
           } catch (err) {
+            reducedTruncated = true;
             const rawMessage = err instanceof Error ? err.message : String(err);
             const safeMessage =
               evidenceModules.evidence.redactMotionText(rawMessage, 240) || "unknown error";
@@ -992,12 +1019,16 @@ export async function captureScrollCensus(
             cdp,
             variants,
           }).graph;
+          if (reducedTruncated) motionEvidence.truncated = true;
           for (const limitation of reducedLimitations) {
             appendEvidenceLimitation(motionEvidence, limitation);
-            if (
-              variants.some((variant) => variant.motion === "unknown") &&
-              !motionEvidence.gaps.includes("verification-partial")
-            ) {
+          }
+          if (
+            reducedTruncated ||
+            variants.some((variant) => variant.motion === "unknown") ||
+            variants.some((variant) => variant.gaps.includes("verification-partial"))
+          ) {
+            if (!motionEvidence.gaps.includes("verification-partial")) {
               motionEvidence.gaps.push("verification-partial");
             }
           }

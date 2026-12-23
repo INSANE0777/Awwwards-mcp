@@ -15,7 +15,7 @@ import {
   type MotionInteraction,
 } from "./motion-evidence.js";
 import { buildMotionEvidenceGraph } from "./motion-graph.js";
-import type { FilmstripFrame } from "./motion-macro.js";
+import { captureMacroMotion, type FilmstripFrame } from "./motion-macro.js";
 import { installMotionRecorder } from "./motion-recorder.js";
 import type { ScrollEvidenceRaw } from "./motion-scroll.js";
 import { sampleEasing } from "./motion-curves.js";
@@ -1691,7 +1691,10 @@ function compareMotionEvidenceInner(
     let labelMatches = 0;
     const msDiffs: number[] = [];
     const pxDiffs: number[] = [];
-    let timingComparable = false;
+    let refTimingUnavailable = 0;
+    let buildTimingUnavailable = 0;
+    let bothTimingUnavailable = 0;
+    let skippedTimingFields = 0;
     const sceneTiming = (scene: Record<string, any>) => ({
       startMs: finiteOrNull(scene.startMs),
       endMs: finiteOrNull(scene.endMs),
@@ -1766,9 +1769,14 @@ function compareMotionEvidenceInner(
       }
       const ta = sceneTiming(refScene);
       const tb = sceneTiming(buildScene);
+      const recordSkipped = (refValue: number | null, buildValue: number | null): void => {
+        skippedTimingFields++;
+        if (refValue === null && buildValue === null) bothTimingUnavailable++;
+        else if (refValue === null) refTimingUnavailable++;
+        else buildTimingUnavailable++;
+      };
       for (const key of ["startMs", "endMs"] as const) {
         if (ta[key] !== null && tb[key] !== null) {
-          timingComparable = true;
           const diff = boundedDiff(ta[key]!, tb[key]!, 1e6);
           msDiffs.push(diff);
           if (diff > 1) {
@@ -1781,11 +1789,12 @@ function compareMotionEvidenceInner(
               detail: `scene ${refLabel || refId || "(scene)"} ${key} differs by ${roundTo(diff, 2)}ms`,
             });
           }
+        } else {
+          recordSkipped(ta[key], tb[key]);
         }
       }
       for (const key of ["startPx", "endPx"] as const) {
         if (ta[key] !== null && tb[key] !== null) {
-          timingComparable = true;
           const diff = boundedDiff(ta[key]!, tb[key]!, 1e6);
           pxDiffs.push(diff);
           if (diff > 2) {
@@ -1798,6 +1807,8 @@ function compareMotionEvidenceInner(
               detail: `scene ${refLabel || refId || "(scene)"} ${key} differs by ${roundTo(diff, 2)}px`,
             });
           }
+        } else {
+          recordSkipped(ta[key], tb[key]);
         }
       }
     }
@@ -1814,8 +1825,25 @@ function compareMotionEvidenceInner(
         detail: `extra scene in build: ${label || "(scene)"}`,
       });
     }
-    if (matchedScenes > 0 && !timingComparable) {
-      limitations.push("Scene timing metadata was unavailable on both sides; only scene counts and labels were compared.");
+    if (refTimingUnavailable > 0) {
+      limitations.push(
+        `Scene timing metadata unavailable on the reference side for ${refTimingUnavailable} field(s); comparison skipped for those fields.`,
+      );
+    }
+    if (buildTimingUnavailable > 0) {
+      limitations.push(
+        `Scene timing metadata unavailable on the build side for ${buildTimingUnavailable} field(s); comparison skipped for those fields.`,
+      );
+    }
+    if (bothTimingUnavailable > 0) {
+      limitations.push(
+        `Scene timing metadata unavailable on both sides for ${bothTimingUnavailable} field(s); only counts and labels were compared for those fields.`,
+      );
+    }
+    if (skippedTimingFields > 0) {
+      limitations.push(
+        `Scene timing metadata skipped for ${skippedTimingFields} field(s) with missing reference or build values.`,
+      );
     }
     const meanMs = mean(msDiffs);
     const meanPx = mean(pxDiffs);
@@ -2020,6 +2048,9 @@ const MOTION_FIDELITY_LIMITS = {
   maxInteractionCandidates: 6,
   maxElements: 500,
   maxTracks: 60,
+  macroDurationMs: 1500,
+  macroTimeoutMs: 6000,
+  macroStepTimeoutMs: 8000,
   pixelThreshold: 0.1,
   maxErrorChars: 500,
   stepEvaluateTimeoutMs: 10_000,
@@ -3894,11 +3925,59 @@ export async function verifyMotionFidelity(
         } else if (recorder) {
           captureLimitations.push("CDP animation session unavailable; CDP-only animations may be missing on this side");
         }
+        let macroFields:
+          | {
+              scenes?: MotionEvidenceGraph["scenes"];
+              textAnimations?: MotionEvidenceGraph["textAnimations"];
+              visualTracks?: MotionEvidenceGraph["visualTracks"];
+            }
+          | undefined;
+        try {
+          const macroPromise = captureMacroMotion(url, {
+            durationMs: MOTION_FIDELITY_LIMITS.macroDurationMs,
+            timeoutMs: MOTION_FIDELITY_LIMITS.macroTimeoutMs,
+            ...(args.viewport ? { viewport: args.viewport } : {}),
+            ...(args.proxyServer ? { proxyServer: args.proxyServer } : {}),
+            ...(args.loader ? { loader: args.loader } : {}),
+          });
+          const primary = await withStepTimeout(
+            Promise.resolve(macroPromise),
+            MOTION_FIDELITY_LIMITS.macroStepTimeoutMs,
+            stopController.signal,
+            "macro motion capture",
+          );
+          if (primary && primary.macro) {
+            macroFields = {
+              scenes: primary.macro.scenes,
+              textAnimations: primary.macro.textAnimations,
+              visualTracks: primary.macro.visualTracks,
+            };
+            for (const limitation of primary.macro.limitations ?? []) {
+              captureLimitations.push(limitation);
+            }
+            if (primary.macro.truncated) {
+              captureLimitations.push(
+                "Macro filmstrip/text capture was truncated; visual and text comparisons may be partial.",
+              );
+            }
+          } else {
+            captureLimitations.push(
+              "Macro capture returned no filmstrip evidence; visual tracks and text animations were not captured.",
+            );
+          }
+        } catch (err) {
+          if (stopped()) throw abortError();
+          captureLimitations.push(
+            "Macro capture unavailable; visual tracks and text animations were not captured: " +
+              sanitizeMotionFidelityReason(messageOf(err)),
+          );
+        }
         const built = buildMotionEvidenceGraph({
           scroll: alignedSweepToScrollRaw(sweep),
           ...(runtime ? { runtime } : {}),
           cdp: cdpEvents,
           interactions,
+          ...(macroFields ? { macro: macroFields } : {}),
         });
         const graph = built.graph;
         for (const warning of built.warnings ?? []) captureLimitations.push(warning);

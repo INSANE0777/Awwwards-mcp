@@ -21,6 +21,7 @@ import {
   mergeMotionEvidenceGraphs,
   retainCleanupLimitation,
   sanitizeLiveError,
+  validateReducedMotionVariant,
 } from "../scripts/motion-bench/runner.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
 import { scrollRaw } from "./fixtures/motion-graph-fixture.js";
@@ -637,5 +638,166 @@ describe("mergeMotionEvidenceGraphs", () => {
     expect(mergeMotionEvidenceGraphs(null, scroll).tracks).toHaveLength(scroll.tracks.length);
     expect(mergeMotionEvidenceGraphs(scroll, null).tracks).toHaveLength(scroll.tracks.length);
     expect(mergeMotionEvidenceGraphs(null, null).tracks).toEqual([]);
+  });
+
+  it("rewrites timelineId references on colliding timeline ids and merges deduped trigger trackIds/gaps", () => {
+    const scroll = buildMotionEvidenceGraph({ scroll: scrollRaw() }).graph;
+    const baseTrigger = scroll.triggers[0]!;
+    const baseTrack = scroll.tracks[0]!;
+    scroll.timelines = [{ id: "timeline-1", triggerIds: [baseTrigger.id], positionMs: 0, staggerMs: null }];
+    baseTrack.timelineId = "timeline-1";
+    baseTrigger.timelineId = "timeline-1";
+
+    const raw = scrollRaw();
+    raw.tracks.push({
+      ...raw.tracks[0]!,
+      selector: "html>body>aside:nth-of-type(1)",
+      startPx: 0,
+      endPx: 200,
+      channels: [{ property: "opacity", samples: [{ y: 0, value: "1" }, { y: 200, value: "0" }] }],
+    });
+    const overlay = buildMotionEvidenceGraph({ scroll: raw }).graph;
+    const overlayBaseTrack = overlay.tracks.find((t) => t.selector === baseTrack.selector)!;
+    const overlayExtraTrack = overlay.tracks.find((t) => t.selector === "html>body>aside:nth-of-type(1)")!;
+    const overlayBaseTrigger = overlay.triggers.find((t) => t.selector === baseTrigger.selector)!;
+    const overlayExtraTrigger = overlay.triggers.find((t) => t.selector === "html>body>aside:nth-of-type(1)")!;
+    // Real id collision on a different selector exercises the track id remap branch.
+    overlayExtraTrack.id = baseTrack.id;
+    overlayExtraTrack.timelineId = "timeline-1";
+    overlayExtraTrigger.id = "trigger-extra";
+    overlayExtraTrigger.timelineId = "timeline-1";
+    overlayExtraTrigger.trackIds = [baseTrack.id];
+    overlay.timelines = [{ id: "timeline-1", triggerIds: ["trigger-extra"], positionMs: 50, staggerMs: null }];
+    // Deduped trigger (same key as base trigger) contributes an extra trackId and gap.
+    overlayBaseTrigger.trackIds = [baseTrack.id];
+    overlayBaseTrigger.gaps = ["unmeasured-duration"];
+
+    const merged = mergeMotionEvidenceGraphs(scroll, overlay);
+    const baseTimeline = merged.timelines.find((t) => t.id === "timeline-1")!;
+    const renamedTimeline = merged.timelines.find((t) => t.id === "timeline-1-m2")!;
+    expect(baseTimeline).toBeTruthy();
+    expect(renamedTimeline).toBeTruthy();
+    expect(renamedTimeline.triggerIds).toEqual(["trigger-extra"]);
+    const remappedId = `${baseTrack.id}-m2`;
+    const mergedExtraTrack = merged.tracks.find((t) => t.id === remappedId)!;
+    const mergedExtraTrigger = merged.triggers.find((t) => t.id === "trigger-extra")!;
+    expect(mergedExtraTrack.selector).toBe("html>body>aside:nth-of-type(1)");
+    expect(mergedExtraTrack.timelineId).toBe("timeline-1-m2");
+    expect(mergedExtraTrigger.timelineId).toBe("timeline-1-m2");
+    expect(mergedExtraTrigger.trackIds).toEqual([remappedId]);
+    expect(merged.tracks.find((t) => t.selector === baseTrack.selector)!.timelineId).toBe("timeline-1");
+    // Deduped trigger keeps the base track and gains the overlay trackId + gap.
+    const mergedBaseTrigger = merged.triggers.find((t) => t.selector === baseTrigger.selector && t.id === baseTrigger.id)!;
+    expect(mergedBaseTrigger.trackIds).toEqual(expect.arrayContaining([baseTrack.id, remappedId]));
+    expect(mergedBaseTrigger.gaps).toContain("unmeasured-duration");
+  });
+
+  it("prunes dangling graph references and timelineIds after normalization caps", () => {
+    const raw = scrollRaw();
+    raw.tracks = Array.from({ length: 60 }, (_, i) => ({
+      ...raw.tracks[0]!,
+      selector: `html>body>section:nth-of-type(${i + 1})`,
+      startPx: i * 10,
+      endPx: i * 10 + 50,
+    }));
+    const base = buildMotionEvidenceGraph({ scroll: raw }).graph;
+    base.timelines = [{ id: "timeline-keep", triggerIds: [base.triggers[0]!.id], positionMs: 0, staggerMs: null }];
+    base.tracks.forEach((track, i) => {
+      if (i === 0) track.timelineId = "timeline-keep";
+      if (i === 1) track.timelineId = "timeline-ghost";
+    });
+    const extraRaw = scrollRaw();
+    extraRaw.tracks = Array.from({ length: 5 }, (_, i) => ({
+      ...extraRaw.tracks[0]!,
+      selector: `html>body>article:nth-of-type(${i + 1})`,
+      startPx: 0,
+      endPx: 50,
+    }));
+    const overlay = buildMotionEvidenceGraph({ scroll: extraRaw }).graph;
+    const merged = mergeMotionEvidenceGraphs(base, overlay);
+    expect(merged.tracks.length).toBeLessThanOrEqual(60);
+    const triggerIds = new Set(merged.triggers.map((t) => t.id));
+    const trackIds = new Set(merged.tracks.map((t) => t.id));
+    const timelineIds = new Set(merged.timelines.map((t) => t.id));
+    for (const scene of merged.scenes) {
+      for (const id of scene.triggerIds) expect(triggerIds.has(id)).toBe(true);
+      for (const id of scene.trackIds) expect(trackIds.has(id)).toBe(true);
+    }
+    for (const timeline of merged.timelines) {
+      for (const id of timeline.triggerIds) expect(triggerIds.has(id)).toBe(true);
+    }
+    for (const track of merged.tracks) {
+      if (track.timelineId) expect(timelineIds.has(track.timelineId)).toBe(true);
+    }
+    for (const trigger of merged.triggers) {
+      if (trigger.timelineId) expect(timelineIds.has(trigger.timelineId)).toBe(true);
+    }
+    expect(merged.tracks.find((t) => t.timelineId === "timeline-ghost")).toBeUndefined();
+  });
+
+  it("merges micro interactions into a scroll graph without dropping either side", () => {
+    const scroll = buildMotionEvidenceGraph({ scroll: scrollRaw() }).graph;
+    const micro = buildMotionEvidenceGraph({
+      interactions: [{
+        id: "i1",
+        triggerSelector: "#btn",
+        action: "click",
+        targetSelector: "#btn",
+        mechanism: "css-transition",
+        states: [
+          { name: "rest", styles: { opacity: "1" }, attrs: {}, timestampMs: 0 },
+          { name: "settled", styles: { opacity: "0.5" }, attrs: {}, timestampMs: 200 },
+        ],
+        channels: [],
+        timing: { durationMs: 200, delayMs: 0, staggerMs: null, iterations: null, direction: null, fill: null, easing: { raw: "ease-out", normalized: "ease-out", source: "exact", fitError: 0 } },
+        reverse: true,
+        provenance: "runtime-api",
+        confidence: 1,
+        gaps: [],
+      }],
+    }).graph;
+    const merged = mergeMotionEvidenceGraphs(scroll, micro);
+    expect(merged.tracks).toHaveLength(scroll.tracks.length);
+    expect(merged.triggers).toHaveLength(scroll.triggers.length);
+    expect(merged.interactions).toHaveLength(1);
+    expect(merged.interactions[0]!.triggerSelector).toBe("#btn");
+  });
+
+  it("validates expected reduced-motion variants and fails mismatches", () => {
+    const failures: string[] = [];
+    validateReducedMotionVariant(
+      "none",
+      {
+        kind: "reducedMotion",
+        value: "prefers-reduced-motion: reduce",
+        motion: "same",
+        trackCount: 1,
+        triggerCount: 1,
+        interactionCount: 0,
+        gaps: ["reduced-motion-absent"],
+      },
+      failures,
+    );
+    expect(failures.join(" ")).toMatch(/same != expected none/);
+
+    const ok: string[] = [];
+    validateReducedMotionVariant(
+      "none",
+      {
+        kind: "reducedMotion",
+        value: "prefers-reduced-motion: reduce",
+        motion: "none",
+        trackCount: 0,
+        triggerCount: 0,
+        interactionCount: 0,
+        gaps: [],
+      },
+      ok,
+    );
+    expect(ok).toEqual([]);
+
+    const missing: string[] = [];
+    validateReducedMotionVariant("reduced", null, missing);
+    expect(missing.join(" ")).toMatch(/missing/i);
   });
 });

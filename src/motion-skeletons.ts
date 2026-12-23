@@ -359,6 +359,38 @@ interface MicroSynthesisBundle {
   needsGsap: boolean;
 }
 
+const REDUCE_MEDIA_MARKER = "@media (prefers-reduced-motion: reduce)";
+
+const stripReducedMotionBlocks = (css: string): string => {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const idx = css.indexOf(REDUCE_MEDIA_MARKER, i);
+    if (idx === -1) {
+      out += css.slice(i);
+      break;
+    }
+    out += css.slice(i, idx);
+    let j = idx + REDUCE_MEDIA_MARKER.length;
+    while (j < css.length && /\s/.test(css[j]!)) j++;
+    if (css[j] === "{") {
+      let depth = 1;
+      j++;
+      while (j < css.length && depth > 0) {
+        if (css[j] === "{") depth++;
+        else if (css[j] === "}") depth--;
+        j++;
+      }
+      i = j;
+      while (i < css.length && (css[i] === "\n" || css[i] === "\r")) i++;
+    } else {
+      out += REDUCE_MEDIA_MARKER;
+      i = idx + REDUCE_MEDIA_MARKER.length;
+    }
+  }
+  return out.trim();
+};
+
 const synthesizeManifestMicro = (manifest: MotionManifest): MicroSynthesisBundle => {
   const interactions = manifest.evidence?.interactions;
   if (!Array.isArray(interactions) || interactions.length === 0) {
@@ -368,12 +400,14 @@ const synthesizeManifestMicro = (manifest: MotionManifest): MicroSynthesisBundle
   const jsParts: string[] = [];
   const seenCss = new Set<string>();
   const seenJs = new Set<string>();
+  let needsGsap = false;
   const bounded = interactions.slice(0, MOTION_EVIDENCE_LIMITS.maxInteractions);
   for (const interaction of bounded) {
     try {
       const out = synthesizeMicroInteraction(interaction);
       if (!out) continue;
-      const css = out.css.trim();
+      if (out.target === "gsap") needsGsap = true;
+      const css = stripReducedMotionBlocks(out.css);
       if (css && !seenCss.has(css)) {
         seenCss.add(css);
         cssParts.push(css);
@@ -387,14 +421,13 @@ const synthesizeManifestMicro = (manifest: MotionManifest): MicroSynthesisBundle
       /* malformed interactions are skipped; skeleton emission never throws */
     }
   }
-  if (cssParts.length === 0 || !cssParts.some((part) => part.includes("prefers-reduced-motion: reduce"))) {
-    const reduced = renderMicroReducedMotionCss(bounded);
-    if (reduced) cssParts.push(reduced);
-  }
+  // One deduped reduced-motion block for all synthesized interaction selectors.
+  const reduced = renderMicroReducedMotionCss(bounded);
+  if (reduced) cssParts.push(reduced);
   return {
     css: cssParts.join("\n\n"),
     js: jsParts,
-    needsGsap: jsParts.some((js) => /\bgsap\b/.test(js)),
+    needsGsap,
   };
 };
 
@@ -617,19 +650,31 @@ const webRegistry = (
   const imports = sections
     .map((s) => `import { init${s.component} } from "./section${sectionNN(s)}.js";`)
     .join("\n");
-  const microImport = hasMicroJs
-    ? 'import { initMicroInteractions } from "./motion.interactions.js";\n'
-    : "";
   const allInits = [
     ...sections.map((s) => `init${s.component}`),
     ...(hasMicroJs ? ["initMicroInteractions"] : []),
   ];
   const sectionList = ["initPageMotion", ...allInits].join(", ");
   const cssImport = includeCssImport ? 'import "./motion.initial.css";\n' : "";
+  if (!hasMicroJs) {
+    // Legacy byte-stable template when no micro interactions are emitted.
+    return `// Ordered registry: page motion first, then sections in document order; each returns a cleanup.
+${cssImport}import { initPageMotion } from "./page.js";
+${imports}
+
+const SECTIONS = [${sectionList}];
+
+export function initAnimations() {
+  const cleanups = SECTIONS.map((init) => init());
+  return () => cleanups.forEach((cleanup) => cleanup());
+}
+`;
+  }
+  const microImport = 'import { initMicroInteractions } from "./motion.interactions.js";\n';
+  const importBlock = imports ? `${imports}\n${microImport}` : microImport;
   return `// Ordered registry: page motion first, then sections in document order; each returns a cleanup.
 ${cssImport}import { initPageMotion } from "./page.js";
-${imports}${imports ? "\n" : ""}${microImport}
-
+${importBlock}
 const SECTIONS = [${sectionList}];
 
 export function initAnimations() {
@@ -670,6 +715,4 @@ export const motionHasTriggers = (manifest: MotionManifest): boolean =>
   manifest.pageTriggers.length > 0 || manifest.sections.some((s) => s.triggers.length > 0);
 
 export const motionNeedsGsap = (manifest: MotionManifest): boolean =>
-  motionHasTriggers(manifest) ||
-  (manifest.evidence?.interactions?.length ?? 0) > 0 ||
-  synthesizeManifestMicro(manifest).needsGsap;
+  motionHasTriggers(manifest) || synthesizeManifestMicro(manifest).needsGsap;
