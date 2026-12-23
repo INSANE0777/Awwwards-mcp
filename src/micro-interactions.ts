@@ -701,6 +701,18 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     return !hasWanted || wanted[action] === true;
   }
   const pressExplicit = hasWanted && wanted["press"] === true;
+  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let secretContainerSource = "";
+  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+    const secretBody =
+      "(?:[^\\[\\]{}\"']|" +
+      secretStringSource +
+      (secretContainerSource ? "|" + secretContainerSource : "") +
+      ")*";
+    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+  }
+  const secretValueSource =
+    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -728,13 +740,13 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       const PROSE_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
         "gi",
       );
       const KV_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
         "gi",
       );
       const stripTail = function (v: string): string {
@@ -763,7 +775,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -771,7 +783,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -787,6 +799,9 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
+      s = s.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`)]*[@?#/\\]))[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
@@ -1600,6 +1615,18 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
   const KEY_ATTR = "data-__mkey";
   const maxDesc = Math.max(0, Math.min(24, Math.floor(Number(arg && arg.maxDescendants) || 24)));
   const MAX_SCAN = 120;
+  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let secretContainerSource = "";
+  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+    const secretBody =
+      "(?:[^\\[\\]{}\"']|" +
+      secretStringSource +
+      (secretContainerSource ? "|" + secretContainerSource : "") +
+      ")*";
+    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+  }
+  const secretValueSource =
+    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -1627,13 +1654,13 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       const PROSE_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
         "gi",
       );
       const KV_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
         "gi",
       );
       const stripTail = function (v: string): string {
@@ -1662,7 +1689,7 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -1670,7 +1697,7 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -1686,6 +1713,9 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
+      s = s.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`)]*[@?#/\\]))[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
@@ -2146,6 +2176,18 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     Math.min(1200, Math.floor(Number(arg && arg.maxDurationMs) || 1200)),
   );
   const maxDesc = Math.max(0, Math.min(24, Math.floor(Number(arg && arg.maxDescendants) || 24)));
+  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let secretContainerSource = "";
+  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+    const secretBody =
+      "(?:[^\\[\\]{}\"']|" +
+      secretStringSource +
+      (secretContainerSource ? "|" + secretContainerSource : "") +
+      ")*";
+    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+  }
+  const secretValueSource =
+    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -2173,13 +2215,13 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       const PROSE_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
         "gi",
       );
       const KV_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
         "gi",
       );
       const stripTail = function (v: string): string {
@@ -2208,7 +2250,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -2216,7 +2258,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -2232,6 +2274,9 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
+      s = s.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`)]*[@?#/\\]))[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
@@ -2907,6 +2952,18 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
   const doc = g.document;
   const out: any[] = [];
   let truncated = false;
+  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let secretContainerSource = "";
+  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+    const secretBody =
+      "(?:[^\\[\\]{}\"']|" +
+      secretStringSource +
+      (secretContainerSource ? "|" + secretContainerSource : "") +
+      ")*";
+    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+  }
+  const secretValueSource =
+    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -2934,13 +2991,13 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
       const PROSE_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
         "gi",
       );
       const KV_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
         "gi",
       );
       const stripTail = function (v: string): string {
@@ -2969,7 +3026,7 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -2977,7 +3034,7 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -2993,6 +3050,9 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
+      s = s.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`)]*[@?#/\\]))[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
@@ -3204,6 +3264,18 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
     html: {},
   };
   const ATTRS = ["class", "data-state", "aria-expanded", "aria-hidden", "style"];
+  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let secretContainerSource = "";
+  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+    const secretBody =
+      "(?:[^\\[\\]{}\"']|" +
+      secretStringSource +
+      (secretContainerSource ? "|" + secretContainerSource : "") +
+      ")*";
+    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+  }
+  const secretValueSource =
+    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -3231,13 +3303,13 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
       const PROSE_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
         "gi",
       );
       const KV_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
         "gi",
       );
       const stripTail = function (v: string): string {
@@ -3266,7 +3338,7 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -3274,7 +3346,7 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -3290,6 +3362,9 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
+      s = s.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`)]*[@?#/\\]))[^\s"'<>`)]*/gi, function (m: string): string {
+        return redactUrlToken(m);
+      });
       s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });

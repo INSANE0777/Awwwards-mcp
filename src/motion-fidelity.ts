@@ -2392,10 +2392,22 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
         return scheme[1].toLowerCase() + ":";
       }
-      let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+      let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
       out = out.replace(/[?#][\s\S]*$/, "");
       return out;
     };
+    const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+    let secretContainerSource = "";
+    for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+      const secretBody =
+        "(?:[^\\[\\]{}\"']|" +
+        secretStringSource +
+        (secretContainerSource ? "|" + secretContainerSource : "") +
+        ")*";
+      secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+    }
+    const secretValueSource =
+      "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
     const scrubValue = function (value: any): string {
       let text = String(value == null ? "" : value);
       const SECRET_KEY_SOURCE =
@@ -2421,13 +2433,13 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       const PROSE_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
         "gi",
       );
       const KV_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
         "gi",
       );
       text = text.replace(/data:[^\s"'<>)]*/gi, function (m: string): string {
@@ -2440,7 +2452,7 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       ): string {
         return "url(" + scrubUrlToken(inner) + ")";
       });
-      text = text.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2})[^\s"'<>)]*/gi, function (
+      text = text.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>)]*[@?#/\\]))[^\s"'<>)]*/gi, function (
         m: string,
       ): string {
         return scrubUrlToken(m);
@@ -2947,9 +2959,11 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
       if (/^(?:blob|filesystem|view-source|data):/i.test(rest.trim())) {
         return scheme + ":" + scrubUrlToken(rest.trim());
       }
-      const httpIdx = rest.search(/https?:(?:\/\/|[\\/]{1,2})/i);
+      const httpIdx = rest.search(
+        /(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))/i,
+      );
       const inner = httpIdx >= 0 ? rest.slice(httpIdx) : rest;
-      return scheme + ":" + inner.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1").replace(/[?#][\s\S]*$/, "");
+      return scheme + ":" + inner.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1").replace(/[?#][\s\S]*$/, "");
     }
     if (/^(javascript|vbscript|mailto|tel|urn):/i.test(text)) {
       return text.slice(0, text.indexOf(":")).toLowerCase() + ":";
@@ -2958,10 +2972,22 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
       return scheme[1].toLowerCase() + ":";
     }
-    let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+    let out = text.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
     out = out.replace(/[?#][\s\S]*$/, "");
     return out;
   };
+  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let secretContainerSource = "";
+  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+    const secretBody =
+      "(?:[^\\[\\]{}\"']|" +
+      secretStringSource +
+      (secretContainerSource ? "|" + secretContainerSource : "") +
+      ")*";
+    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+  }
+  const secretValueSource =
+    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   const scrubValue = function (value: any): string {
     let text = String(value == null ? "" : value);
     const SECRET_KEY_SOURCE =
@@ -2987,13 +3013,13 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     const PROSE_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
       "gi",
     );
     const KV_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
       "gi",
     );
     text = text.replace(/data:[^\s"'<>)]*/gi, function (m: string): string {
@@ -3006,7 +3032,7 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     ): string {
       return "url(" + scrubUrlToken(inner) + ")";
     });
-    text = text.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2})[^\s"'<>)]*/gi, function (
+    text = text.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>)]*[@?#/\\]))[^\s"'<>)]*/gi, function (
       m: string,
     ): string {
       return scrubUrlToken(m);

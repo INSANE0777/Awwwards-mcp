@@ -519,7 +519,7 @@ function sceneErrorResult(reason: string): Scene3dVerifyResult {
 // contract in a linear scan: credentials, query, hash and data payloads are
 // stripped from the FULL string before any length cap.
 const EVIDENCE_URL_START =
-  /(?:[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/|\\\\)/i;
+  /(?:(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))|[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*@))|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|[\\/]{2})/i;
 const EVIDENCE_NETWORK_SCHEMES = new Set(["http", "https", "ftp", "ws", "wss", "file"]);
 
 function trimEvidenceUrlInput(value: unknown): string {
@@ -530,7 +530,7 @@ function trimEvidenceUrlInput(value: unknown): string {
 
 function redactBareEvidenceUrl(value: string): string {
   let out = value.replace(/[?#][\s\S]*$/, "");
-  out = out.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+  out = out.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
   return out;
 }
 
@@ -540,9 +540,11 @@ function redactOpaqueEvidenceUrl(scheme: string, rest: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)) {
     return `${scheme}:${redactEvidenceUrl(body)}`;
   }
-  const httpIndex = body.search(/https?:(?:\/\/|[\\/]{1,2})/i);
+  const httpIndex = body.search(
+    /(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))/i,
+  );
   if (httpIndex !== -1) return `${scheme}:${redactEvidenceUrl(body.slice(httpIndex))}`;
-  const cleaned = redactBareEvidenceUrl(body).replace(/^[^/@\s]+@/, "");
+  const cleaned = redactBareEvidenceUrl(body.replace(/^[^/@\s]+@/, ""));
   return `${scheme}:${cleaned}`;
 }
 
@@ -680,16 +682,34 @@ const EVIDENCE_BEARER_RE =
   /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const EVIDENCE_BASIC_RE =
   /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+function buildEvidenceSecretValueSource(): string {
+  const stringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let containerSource = "";
+  for (let depth = 0; depth < 4; depth++) {
+    const body =
+      "(?:[^\\[\\]{}\"']|" +
+      stringSource +
+      (containerSource ? "|" + containerSource : "") +
+      ")*";
+    containerSource = "(?:\\{" + body + "\\}|\\[" + body + "\\])";
+  }
+  return "(?:\\[redacted\\]|" + stringSource + "|" + containerSource + "|[^\\s,;}\\]<>\"']+)";
+}
+const EVIDENCE_SECRET_VALUE_SOURCE = buildEvidenceSecretValueSource();
 const EVIDENCE_SECRET_PROSE_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     EVIDENCE_SECRET_KEY_SOURCE +
-    ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+    ")\\2(\\s+(?:is|are|was|were)\\s+)(" +
+    EVIDENCE_SECRET_VALUE_SOURCE +
+    ")",
   "gi",
 );
 const EVIDENCE_SECRET_KV_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     EVIDENCE_SECRET_KEY_SOURCE +
-    ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+    ")\\2(\\s*[:=]\\s*)(" +
+    EVIDENCE_SECRET_VALUE_SOURCE +
+    ")",
   "gi",
 );
 

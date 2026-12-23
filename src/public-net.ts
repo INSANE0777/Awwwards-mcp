@@ -48,7 +48,7 @@ function trimUrlInput(value: unknown): string {
 
 function redactBareUrl(value: string): string {
   let out = value.replace(/[?#][\s\S]*$/, "");
-  out = out.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
+  out = out.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
   return out;
 }
 
@@ -58,11 +58,13 @@ function redactOpaqueUrl(scheme: string, rest: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)) {
     return `${scheme}:${redactUrl(body)}`;
   }
-  const httpIndex = body.search(/https?:\/\//i);
+  const httpIndex = body.search(
+    /(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))/i,
+  );
   if (httpIndex !== -1) {
     return `${scheme}:${redactUrl(body.slice(httpIndex))}`;
   }
-  const cleaned = redactBareUrl(body).replace(/^[^/@\s]+@/, "");
+  const cleaned = redactBareUrl(body.replace(/^[^/@\s]+@/, ""));
   return `${scheme}:${cleaned}`;
 }
 
@@ -102,7 +104,8 @@ export function redactUrl(value: string): string {
   }
 }
 
-const URL_START_RE = /(?:[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/|\\\\)/i;
+const URL_START_RE =
+  /(?:(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))|[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*@))|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|[\\/]{2})/i;
 
 function findDataUrlEnd(text: string, start: number): number {
   const len = text.length;

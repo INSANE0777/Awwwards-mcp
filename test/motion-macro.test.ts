@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { redactMotionText } from "../src/motion-evidence.js";
 import {
@@ -173,6 +175,27 @@ it("scrubs headers, bearer/basic, prose, key/value, JSON pairs and opaque scheme
   const data = redactMotionText("see data:text/plain,DATASECRET now");
   expect(data).toContain("data:text/plain");
   expect(data).not.toContain("DATASECRET");
+  for (const probe of [
+    String.raw`\/user:pass@host.test/a?token=SECRET`,
+    String.raw`/\user:pass@host.test/b?token=SECRET`,
+    "http:user:pass@host.test/c?token=SECRET",
+    "https:user:pass@host.test/d?token=SECRET",
+    "ftp:user:pass@host.test/e?token=SECRET",
+    "wss:user:pass@host.test/f?token=SECRET",
+  ]) {
+    const out = redactMotionText(`see ${probe} now`);
+    expect(out, probe).not.toMatch(/user:pass|token=|SECRET/);
+    expect(out, probe).toContain("host.test/");
+  }
+  const longNested = "Z".repeat(100) + "MACRO_NEST_TAIL";
+  for (const container of [
+    `{"token":["${longNested}"]}`,
+    `{"password":{"value":"${longNested}"}}`,
+  ]) {
+    const out = redactMotionText(`pre ${container} post`, 400);
+    expect(out, container).not.toMatch(/MACRO_NEST_TAIL|ZZZZZZZZZZ/);
+    expect(out, container).toContain("[redacted]");
+  }
 
   const animations = inferTextAnimations([
     { selector: "#t", atMs: 0, text: "Authorization: Bearer sk-live-SECRET123" },
@@ -372,6 +395,33 @@ it("marks unexpected setup failures partial and closes the browser", async () =>
   expect(graph.gaps).toContain("budget-truncated");
   expect(graph.limitations.some((item) => item.includes("newPage boom"))).toBe(true);
 });
+
+it("resolves a hanging loader timeout in a standalone process instead of exiting unsettled", () => {
+  const cwd = join(__dirname, "..");
+  const script = `
+    import { captureMacroMotion } from "./src/motion-macro.ts";
+    const started = Date.now();
+    const loader = () => new Promise(() => {});
+    const { macro } = await captureMacroMotion("http://example.invalid", {
+      loader,
+      durationMs: 10,
+      timeoutMs: 1000,
+    });
+    console.log(JSON.stringify({ truncated: macro.truncated, elapsed: Date.now() - started }));
+  `;
+  const res = spawnSync(
+    process.execPath,
+    ["--import", "tsx", "--input-type=module", "--eval", script],
+    { cwd, encoding: "utf8", timeout: 15_000 },
+  );
+  expect(res.error).toBeUndefined();
+  expect(res.status).toBe(0);
+  expect(res.stderr).not.toMatch(/unsettled top-level await/i);
+  const line = (res.stdout || "").trim().split(/\r?\n/).pop() || "";
+  const parsed = JSON.parse(line) as { truncated: boolean; elapsed: number };
+  expect(parsed.truncated).toBe(true);
+  expect(parsed.elapsed).toBeLessThan(6000);
+}, 20_000);
 
 it("bounds a hanging newPage setup by timeoutMs and closes the browser", async () => {
   let closed = false;

@@ -91,6 +91,45 @@ describe("motion evidence redaction", () => {
     expect(redactMotionText("pre Basic abc_def== post")).toBe("pre Basic [redacted] post");
   });
 
+  it("redacts mixed-slash, slashless authority and nested JSON container secrets", () => {
+    const probes = [
+      "\\/user:pass@host.test/a?token=SECRET",
+      "/\\user:pass@host.test/a?token=SECRET",
+      "http:user:pass@host.test/a?token=SECRET",
+      "https:user:pass@host.test/a?token=SECRET",
+      "ftp:user:pass@host.test/a?token=SECRET",
+      "wss:user:pass@host.test/a?token=SECRET",
+      "http:host.test/q?token=SECRET",
+      "https:host.test/r?token=SECRET",
+    ];
+    for (const probe of probes) {
+      const text = redactMotionText(`see ${probe} now`);
+      expect(text, probe).not.toMatch(/user:pass|token=|SECRET/i);
+      expect(text, probe).toContain("host.test/");
+      const style = redactMotionStyle(`background: url("${probe}")`);
+      expect(style, probe).not.toMatch(/user:pass|token=|SECRET/i);
+      const label = redactMotionLabel(probe);
+      expect(label, probe).not.toMatch(/user:pass|token=|SECRET/i);
+    }
+
+    const long1 = "Z".repeat(100) + "NESTED_TAIL_1";
+    const long2 = "Q".repeat(100) + "NESTED_TAIL_2";
+    const containers = [
+      `{"token":["${long1}"]}`,
+      `{"password":{"value":"${long2}"}}`,
+      `{"password":{"nested":{"value":"${long1}"}}}`,
+      `{"token":["ok","${long1}","${long2}"]}`,
+    ];
+    for (const value of containers) {
+      const text = redactMotionText(`pre ${value} post`, 400);
+      expect(text, value).not.toMatch(/NESTED_TAIL|ZZZZZZZZZZ|QQQQQQQQQQ/);
+      expect(text, value).toContain("[redacted]");
+      const style = redactMotionStyle(`color: ${value}`, 400);
+      expect(style, value).not.toMatch(/NESTED_TAIL|ZZZZZZZZZZ|QQQQQQQQQQ/);
+      expect(style, value).toContain("[redacted]");
+    }
+  });
+
   it("redacts full strings before clipping at a boundary that would split userinfo", () => {
     const user = "u".repeat(80);
     const pass = "p".repeat(80);

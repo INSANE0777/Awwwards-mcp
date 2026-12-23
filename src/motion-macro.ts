@@ -921,16 +921,28 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
     const BASIC_RE =
       /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+    const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+    let secretContainerSource = "";
+    for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
+      const secretBody =
+        "(?:[^\\[\\]{}\"']|" +
+        secretStringSource +
+        (secretContainerSource ? "|" + secretContainerSource : "") +
+        ")*";
+      secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
+    }
+    const secretValueSource =
+      "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
     const SECRET_PROSE_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
       "gi",
     );
     const SECRET_KV_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
       "gi",
     );
 
@@ -1006,7 +1018,7 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       } catch {}
       try {
         text = text.replace(
-          /\b(https?):(\/\/|[\\/]{1,2})[^\s"'<>`]+/gi,
+          /\b(https?|wss?|ftp|file):(\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))[^\s"'<>`]+/gi,
           function (match: string, scheme: string, sep: string) {
             let host = match.slice(scheme.length + 1 + sep.length);
             const at = host.lastIndexOf("@");
@@ -1979,7 +1991,6 @@ function withTimeout<T>(
     const timer = setTimeout(() => {
       finish(() => reject(new Error(label + " timed out")));
     }, Math.max(1, ms));
-    timer.unref?.();
     cleanups.push(() => clearTimeout(timer));
     if (signal) {
       const onAbort = () => finish(() => reject(new Error("macro motion capture cancelled")));

@@ -687,6 +687,55 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
     }
   });
 
+  it("scrubs mixed-slash, slashless authority and nested container secrets before capping", () => {
+    const g = globalThis as any;
+    const saved = { document: g.document, getComputedStyle: g.getComputedStyle, __name: g.__name };
+    const long1 = "Z".repeat(120) + "NEST_TAIL_1";
+    const long2 = "Q".repeat(120) + "NEST_TAIL_2";
+    const styles: Record<string, string> = {
+      "background-image": 'url("http:user:pass@host.test/a?token=SECRET")',
+      "box-shadow": `0 0 1px ${String.raw`\/user:pass@host.test/b?token=SECRET`}`,
+      color: `{"token":["${long1}"]}`,
+      filter: `{"password":{"value":"${long2}"}}`,
+    };
+    const attrs: Record<string, string> = {
+      class: String.raw`/\user:pass@host.test/c?token=SECRET`,
+      "data-state": "https:user:pass@host.test/d?token=SECRET",
+    };
+    try {
+      g.__name = typeof g.__name === "function" ? g.__name : (target: any) => target;
+      g.document = {
+        querySelector: () => ({ getAttribute: (name: string) => attrs[name] ?? null }),
+      };
+      g.getComputedStyle = () => ({ getPropertyValue: (prop: string) => styles[prop] ?? "" });
+      const snap = (INTERACTION_SNAPSHOT_SNIPPET as any)({ selector: "button" });
+      const blob = JSON.stringify(snap);
+      for (const secret of [
+        "user:pass",
+        "SECRET",
+        "token=",
+        "NEST_TAIL",
+        "ZZZZZZZZZZ",
+        "QQQQQQQQQQ",
+      ]) {
+        expect(blob, secret).not.toContain(secret);
+      }
+      expect(blob).toContain("[redacted]");
+      expect(snap.styles["background-image"]).toContain("host.test/a");
+      expect(snap.attrs.class).toContain("host.test/c");
+      for (const value of Object.values(snap.styles) as string[]) {
+        expect(value.length).toBeLessThanOrEqual(160);
+      }
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
+
   it("scrubs headers, compound keys, JSON secrets and opaque schemes before the 160-char cap", () => {
     const g = globalThis as any;
     const saved = { document: g.document, getComputedStyle: g.getComputedStyle, __name: g.__name };
@@ -906,10 +955,16 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
         querySelectorAll: () => [el],
       };
       g.getComputedStyle = () => ({
-        getPropertyValue: (prop: string) =>
-          prop === "color"
-            ? `{"token":"${"Z".repeat(220)}TAIL_SECRET","v":"${g.scrollY > 0 ? "b" : "a"}"}`
-            : "",
+        getPropertyValue: (prop: string) => {
+          const suffix = g.scrollY > 0 ? "b" : "a";
+          if (prop === "color") {
+            return `{"token":["${"Z".repeat(220)}TAIL_SECRET"],"v":"${suffix}"}`;
+          }
+          if (prop === "filter") {
+            return `{"password":{"value":"${"W".repeat(220)}W_TAIL"},"v":"${suffix}"}`;
+          }
+          return "";
+        },
       });
       const raw = await (ALIGNED_SWEEP_SNIPPET as any)({
         fractions: [0, 1],
@@ -925,18 +980,18 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
       }
       expect(values.length).toBeGreaterThan(0);
       const rawBlob = JSON.stringify(raw);
-      expect(rawBlob).not.toMatch(/Z{20}|TAIL_SECRET/);
+      expect(rawBlob).not.toMatch(/Z{20}|TAIL_SECRET|W{20}|W_TAIL/);
       expect(values.every((v) => v.length <= 160)).toBe(true);
-      expect(values.some((v) => v.includes('"token":"[redacted]"'))).toBe(true);
+      expect(values.some((v) => v.includes('"token":[redacted]'))).toBe(true);
+      expect(values.some((v) => v.includes('"password":[redacted]'))).toBe(true);
 
-      const longSecret = '{"token":"' + "Q".repeat(220) + 'SANITIZE_TAIL"}';
       const sweep = sanitizeAlignedSweep({
         maxScrollPx: 100,
         fractions: [0, 1],
         scrollYs: [0, 100],
         tracks: [
           {
-            selector: "https://user:SECRETPW@host.test/a?token=SECRET",
+            selector: String.raw`\/user:SECRETPW@host.test/a?token=SECRET`,
             tag: "div",
             kind: "scrub",
             startPx: 0,
@@ -945,10 +1000,12 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
               {
                 property: "color",
                 samples: [
-                  { y: 0, value: longSecret },
+                  { y: 0, value: '{"token":["' + "Q".repeat(220) + 'SANITIZE_TAIL"]}' },
+                  { y: 1, value: '{"password":{"value":"' + "R".repeat(220) + 'NEST_OBJ_TAIL"}}' },
+                  { y: 2, value: 'url("http:user:pass@host.test/b?token=SECRET")' },
                   {
-                    y: 100,
-                    value: 'url("https://user:SECRETPW@host.test/b?token=SECRET")',
+                    y: 3,
+                    value: String.raw`url("\/user:pass@host.test/m?token=SECRET")`,
                   },
                 ],
               },
@@ -959,16 +1016,21 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
         limitations: [],
       });
       expect(sweep.tracks).toHaveLength(1);
-      expect(sweep.tracks[0]!.selector).toBe("https://host.test/a");
+      expect(sweep.tracks[0]!.selector).not.toMatch(/SECRETPW|user:pass|token=SECRET/);
+      expect(sweep.tracks[0]!.selector).toContain("host.test/a");
       const cleanedBlob = JSON.stringify(sweep);
-      expect(cleanedBlob).not.toMatch(/SECRETPW|SANITIZE_TAIL|Q{20}|token=SECRET/);
+      expect(cleanedBlob).not.toMatch(
+        /SECRETPW|SANITIZE_TAIL|NEST_OBJ_TAIL|Q{20}|R{20}|token=SECRET|user:pass/,
+      );
       for (const channel of sweep.tracks[0]!.channels) {
         for (const sample of channel.samples) expect(sample.value.length).toBeLessThanOrEqual(160);
       }
-      expect(sweep.tracks[0]!.channels[0]!.samples[0]!.value).toContain("[redacted]");
-      expect(sweep.tracks[0]!.channels[0]!.samples[1]!.value).toBe(
-        'url("https://host.test/b")',
-      );
+      const cleanedValues = sweep.tracks[0]!.channels[0]!.samples.map((sample) => sample.value);
+      expect(cleanedValues[0]).toContain("[redacted]");
+      expect(cleanedValues[1]).toContain("[redacted]");
+      expect(cleanedValues[2]).toBe('url("http://host.test/b")');
+      expect(cleanedValues[3]).toContain("host.test/m");
+      expect(cleanedValues[3]).not.toContain("token=SECRET");
     } finally {
       if (saved.document === undefined) delete g.document;
       else g.document = saved.document;
@@ -1540,6 +1602,53 @@ describe("compareMotionEvidence visual tracks, text animations, scenes and CDP",
     );
     expect(finalDelta).toBeTruthy();
     expect(String(finalDelta!.reference)).toContain("[redacted]");
+
+    const mixedRef = emptyGraph();
+    mixedRef.visualTracks = [
+      visualTrack({
+        selector: String.raw`\/user:SECRETPW@host.test/mix?token=MIX_SECRET`,
+        frames: [],
+      }) as any,
+    ];
+    const mixedDiff = compareMotionEvidenceDetailed(mixedRef, structuredClone(mixedRef));
+    expect(JSON.stringify(mixedDiff)).not.toMatch(/SECRETPW|MIX_SECRET|user:/);
+    expect(mixedDiff.limitations.join(" ")).toContain("host.test/mix");
+
+    const slashlessRef = emptyGraph();
+    slashlessRef.visualTracks = [
+      visualTrack({
+        selector: "http:user:SECRETPW@host.test/slashless?token=SL_SECRET",
+        frames: [],
+      }) as any,
+    ];
+    const slashlessDiff = compareMotionEvidenceDetailed(
+      slashlessRef,
+      structuredClone(slashlessRef),
+    );
+    expect(JSON.stringify(slashlessDiff)).not.toMatch(/SECRETPW|SL_SECRET|user:/);
+    expect(slashlessDiff.limitations.join(" ")).toContain("host.test/slashless");
+
+    const nestedFinal = '{"token":["' + "N".repeat(200) + 'NESTED_FINAL_TAIL"]}';
+    const nestedTextRef = emptyGraph();
+    nestedTextRef.textAnimations = [
+      textAnimation({
+        selector: String.raw`\/user:SECRETPW@host.test/txt?token=TXT`,
+        finalText: nestedFinal,
+        samples: [],
+      }) as any,
+    ];
+    const nestedTextBuild = emptyGraph();
+    nestedTextBuild.textAnimations = [
+      textAnimation({
+        selector: String.raw`\/user:SECRETPW@host.test/txt?token=TXT`,
+        finalText: "different",
+        samples: [],
+      }) as any,
+    ];
+    const nestedTextDiff = compareMotionEvidenceDetailed(nestedTextRef, nestedTextBuild);
+    const nestedBlob = JSON.stringify(nestedTextDiff);
+    expect(nestedBlob).not.toMatch(/NESTED_FINAL_TAIL|N{20}|SECRETPW|user:|\?token=/);
+    expect(nestedBlob).toContain("[redacted]");
   });
 
   it("compares CDP-only animation evidence from graph build through comparison", () => {

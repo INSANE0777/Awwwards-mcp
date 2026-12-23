@@ -1440,6 +1440,61 @@ describe("verifyBuild orchestrator", () => {
       expect(line).toContain("mailto:");
     });
 
+    it("redacts mixed-slash, slashless-scheme and nested-container secrets in fidelity paths", async () => {
+      const long = "Z".repeat(100) + "NEST_TAIL";
+      const raw = {
+        ...fakeFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            status: "matched",
+            kind: "text",
+            label: "\\/user:pass@host/x?token=SECRET",
+            referenceIndex: 0,
+            buildIndex: 0,
+            referenceRect: { x: 0, y: 0, width: 10, height: 10 },
+            buildRect: { x: 0, y: 0, width: 10, height: 10 },
+            rectDelta: { x: 0, y: 0, width: 0, height: 0 },
+            textSimilarity: 1,
+            overlap: 1,
+            colorDelta: 0,
+            changedStyles: [
+              "http:user:pass@host/y?token=SECRET",
+              `{"password":{"value":"${long}"}}`,
+            ],
+            issues: ["/\\user:pass@host/z?token=SECRET"],
+            severity: 0.5,
+          },
+        ],
+        limitations: [`lim {"token":["${long}"]}`],
+        error: "err wss:user:pass@host/w?token=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => raw as unknown as FidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "NEST_TAIL", "ZZZZZZZZZZ", "token="]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.deltas[0]!.label).toContain("host/x");
+      expect(report.fidelity!.deltas[0]!.changedStyles[0]).toContain("host/y");
+      expect(report.fidelity!.deltas[0]!.changedStyles[1]).toContain("[redacted]");
+      expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|NEST_TAIL|token=/);
+
+      const line = fidelityEvidenceLine({
+        ...raw as unknown as FidelityResult,
+        status: "inconclusive",
+        error:
+          `failed \\/user:pass@host/x?token=SECRET http:user:pass@host/y?token=SECRET /\\user:pass@host/z?token=SECRET {"password":{"value":"${long}"}}`,
+      });
+      expect(line).not.toMatch(/user:pass|SECRET|NEST_TAIL|ZZZZZZZZZZ|token=/);
+    });
+
     it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
       const controller = new AbortController();
       let seen: AbortSignal | undefined;
@@ -2035,6 +2090,51 @@ describe("verifyBuild orchestrator", () => {
         expect(JSON.stringify(thrown), secret).not.toContain(secret);
       }
       expect(thrown.evidence.at(-1)).not.toMatch(/user:pass|SECRET|alert\(1\)|subject=/);
+    });
+
+    it("redacts mixed-slash, slashless-scheme and nested-container secrets in motionFidelity paths", async () => {
+      const long = "Q".repeat(100) + "MF_NEST_TAIL";
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "\\/user:pass@host/x?token=SECRET",
+            severity: 1,
+            reference: "http:user:pass@host/y?token=SECRET",
+            build: "ftp:user:pass@host/z?token=SECRET",
+            detail: `detail /\\user:pass@host/d?token=SECRET {"token":["${long}"]}`,
+          },
+        ],
+        aligned: {
+          scrollSamples: 1,
+          timeSamples: 1,
+          interactionSteps: 0,
+          viewport: "https:user:pass@host/v?token=SECRET",
+        },
+        limitations: [`lim {"password":{"value":"${long}"}}`],
+        error: "err wss:user:pass@host/e?token=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "MF_NEST_TAIL", "QQQQQQQQQQ", "token="]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      const mf = report.motionFidelity!;
+      expect(mf.deltas[0]!.selector).toContain("host/x");
+      expect(mf.deltas[0]!.reference).toBe("http://host/y");
+      expect(mf.deltas[0]!.build).toContain("host/z");
+      expect(mf.deltas[0]!.detail).toContain("[redacted]");
+      expect(mf.limitations[0]).toContain("[redacted]");
+      expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|MF_NEST_TAIL|token=/);
     });
 
     it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {

@@ -162,6 +162,64 @@ describe("redactUrl", () => {
   });
 });
 
+describe("redactUrl mixed slashes and slashless special schemes", () => {
+  it("redacts mixed / and \\ protocol-relative credentials", () => {
+    for (const input of [
+      "\\/user:pass@host/x?token=SECRET#frag",
+      "/\\user:pass@host/x?token=SECRET#frag",
+    ]) {
+      const direct = redactUrl(input);
+      expect(direct, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(direct, input).toContain("host/x");
+
+      const text = redactUrlsInText(`failed at ${input} now`);
+      expect(text, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(text, input).toContain("host/x");
+
+      const css = redactCssUrls(`url("${input}")`);
+      expect(css, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+
+      const html = redactHtmlUrls(`<img src="${input}" alt="ok">`);
+      expect(html, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(html, input).toContain("host/x");
+    }
+  });
+
+  it("redacts credentials from slashless WHATWG special-scheme authorities", () => {
+    for (const scheme of ["http", "https", "ftp", "wss", "ws"]) {
+      const input = `${scheme}:user:pass@host/x?token=SECRET#frag`;
+      const direct = redactUrl(input);
+      expect(direct, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(direct, input).toContain("host/x");
+
+      const text = redactUrlsInText(`failed at ${input} now`);
+      expect(text, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(text, input).toContain("host/x");
+
+      const css = redactCssUrls(`url("${input}")`);
+      expect(css, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+
+      const html = redactHtmlUrls(`<img src="${input}" alt="ok">`);
+      expect(html, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+    }
+    for (const input of [
+      "http:host.test/path?token=SECRET_QUERY#frag",
+      "https:host.test/path?token=SECRET_QUERY#frag",
+      "ftp:host.test/path?token=SECRET_QUERY#frag",
+    ]) {
+      const text = redactUrlsInText(`see ${input} now`);
+      expect(text, input).not.toMatch(/SECRET_QUERY|token=|frag/);
+      expect(text, input).toContain("host.test/path");
+    }
+    expect(
+      redactUrl("blob:http:user:pass@host/x?token=SECRET#frag"),
+    ).not.toMatch(/user:pass|token=|SECRET|frag/);
+    expect(redactUrl("blob:http:user:pass@host/x?token=SECRET#frag")).toContain(
+      "http://host/x",
+    );
+  });
+});
+
 describe("redactSrcset", () => {
   it("handles quoted data URLs with commas, spaces and descriptors", () => {
     expect(

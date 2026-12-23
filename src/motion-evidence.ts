@@ -382,16 +382,34 @@ const BEARER_RE =
   /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const BASIC_RE =
   /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+function buildSecretValueSource(): string {
+  const stringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
+  let containerSource = "";
+  for (let depth = 0; depth < 4; depth++) {
+    const body =
+      "(?:[^\\[\\]{}\"']|" +
+      stringSource +
+      (containerSource ? "|" + containerSource : "") +
+      ")*";
+    containerSource = "(?:\\{" + body + "\\}|\\[" + body + "\\])";
+  }
+  return "(?:\\[redacted\\]|" + stringSource + "|" + containerSource + "|[^\\s,;}\\]<>\"']+)";
+}
+const SECRET_VALUE_SOURCE = buildSecretValueSource();
 const SECRET_PROSE_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     SECRET_KEY_SOURCE +
-    ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+    ")\\2(\\s+(?:is|are|was|were)\\s+)(" +
+    SECRET_VALUE_SOURCE +
+    ")",
   "gi",
 );
 const SECRET_KV_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     SECRET_KEY_SOURCE +
-    ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+    ")\\2(\\s*[:=]\\s*)(" +
+    SECRET_VALUE_SOURCE +
+    ")",
   "gi",
 );
 
@@ -528,8 +546,12 @@ function selectorBalanced(selector: string): boolean {
 function looksLikeSelector(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return false;
-  if (trimmed.slice(0, 2) === "//" && !trimmed.includes("[")) return false;
+  if (
+    /^[a-z][a-z0-9+.-]*:(?:\/\/|[\\/]|(?=[^\s"'<>`()[\]]*[@?#/\\]))/i.test(trimmed)
+  ) {
+    return false;
+  }
+  if (/^[\\/]{2}/.test(trimmed) && !trimmed.includes("[")) return false;
   return (
     /[\[\]>+~]/.test(trimmed) ||
     /^[.#]/.test(trimmed) ||

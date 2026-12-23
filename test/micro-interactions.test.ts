@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { extractInteractionCandidates } from "../src/micro-interactions.js";
+import {
+  extractInteractionCandidates,
+  MICRO_ANIMATION_SNAPSHOT_SNIPPET,
+  MICRO_DOC_STATE_SNIPPET,
+} from "../src/micro-interactions.js";
 import type { HandlerContext } from "../src/server/context.js";
 import { analyze_hover_census } from "../src/server/handlers/capture.js";
 import type { HoverCensus } from "../src/hover-census.js";
@@ -93,6 +97,80 @@ describe("extractInteractionCandidates edge handling", () => {
     const blob = JSON.stringify(out);
     for (const secret of ["user:pass", "SECRET", "token=", "secret@", "uuuuuuuu"]) {
       expect(blob, secret).not.toContain(secret);
+    }
+  });
+
+  it("leaks no mixed-slash or slashless-authority URL credentials from candidate selectors", () => {
+    const mixed1 = String.raw`\/user:pass@host.test/x?token=SECRET`;
+    const mixed2 = String.raw`/\user:pass@host.test/y?token=SECRET`;
+    const out = extractInteractionCandidates([
+      ".card:hover",
+      `[data-src="${mixed1}"]:hover`,
+      `[data-src="${mixed2}"]:hover`,
+      '[data-src="http:user:pass@host.test/z?token=SECRET"]:hover',
+      '[data-src="https:user:pass@host.test/z?token=SECRET"]:hover',
+      '[data-src="ftp:user:pass@host.test/z?token=SECRET"]:hover',
+      '[data-src="wss:user:pass@host.test/z?token=SECRET"]:hover',
+    ]);
+    expect(out.some((c) => c.triggerSelector === ".card")).toBe(true);
+    const blob = JSON.stringify(out);
+    expect(blob).not.toMatch(/user:pass|SECRET|token=/);
+  });
+
+  it("redacts mixed-slash, slashless authority and nested containers in page snapshots", () => {
+    const g = globalThis as any;
+    const saved = { document: g.document };
+    try {
+      const long1 = "Z".repeat(120) + "DOC_TAIL";
+      const target = {
+        nodeType: 1,
+        tagName: "BUTTON",
+        parentElement: null,
+        previousElementSibling: null,
+        nextElementSibling: null,
+      };
+      g.document = {
+        documentElement: {
+          getAnimations: () => [
+            {
+              animationName: 'url("http:user:pass@host.test/a?token=SECRET")',
+              effect: {
+                target,
+                pseudoElement: null,
+                getTiming: () => ({
+                  duration: 100,
+                  iterations: 1,
+                  easing: `${String.raw`\/user:pass@host.test/e?token=SECRET`} http:user:pass@host.test/f?token=SECRET`,
+                }),
+                getKeyframes: () => [{ opacity: "1" }],
+              },
+            },
+          ],
+          getAttribute: (name: string) =>
+            name === "style"
+              ? `background:url("http:user:pass@host.test/s?token=SECRET"); color:{"token":["${long1}"]}`
+              : null,
+        },
+        body: {
+          getAttribute: (name: string) =>
+            name === "class" ? String.raw`/\user:pass@host.test/c?token=SECRET` : null,
+        },
+      };
+      const animations = MICRO_ANIMATION_SNAPSHOT_SNIPPET();
+      const animBlob = JSON.stringify(animations);
+      expect(animBlob).not.toMatch(/user:pass|SECRET|token=/);
+      expect(animBlob).toContain("host.test/a");
+      expect(animBlob).toContain("host.test/e");
+      expect(animBlob).toContain("host.test/f");
+
+      const docState = MICRO_DOC_STATE_SNIPPET();
+      const docBlob = JSON.stringify(docState);
+      expect(docBlob).not.toMatch(/user:pass|SECRET|token=|DOC_TAIL|ZZZZZZZZZZ/);
+      expect(docBlob).toContain("[redacted]");
+      expect(docBlob).toContain("host.test/s");
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
     }
   });
 
