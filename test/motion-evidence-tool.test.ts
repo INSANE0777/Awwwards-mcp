@@ -150,11 +150,12 @@ describe("captureScrollCensus motionEvidence wiring", () => {
     expect(result.evidence!.limitations.length).toBeGreaterThan(0);
     expect(result.evidence!.gaps.length).toBeGreaterThan(0);
     expect(result.acquisition).toBeDefined();
-    const initIndices = harness.calls
-      .map((c, i) => (c === "init-script" ? i : -1))
-      .filter((i) => i >= 0);
-    expect(initIndices.length).toBeGreaterThanOrEqual(2);
-    expect(Math.max(...initIndices)).toBeLessThan(harness.calls.indexOf("goto"));
+    const firstGoto = harness.calls.indexOf("goto");
+    expect(firstGoto).toBeGreaterThan(0);
+    const primaryInitCount = harness.calls
+      .slice(0, firstGoto)
+      .filter((c) => c === "init-script").length;
+    expect(primaryInitCount).toBeGreaterThanOrEqual(2);
     const evidenceIndex = harness.calls.indexOf("evidence-root");
     const prescrollIndex = harness.calls.indexOf("prescroll");
     expect(evidenceIndex).toBeGreaterThanOrEqual(0);

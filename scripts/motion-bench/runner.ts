@@ -28,6 +28,7 @@ import { installMotionRecorder } from "../../src/motion-recorder.js";
 import { buildMotionEvidenceGraph } from "../../src/motion-graph.js";
 import { captureMacroMotion, type FilmstripFrame } from "../../src/motion-macro.js";
 import { captureMicroInteractions } from "../../src/micro-interactions.js";
+import { captureReducedMotionVariant } from "../../src/motion-reduced.js";
 import { captureObservedMotion, type ObservedMotionTrack } from "../../src/observed-motion.js";
 import { captureHoverCensus } from "../../src/hover-census.js";
 import { sampleEasing, fitEasing } from "../../src/motion-curves.js";
@@ -36,12 +37,18 @@ import {
   redactUrl,
   startPublicNetworkGuard,
 } from "../../src/public-net.js";
-import { redactMotionText } from "../../src/motion-evidence.js";
+import { normalizeMotionEvidence, redactMotionText } from "../../src/motion-evidence.js";
 import type {
   MotionEvidenceGraph,
+  MotionInteraction,
   MotionPropertyChannel,
+  MotionScene,
+  MotionTextAnimation,
+  MotionTimelineGroup,
   MotionTrackEvidence,
   MotionTriggerEvidence,
+  MotionVariant,
+  MotionVisualTrack,
 } from "../../src/motion-evidence.js";
 
 export interface BenchFixtureResult {
@@ -558,6 +565,289 @@ function needsScrollCapture(fixture: MotionFixtureSpec): boolean {
 
 function needsMacroCapture(fixture: MotionFixtureSpec): boolean {
   return hasMacroExpected(fixture);
+}
+
+const emptyEvidenceGraph = (): MotionEvidenceGraph =>
+  normalizeMotionEvidence({ version: 1 }).graph;
+
+/**
+ * Merge two evidence graphs without replacing earlier evidence. Base scroll/
+ * runtime entries are preserved; overlay collections are deduped and any
+ * colliding ids are remapped (with scene/timeline/trigger references updated)
+ * before normalization applies schema limits again.
+ */
+export function mergeMotionEvidenceGraphs(
+  baseInput: MotionEvidenceGraph | null | undefined,
+  overlayInput: MotionEvidenceGraph | null | undefined,
+): MotionEvidenceGraph {
+  const base = baseInput && typeof baseInput === "object" ? baseInput : emptyEvidenceGraph();
+  if (!overlayInput || typeof overlayInput !== "object") {
+    return normalizeMotionEvidence(base).graph;
+  }
+  const merged: MotionEvidenceGraph = {
+    version: 1,
+    scenes: base.scenes.map((scene) => ({
+      ...scene,
+      triggerIds: scene.triggerIds.slice(),
+      trackIds: scene.trackIds.slice(),
+    })),
+    triggers: base.triggers.map((trigger) => ({
+      ...trigger,
+      trackIds: trigger.trackIds.slice(),
+      timing: { ...trigger.timing, easing: { ...trigger.timing.easing } },
+      range: trigger.range ? { ...trigger.range, snap: trigger.range.snap ? { ...trigger.range.snap, points: trigger.range.snap.points.slice() } : null } : null,
+      gaps: trigger.gaps.slice(),
+    })),
+    tracks: base.tracks.map((track) => ({
+      ...track,
+      channels: track.channels.map((channel) => ({
+        ...channel,
+        keyframes: channel.keyframes.map((kf) => ({ ...kf })),
+        gaps: channel.gaps.slice(),
+      })),
+      timing: { ...track.timing, easing: { ...track.timing.easing } },
+      gaps: track.gaps.slice(),
+    })),
+    timelines: base.timelines.map((timeline) => ({
+      ...timeline,
+      triggerIds: timeline.triggerIds.slice(),
+      labels: timeline.labels ? timeline.labels.slice() : undefined,
+    })),
+    interactions: base.interactions.map((interaction) => ({ ...interaction })),
+    textAnimations: base.textAnimations.map((text) => ({ ...text, samples: text.samples.slice(), gaps: text.gaps.slice() })),
+    visualTracks: base.visualTracks.map((track) => ({ ...track, frames: track.frames.slice(), gaps: track.gaps.slice() })),
+    variants: base.variants.map((variant) => ({ ...variant, gaps: variant.gaps.slice() })),
+    truncated: base.truncated === true,
+    gaps: base.gaps.slice(),
+    limitations: base.limitations.slice(),
+  };
+
+  const usedTrackIds = new Set(merged.tracks.map((track) => track.id));
+  const trackIdMap = new Map<string, string>();
+  const baseTrackBySelector = new Map<string, string>();
+  for (const track of merged.tracks) {
+    if (!baseTrackBySelector.has(track.selector)) baseTrackBySelector.set(track.selector, track.id);
+  }
+  for (const track of overlayInput.tracks ?? []) {
+    const existing = baseTrackBySelector.get(track.selector);
+    if (existing) {
+      trackIdMap.set(track.id, existing);
+      continue;
+    }
+    let id = track.id;
+    if (usedTrackIds.has(id)) {
+      let n = 2;
+      while (usedTrackIds.has(`${id}-m${n}`)) n++;
+      id = `${id}-m${n}`;
+    }
+    usedTrackIds.add(id);
+    trackIdMap.set(track.id, id);
+    baseTrackBySelector.set(track.selector, id);
+    merged.tracks.push({
+      ...track,
+      id,
+      channels: track.channels.map((channel) => ({
+        ...channel,
+        keyframes: channel.keyframes.map((kf) => ({ ...kf })),
+        gaps: channel.gaps.slice(),
+      })),
+      timing: { ...track.timing, easing: { ...track.timing.easing } },
+      gaps: track.gaps.slice(),
+    });
+  }
+
+  const triggerKey = (trigger: MotionTriggerEvidence): string =>
+    [
+      trigger.selector,
+      trigger.mechanism,
+      trigger.kind,
+      trigger.range ? `${trigger.range.startPx}:${trigger.range.endPx}:${trigger.range.scrub}:${trigger.range.pin}` : "",
+    ].join("|");
+  const usedTriggerIds = new Set(merged.triggers.map((trigger) => trigger.id));
+  const triggerIdMap = new Map<string, string>();
+  const baseTriggerByKey = new Map<string, string>();
+  for (const trigger of merged.triggers) {
+    const key = triggerKey(trigger);
+    if (!baseTriggerByKey.has(key)) baseTriggerByKey.set(key, trigger.id);
+  }
+  for (const trigger of overlayInput.triggers ?? []) {
+    const mappedTrackIds = trigger.trackIds
+      .map((id) => trackIdMap.get(id) ?? id)
+      .filter((id) => usedTrackIds.has(id));
+    const key = triggerKey(trigger);
+    const existing = baseTriggerByKey.get(key);
+    if (existing) {
+      triggerIdMap.set(trigger.id, existing);
+      continue;
+    }
+    let id = trigger.id;
+    if (usedTriggerIds.has(id)) {
+      let n = 2;
+      while (usedTriggerIds.has(`${id}-m${n}`)) n++;
+      id = `${id}-m${n}`;
+    }
+    usedTriggerIds.add(id);
+    triggerIdMap.set(trigger.id, id);
+    baseTriggerByKey.set(key, id);
+    merged.triggers.push({
+      ...trigger,
+      id,
+      trackIds: mappedTrackIds,
+      timing: { ...trigger.timing, easing: { ...trigger.timing.easing } },
+      range: trigger.range
+        ? {
+            ...trigger.range,
+            snap: trigger.range.snap ? { ...trigger.range.snap, points: trigger.range.snap.points.slice() } : null,
+          }
+        : null,
+      gaps: trigger.gaps.slice(),
+    });
+  }
+
+  const usedSceneIds = new Set(merged.scenes.map((scene) => scene.id));
+  const sceneIdMap = new Map<string, string>();
+  for (const scene of overlayInput.scenes ?? []) {
+    const mappedTriggerIds = Array.from(
+      new Set(scene.triggerIds.map((id) => triggerIdMap.get(id) ?? id).filter((id) => usedTriggerIds.has(id))),
+    );
+    const mappedTrackIds = Array.from(
+      new Set(scene.trackIds.map((id) => trackIdMap.get(id) ?? id).filter((id) => usedTrackIds.has(id))),
+    );
+    if (usedSceneIds.has(scene.id)) {
+      const existing = merged.scenes.find((item) => item.id === scene.id);
+      if (existing) {
+        existing.triggerIds = Array.from(new Set([...existing.triggerIds, ...mappedTriggerIds]));
+        existing.trackIds = Array.from(new Set([...existing.trackIds, ...mappedTrackIds]));
+      }
+      sceneIdMap.set(scene.id, scene.id);
+      continue;
+    }
+    const mappedScene: MotionScene = {
+      ...scene,
+      triggerIds: mappedTriggerIds,
+      trackIds: mappedTrackIds,
+    };
+    usedSceneIds.add(mappedScene.id);
+    sceneIdMap.set(scene.id, mappedScene.id);
+    merged.scenes.push(mappedScene);
+  }
+
+  const usedTimelineIds = new Set(merged.timelines.map((timeline) => timeline.id));
+  for (const timeline of overlayInput.timelines ?? []) {
+    let id = timeline.id;
+    if (usedTimelineIds.has(id)) {
+      let n = 2;
+      while (usedTimelineIds.has(`${id}-m${n}`)) n++;
+      id = `${id}-m${n}`;
+    }
+    usedTimelineIds.add(id);
+    const mapped: MotionTimelineGroup = {
+      ...timeline,
+      id,
+      triggerIds: Array.from(
+        new Set(timeline.triggerIds.map((tid) => triggerIdMap.get(tid) ?? tid).filter((tid) => usedTriggerIds.has(tid))),
+      ),
+    };
+    merged.timelines.push(mapped);
+  }
+
+  const interactionKey = (interaction: MotionInteraction): string =>
+    [
+      interaction.triggerSelector,
+      interaction.action,
+      interaction.targetSelector,
+      interaction.pseudo ?? "",
+    ].join("|");
+  const seenInteractions = new Set(merged.interactions.map(interactionKey));
+  for (const interaction of overlayInput.interactions ?? []) {
+    const key = interactionKey(interaction);
+    if (seenInteractions.has(key)) continue;
+    seenInteractions.add(key);
+    merged.interactions.push({
+      ...interaction,
+      states: interaction.states.map((state) => ({
+        ...state,
+        styles: { ...state.styles },
+        attrs: { ...state.attrs },
+      })),
+      channels: interaction.channels.map((channel) => ({
+        ...channel,
+        keyframes: channel.keyframes.map((kf) => ({ ...kf })),
+        gaps: channel.gaps.slice(),
+      })),
+      timing: { ...interaction.timing, easing: { ...interaction.timing.easing } },
+      gaps: interaction.gaps.slice(),
+    });
+  }
+
+  const textKey = (text: MotionTextAnimation): string => `${text.selector}|${text.kind}`;
+  const textBySelector = new Map<string, number>();
+  merged.textAnimations.forEach((text, index) => {
+    if (!textBySelector.has(text.selector)) textBySelector.set(text.selector, index);
+  });
+  const seenTextKeys = new Set(merged.textAnimations.map(textKey));
+  for (const text of overlayInput.textAnimations ?? []) {
+    const key = textKey(text);
+    const existingIndex = textBySelector.get(text.selector);
+    if (seenTextKeys.has(key)) continue;
+    if (existingIndex !== undefined) {
+      // Same selector with a different kind: keep both only when distinct,
+      // but never replace an existing entry wholesale without dedupe.
+      const existing = merged.textAnimations[existingIndex]!;
+      if (text.samples.length > existing.samples.length) {
+        merged.textAnimations[existingIndex] = {
+          ...text,
+          samples: text.samples.slice(),
+          gaps: text.gaps.slice(),
+        };
+      }
+      seenTextKeys.add(key);
+      continue;
+    }
+    seenTextKeys.add(key);
+    textBySelector.set(text.selector, merged.textAnimations.length);
+    merged.textAnimations.push({ ...text, samples: text.samples.slice(), gaps: text.gaps.slice() });
+  }
+
+  const seenVisualSelectors = new Map<string, number>();
+  merged.visualTracks.forEach((track, index) => {
+    if (!seenVisualSelectors.has(track.selector)) seenVisualSelectors.set(track.selector, index);
+  });
+  for (const track of overlayInput.visualTracks ?? []) {
+    const existingIndex = seenVisualSelectors.get(track.selector);
+    const copy: MotionVisualTrack = {
+      ...track,
+      roi: { ...track.roi },
+      frames: track.frames.map((frame) => ({ ...frame })),
+      gaps: track.gaps.slice(),
+    };
+    if (existingIndex !== undefined) {
+      const existing = merged.visualTracks[existingIndex]!;
+      if (copy.frames.length > existing.frames.length) {
+        merged.visualTracks[existingIndex] = copy;
+      }
+      continue;
+    }
+    seenVisualSelectors.set(track.selector, merged.visualTracks.length);
+    merged.visualTracks.push(copy);
+  }
+
+  const variantKey = (variant: MotionVariant): string => `${variant.kind}|${variant.value}`;
+  const seenVariants = new Set(merged.variants.map(variantKey));
+  for (const variant of overlayInput.variants ?? []) {
+    const key = variantKey(variant);
+    if (seenVariants.has(key)) continue;
+    seenVariants.add(key);
+    merged.variants.push({ ...variant, gaps: variant.gaps.slice() });
+  }
+
+  merged.truncated = base.truncated === true || overlayInput.truncated === true;
+  merged.gaps = Array.from(new Set([...(base.gaps ?? []), ...(overlayInput.gaps ?? [])]));
+  merged.limitations = Array.from(
+    new Set([...(base.limitations ?? []), ...(overlayInput.limitations ?? [])]),
+  ).slice(0, 30);
+
+  return normalizeMotionEvidence(merged).graph;
 }
 
 function expectedQueryList(fixture: MotionFixtureSpec): string[] {
@@ -1377,6 +1667,39 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
         for (const limitation of scroll.limitations ?? []) addGap(limitation);
         for (const limitation of runtime.limitations ?? []) addGap(limitation);
         for (const warning of built.warnings ?? []) addGap(warning);
+        try {
+          const reduced = await captureReducedMotionVariant({
+            url,
+            browser,
+            baseline: {
+              trackCount: graph.tracks.length,
+              triggerCount: graph.triggers.length,
+              interactionCount: graph.interactions.length,
+            },
+            viewport: "desktop",
+            waitStrategy: "load",
+            timeoutMs: 6000,
+            initScriptPaths: hasGsap(fixture) ? [GSAP_PATH, SCROLL_TRIGGER_PATH] : [],
+          });
+          graph.variants = [reduced.variant];
+          for (const limitation of reduced.limitations) addGap(limitation);
+          if (reduced.variant.motion === "unknown" && !graph.gaps.includes("verification-partial")) {
+            graph.gaps.push("verification-partial");
+          }
+        } catch (err) {
+          addGap(`reduced-motion benchmark observation failed: ${errorText(err)}`);
+          graph.variants = [
+            {
+              kind: "reducedMotion",
+              value: "prefers-reduced-motion: reduce",
+              motion: "unknown",
+              trackCount: 0,
+              triggerCount: 0,
+              interactionCount: 0,
+              gaps: ["verification-partial"],
+            },
+          ];
+        }
       } finally {
         try {
           await session.dispose();
@@ -1400,7 +1723,9 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
     try {
       const loader = async () => ({ chromium: instrumentedChromium(chromium, tracker) });
       const primary = await captureMacroMotion(url, { durationMs: duration, loader });
-      graph = primary.graph;
+      graph = graph
+        ? mergeMotionEvidenceGraphs(graph, primary.graph)
+        : primary.graph;
       macroFrames = Array.isArray(primary.macro.frames) ? primary.macro.frames.slice() : [];
       macroScenesCount = primary.macro.scenes.length;
       truncated = truncated || primary.macro.truncated || primary.graph.truncated;
@@ -1420,22 +1745,13 @@ async function runNewFixture(fixture: MotionFixtureSpec): Promise<BenchFixtureRe
       truncated = truncated || microResult.truncated;
       for (const limitation of microResult.limitations ?? []) addGap(limitation);
       for (const gap of microResult.gaps ?? []) addGap(`micro gap: ${gap}`);
-      if (!graph) {
-        const built = buildMotionEvidenceGraph({ interactions: microResult.interactions });
-        graph = built.graph;
-        graph.gaps = Array.from(new Set([...graph.gaps, ...microResult.gaps]));
-        graph.truncated = graph.truncated || microResult.truncated;
-      } else {
-        graph = {
-          ...graph,
-          interactions: [...graph.interactions, ...microResult.interactions],
-          gaps: Array.from(new Set([...graph.gaps, ...microResult.gaps])),
-          limitations: Array.from(
-            new Set([...graph.limitations, ...microResult.limitations]),
-          ).slice(0, 40),
-          truncated: graph.truncated || microResult.truncated,
-        };
-      }
+      const microGraph = buildMotionEvidenceGraph({ interactions: microResult.interactions }).graph;
+      microGraph.gaps = Array.from(new Set([...microGraph.gaps, ...microResult.gaps]));
+      microGraph.limitations = Array.from(
+        new Set([...microGraph.limitations, ...microResult.limitations]),
+      ).slice(0, 30);
+      microGraph.truncated = microGraph.truncated || microResult.truncated;
+      graph = graph ? mergeMotionEvidenceGraphs(graph, microGraph) : microGraph;
     } catch (err) {
       addGap(`micro capture failed: ${errorText(err)}`);
       truncated = true;

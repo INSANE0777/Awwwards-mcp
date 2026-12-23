@@ -3,7 +3,7 @@
 // wires them; no legacy page script is imported here.
 
 import type { MotionManifest, MotionTrigger, SectionMotion } from "./motion-manifest.js";
-import type { MotionVisualTrack } from "./motion-evidence.js";
+import { MOTION_EVIDENCE_LIMITS, type MotionVisualTrack } from "./motion-evidence.js";
 import {
   hasEnrichedTriggerFields,
   synthesizeTimelineCode,
@@ -15,6 +15,10 @@ import {
   renderInitialStateCss,
   renderReducedMotionCss,
 } from "./motion-emit.js";
+import {
+  renderMicroReducedMotionCss,
+  synthesizeMicroInteraction,
+} from "./micro-synthesis.js";
 
 export interface SkeletonFile {
   path: string;
@@ -269,6 +273,11 @@ const remapMotionManifest = (
           ...track,
           selector: remap(track.selector),
         })),
+        interactions: manifest.evidence.interactions.map((interaction) => ({
+          ...interaction,
+          triggerSelector: remap(interaction.triggerSelector),
+          targetSelector: remap(interaction.targetSelector),
+        })),
       }
     : undefined;
   return {
@@ -344,6 +353,78 @@ const opaqueJsComments = (tracks?: MotionVisualTrack[]): string[] => {
   return lines;
 };
 
+interface MicroSynthesisBundle {
+  css: string;
+  js: string[];
+  needsGsap: boolean;
+}
+
+const synthesizeManifestMicro = (manifest: MotionManifest): MicroSynthesisBundle => {
+  const interactions = manifest.evidence?.interactions;
+  if (!Array.isArray(interactions) || interactions.length === 0) {
+    return { css: "", js: [], needsGsap: false };
+  }
+  const cssParts: string[] = [];
+  const jsParts: string[] = [];
+  const seenCss = new Set<string>();
+  const seenJs = new Set<string>();
+  const bounded = interactions.slice(0, MOTION_EVIDENCE_LIMITS.maxInteractions);
+  for (const interaction of bounded) {
+    try {
+      const out = synthesizeMicroInteraction(interaction);
+      if (!out) continue;
+      const css = out.css.trim();
+      if (css && !seenCss.has(css)) {
+        seenCss.add(css);
+        cssParts.push(css);
+      }
+      const js = out.js.trim();
+      if (js && !seenJs.has(js)) {
+        seenJs.add(js);
+        jsParts.push(js);
+      }
+    } catch {
+      /* malformed interactions are skipped; skeleton emission never throws */
+    }
+  }
+  if (cssParts.length === 0 || !cssParts.some((part) => part.includes("prefers-reduced-motion: reduce"))) {
+    const reduced = renderMicroReducedMotionCss(bounded);
+    if (reduced) cssParts.push(reduced);
+  }
+  return {
+    css: cssParts.join("\n\n"),
+    js: jsParts,
+    needsGsap: jsParts.some((js) => /\bgsap\b/.test(js)),
+  };
+};
+
+const indentCode = (code: string, spaces: number): string =>
+  code
+    .split("\n")
+    .map((line) => (line ? " ".repeat(spaces) + line : line))
+    .join("\n");
+
+const microInitModule = (bundle: MicroSynthesisBundle, nextTarget: boolean): string => {
+  const header = nextTarget ? "// @ts-nocheck\n" : "";
+  const gsapImport = bundle.needsGsap ? 'import gsap from "gsap";\n' : "";
+  const snippets = bundle.js.map((js) => indentCode(js, 4)).join("\n");
+  return `${header}// Synthesized micro-interaction behavior from captured interaction evidence.
+${gsapImport}let started = false;
+
+export function initMicroInteractions() {
+  if (started || typeof window === "undefined") return () => {};
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return () => {};
+  }
+  started = true;
+  try {
+${snippets}
+  } catch (e) {}
+  return () => {};
+}
+`;
+};
+
 const motionCssContent = (
   manifest: MotionManifest,
   remap?: (selector: string) => string,
@@ -364,24 +445,33 @@ const motionCssContent = (
   }
   const reduced = renderReducedMotionCss(cssManifest);
   if (reduced) parts.push(reduced);
+  const micro = synthesizeManifestMicro(cssManifest);
+  if (micro.css) parts.push(micro.css);
   return parts.length ? `${parts.join("\n\n")}\n` : "";
 };
 
-const nextMotionRoot = (sections: SectionMotion[], includeCssImport = false): string => {
+const nextMotionRoot = (
+  sections: SectionMotion[],
+  includeCssImport = false,
+  hasMicroJs = false,
+): string => {
   const imports = sections
     .map((s) => `import { useSection${sectionNN(s)}Motion } from "../hooks/useSection${sectionNN(s)}Motion";`)
     .join("\n");
   const calls = ["  usePageMotion();", ...sections.map((s) => `  useSection${sectionNN(s)}Motion();`)].join("\n");
   const cssImport = includeCssImport ? 'import "./motion.initial.css";\n' : "";
+  const microImport = hasMicroJs ? 'import { initMicroInteractions } from "./motion.interactions";\n' : "";
+  const reactImport = hasMicroJs ? 'import { useEffect } from "react";\n' : "";
+  const microCall = hasMicroJs ? "  useEffect(() => initMicroInteractions(), []);\n" : "";
   return `"use client";
 
-${cssImport}import { usePageMotion } from "../hooks/usePageMotion";
+${reactImport}${cssImport}${microImport}import { usePageMotion } from "../hooks/usePageMotion";
 ${imports}
 
 // Page motion mounts before the measured section hooks; each hook owns one
 // gsap.context and reverts it on unmount.
 export default function MotionRoot() {
-${calls}
+${microCall}${calls}
   return null;
 }
 `;
@@ -393,6 +483,8 @@ export function nextMotionSkeletons(
 ): SkeletonFile[] {
   const remap = options?.wrapInMain === false ? undefined : remapNextSelector;
   const includeCss = hasEvidenceCss(manifest);
+  const micro = synthesizeManifestMicro(remap ? remapMotionManifest(manifest, remap) : manifest);
+  const hasMicroJs = micro.js.length > 0;
   const files: SkeletonFile[] = [
     { path: "hooks/useSectionMotion.ts", content: nextGuardHook() },
     { path: "hooks/usePageMotion.ts", content: nextPageHook(manifest, remap) },
@@ -406,16 +498,22 @@ export function nextMotionSkeletons(
     });
   }
   const sections = wired(manifest);
-  if (sections.length > 0 || manifest.pageTriggers.length > 0 || includeCss) {
+  if (sections.length > 0 || manifest.pageTriggers.length > 0 || includeCss || hasMicroJs) {
     files.push({
       path: "components/MotionRoot.tsx",
-      content: nextMotionRoot(sections, includeCss),
+      content: nextMotionRoot(sections, includeCss, hasMicroJs),
     });
   }
   if (includeCss) {
     files.push({
       path: "components/motion.initial.css",
       content: motionCssContent(manifest, remap),
+    });
+  }
+  if (hasMicroJs) {
+    files.push({
+      path: "components/motion.interactions.ts",
+      content: microInitModule(micro, true),
     });
   }
   return files;
@@ -511,17 +609,28 @@ ${synth ? `${synth}\n` : opaqueBlock}${todo}    void PAGE_SELECTORS;
 `;
 };
 
-const webRegistry = (sections: SectionMotion[], includeCssImport = false): string => {
+const webRegistry = (
+  sections: SectionMotion[],
+  includeCssImport = false,
+  hasMicroJs = false,
+): string => {
   const imports = sections
     .map((s) => `import { init${s.component} } from "./section${sectionNN(s)}.js";`)
     .join("\n");
-  const inits = sections.map((s) => `init${s.component}`).join(", ");
+  const microImport = hasMicroJs
+    ? 'import { initMicroInteractions } from "./motion.interactions.js";\n'
+    : "";
+  const allInits = [
+    ...sections.map((s) => `init${s.component}`),
+    ...(hasMicroJs ? ["initMicroInteractions"] : []),
+  ];
+  const sectionList = ["initPageMotion", ...allInits].join(", ");
   const cssImport = includeCssImport ? 'import "./motion.initial.css";\n' : "";
   return `// Ordered registry: page motion first, then sections in document order; each returns a cleanup.
 ${cssImport}import { initPageMotion } from "./page.js";
-${imports}
+${imports}${imports ? "\n" : ""}${microImport}
 
-const SECTIONS = [initPageMotion${inits ? `, ${inits}` : ""}];
+const SECTIONS = [${sectionList}];
 
 export function initAnimations() {
   const cleanups = SECTIONS.map((init) => init());
@@ -532,6 +641,8 @@ export function initAnimations() {
 
 export function webMotionSkeletons(manifest: MotionManifest): SkeletonFile[] {
   const includeCss = hasEvidenceCss(manifest);
+  const micro = synthesizeManifestMicro(manifest);
+  const hasMicroJs = micro.js.length > 0;
   const files: SkeletonFile[] = [
     { path: "src/animations/page.js", content: webPageModule(manifest) },
     ...manifest.sections.map((section) => ({
@@ -542,12 +653,23 @@ export function webMotionSkeletons(manifest: MotionManifest): SkeletonFile[] {
   if (includeCss) {
     files.push({ path: "src/animations/motion.initial.css", content: motionCssContent(manifest) });
   }
+  if (hasMicroJs) {
+    files.push({
+      path: "src/animations/motion.interactions.js",
+      content: microInitModule(micro, false),
+    });
+  }
   files.push({
     path: "src/animations/registry.js",
-    content: webRegistry(manifest.sections, includeCss),
+    content: webRegistry(manifest.sections, includeCss, hasMicroJs),
   });
   return files;
 }
 
 export const motionHasTriggers = (manifest: MotionManifest): boolean =>
   manifest.pageTriggers.length > 0 || manifest.sections.some((s) => s.triggers.length > 0);
+
+export const motionNeedsGsap = (manifest: MotionManifest): boolean =>
+  motionHasTriggers(manifest) ||
+  (manifest.evidence?.interactions?.length ?? 0) > 0 ||
+  synthesizeManifestMicro(manifest).needsGsap;

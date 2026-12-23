@@ -85,6 +85,23 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
     }
   }, 60_000);
 
+  it("merges scroll and macro evidence for a fixture that needs both instead of overwriting scroll results", async () => {
+    const base = MOTION_FIXTURE_CORPUS.find((f) => f.id === "grid-tile-3d")!;
+    const combined = {
+      ...base,
+      mechanisms: [...base.mechanisms, "macro"],
+    };
+    const result = await runBenchFixture(combined, { mode: "new" });
+    // Scroll metrics survive the macro capture pass.
+    expect(result.metrics.trackRecall).toBe(1);
+    expect(result.metrics.trackPrecision).toBe(1);
+    expect(result.metrics.scrubEnterAccuracy).toBe(1);
+    expect(result.metrics.extraTracksPerFixture).toBeLessThanOrEqual(1);
+    expect(result.metrics.trajectoryRmsMean).not.toBeNull();
+    expect(result.failures).toEqual([]);
+    expect(result.truncated).toBe(false);
+  }, 180_000);
+
   it("records legacy failures for expected text and visual fallback fixtures", async () => {
     const textFixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === "text-counter-scramble")!;
     const text = await runBenchFixture(textFixture, { mode: "legacy" });

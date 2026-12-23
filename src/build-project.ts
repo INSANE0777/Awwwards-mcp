@@ -32,7 +32,7 @@ import {
 // resolve at invocation, never at module eval.
 import { emitNext } from "./emit-next.js";
 import { buildMotionManifest, motionManifestJson, normalizeScrollCensus, type MotionEmitOptions, type NormalizedCensus } from "./motion-manifest.js";
-import { motionHasTriggers, webMotionSkeletons } from "./motion-skeletons.js";
+import { motionNeedsGsap, webMotionSkeletons } from "./motion-skeletons.js";
 import { redactUrl } from "./public-net.js";
 
 // Build/emit warnings are user-visible: URLs are redacted (credentials, query
@@ -2647,19 +2647,36 @@ const astroMotionScript = (i: number): string =>
 </script>
 `;
 
-const astroPageMotionScript = (): string =>
-  `<script>
-  import { initPageMotion } from "../animations/page.js";
+const astroPageMotionScript = (hasMicroJs = false): string => {
+  const microImport = hasMicroJs
+    ? '\n  import { initMicroInteractions } from "../animations/motion.interactions.js";'
+    : "";
+  const microCall = hasMicroJs ? "\n  initMicroInteractions();" : "";
+  return `<script>
+  import { initPageMotion } from "../animations/page.js";${microImport}
 
-  initPageMotion();
+  initPageMotion();${microCall}
 </script>
 `;
+};
 
 // Page motion must mount before the section components' scripts.
-const withAstroPageMotion = (shell: string, sectionCount: number): string => {
-  if (sectionCount === 0) return shell;
+const withAstroPageMotion = (
+  shell: string,
+  sectionCount: number,
+  hasMicroJs = false,
+): string => {
+  if (sectionCount === 0 && !hasMicroJs) return shell;
+  const script = astroPageMotionScript(hasMicroJs);
   const marker = `<${nn(0)} />`;
-  return shell.includes(marker) ? shell.replace(marker, () => `${astroPageMotionScript()}${marker}`) : shell;
+  if (sectionCount > 0 && shell.includes(marker)) {
+    return shell.replace(marker, () => `${script}${marker}`);
+  }
+  if (hasMicroJs) {
+    const idx = shell.lastIndexOf("</body>");
+    if (idx !== -1) return `${shell.slice(0, idx)}${script}${shell.slice(idx)}`;
+  }
+  return shell;
 };
 
 export function emitAstro(split: Split, outDir: string, name: string, motion?: MotionEmitOptions): EmitResult {
@@ -2670,12 +2687,15 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
   const manifest = motion?.manifest ?? buildMotionManifest(split);
   const authored = motion?.authored === true;
   if (authored) warnings.push(...authoredScriptWarnings(split));
-  const hasMotionTriggers = motionHasTriggers(manifest);
+  const needsMotionGsap = motionNeedsGsap(manifest);
   add("motion.manifest.json", motionManifestJson(manifest));
   const motionSkeletons = webMotionSkeletons(manifest);
   for (const file of motionSkeletons) add(file.path, file.content);
   const hasMotionCss = motionSkeletons.some(
     (file) => file.path === "src/animations/motion.initial.css",
+  );
+  const hasMicroJs = motionSkeletons.some(
+    (file) => file.path === "src/animations/motion.interactions.js",
   );
   const sections = split.sections.sections ?? [];
   const attributed = attributeBlocks(split);
@@ -2689,7 +2709,7 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
       version: "0.1.0",
       type: "module",
       scripts: { dev: "astro dev", build: "astro build", preview: "astro preview" },
-      dependencies: { astro: "^5", ...(hasMotionTriggers ? { gsap: "^3" } : {}) },
+      dependencies: { astro: "^5", ...(needsMotionGsap ? { gsap: "^3" } : {}) },
     }),
   );
   add("astro.config.mjs", 'import { defineConfig } from "astro/config";\n\nexport default defineConfig({});\n');
@@ -2710,7 +2730,9 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
     // its own on* handlers and any other authored attribute stay as authored.
     // Only reconstructed document tags (Next layout, legacy html templates) are
     // filtered by readDocumentAttrs.
-    const shell = authored ? withAstroPageMotion(rehost.shell, rehost.sections.length) : rehost.shell;
+    const shell = authored
+      ? withAstroPageMotion(rehost.shell, rehost.sections.length, hasMicroJs)
+      : rehost.shell;
     add(
       "src/pages/index.astro",
       `---
@@ -2794,7 +2816,7 @@ ${documentOpenTag(split.html, "html")}
 ${headTags.map((t) => indent(t, 4)).join("\n")}
   </head>
   ${documentOpenTag(split.html, "body")}
-${authored ? astroPageMotionScript() : ""}${sections.map((_, i) => `    <${nn(i)} />`).join("\n")}
+${authored ? astroPageMotionScript(hasMicroJs) : ""}${sections.map((_, i) => `    <${nn(i)} />`).join("\n")}
 ${bodyTags ? `${indent(bodyTags, 4)}\n` : ""}${pageLevelScript}  </body>
 </html>
 `,
@@ -2833,7 +2855,7 @@ export function emitVite(split: Split, outDir: string, name: string, motion?: Mo
   const manifest = motion?.manifest ?? buildMotionManifest(split);
   const authored = motion?.authored === true;
   if (authored) warnings.push(...authoredScriptWarnings(split));
-  const hasMotionTriggers = motionHasTriggers(manifest);
+  const needsMotionGsap = motionNeedsGsap(manifest);
   add("motion.manifest.json", motionManifestJson(manifest));
   for (const file of webMotionSkeletons(manifest)) add(file.path, file.content);
   const sections = split.sections.sections ?? [];
@@ -2848,7 +2870,7 @@ export function emitVite(split: Split, outDir: string, name: string, motion?: Mo
       version: "0.1.0",
       type: "module",
       scripts: { dev: "vite", build: "vite build", preview: "vite preview" },
-      ...(hasMotionTriggers ? { dependencies: { gsap: "^3" } } : {}),
+      ...(needsMotionGsap ? { dependencies: { gsap: "^3" } } : {}),
       devDependencies: { vite: "^7" },
     }),
   );

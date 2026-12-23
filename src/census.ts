@@ -795,22 +795,32 @@ export async function captureScrollCensus(
       scroll: typeof import("./motion-scroll.js");
       graph: typeof import("./motion-graph.js");
       evidence: typeof import("./motion-evidence.js");
+      reduced: typeof import("./motion-reduced.js");
     } | null = null;
     let evidenceSetupError = "";
     let motionEvidence: MotionEvidenceGraph | undefined;
+    const appendEvidenceLimitation = (graph: MotionEvidenceGraph, message: string): void => {
+      try {
+        const clean = cleanEvidenceMessage(message, 300);
+        if (!clean || graph.limitations.includes(clean)) return;
+        if (graph.limitations.length >= 30) graph.limitations[graph.limitations.length - 1] = clean;
+        else graph.limitations.push(clean);
+      } catch {}
+    };
     if (opts?.motionEvidence) {
       try {
-        const [recorderMod, scrollMod, graphMod, evidenceMod] = await withCensusTimeout(
+        const [recorderMod, scrollMod, graphMod, evidenceMod, reducedMod] = await withCensusTimeout(
           Promise.all([
             import("./motion-recorder.js"),
             import("./motion-scroll.js"),
             import("./motion-graph.js"),
             import("./motion-evidence.js"),
+            import("./motion-reduced.js"),
           ]),
           setupTimeoutMs,
           "motion evidence modules",
         );
-        evidenceModules = { scroll: scrollMod, graph: graphMod, evidence: evidenceMod };
+        evidenceModules = { scroll: scrollMod, graph: graphMod, evidence: evidenceMod, reduced: reducedMod };
         const installPromise = Promise.resolve().then(() =>
           recorderMod.installMotionRecorder(page, { cdp: true }),
         );
@@ -903,13 +913,17 @@ export async function captureScrollCensus(
         try {
           if (evidenceSetupError) throw new Error(evidenceSetupError);
           if (!evidenceModules || !evidenceRecorder) throw new Error("motion evidence modules unavailable");
+          const scrollEvidenceBudgetMs = Math.min(
+            Math.max(evalTimeoutMs, 25_000),
+            Math.max(1500, opts?.timeoutMs ?? 45_000),
+          );
           partialScroll = await withCensusTimeout(
             Promise.resolve(
               evidenceModules.scroll.captureScrollEvidence(page, {
                 recorder: evidenceRecorder,
               }),
             ),
-            Math.max(evalTimeoutMs, 8000),
+            scrollEvidenceBudgetMs,
             "scroll evidence",
           );
           const runtime = await withCensusTimeout(
@@ -924,11 +938,69 @@ export async function captureScrollCensus(
           ) {
             evidencePageUnresponsive = true;
           }
-          motionEvidence = evidenceModules.graph.buildMotionEvidenceGraph({
+          const baseGraph = evidenceModules.graph.buildMotionEvidenceGraph({
             scroll: partialScroll,
             runtime,
             cdp,
           }).graph;
+          let variants: import("./motion-evidence.js").MotionVariant[] = [];
+          const reducedLimitations: string[] = [];
+          try {
+            const reducedBudget = Math.min(Math.max(opts?.timeoutMs ?? 6000, 2000), 6000);
+            const reduced = await withCensusTimeout(
+              Promise.resolve(
+                evidenceModules.reduced.captureReducedMotionVariant({
+                  url,
+                  browser,
+                  baseline: {
+                    trackCount: baseGraph.tracks.length,
+                    triggerCount: baseGraph.triggers.length,
+                    interactionCount: baseGraph.interactions.length,
+                  },
+                  ...(opts?.viewport ? { viewport: opts.viewport } : {}),
+                  ...(opts?.waitStrategy ? { waitStrategy: opts.waitStrategy } : {}),
+                  ...(opts?.proxyServer ? { proxyServer: opts.proxyServer } : {}),
+                  ...(opts?.reducedMotion ? { baselineReducedMotion: true } : {}),
+                  timeoutMs: reducedBudget,
+                }),
+              ),
+              reducedBudget + 1000,
+              "reduced motion variant",
+            );
+            variants = [reduced.variant];
+            reducedLimitations.push(...reduced.limitations);
+          } catch (err) {
+            const rawMessage = err instanceof Error ? err.message : String(err);
+            const safeMessage =
+              evidenceModules.evidence.redactMotionText(rawMessage, 240) || "unknown error";
+            variants = [
+              {
+                kind: "reducedMotion",
+                value: "prefers-reduced-motion: reduce",
+                motion: "unknown",
+                trackCount: 0,
+                triggerCount: 0,
+                interactionCount: 0,
+                gaps: ["verification-partial"],
+              },
+            ];
+            reducedLimitations.push("reduced-motion observation failed: " + safeMessage);
+          }
+          motionEvidence = evidenceModules.graph.buildMotionEvidenceGraph({
+            scroll: partialScroll,
+            runtime,
+            cdp,
+            variants,
+          }).graph;
+          for (const limitation of reducedLimitations) {
+            appendEvidenceLimitation(motionEvidence, limitation);
+            if (
+              variants.some((variant) => variant.motion === "unknown") &&
+              !motionEvidence.gaps.includes("verification-partial")
+            ) {
+              motionEvidence.gaps.push("verification-partial");
+            }
+          }
         } catch (err) {
           evidencePageUnresponsive = true;
           const rawMessage = err instanceof Error ? err.message : String(err);
@@ -936,16 +1008,31 @@ export async function captureScrollCensus(
             (evidenceModules
               ? evidenceModules.evidence.redactMotionText(rawMessage, 240)
               : cleanEvidenceMessage(rawMessage, 240)) || "unknown error";
+          const failedVariants: import("./motion-evidence.js").MotionVariant[] = [
+            {
+              kind: "reducedMotion",
+              value: "prefers-reduced-motion: reduce",
+              motion: "unknown",
+              trackCount: 0,
+              triggerCount: 0,
+              interactionCount: 0,
+              gaps: ["verification-partial"],
+            },
+          ];
           let partial: any = null;
           if (partialScroll && evidenceModules) {
             try {
-              partial = evidenceModules.graph.buildMotionEvidenceGraph({ scroll: partialScroll }).graph;
+              partial = evidenceModules.graph.buildMotionEvidenceGraph({
+                scroll: partialScroll,
+                variants: failedVariants,
+              }).graph;
             } catch {
               partial = null;
             }
           }
           const rawGraph = {
             ...(partial ?? { version: 1 }),
+            variants: partial?.variants?.length ? partial.variants : failedVariants,
             truncated: true,
             gaps: [...((partial?.gaps ?? []) as string[]), "verification-partial"],
             limitations: [
@@ -964,7 +1051,7 @@ export async function captureScrollCensus(
                 interactions: [],
                 textAnimations: [],
                 visualTracks: [],
-                variants: [],
+                variants: failedVariants,
                 truncated: true,
                 gaps: ["verification-partial"],
                 limitations: [`motion evidence capture failed: ${safeMessage}`],

@@ -1615,6 +1615,58 @@ describe("verifyBuild orchestrator", () => {
       expect(report.evidence.at(-1)).not.toContain("abc123");
     });
 
+    it("preserves visual-track, text-animation and scene metrics/deltas through normalization", async () => {
+      const raw: MotionFidelityResult = {
+        ...fakeMotionFidelity(),
+        metrics: {
+          ...fakeMotionFidelity().metrics,
+          visualTracks: {
+            matched: 1,
+            missing: 1,
+            extra: 0,
+            rendererMatches: 1,
+            frameSimilarity: 0.75,
+            maxFrameDelta: 0.1,
+          },
+          textAnimations: {
+            matched: 1,
+            missing: 0,
+            extra: 1,
+            kindMatches: 1,
+            finalMatches: 0,
+            sequenceSimilarity: 0.5,
+          },
+          scenes: {
+            matched: 1,
+            missing: 1,
+            extra: 0,
+            labelMatches: 1,
+            timingDeltaMs: 40,
+            timingDeltaPx: 0,
+          },
+        },
+        deltas: [
+          { kind: "visual-track", selector: "#fx", severity: 0.9, reference: 1, build: 0, detail: "visual track missing from build" },
+          { kind: "text-animation", selector: "#counter", severity: 0.5, reference: "counter", build: "scramble", detail: "text animation kind differs" },
+          { kind: "scene", selector: null, severity: 0.4, reference: "load", build: "route-transition", detail: "scene label differs" },
+        ],
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const mf = report.motionFidelity!;
+      expect(mf.metrics.visualTracks).toEqual(raw.metrics.visualTracks);
+      expect(mf.metrics.textAnimations).toEqual(raw.metrics.textAnimations);
+      expect(mf.metrics.scenes).toEqual(raw.metrics.scenes);
+      expect(mf.deltas.map((d) => d.kind)).toEqual(["visual-track", "text-animation", "scene"]);
+      expect(report.overall).toBe((await verifyBuild({ ...common, ...offlineEvidence }) as any).overall);
+    });
+
     it("malformed injected motionFidelity results degrade to a well-formed inconclusive block", async () => {
       const control = await verifyBuild({ ...common, ...offlineEvidence });
       expect("error" in control).toBe(false);

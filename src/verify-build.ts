@@ -1096,6 +1096,9 @@ function motionFidelityErrorResult(reason: string): MotionFidelityResult {
       },
       interactions: { stateScore: null, reverseRecall: null },
       visual: null,
+      visualTracks: null,
+      textAnimations: null,
+      scenes: null,
     },
     deltas: [],
     aligned: { scrollSamples: 0, timeSamples: 0, interactionSteps: 0, viewport: "unknown" },
@@ -1117,6 +1120,9 @@ const MOTION_FIDELITY_DELTA_KINDS = new Set([
   "snap",
   "interaction-state",
   "visual-frame",
+  "visual-track",
+  "text-animation",
+  "scene",
 ]);
 
 /** Validate/coerce an injected motion-fidelity result; malformed shapes degrade to inconclusive. */
@@ -1194,6 +1200,51 @@ function normalizeMotionFidelityResult(raw: unknown): MotionFidelityResult {
       },
       visual,
     };
+    if (Object.prototype.hasOwnProperty.call(metricsRaw, "visualTracks")) {
+      if (metricsRaw.visualTracks === null) {
+        metrics.visualTracks = null;
+      } else {
+        const vtRaw = objectOf(metricsRaw.visualTracks);
+        metrics.visualTracks = {
+          matched: nonNegativeInt(vtRaw.matched),
+          missing: nonNegativeInt(vtRaw.missing),
+          extra: nonNegativeInt(vtRaw.extra),
+          rendererMatches: nullableNumber(vtRaw.rendererMatches),
+          frameSimilarity: nullableNumber(vtRaw.frameSimilarity),
+          maxFrameDelta: nullableNumber(vtRaw.maxFrameDelta),
+        };
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(metricsRaw, "textAnimations")) {
+      if (metricsRaw.textAnimations === null) {
+        metrics.textAnimations = null;
+      } else {
+        const textRaw = objectOf(metricsRaw.textAnimations);
+        metrics.textAnimations = {
+          matched: nonNegativeInt(textRaw.matched),
+          missing: nonNegativeInt(textRaw.missing),
+          extra: nonNegativeInt(textRaw.extra),
+          kindMatches: nullableNumber(textRaw.kindMatches),
+          finalMatches: nullableNumber(textRaw.finalMatches),
+          sequenceSimilarity: nullableNumber(textRaw.sequenceSimilarity),
+        };
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(metricsRaw, "scenes")) {
+      if (metricsRaw.scenes === null) {
+        metrics.scenes = null;
+      } else {
+        const scenesRaw = objectOf(metricsRaw.scenes);
+        metrics.scenes = {
+          matched: nonNegativeInt(scenesRaw.matched),
+          missing: nonNegativeInt(scenesRaw.missing),
+          extra: nonNegativeInt(scenesRaw.extra),
+          labelMatches: nullableNumber(scenesRaw.labelMatches),
+          timingDeltaMs: nullableNumber(scenesRaw.timingDeltaMs),
+          timingDeltaPx: nullableNumber(scenesRaw.timingDeltaPx),
+        };
+      }
+    }
 
     if (!Array.isArray(rec.deltas)) return bad();
     const deltas: MotionFidelityResult["deltas"] = [];

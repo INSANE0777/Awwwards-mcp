@@ -41,6 +41,33 @@ export interface MotionFidelityTrajectory {
   score: number | null;
 }
 
+export interface MotionFidelityVisualTrackMetrics {
+  matched: number;
+  missing: number;
+  extra: number;
+  rendererMatches: number | null;
+  frameSimilarity: number | null;
+  maxFrameDelta: number | null;
+}
+
+export interface MotionFidelityTextAnimationMetrics {
+  matched: number;
+  missing: number;
+  extra: number;
+  kindMatches: number | null;
+  finalMatches: number | null;
+  sequenceSimilarity: number | null;
+}
+
+export interface MotionFidelitySceneMetrics {
+  matched: number;
+  missing: number;
+  extra: number;
+  labelMatches: number | null;
+  timingDeltaMs: number | null;
+  timingDeltaPx: number | null;
+}
+
 export interface MotionFidelityMetrics {
   triggerRange: { meanPx: number | null; maxPx: number | null; score: number | null };
   trajectory: MotionFidelityTrajectory;
@@ -59,6 +86,9 @@ export interface MotionFidelityMetrics {
     changedPixelFraction: number | null;
     componentDeltaPx: number | null;
   } | null;
+  visualTracks?: MotionFidelityVisualTrackMetrics | null;
+  textAnimations?: MotionFidelityTextAnimationMetrics | null;
+  scenes?: MotionFidelitySceneMetrics | null;
 }
 
 export type MotionFidelityDeltaKind =
@@ -73,7 +103,10 @@ export type MotionFidelityDeltaKind =
   | "pin"
   | "snap"
   | "interaction-state"
-  | "visual-frame";
+  | "visual-frame"
+  | "visual-track"
+  | "text-animation"
+  | "scene";
 
 export interface MotionFidelityDelta {
   kind: MotionFidelityDeltaKind;
@@ -185,6 +218,9 @@ const emptyMetrics = (): MotionFidelityMetrics => ({
   },
   interactions: { stateScore: null, reverseRecall: null },
   visual: null,
+  visualTracks: null,
+  textAnimations: null,
+  scenes: null,
 });
 
 export function sanitizeMotionFidelityReason(value: unknown): string {
@@ -735,6 +771,203 @@ const setJaccard = (a: Set<string>, b: Set<string>): number => {
   return inter / (a.size + b.size - inter);
 };
 
+const normTextToken = (value: unknown): string =>
+  String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const lcsLength = (a: string[], b: string[]): number => {
+  if (a.length === 0 || b.length === 0) return 0;
+  const width = b.length;
+  let prev = new Array<number>(width + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = new Array<number>(width + 1).fill(0);
+    for (let j = 1; j <= width; j++) {
+      cur[j] =
+        a[i - 1] === b[j - 1]
+          ? prev[j - 1]! + 1
+          : Math.max(prev[j]!, cur[j - 1]!);
+    }
+    prev = cur;
+  }
+  return prev[width]!;
+};
+
+const textSequenceSimilarity = (refRaw: unknown, buildRaw: unknown): number | null => {
+  const collect = (raw: unknown): string[] =>
+    listOf(raw)
+      .map(obj)
+      .filter((s): s is Record<string, any> => s !== null)
+      .map((s) => normTextToken(s.text));
+  const refSeq = collect(refRaw);
+  const buildSeq = collect(buildRaw);
+  if (refSeq.length === 0 && buildSeq.length === 0) return null;
+  if (refSeq.length === 0 || buildSeq.length === 0) return 0;
+  const maxLen = Math.max(refSeq.length, buildSeq.length);
+  return clamp01(lcsLength(refSeq, buildSeq) / Math.max(1, maxLen));
+};
+
+const visualFrameSignature = (frame: Record<string, any>): number[] | null => {
+  const raw = Array.isArray(frame.signature)
+    ? frame.signature
+    : Array.isArray(frame.frameSignature)
+      ? frame.frameSignature
+      : [];
+  if (raw.length === 0) return null;
+  const out = raw
+    .slice(0, 256)
+    .map((v) => {
+      const n = typeof v === "number" ? v : Number(v);
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
+    });
+  return out.length > 0 ? out : null;
+};
+
+function compareVisualTrackFrames(
+  refRaw: unknown,
+  buildRaw: unknown,
+  selector: string,
+  rawDeltas: RawDelta[],
+  limitations: string[],
+): { similarity: number | null; maxMeanDelta: number | null } {
+  const refFrames = capFrameList(listOf(refRaw), MOTION_EVIDENCE_LIMITS.maxVisualFrames).filter(
+    (f) => finiteOrNull(f.atMs) !== null,
+  );
+  const buildFrames = capFrameList(listOf(buildRaw), MOTION_EVIDENCE_LIMITS.maxVisualFrames).filter(
+    (f) => finiteOrNull(f.atMs) !== null,
+  );
+  if (refFrames.length === 0 && buildFrames.length === 0) {
+    limitations.push(
+      `Visual track ${selector} has no captured frames on either side; frame deltas were not compared.`,
+    );
+    return { similarity: null, maxMeanDelta: null };
+  }
+  if (refFrames.length === 0 || buildFrames.length === 0) {
+    rawDeltas.push({
+      kind: "visual-track",
+      selector: safeLabel(selector),
+      severity: 0.6,
+      reference: refFrames.length,
+      build: buildFrames.length,
+      detail: `visual track frames unavailable on the ${refFrames.length === 0 ? "reference" : "build"} side`,
+    });
+    limitations.push(
+      `Visual track ${selector} frames unavailable on the ${refFrames.length === 0 ? "reference" : "build"} side; frame deltas were not compared.`,
+    );
+    return { similarity: null, maxMeanDelta: null };
+  }
+  if (refFrames.length !== buildFrames.length) {
+    rawDeltas.push({
+      kind: "visual-track",
+      selector: safeLabel(selector),
+      severity: clamp01(Math.abs(refFrames.length - buildFrames.length) / Math.max(1, refFrames.length)),
+      reference: refFrames.length,
+      build: buildFrames.length,
+      detail: `visual track frame count differs (${refFrames.length} vs ${buildFrames.length})`,
+    });
+  }
+  const fractionOf = (frames: Record<string, any>[]): number[] => {
+    const times = frames.map((f) => finiteOrNull(f.atMs) ?? 0);
+    const min = Math.min(...times);
+    const max = Math.max(...times);
+    return times.map((t) => (max > min ? (t - min) / (max - min) : 0));
+  };
+  const refFractions = fractionOf(refFrames);
+  const buildFractions = fractionOf(buildFrames);
+  const usedBuild = new Set<number>();
+  const similarities: number[] = [];
+  let maxMeanDelta: number | null = null;
+  let comparableFrames = 0;
+  let hashComparable = 0;
+  for (let i = 0; i < refFrames.length; i++) {
+    let best = -1;
+    let bestDist = Infinity;
+    for (let j = 0; j < buildFrames.length; j++) {
+      if (usedBuild.has(j)) continue;
+      const dist = Math.abs(refFractions[i]! - buildFractions[j]!);
+      if (best === -1 || dist < bestDist) {
+        best = j;
+        bestDist = dist;
+      }
+    }
+    if (best === -1) continue;
+    usedBuild.add(best);
+    const refFrame = refFrames[i]!;
+    const buildFrame = buildFrames[best]!;
+    const refSig = visualFrameSignature(refFrame);
+    const buildSig = visualFrameSignature(buildFrame);
+    if (refSig && buildSig) {
+      const length = Math.min(64, Math.max(refSig.length, buildSig.length));
+      const a = resampleSignature(refSig, length);
+      const b = resampleSignature(buildSig, length);
+      let meanAbsDiff = 0;
+      for (let k = 0; k < length; k++) {
+        const diff = Math.abs(a[k]! - b[k]!);
+        const bounded = Number.isFinite(diff) ? Math.min(diff, MAX_NORMALIZED_ERROR) : MAX_NORMALIZED_ERROR;
+        meanAbsDiff += (bounded - meanAbsDiff) / (k + 1);
+      }
+      const sim = clamp01(1 - Math.min(1, Math.max(0, meanAbsDiff)));
+      similarities.push(sim);
+      comparableFrames++;
+      if (sim < 0.999) {
+        rawDeltas.push({
+          kind: "visual-track",
+          selector: safeLabel(selector),
+          severity: clamp01(1 - sim),
+          reference: roundTo(sim, 4),
+          build: roundTo(1 - sim, 4),
+          detail: `visual frame ${i} signature similarity ${roundTo(sim, 4)}`,
+        });
+      }
+    } else {
+      const refHash = typeof refFrame.shotHash === "string" ? refFrame.shotHash : "";
+      const buildHash = typeof buildFrame.shotHash === "string" ? buildFrame.shotHash : "";
+      if (refHash && buildHash) {
+        hashComparable++;
+        const same = refHash === buildHash;
+        similarities.push(same ? 1 : 0);
+        comparableFrames++;
+        if (!same) {
+          rawDeltas.push({
+            kind: "visual-track",
+            selector: safeLabel(selector),
+            severity: 0.7,
+            reference: refHash.slice(0, 64),
+            build: buildHash.slice(0, 64),
+            detail: `visual frame ${i} shot hash differs`,
+          });
+        }
+      }
+    }
+    const refDelta = Math.max(0, finiteOrNull(refFrame.meanDelta) ?? 0);
+    const buildDelta = Math.max(0, finiteOrNull(buildFrame.meanDelta) ?? 0);
+    const deltaDiff = boundedDiff(refDelta, buildDelta, 1e6);
+    if (maxMeanDelta === null || deltaDiff > maxMeanDelta) maxMeanDelta = deltaDiff;
+    if (deltaDiff > 0.02) {
+      rawDeltas.push({
+        kind: "visual-track",
+        selector: safeLabel(selector),
+        severity: clamp01(deltaDiff * 5),
+        reference: roundTo(refDelta, 4),
+        build: roundTo(buildDelta, 4),
+        detail: `visual frame ${i} mean delta differs (${roundTo(deltaDiff, 4)})`,
+      });
+    }
+  }
+  if (comparableFrames === 0) {
+    limitations.push(
+      hashComparable === 0
+        ? `Visual track ${selector} frames lack signatures and shot hashes; only meanDelta was compared.`
+        : `Visual track ${selector} frames were not comparable.`,
+    );
+  }
+  const similarity = mean(similarities);
+  return {
+    similarity: similarity === null ? null : roundTo(clamp01(similarity), 6),
+    maxMeanDelta: maxMeanDelta === null ? null : roundTo(maxMeanDelta, 6),
+  };
+}
+
 // ---- core comparator -------------------------------------------------------
 
 function compareMotionEvidenceInner(
@@ -744,6 +977,7 @@ function compareMotionEvidenceInner(
 ): MotionEvidenceComparisonDetail {
   const rawDeltas: RawDelta[] = [];
   const metrics = emptyMetrics();
+  const limitations: string[] = [];
 
   const refTracks = listOf(obj(refInput)?.tracks)
     .map(obj)
@@ -1234,6 +1468,367 @@ function compareMotionEvidenceInner(
     );
   }
 
+  // Visual tracks: selector, renderer/opaque, and frame signatures/mean deltas.
+  const refVisualTracks = listOf(obj(refInput)?.visualTracks)
+    .map(obj)
+    .filter((track): track is Record<string, any> => track !== null && typeof track.selector === "string");
+  const buildVisualTracks = listOf(obj(buildInput)?.visualTracks)
+    .map(obj)
+    .filter((track): track is Record<string, any> => track !== null && typeof track.selector === "string");
+  if (refVisualTracks.length > 0 || buildVisualTracks.length > 0) {
+    const usedBuildVisual = new Set<number>();
+    let matchedVisual = 0;
+    let rendererMatches = 0;
+    const frameSimilarities: number[] = [];
+    const frameDeltaValues: number[] = [];
+    for (const refVisual of refVisualTracks) {
+      const selector = refVisual.selector as string;
+      const safe = safeLabel(selector);
+      let matchIndex = -1;
+      for (let j = 0; j < buildVisualTracks.length; j++) {
+        if (!usedBuildVisual.has(j) && buildVisualTracks[j]!.selector === selector) {
+          matchIndex = j;
+          break;
+        }
+      }
+      if (matchIndex === -1) {
+        rawDeltas.push({
+          kind: "visual-track",
+          selector: safe,
+          severity: 1,
+          reference: safe ?? "visual-track",
+          build: null,
+          detail: `visual track missing from build: ${safe ?? "(selector)"}`,
+        });
+        continue;
+      }
+      usedBuildVisual.add(matchIndex);
+      matchedVisual++;
+      const buildVisual = buildVisualTracks[matchIndex]!;
+      const refRenderer = typeof refVisual.renderer === "string" ? refVisual.renderer : "unknown";
+      const buildRenderer = typeof buildVisual.renderer === "string" ? buildVisual.renderer : "unknown";
+      if (refRenderer !== buildRenderer) {
+        rawDeltas.push({
+          kind: "visual-track",
+          selector: safe,
+          severity: 0.6,
+          reference: refRenderer,
+          build: buildRenderer,
+          detail: `visual track renderer differs (reference ${refRenderer}, build ${buildRenderer})`,
+        });
+      } else {
+        rendererMatches++;
+      }
+      if (refVisual.opaque !== buildVisual.opaque) {
+        rawDeltas.push({
+          kind: "visual-track",
+          selector: safe,
+          severity: 0.5,
+          reference: refVisual.opaque === true ? "opaque" : "measured",
+          build: buildVisual.opaque === true ? "opaque" : "measured",
+          detail: "visual track opacity classification differs",
+        });
+      }
+      const frameResult = compareVisualTrackFrames(
+        refVisual.frames,
+        buildVisual.frames,
+        selector,
+        rawDeltas,
+        limitations,
+      );
+      if (frameResult.similarity !== null) frameSimilarities.push(frameResult.similarity);
+      if (frameResult.maxMeanDelta !== null) frameDeltaValues.push(frameResult.maxMeanDelta);
+    }
+    for (let j = 0; j < buildVisualTracks.length; j++) {
+      if (usedBuildVisual.has(j)) continue;
+      const buildVisual = buildVisualTracks[j]!;
+      const safe = safeLabel(buildVisual.selector);
+      rawDeltas.push({
+        kind: "visual-track",
+        selector: safe,
+        severity: 0.4,
+        reference: null,
+        build: safe ?? "visual-track",
+        detail: `extra visual track in build: ${safe ?? "(selector)"}`,
+      });
+    }
+    const meanSim = mean(frameSimilarities);
+    metrics.visualTracks = {
+      matched: matchedVisual,
+      missing: refVisualTracks.length - matchedVisual,
+      extra: buildVisualTracks.length - matchedVisual,
+      rendererMatches: matchedVisual > 0 ? rendererMatches : null,
+      frameSimilarity: meanSim === null ? null : roundTo(clamp01(meanSim), 6),
+      maxFrameDelta: maxFinite(frameDeltaValues),
+    };
+  }
+
+  // Text animations: selector, kind, final text and sample sequence similarity.
+  const refTexts = listOf(obj(refInput)?.textAnimations)
+    .map(obj)
+    .filter((text): text is Record<string, any> => text !== null && typeof text.selector === "string");
+  const buildTexts = listOf(obj(buildInput)?.textAnimations)
+    .map(obj)
+    .filter((text): text is Record<string, any> => text !== null && typeof text.selector === "string");
+  if (refTexts.length > 0 || buildTexts.length > 0) {
+    const usedBuildTexts = new Set<number>();
+    let matchedTexts = 0;
+    let kindMatches = 0;
+    let finalTotal = 0;
+    let finalMatches = 0;
+    const sequenceScores: number[] = [];
+    for (const refText of refTexts) {
+      const selector = refText.selector as string;
+      const safe = safeLabel(selector);
+      let matchIndex = -1;
+      // Prefer same selector + kind, then same selector.
+      for (let pass = 0; pass < 2 && matchIndex === -1; pass++) {
+        for (let j = 0; j < buildTexts.length; j++) {
+          if (usedBuildTexts.has(j)) continue;
+          if (buildTexts[j]!.selector !== selector) continue;
+          if (pass === 0 && buildTexts[j]!.kind !== refText.kind) continue;
+          matchIndex = j;
+          break;
+        }
+      }
+      if (matchIndex === -1) {
+        rawDeltas.push({
+          kind: "text-animation",
+          selector: safe,
+          severity: 0.8,
+          reference: typeof refText.kind === "string" ? refText.kind : "text",
+          build: null,
+          detail: `text animation missing from build: ${safe ?? "(selector)"}`,
+        });
+        continue;
+      }
+      usedBuildTexts.add(matchIndex);
+      matchedTexts++;
+      const buildText = buildTexts[matchIndex]!;
+      const refKind = typeof refText.kind === "string" ? refText.kind : "unknown";
+      const buildKind = typeof buildText.kind === "string" ? buildText.kind : "unknown";
+      if (refKind !== buildKind) {
+        rawDeltas.push({
+          kind: "text-animation",
+          selector: safe,
+          severity: 0.7,
+          reference: refKind,
+          build: buildKind,
+          detail: `text animation kind differs (reference ${refKind}, build ${buildKind})`,
+        });
+      } else {
+        kindMatches++;
+      }
+      if (typeof refText.finalText === "string" && refText.finalText.length > 0) {
+        finalTotal++;
+        const buildFinal = typeof buildText.finalText === "string" ? buildText.finalText : null;
+        if (buildFinal !== null && buildFinal === refText.finalText) {
+          finalMatches++;
+        } else {
+          rawDeltas.push({
+            kind: "text-animation",
+            selector: safe,
+            severity: 0.5,
+            reference: refText.finalText.slice(0, 80),
+            build: buildFinal === null ? null : buildFinal.slice(0, 80),
+            detail: "text animation final text differs",
+          });
+        }
+      }
+      const sequenceSimilarity = textSequenceSimilarity(refText.samples, buildText.samples);
+      if (sequenceSimilarity === null) {
+        limitations.push(
+          `Text animation ${selector} has no sampled text on either side; sequence similarity was not compared.`,
+        );
+      } else {
+        sequenceScores.push(sequenceSimilarity);
+        if (sequenceSimilarity < 0.999) {
+          rawDeltas.push({
+            kind: "text-animation",
+            selector: safe,
+            severity: clamp01(1 - sequenceSimilarity),
+            reference: Array.isArray(refText.samples) ? refText.samples.length : 0,
+            build: Array.isArray(buildText.samples) ? buildText.samples.length : 0,
+            detail: `text animation sample sequence differs (similarity ${roundTo(sequenceSimilarity, 4)})`,
+          });
+        }
+      }
+    }
+    for (let j = 0; j < buildTexts.length; j++) {
+      if (usedBuildTexts.has(j)) continue;
+      const buildText = buildTexts[j]!;
+      const safe = safeLabel(buildText.selector);
+      rawDeltas.push({
+        kind: "text-animation",
+        selector: safe,
+        severity: 0.4,
+        reference: null,
+        build: typeof buildText.kind === "string" ? buildText.kind : "text",
+        detail: `extra text animation in build: ${safe ?? "(selector)"}`,
+      });
+    }
+    const meanSequence = mean(sequenceScores);
+    metrics.textAnimations = {
+      matched: matchedTexts,
+      missing: refTexts.length - matchedTexts,
+      extra: buildTexts.length - matchedTexts,
+      kindMatches: matchedTexts > 0 ? kindMatches : null,
+      finalMatches: finalTotal > 0 ? finalMatches : null,
+      sequenceSimilarity: meanSequence === null ? null : roundTo(clamp01(meanSequence), 6),
+    };
+  }
+
+  // Scenes: count, labels and timing metadata.
+  const refScenes = listOf(obj(refInput)?.scenes)
+    .map(obj)
+    .filter((scene): scene is Record<string, any> => scene !== null);
+  const buildScenes = listOf(obj(buildInput)?.scenes)
+    .map(obj)
+    .filter((scene): scene is Record<string, any> => scene !== null);
+  if (refScenes.length > 0 || buildScenes.length > 0) {
+    const usedBuildScenes = new Set<number>();
+    let matchedScenes = 0;
+    let labelMatches = 0;
+    const msDiffs: number[] = [];
+    const pxDiffs: number[] = [];
+    let timingComparable = false;
+    const sceneTiming = (scene: Record<string, any>) => ({
+      startMs: finiteOrNull(scene.startMs),
+      endMs: finiteOrNull(scene.endMs),
+      startPx: finiteOrNull(scene.startPx),
+      endPx: finiteOrNull(scene.endPx),
+    });
+    const timingDistance = (a: Record<string, any>, b: Record<string, any>): number => {
+      const ta = sceneTiming(a);
+      const tb = sceneTiming(b);
+      let dist = 0;
+      for (const key of ["startMs", "endMs", "startPx", "endPx"] as const) {
+        if (ta[key] !== null && tb[key] !== null) dist += boundedDiff(ta[key]!, tb[key]!, 1e6);
+      }
+      return dist;
+    };
+    const pickScene = (
+      refScene: Record<string, any>,
+      predicate: (buildScene: Record<string, any>) => boolean,
+    ): number => {
+      let best = -1;
+      let bestDist = Infinity;
+      for (let j = 0; j < buildScenes.length; j++) {
+        if (usedBuildScenes.has(j)) continue;
+        const buildScene = buildScenes[j]!;
+        if (!predicate(buildScene)) continue;
+        const dist = timingDistance(refScene, buildScene);
+        if (best === -1 || dist < bestDist) {
+          best = j;
+          bestDist = dist;
+        }
+      }
+      return best;
+    };
+    for (const refScene of refScenes) {
+      const refId = typeof refScene.id === "string" ? refScene.id : "";
+      const refLabel = typeof refScene.label === "string" ? refScene.label : "";
+      let matchIndex = refId
+        ? pickScene(refScene, (b) => b.id === refId)
+        : -1;
+      if (matchIndex === -1 && refLabel) {
+        matchIndex = pickScene(refScene, (b) => b.label === refLabel);
+      }
+      if (matchIndex === -1) {
+        matchIndex = pickScene(refScene, () => true);
+      }
+      if (matchIndex === -1) {
+        rawDeltas.push({
+          kind: "scene",
+          selector: null,
+          severity: 0.8,
+          reference: refLabel || refId || "scene",
+          build: null,
+          detail: `scene missing from build: ${refLabel || refId || "(scene)"}`,
+        });
+        continue;
+      }
+      usedBuildScenes.add(matchIndex);
+      matchedScenes++;
+      const buildScene = buildScenes[matchIndex]!;
+      const buildLabel = typeof buildScene.label === "string" ? buildScene.label : "";
+      if (refLabel !== buildLabel) {
+        rawDeltas.push({
+          kind: "scene",
+          selector: null,
+          severity: 0.5,
+          reference: refLabel || refId || null,
+          build: buildLabel || (typeof buildScene.id === "string" ? buildScene.id : null),
+          detail: `scene label differs (reference ${refLabel || "none"}, build ${buildLabel || "none"})`,
+        });
+      } else {
+        labelMatches++;
+      }
+      const ta = sceneTiming(refScene);
+      const tb = sceneTiming(buildScene);
+      for (const key of ["startMs", "endMs"] as const) {
+        if (ta[key] !== null && tb[key] !== null) {
+          timingComparable = true;
+          const diff = boundedDiff(ta[key]!, tb[key]!, 1e6);
+          msDiffs.push(diff);
+          if (diff > 1) {
+            rawDeltas.push({
+              kind: "scene",
+              selector: null,
+              severity: clamp01(diff / 500),
+              reference: roundTo(ta[key]!, 2),
+              build: roundTo(tb[key]!, 2),
+              detail: `scene ${refLabel || refId || "(scene)"} ${key} differs by ${roundTo(diff, 2)}ms`,
+            });
+          }
+        }
+      }
+      for (const key of ["startPx", "endPx"] as const) {
+        if (ta[key] !== null && tb[key] !== null) {
+          timingComparable = true;
+          const diff = boundedDiff(ta[key]!, tb[key]!, 1e6);
+          pxDiffs.push(diff);
+          if (diff > 2) {
+            rawDeltas.push({
+              kind: "scene",
+              selector: null,
+              severity: clamp01(diff / 500),
+              reference: roundTo(ta[key]!, 2),
+              build: roundTo(tb[key]!, 2),
+              detail: `scene ${refLabel || refId || "(scene)"} ${key} differs by ${roundTo(diff, 2)}px`,
+            });
+          }
+        }
+      }
+    }
+    for (let j = 0; j < buildScenes.length; j++) {
+      if (usedBuildScenes.has(j)) continue;
+      const buildScene = buildScenes[j]!;
+      const label = typeof buildScene.label === "string" ? buildScene.label : "";
+      rawDeltas.push({
+        kind: "scene",
+        selector: null,
+        severity: 0.4,
+        reference: null,
+        build: label || (typeof buildScene.id === "string" ? buildScene.id : "scene"),
+        detail: `extra scene in build: ${label || "(scene)"}`,
+      });
+    }
+    if (matchedScenes > 0 && !timingComparable) {
+      limitations.push("Scene timing metadata was unavailable on both sides; only scene counts and labels were compared.");
+    }
+    const meanMs = mean(msDiffs);
+    const meanPx = mean(pxDiffs);
+    metrics.scenes = {
+      matched: matchedScenes,
+      missing: refScenes.length - matchedScenes,
+      extra: buildScenes.length - matchedScenes,
+      labelMatches: matchedScenes > 0 ? labelMatches : null,
+      timingDeltaMs: meanMs === null ? null : roundTo(meanMs, 4),
+      timingDeltaPx: meanPx === null ? null : roundTo(meanPx, 4),
+    };
+  }
+
   const finalized = finalizeDeltasDetailed(rawDeltas, opts?.maxDeltas);
   return {
     metrics,
@@ -1242,6 +1837,7 @@ function compareMotionEvidenceInner(
     deltaCap: finalized.cap,
     rawDeltaCount: finalized.total,
     deltaTruncated: finalized.truncated,
+    limitations,
   };
 }
 
@@ -1252,6 +1848,7 @@ export interface MotionEvidenceComparisonDetail {
   deltaCap: number;
   rawDeltaCount: number;
   deltaTruncated: boolean;
+  limitations: string[];
 }
 
 export function compareMotionEvidenceDetailed(
@@ -1269,6 +1866,7 @@ export function compareMotionEvidenceDetailed(
       deltaCap: clampInt(opts?.maxDeltas, 1, MAX_DELTAS, MAX_DELTAS),
       rawDeltaCount: 0,
       deltaTruncated: false,
+      limitations: [],
     };
   }
 }
@@ -3077,6 +3675,7 @@ export async function verifyMotionFidelity(
         limitations: string[];
       }> => {
         if (stopped()) throw abortError();
+        const captureLimitations: string[] = [];
         const context = own(
           await browser.newContext({
             viewport,
@@ -3151,7 +3750,10 @@ export async function verifyMotionFidelity(
             );
           } catch {
             runtime = null;
+            captureLimitations.push("motion recorder read failed; runtime evidence unavailable on this side");
           }
+        } else {
+          captureLimitations.push("motion recorder unavailable; runtime and CDP evidence unavailable on this side");
         }
         if (stopped()) throw abortError();
         let sweepRaw: unknown;
@@ -3176,7 +3778,7 @@ export async function verifyMotionFidelity(
         }
         if (stopped()) throw abortError();
         const sweep = sanitizeAlignedSweep(sweepRaw);
-        const captureLimitations: string[] = sweep.limitations.slice();
+        captureLimitations.push(...sweep.limitations);
         const frames: FilmstripFrame[] = [];
         const shots: Array<Buffer | null> = [];
         if (includePixels) {
@@ -3269,11 +3871,37 @@ export async function verifyMotionFidelity(
           }
         }
         if (stopped()) throw abortError();
-        const graph = buildMotionEvidenceGraph({
+        if (recorder?.cdp) {
+          try {
+            // Flush pending CDP animation events collected during the scroll/interaction sweep.
+            await withStepTimeout(
+              Promise.resolve(recorder.read()),
+              MOTION_FIDELITY_LIMITS.stepEvaluateTimeoutMs,
+              stopController.signal,
+              "motion recorder cdp flush",
+            );
+          } catch {
+            captureLimitations.push("motion recorder CDP flush failed; late CDP animations may be missing on this side");
+          }
+        }
+        let cdpEvents: import("./motion-cdp.js").CdpAnimationEvent[] = [];
+        if (recorder?.cdp) {
+          try {
+            cdpEvents = Array.isArray(recorder.cdp.events) ? recorder.cdp.events.slice() : [];
+          } catch {
+            cdpEvents = [];
+          }
+        } else if (recorder) {
+          captureLimitations.push("CDP animation session unavailable; CDP-only animations may be missing on this side");
+        }
+        const built = buildMotionEvidenceGraph({
           scroll: alignedSweepToScrollRaw(sweep),
           ...(runtime ? { runtime } : {}),
+          cdp: cdpEvents,
           interactions,
-        }).graph;
+        });
+        const graph = built.graph;
+        for (const warning of built.warnings ?? []) captureLimitations.push(warning);
         return {
           graph,
           frames,
@@ -3479,6 +4107,7 @@ export async function verifyMotionFidelity(
         );
       }
       for (const item of [
+        ...comparison.limitations,
         ...refCapture.limitations,
         ...buildCapture.limitations,
         ...visualLimitations,

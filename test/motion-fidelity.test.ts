@@ -1106,3 +1106,216 @@ describe("verifyMotionFidelity validation and failure handling", () => {
     expect(timed.error).toMatch(/deadline|exceeded/i);
   });
 });
+
+describe("compareMotionEvidence visual tracks, text animations, scenes and CDP", () => {
+  const visualTrack = (over: Record<string, unknown> = {}) => ({
+    id: "vt1",
+    selector: "#fx",
+    renderer: "canvas-2d",
+    opaque: true,
+    roi: { x: 10, y: 20, width: 120, height: 80 },
+    frames: [
+      { atMs: 0, shotHash: "h0", meanDelta: 0, signature: [0.1, 0.2, 0.3] },
+      { atMs: 500, shotHash: "h1", meanDelta: 0.2, signature: [0.3, 0.4, 0.5] },
+    ],
+    provenance: "visual-inference",
+    confidence: 0.8,
+    gaps: [],
+    ...over,
+  });
+  const textAnimation = (over: Record<string, unknown> = {}) => ({
+    id: "t1",
+    selector: "#counter",
+    kind: "counter",
+    samples: [
+      { offset: 0, text: "0" },
+      { offset: 0.5, text: "50" },
+      { offset: 1, text: "100" },
+    ],
+    finalText: "100",
+    provenance: "observed-time-series",
+    confidence: 0.7,
+    gaps: [],
+    ...over,
+  });
+  const scene = (over: Record<string, unknown> = {}) => ({
+    id: "scene-load",
+    label: "load",
+    startPx: 0,
+    endPx: 0,
+    startMs: 0,
+    endMs: 500,
+    triggerIds: [],
+    trackIds: [],
+    ...over,
+  });
+
+  it("compares visual track selector/renderer and frame signatures or hashes", () => {
+    const ref = emptyGraph();
+    ref.visualTracks = [visualTrack() as any];
+    const same = compareMotionEvidenceDetailed(ref, structuredClone(ref));
+    expect(same.metrics.visualTracks).toMatchObject({
+      matched: 1,
+      missing: 0,
+      extra: 0,
+      rendererMatches: 1,
+      maxFrameDelta: 0,
+    });
+    expect(same.metrics.visualTracks!.frameSimilarity).toBeCloseTo(1, 5);
+    expect(same.deltas.some((d) => d.kind === "visual-track")).toBe(false);
+
+    const changed = structuredClone(ref);
+    const changedTrack = visualTrack({
+      renderer: "webgl",
+      frames: [
+        { atMs: 0, shotHash: "x0", meanDelta: 0, signature: [0.9, 0.2, 0.3] },
+        { atMs: 500, shotHash: "x1", meanDelta: 0.45, signature: [0.9, 0.4, 0.5] },
+      ],
+    }) as any;
+    changed.visualTracks = [changedTrack];
+    const diff = compareMotionEvidenceDetailed(ref, changed);
+    expect(diff.metrics.visualTracks!.rendererMatches).toBe(0);
+    expect(diff.metrics.visualTracks!.frameSimilarity!).toBeLessThan(1);
+    expect(diff.metrics.visualTracks!.maxFrameDelta).toBeGreaterThan(0.2);
+    expect(diff.deltas.filter((d) => d.kind === "visual-track").length).toBeGreaterThanOrEqual(3);
+
+    const missing = structuredClone(ref);
+    missing.visualTracks = [];
+    const missingDiff = compareMotionEvidence(ref, missing);
+    expect(missingDiff.metrics.visualTracks).toMatchObject({ matched: 0, missing: 1, extra: 0 });
+    expect(missingDiff.deltas.some((d) => d.kind === "visual-track" && /missing/i.test(d.detail))).toBe(true);
+
+    const hashOnly = structuredClone(ref);
+    hashOnly.visualTracks = [visualTrack({
+      frames: [
+        { atMs: 0, shotHash: "aa", meanDelta: 0 },
+        { atMs: 500, shotHash: "bb", meanDelta: 0.2 },
+      ],
+    }) as any];
+    const hashChanged = structuredClone(hashOnly);
+    hashChanged.visualTracks[0]!.frames = [
+      { atMs: 0, shotHash: "zz", meanDelta: 0 },
+      { atMs: 500, shotHash: "bb", meanDelta: 0.2 },
+    ];
+    const hashDiff = compareMotionEvidence(hashOnly, hashChanged);
+    expect(hashDiff.metrics.visualTracks!.frameSimilarity).toBeCloseTo(0.5, 5);
+    expect(hashDiff.deltas.some((d) => /shot hash/i.test(d.detail))).toBe(true);
+
+    const noFrames = structuredClone(ref);
+    noFrames.visualTracks = [visualTrack({ frames: [] }) as any];
+    const noFramesDiff = compareMotionEvidenceDetailed(noFrames, structuredClone(noFrames));
+    expect(noFramesDiff.metrics.visualTracks!.frameSimilarity).toBeNull();
+    expect(noFramesDiff.metrics.visualTracks!.maxFrameDelta).toBeNull();
+    expect(noFramesDiff.limitations.some((line) => /no captured frames/i.test(line))).toBe(true);
+  });
+
+  it("compares text animations by selector, kind, final text and sample sequence", () => {
+    const ref = emptyGraph();
+    ref.textAnimations = [textAnimation() as any];
+    const same = compareMotionEvidenceDetailed(ref, structuredClone(ref));
+    expect(same.metrics.textAnimations).toMatchObject({
+      matched: 1,
+      missing: 0,
+      extra: 0,
+      kindMatches: 1,
+      finalMatches: 1,
+    });
+    expect(same.metrics.textAnimations!.sequenceSimilarity).toBeCloseTo(1, 5);
+    expect(same.deltas.some((d) => d.kind === "text-animation")).toBe(false);
+
+    const changed = structuredClone(ref);
+    changed.textAnimations = [textAnimation({
+      kind: "scramble",
+      finalText: "999",
+      samples: [
+        { offset: 0, text: "0" },
+        { offset: 0.5, text: "25" },
+        { offset: 1, text: "999" },
+      ],
+    }) as any];
+    const diff = compareMotionEvidence(ref, changed);
+    expect(diff.metrics.textAnimations).toMatchObject({ kindMatches: 0, finalMatches: 0 });
+    expect(diff.metrics.textAnimations!.sequenceSimilarity!).toBeLessThan(1);
+    expect(diff.deltas.some((d) => /kind differs/i.test(d.detail))).toBe(true);
+    expect(diff.deltas.some((d) => /final text differs/i.test(d.detail))).toBe(true);
+    expect(diff.deltas.some((d) => /sample sequence differs/i.test(d.detail))).toBe(true);
+
+    const extra = structuredClone(ref);
+    extra.textAnimations.push(textAnimation({ id: "t2", selector: "#scramble" }) as any);
+    const extraDiff = compareMotionEvidence(ref, extra);
+    expect(extraDiff.metrics.textAnimations).toMatchObject({ matched: 1, missing: 0, extra: 1 });
+    expect(extraDiff.deltas.some((d) => d.kind === "text-animation" && /extra/i.test(d.detail))).toBe(true);
+
+    const noSamples = structuredClone(ref);
+    noSamples.textAnimations = [textAnimation({ samples: [] }) as any];
+    const noSamplesDiff = compareMotionEvidenceDetailed(noSamples, structuredClone(noSamples));
+    expect(noSamplesDiff.metrics.textAnimations!.sequenceSimilarity).toBeNull();
+    expect(noSamplesDiff.limitations.some((line) => /no sampled text/i.test(line))).toBe(true);
+  });
+
+  it("compares scene counts, labels and timings", () => {
+    const ref = emptyGraph();
+    ref.scenes = [
+      scene() as any,
+      scene({ id: "scene-scroll", label: "scroll", startPx: 0, endPx: 900, startMs: null, endMs: null }) as any,
+    ];
+    const same = compareMotionEvidenceDetailed(ref, structuredClone(ref));
+    expect(same.metrics.scenes).toMatchObject({
+      matched: 2,
+      missing: 0,
+      extra: 0,
+      labelMatches: 2,
+      timingDeltaMs: 0,
+      timingDeltaPx: 0,
+    });
+    expect(same.deltas.some((d) => d.kind === "scene")).toBe(false);
+
+    const changed = structuredClone(ref);
+    changed.scenes[0]!.label = "route-transition";
+    changed.scenes[0]!.endMs = 900;
+    changed.scenes[1]!.endPx = 1200;
+    const diff = compareMotionEvidence(ref, changed);
+    expect(diff.deltas.some((d) => d.kind === "scene" && /label differs/i.test(d.detail))).toBe(true);
+    expect(diff.deltas.some((d) => d.kind === "scene" && /endMs differs/i.test(d.detail))).toBe(true);
+    expect(diff.deltas.some((d) => d.kind === "scene" && /endPx differs/i.test(d.detail))).toBe(true);
+    expect(diff.metrics.scenes!.timingDeltaMs).toBeGreaterThan(0);
+    expect(diff.metrics.scenes!.timingDeltaPx).toBeGreaterThan(0);
+
+    const missing = structuredClone(ref);
+    missing.scenes = [ref.scenes[0] as any];
+    const missingDiff = compareMotionEvidence(ref, missing);
+    expect(missingDiff.metrics.scenes).toMatchObject({ matched: 1, missing: 1, extra: 0 });
+    expect(missingDiff.deltas.some((d) => d.kind === "scene" && /missing/i.test(d.detail))).toBe(true);
+
+    const noTiming = emptyGraph();
+    noTiming.scenes = [scene({ startMs: null, endMs: null, startPx: null, endPx: null }) as any];
+    const noTimingDiff = compareMotionEvidenceDetailed(noTiming, structuredClone(noTiming));
+    expect(noTimingDiff.metrics.scenes!.timingDeltaMs).toBeNull();
+    expect(noTimingDiff.limitations.some((line) => /timing metadata/i.test(line))).toBe(true);
+  });
+
+  it("compares CDP-only animation evidence from graph build through comparison", () => {
+    const cdp = buildMotionEvidenceGraph({
+      cdp: [{
+        id: "cdp-1",
+        kind: "started",
+        type: "WebAnimation",
+        name: null,
+        playState: "running",
+        currentTimeMs: 0,
+        durationMs: 640,
+        easing: "linear",
+        targetSelector: "html>body>div:nth-of-type(1)",
+      }],
+    }).graph;
+    expect(cdp.tracks).toHaveLength(1);
+    expect(cdp.tracks[0]!.provenance).toBe("cdp");
+    expect(cdp.tracks[0]!.timing.durationMs).toBe(640);
+    const same = compareMotionEvidence(cdp, structuredClone(cdp));
+    expect(same.metrics.placement).toMatchObject({ missing: 0, extra: 0 });
+    expect(same.deltas.some((d) => d.kind === "missing-track")).toBe(false);
+    const missing = compareMotionEvidence(cdp, emptyGraph());
+    expect(missing.metrics.placement.missing).toBe(1);
+    expect(missing.deltas.some((d) => d.kind === "missing-track")).toBe(true);
+  });
+});

@@ -18,9 +18,12 @@ import {
   captureLiveUrl,
   evaluateFilmstripAgainstReference,
   findOffendingFixtureIds,
+  mergeMotionEvidenceGraphs,
   retainCleanupLimitation,
   sanitizeLiveError,
 } from "../scripts/motion-bench/runner.js";
+import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
+import { scrollRaw } from "./fixtures/motion-graph-fixture.js";
 
 const passing: BenchMetrics = {
   fixtures: 18,
@@ -539,5 +542,100 @@ describe("motion benchmark metrics", () => {
     const canvas = baseline.fixtures.find((f: any) => f.fixture === "canvas-visual-fallback");
     expect(text.failures.some((m: string) => /text animation/i.test(m))).toBe(true);
     expect(canvas.failures.some((m: string) => /visual track/i.test(m))).toBe(true);
+  });
+});
+
+describe("mergeMotionEvidenceGraphs", () => {
+  it("preserves scroll evidence and merges macro scenes/text/visual with dedupe and remapped ids", () => {
+    const scroll = buildMotionEvidenceGraph({ scroll: scrollRaw() }).graph;
+    scroll.gaps = ["unmeasured-easing"];
+    scroll.limitations = ["scroll limitation", "shared limitation"];
+    const macro = buildMotionEvidenceGraph({
+      macro: {
+        scenes: [{
+          id: "scene-1",
+          label: "load",
+          startPx: 0,
+          endPx: 0,
+          startMs: 0,
+          endMs: 500,
+          triggerIds: ["trigger-1"],
+          trackIds: ["track-1"],
+        }],
+        textAnimations: [{
+          id: "text-1",
+          selector: "#counter",
+          kind: "counter",
+          samples: [{ offset: 0, text: "0" }, { offset: 1, text: "100" }],
+          finalText: "100",
+          provenance: "observed-time-series",
+          confidence: 0.7,
+          gaps: [],
+        }],
+        visualTracks: [{
+          id: "visual-1",
+          selector: "#fx",
+          renderer: "canvas-2d",
+          opaque: true,
+          roi: { x: 0, y: 0, width: 100, height: 80 },
+          frames: [{ atMs: 0, shotHash: "h0", meanDelta: 0 }],
+          provenance: "visual-inference",
+          confidence: 0.5,
+          gaps: ["opaque-renderer"],
+        }],
+      },
+      cdp: [{
+        id: "c1",
+        kind: "started",
+        type: "WebAnimation",
+        name: null,
+        playState: "running",
+        currentTimeMs: 0,
+        durationMs: 500,
+        easing: "linear",
+        targetSelector: "#macro-only",
+      }],
+    } as any).graph;
+    macro.gaps = ["opaque-renderer"];
+    macro.limitations = ["shared limitation", "macro limitation"];
+    macro.truncated = true;
+    // Give the macro graph a track id that collides with a scroll track id.
+    const scrollTrackId = scroll.tracks[0]!.id;
+    const scrollSelector = scroll.tracks[0]!.selector;
+    macro.tracks.push({
+      ...macro.tracks[0]!,
+      id: scrollTrackId,
+      selector: scrollSelector,
+    });
+    const merged = mergeMotionEvidenceGraphs(scroll, macro);
+    expect(merged.triggers.some((t) => t.selector === scroll.triggers[0]!.selector)).toBe(true);
+    expect(merged.tracks.some((t) => t.selector === scrollSelector && t.channels.length > 0)).toBe(true);
+    expect(merged.tracks.filter((t) => t.selector === scrollSelector)).toHaveLength(1);
+    expect(merged.tracks.some((t) => t.selector === "#macro-only" && t.provenance === "cdp")).toBe(true);
+    expect(merged.scenes.some((s) => s.id === "scene-scroll")).toBe(true);
+    expect(merged.scenes.some((s) => s.id === "scene-1")).toBe(true);
+    expect(merged.textAnimations.some((t) => t.selector === "#counter")).toBe(true);
+    expect(merged.visualTracks.some((t) => t.selector === "#fx" && t.frames.length === 1)).toBe(true);
+    expect(merged.gaps).toEqual(expect.arrayContaining(["unmeasured-easing", "opaque-renderer"]));
+    expect(merged.limitations).toEqual(expect.arrayContaining(["scroll limitation", "macro limitation"]));
+    expect(new Set(merged.limitations).size).toBe(merged.limitations.length);
+    expect(merged.truncated).toBe(true);
+    // Remapped track ids are referenced by remapped trigger/scene entries.
+    const triggerIds = new Set(merged.triggers.map((t) => t.id));
+    const trackIds = new Set(merged.tracks.map((t) => t.id));
+    for (const scene of merged.scenes) {
+      for (const id of scene.triggerIds) expect(triggerIds.has(id)).toBe(true);
+      for (const id of scene.trackIds) expect(trackIds.has(id)).toBe(true);
+    }
+  });
+
+  it("handles empty/null graphs and keeps base evidence when overlay is empty", () => {
+    const scroll = buildMotionEvidenceGraph({ scroll: scrollRaw() }).graph;
+    const merged = mergeMotionEvidenceGraphs(scroll, buildMotionEvidenceGraph({}).graph);
+    expect(merged.tracks).toHaveLength(scroll.tracks.length);
+    expect(merged.triggers).toHaveLength(scroll.triggers.length);
+    expect(mergeMotionEvidenceGraphs(null, scroll).tracks).toHaveLength(scroll.tracks.length);
+    expect(mergeMotionEvidenceGraphs(scroll, null).tracks).toHaveLength(scroll.tracks.length);
+    expect(mergeMotionEvidenceGraphs(null, null).tracks).toEqual([]);
   });
 });

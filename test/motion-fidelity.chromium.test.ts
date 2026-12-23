@@ -56,6 +56,45 @@ describe.skipIf(!available)("motion fidelity (Chromium)", () => {
     }
   }, 120_000);
 
+  it("captures and compares a CDP-only animation that produces no WAAPI snapshot or style change", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aww-mfid-cdp-"));
+    const ref = join(dir, "ref.html");
+    const stat = join(dir, "static.html");
+    const base = `<!doctype html><style>body{margin:0;height:3000px}#cdpbox{position:fixed;top:100px;left:20px;width:80px;height:80px;background:#e33;opacity:1}</style><div id="cdpbox"></div>`;
+    const script = `<script>
+      let started = false;
+      addEventListener("scroll", () => {
+        if (started || scrollY < 10) return;
+        started = true;
+        const el = document.getElementById("cdpbox");
+        el.animate([{ opacity: "1" }, { opacity: "1" }], { duration: 1200, fill: "both" });
+      }, { passive: true });
+      window.requestAnimationFrame = function () { return 0 };
+      window.setTimeout = function () { return 0 };
+    </script>`;
+    writeFileSync(ref, base + script);
+    writeFileSync(stat, base);
+    try {
+      const same = await verifyMotionFidelity({
+        referenceUrl: pathToFileURL(ref).href,
+        buildUrl: pathToFileURL(ref).href,
+      });
+      expect(same.status).toBe("comparable");
+      expect(same.deltas.some((d) => d.kind === "missing-track")).toBe(false);
+
+      const diff = await verifyMotionFidelity({
+        referenceUrl: pathToFileURL(ref).href,
+        buildUrl: pathToFileURL(stat).href,
+      });
+      expect(diff.status).toBe("comparable");
+      expect(diff.deltas.some((d) => d.kind === "missing-track")).toBe(true);
+      expect(diff.metrics.placement.missing).toBeGreaterThanOrEqual(1);
+      expect(diff.limitations.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   it("probes click interactions and reports state deltas", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aww-mfid-click-"));
     const ref = join(dir, "ref.html");
