@@ -1185,6 +1185,89 @@ describe("mergeMotionEvidenceGraphs", () => {
     expect(merged.tracks.find((t) => t.timelineId === "timeline-ghost")).toBeUndefined();
   });
 
+  it("uniques overlay visual/text/interaction ids and keeps references valid", () => {
+    const interaction = (id: string, selector: string) => ({
+      id,
+      triggerSelector: selector,
+      action: "click",
+      targetSelector: selector,
+      mechanism: "css-transition",
+      states: [{
+        name: "rest", styles: { opacity: "1" }, attrs: {}, timestampMs: 0,
+      }],
+      channels: [],
+      timing: {
+        durationMs: 200, delayMs: 0, staggerMs: null, iterations: null, direction: null, fill: null,
+        easing: { raw: "ease-out", normalized: "ease-out", source: "exact", fitError: 0 },
+      },
+      reverse: false,
+      provenance: "runtime-api",
+      confidence: 1,
+      gaps: [],
+    });
+    const textAnimation = (id: string, selector: string) => ({
+      id, selector, kind: "counter",
+      samples: [{ offset: 0, text: "0" }, { offset: 1, text: "1" }],
+      provenance: "observed-time-series", confidence: 0.7, gaps: [],
+    });
+    const visualTrack = (id: string, selector: string) => ({
+      id, selector, renderer: "canvas-2d", opaque: true,
+      roi: { x: 0, y: 0, width: 10, height: 10 },
+      frames: [{ atMs: 0, shotHash: "h", meanDelta: 0 }],
+      provenance: "visual-inference", confidence: 0.5, gaps: ["opaque-renderer"],
+    });
+    const base = buildMotionEvidenceGraph({
+      scroll: scrollRaw(),
+      interactions: [interaction("i-1", "#base-btn")],
+      macro: {
+        textAnimations: [textAnimation("t-1", "#base-counter")],
+        visualTracks: [visualTrack("visual-1", "#base-canvas")],
+      },
+    } as any).graph;
+    const overlay = buildMotionEvidenceGraph({
+      interactions: [interaction("i-1", "#other-btn")],
+      macro: {
+        textAnimations: [textAnimation("t-1", "#other-counter")],
+        visualTracks: [visualTrack("visual-1", "#other-canvas")],
+      },
+    } as any).graph;
+    const merged = mergeMotionEvidenceGraphs(base, overlay);
+    for (const collection of [
+      merged.interactions.map((item) => item.id),
+      merged.textAnimations.map((item) => item.id),
+      merged.visualTracks.map((item) => item.id),
+    ]) {
+      expect(collection).toHaveLength(2);
+      expect(new Set(collection).size).toBe(2);
+    }
+    expect(merged.interactions.map((item) => item.id)).toEqual(
+      expect.arrayContaining(["i-1", "i-1-m2"]),
+    );
+    expect(merged.textAnimations.map((item) => item.id)).toEqual(
+      expect.arrayContaining(["t-1", "t-1-m2"]),
+    );
+    expect(merged.visualTracks.map((item) => item.id)).toEqual(
+      expect.arrayContaining(["visual-1", "visual-1-m2"]),
+    );
+    const triggerIds = new Set(merged.triggers.map((item) => item.id));
+    const trackIds = new Set(merged.tracks.map((item) => item.id));
+    const timelineIds = new Set(merged.timelines.map((item) => item.id));
+    for (const scene of merged.scenes) {
+      for (const id of scene.triggerIds) expect(triggerIds.has(id)).toBe(true);
+      for (const id of scene.trackIds) expect(trackIds.has(id)).toBe(true);
+    }
+    for (const trigger of merged.triggers) {
+      for (const id of trigger.trackIds) expect(trackIds.has(id)).toBe(true);
+      if (trigger.timelineId) expect(timelineIds.has(trigger.timelineId)).toBe(true);
+    }
+    for (const track of merged.tracks) {
+      if (track.timelineId) expect(timelineIds.has(track.timelineId)).toBe(true);
+    }
+    for (const timeline of merged.timelines) {
+      for (const id of timeline.triggerIds) expect(triggerIds.has(id)).toBe(true);
+    }
+  });
+
   it("merges micro interactions into a scroll graph without dropping either side", () => {
     const scroll = buildMotionEvidenceGraph({ scroll: scrollRaw() }).graph;
     const micro = buildMotionEvidenceGraph({

@@ -716,10 +716,14 @@ export function inferVisualTracks(
         const cells = roiCellIndices(frame, selector, roi, globalViewport);
         const hash = hashSignature(frame.signature, cells);
         const delta = prevSig ? meanAbsDiffCells(prevSig, frame.signature, cells) : 0;
+        const signature = frame.signature
+          .slice(0, 64)
+          .map((value) => roundTo(clamp01(finiteNumber(value) ?? 0), 4));
         trackFrames.push({
           atMs: Math.max(0, roundTo(frame.atMs, 2)),
           shotHash: hash,
           meanDelta: roundTo(Math.max(0, delta), 6),
+          ...(signature.length > 0 ? { signature } : {}),
         });
         prevSig = frame.signature;
       }

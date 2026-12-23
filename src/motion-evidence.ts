@@ -66,7 +66,7 @@ export interface MotionTextAnimation {
 export interface MotionVisualTrack {
   id: string; selector: string; renderer: "canvas-2d" | "webgl" | "lottie" | "rive" | "video" | "unknown";
   opaque: true; roi: { x: number; y: number; width: number; height: number };
-  frames: { atMs: number; shotHash: string; meanDelta: number }[];
+  frames: { atMs: number; shotHash: string; meanDelta: number; signature?: number[] }[];
   provenance: "visual-inference"; confidence: number; gaps: MotionGapCode[];
 }
 export interface MotionVariant {
@@ -1819,12 +1819,23 @@ function normalizeVisualTrack(
   if (!roiValid) {
     ctx.addWarning("motion evidence visual track ROI missing or invalid; using default bounds");
   }
-  let frames: { atMs: number; shotHash: string; meanDelta: number }[] = [];
+  let frames: {
+    atMs: number;
+    shotHash: string;
+    meanDelta: number;
+    signature?: number[];
+  }[] = [];
   const maxFrames = MOTION_EVIDENCE_LIMITS.maxVisualFrames;
   let capped = false;
+  let signatureTruncated = false;
   if (Array.isArray(raw.frames)) {
     const scanLimit = maxFrames * 16;
-    const collected: { atMs: number; shotHash: string; meanDelta: number }[] = [];
+    const collected: {
+      atMs: number;
+      shotHash: string;
+      meanDelta: number;
+      signature?: number[];
+    }[] = [];
     const scanCapped = scanBoundedArray(raw.frames, scanLimit, (item) => {
       if (!isObject(item)) return;
       const atMs = nonNegNumber(item.atMs);
@@ -1848,7 +1859,29 @@ function normalizeVisualTrack(
       } else {
         meanDelta = meanDeltaRaw;
       }
-      collected.push({ atMs, shotHash, meanDelta });
+      let signature: number[] | undefined;
+      const rawSignature = Array.isArray(item.signature)
+        ? item.signature
+        : Array.isArray(item.frameSignature)
+          ? item.frameSignature
+          : null;
+      if (rawSignature && rawSignature.length > 0) {
+        const bounded: number[] = [];
+        const limit = Math.min(rawSignature.length, 64);
+        for (let k = 0; k < limit; k++) {
+          const value = finiteNumber(rawSignature[k]);
+          const clamped = value === null ? 0 : Math.min(1, Math.max(0, value));
+          bounded.push(Math.round(clamped * 10000) / 10000);
+        }
+        if (rawSignature.length > 64) signatureTruncated = true;
+        if (bounded.length > 0) signature = bounded;
+      }
+      collected.push({
+        atMs,
+        shotHash,
+        meanDelta,
+        ...(signature ? { signature } : {}),
+      });
     });
     if (scanCapped) {
       capped = true;
@@ -1863,6 +1896,10 @@ function normalizeVisualTrack(
   }
   if (capped) {
     ctx.markTruncated(`visual frames capped at ${maxFrames}`);
+    if (!gaps.includes("budget-truncated")) gaps.push("budget-truncated");
+  }
+  if (signatureTruncated) {
+    ctx.markTruncated("visual frame signatures capped at 64 values");
     if (!gaps.includes("budget-truncated")) gaps.push("budget-truncated");
   }
   return {
@@ -1940,6 +1977,13 @@ export function pruneGraphReferences(graph: MotionEvidenceGraph): void {
   }
   for (let i = graph.timelines.length - 1; i >= 0; i--) {
     if (graph.timelines[i]!.triggerIds.length === 0) graph.timelines.splice(i, 1);
+  }
+  const timelineIds = new Set(graph.timelines.map((timeline) => timeline.id));
+  for (const track of graph.tracks) {
+    if (track.timelineId && !timelineIds.has(track.timelineId)) delete track.timelineId;
+  }
+  for (const trigger of graph.triggers) {
+    if (trigger.timelineId && !timelineIds.has(trigger.timelineId)) delete trigger.timelineId;
   }
 }
 

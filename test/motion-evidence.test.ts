@@ -1015,6 +1015,56 @@ describe("motion evidence bounds and defaults", () => {
     expect(visualGraph.truncated).toBe(true);
   });
 
+  it("preserves bounded normalized visual frame signatures", () => {
+    const rawSignature = Array.from({ length: 80 }, (_, i) =>
+      i === 0 ? -1 : i === 1 ? 2 : i / 100,
+    );
+    const { graph } = normalizeMotionEvidence({
+      version: 1,
+      visualTracks: [{
+        id: "v1",
+        selector: "#canvas",
+        renderer: "canvas-2d",
+        roi: { x: 0, y: 0, width: 10, height: 10 },
+        provenance: "visual-inference",
+        frames: [{ atMs: 0, shotHash: "h", meanDelta: 0.1, signature: rawSignature }],
+      }],
+    });
+    const frame = graph.visualTracks[0]!.frames[0]!;
+    expect(frame.signature).toHaveLength(64);
+    expect(frame.signature![0]).toBe(0);
+    expect(frame.signature![1]).toBe(1);
+    expect(frame.signature![63]).toBeCloseTo(0.63, 4);
+    expect(graph.visualTracks[0]!.gaps).toContain("budget-truncated");
+    expect(graph.truncated).toBe(true);
+  });
+
+  it("prunes dangling timelineIds when their timelines disappear", () => {
+    const graph: any = {
+      version: 1, truncated: false, gaps: [], limitations: [],
+      tracks: [
+        { id: "t1", selector: "#a", timelineId: "tl-gone" },
+        { id: "t2", selector: "#b", timelineId: "tl-live" },
+      ],
+      triggers: [
+        { id: "tr1", sceneId: "s1", selector: "#a", trackIds: ["t1"], timelineId: "tl-gone" },
+      ],
+      scenes: [
+        { id: "s1", label: "one", startPx: 0, endPx: 10, triggerIds: ["tr1"], trackIds: ["t1", "t2"] },
+      ],
+      timelines: [
+        { id: "tl-gone", triggerIds: ["tr-missing"], positionMs: 0, staggerMs: null },
+        { id: "tl-live", triggerIds: ["tr1"], positionMs: 0, staggerMs: null },
+      ],
+      interactions: [], textAnimations: [], visualTracks: [], variants: [],
+    };
+    pruneGraphReferences(graph);
+    expect(graph.timelines.map((timeline: any) => timeline.id)).toEqual(["tl-live"]);
+    expect(graph.tracks.find((track: any) => track.id === "t1").timelineId).toBeUndefined();
+    expect(graph.tracks.find((track: any) => track.id === "t2").timelineId).toBe("tl-live");
+    expect(graph.triggers[0].timelineId).toBeUndefined();
+  });
+
   it("drops triggers whose scene was removed and re-prunes scene/timeline references", () => {
     const graph: any = {
       version: 1, truncated: false, gaps: [], limitations: [],

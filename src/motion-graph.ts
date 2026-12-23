@@ -4,6 +4,7 @@ import {
   redactMotionLabel,
   redactMotionStyle,
   redactMotionText,
+  sampleEndpointPreserving,
   type MotionCurveKeyframe,
   type MotionEasingEvidence,
   type MotionEvidenceGraph,
@@ -451,7 +452,10 @@ function upsertTrack(state: BuildState, candidate: MotionTrackEvidence): MotionT
     existingChannels.set(channel.property, merged);
   }
   if (existing.channels.length > MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack) {
-    existing.channels = existing.channels.slice(0, MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack);
+    existing.channels = sampleEndpointPreserving(
+      existing.channels,
+      MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack,
+    );
   }
 
   const candidateIsHigher =
@@ -1019,6 +1023,7 @@ function mapRuntimeGsap(
   interface ChildPlan {
     child: RawGsapTrigger["children"][number];
     selector: string;
+    targetSelectors: string[] | null;
     order: number;
     relMs: number;
     baseMs: number;
@@ -1041,6 +1046,23 @@ function mapRuntimeGsap(
     members: ChildPlan[];
   }
 
+  const recordedTargetSelectors = (
+    child: RawGsapTrigger["children"][number],
+    fallbackSelector: string,
+  ): string[] | null => {
+    if (!Array.isArray(child.targetSelectors)) return null;
+    const out: string[] = [];
+    for (const raw of child.targetSelectors) {
+      const selectorValue = safeSelector(raw);
+      if (selectorValue && !out.includes(selectorValue) && out.length < 40) {
+        out.push(selectorValue);
+      }
+    }
+    if (out.length === 0) return null;
+    if (!out.includes(fallbackSelector)) out.unshift(fallbackSelector);
+    return out;
+  };
+
   const plans: ChildPlan[] = children
     .map((child, order) => ({ child, order, selector: safeSelector(child.selector) }))
     .filter((entry) => entry.selector !== "")
@@ -1055,6 +1077,7 @@ function mapRuntimeGsap(
       return {
         child,
         selector: childSelector,
+        targetSelectors: recordedTargetSelectors(child, childSelector),
         relMs,
         baseMs: relMs,
         ownStaggerMs: nonNeg(child.staggerMs),
@@ -1162,6 +1185,11 @@ function mapRuntimeGsap(
     if (staggerGroup) target.staggerGroup = staggerGroup;
   };
 
+  const planBySelector = new Map<string, ChildPlan>();
+  for (const plan of plans) {
+    if (!planBySelector.has(plan.selector)) planBySelector.set(plan.selector, plan);
+  }
+
   const childTracks: MotionTrackEvidence[] = [];
   if (plans.length > 0) {
     for (const plan of plans) {
@@ -1218,42 +1246,134 @@ function mapRuntimeGsap(
     );
   }
 
-  // A captured stagger tween only records its first target; recover sibling
-  // tracks/triggers from the same structural parent so the whole group keeps
-  // shared timing, stagger indices and timeline position.
+  // A captured stagger tween records its bounded actual target list; only
+  // those targets join the group. Legacy rows without targetSelectors fall
+  // back to same-parent structural siblings, but never overwrite another
+  // child's own plan.
+  const createChildTrigger = (
+    selectorValue: string,
+    plan: ChildPlan,
+    positionMs: number,
+    staggerGroupId: string,
+  ): MotionTriggerEvidence => {
+    const range = makeRange();
+    range.snap = null;
+    return {
+      id: state.nextId("trigger"),
+      sceneId: "scene-runtime",
+      selector: selectorValue,
+      trackIds: [],
+      mechanism: "gsap-scrolltrigger",
+      kind: record.scrub === true ? "scroll-scrub" : "scroll-enter",
+      range,
+      timing: makeTiming({
+        durationMs: plan.childTiming.durationMs,
+        delayMs: plan.childTiming.delayMs,
+        staggerMs: plan.childTiming.staggerMs,
+        iterations: plan.childTiming.iterations,
+        direction: plan.childTiming.direction,
+        fill: plan.childTiming.fill,
+        easing: plan.childTiming.easing,
+      }),
+      ...(groupId ? { timelineId: groupId } : {}),
+      timelinePositionMs: positionMs,
+      staggerGroup: staggerGroupId,
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: plan.childGaps.slice(),
+    };
+  };
+
   for (const group of staggerGroups) {
-    const primaryPattern = gsapSiblingPattern(group.primarySelector);
-    if (!primaryPattern) continue;
     const siblingTiming = makeTiming({
       durationMs: group.durationMs,
       staggerMs: group.staggerMs,
       easing: group.childEasing,
     });
     const siblingGaps = withTimingGaps([], siblingTiming);
-    const matched = state.tracks
-      .map((track) => ({ track, pattern: gsapSiblingPattern(track.selector) }))
-      .filter(
-        (entry): entry is { track: MotionTrackEvidence; pattern: { prefix: string; tag: string; nth: number } } =>
-          entry.pattern !== null &&
-          entry.pattern.prefix === primaryPattern.prefix &&
-          entry.pattern.tag === primaryPattern.tag,
-      )
-      .sort((a, b) => a.pattern.nth - b.pattern.nth);
-    matched.forEach(({ track }, siblingIndex) => {
-      const plan = group.members.find((member) => member.selector === track.selector);
+    const hasExplicitTargets = group.members.some((member) => member.targetSelectors !== null);
+    const entries: { selector: string; plan: ChildPlan; index: number }[] = [];
+    if (hasExplicitTargets) {
+      const seenTargets = new Set<string>();
+      for (const plan of group.members.slice().sort((a, b) => a.relMs - b.relMs || a.order - b.order)) {
+        const targets = plan.targetSelectors ?? [plan.selector];
+        for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+          const targetSelector = targets[targetIndex]!;
+          if (seenTargets.has(targetSelector)) continue;
+          seenTargets.add(targetSelector);
+          const index =
+            targets.length === 1 && plan.staggerIndex !== undefined
+              ? plan.staggerIndex
+              : entries.length;
+          entries.push({ selector: targetSelector, plan, index });
+        }
+      }
+    } else {
+      const primaryPattern = gsapSiblingPattern(group.primarySelector);
+      if (!primaryPattern) continue;
+      const matched = state.tracks
+        .map((track) => ({ track, pattern: gsapSiblingPattern(track.selector) }))
+        .filter(
+          (entry): entry is { track: MotionTrackEvidence; pattern: { prefix: string; tag: string; nth: number } } =>
+            entry.pattern !== null &&
+            entry.pattern.prefix === primaryPattern.prefix &&
+            entry.pattern.tag === primaryPattern.tag,
+        )
+        .sort((a, b) => a.pattern.nth - b.pattern.nth);
+      const matchedEntries: typeof entries = [];
+      for (const { track } of matched) {
+        const owner = planBySelector.get(track.selector);
+        if (owner && owner.staggerGroup !== group.id) continue;
+        matchedEntries.push({
+          selector: track.selector,
+          plan: owner ?? group.members[0]!,
+          index: matchedEntries.length,
+        });
+      }
+      entries.push(...matchedEntries);
+    }
+    for (const entry of entries) {
+      const owner = planBySelector.get(entry.selector);
+      if (owner && owner.staggerGroup !== group.id) continue;
+      const plan = owner ?? entry.plan;
       const timingToUse = plan?.childTiming ?? siblingTiming;
       const gapsToUse = plan?.childGaps ?? siblingGaps;
-      track.staggerGroup = group.id;
-      track.staggerIndex = siblingIndex;
-      if (groupId) track.timelineId = groupId;
-      track.timelinePositionMs = group.baseMs;
-      track.timing = timingToUse;
-      track.provenance = "gsap-registry";
-      track.confidence = Math.max(track.confidence, 0.95);
-      const residualGaps = track.gaps.filter(
-        (gap) => gap !== "unmeasured-duration" && gap !== "unmeasured-easing",
-      );
-      track.gaps = withTimingGaps(uniqueGaps(residualGaps, gapsToUse), timingToUse);
+      let track = state.trackBySelector.get(entry.selector);
+      if (!track) {
+        if (!hasExplicitTargets) continue;
+        track = {
+          id: state.nextId("track"),
+          selector: entry.selector,
+          channels: gsapChannels(
+            plan?.child.props ?? group.members[0]?.child.props,
+            "gsap-registry",
+            0.95,
+          ),
+          timing: timingToUse,
+          staggerGroup: group.id,
+          staggerIndex: entry.index,
+          ...(groupId ? { timelineId: groupId } : {}),
+          timelinePositionMs: group.baseMs,
+          provenance: "gsap-registry",
+          confidence: 0.95,
+          gaps: gapsToUse.slice(),
+        };
+        state.tracks.push(track);
+        state.trackBySelector.set(track.selector, track);
+        runtimeScene.trackIds.push(track.id);
+      } else {
+        track.staggerGroup = group.id;
+        track.staggerIndex = entry.index;
+        if (groupId) track.timelineId = groupId;
+        track.timelinePositionMs = group.baseMs;
+        track.timing = timingToUse;
+        track.provenance = "gsap-registry";
+        track.confidence = Math.max(track.confidence, 0.95);
+        const residualGaps = track.gaps.filter(
+          (gap) => gap !== "unmeasured-duration" && gap !== "unmeasured-easing",
+        );
+        track.gaps = withTimingGaps(uniqueGaps(residualGaps, gapsToUse), timingToUse);
+      }
       const existingTrigger = state.triggerBySelector.get(track.selector);
       if (existingTrigger && existingTrigger !== mergedTrigger) {
         updateExistingTrigger(
@@ -1263,8 +1383,18 @@ function mapRuntimeGsap(
           group.baseMs,
           group.id,
         );
+      } else if (!existingTrigger && hasExplicitTargets) {
+        const newTrigger = createChildTrigger(
+          track.selector,
+          plan ?? group.members[0]!,
+          group.baseMs,
+          group.id,
+        );
+        newTrigger.trackIds = [track.id];
+        const mergedNewTrigger = upsertTrigger(state, newTrigger);
+        runtimeScene.triggerIds.push(mergedNewTrigger.id);
       }
-    });
+    }
   }
 
   if (groupId) {
@@ -1543,18 +1673,72 @@ export function buildMotionEvidenceGraph(input: MotionGraphInput): {
     }
 
     const visualTracks: MotionVisualTrack[] = [];
+    const visualBySelector = new Map<string, MotionVisualTrack>();
+    const usedVisualIds = new Set<string>();
+    let visualIdSeq = 0;
+    const claimVisualId = (preferred?: unknown): string => {
+      if (
+        typeof preferred === "string" &&
+        preferred.trim() &&
+        !usedVisualIds.has(preferred)
+      ) {
+        usedVisualIds.add(preferred);
+        return preferred;
+      }
+      let id = "";
+      do {
+        visualIdSeq++;
+        id = `visual-${visualIdSeq}`;
+      } while (usedVisualIds.has(id));
+      usedVisualIds.add(id);
+      return id;
+    };
+    const upsertVisualTrack = (candidate: MotionVisualTrack): void => {
+      const selector = safeSelector(candidate.selector);
+      if (!selector) return;
+      const existing = visualBySelector.get(selector);
+      if (existing) {
+        if (candidate.frames.length > existing.frames.length) {
+          existing.frames = candidate.frames.slice();
+        }
+        if (existing.renderer === "unknown" && candidate.renderer !== "unknown") {
+          existing.renderer = candidate.renderer;
+        }
+        const existingArea = existing.roi.width * existing.roi.height;
+        const candidateArea = candidate.roi.width * candidate.roi.height;
+        if (existingArea === 0 && candidateArea > 0) {
+          existing.roi = { ...candidate.roi };
+        }
+        existing.confidence = Math.max(existing.confidence, candidate.confidence);
+        existing.gaps = uniqueGaps(existing.gaps, candidate.gaps);
+        return;
+      }
+      if (visualTracks.length >= MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
+        truncated = true;
+        addGraphGap("budget-truncated");
+        const capMessage = `visual tracks capped at ${MOTION_EVIDENCE_LIMITS.maxVisualTracks}`;
+        if (!state.limitations.includes(capMessage)) state.limitations.push(capMessage);
+        return;
+      }
+      const track: MotionVisualTrack = {
+        ...candidate,
+        id: claimVisualId(candidate.id),
+        selector,
+        opaque: true,
+        roi: { ...candidate.roi },
+        frames: candidate.frames.slice(),
+        provenance: "visual-inference",
+        gaps: candidate.gaps.slice(),
+      };
+      visualTracks.push(track);
+      visualBySelector.set(selector, track);
+    };
     if (isObject(runtime) && Array.isArray(runtime.renderers)) {
       let visualIndex = 0;
       for (const raw of runtime.renderers) {
         if (!isObject(raw)) continue;
         const selector = safeSelector(raw.selector);
         if (!selector) continue;
-        if (visualTracks.length >= MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
-          truncated = true;
-          addGraphGap("budget-truncated");
-          state.limitations.push(`visual tracks capped at ${MOTION_EVIDENCE_LIMITS.maxVisualTracks}`);
-          break;
-        }
         const renderer =
           raw.renderer === "canvas-2d" ||
           raw.renderer === "webgl" ||
@@ -1565,7 +1749,7 @@ export function buildMotionEvidenceGraph(input: MotionGraphInput): {
             : "unknown";
         const roi: Record<string, unknown> = isObject(raw.roi) ? raw.roi : {};
         visualIndex++;
-        visualTracks.push({
+        upsertVisualTrack({
           id: `visual-${visualIndex}`,
           selector,
           renderer,
@@ -1586,12 +1770,19 @@ export function buildMotionEvidenceGraph(input: MotionGraphInput): {
     }
     if (isObject(source.macro) && Array.isArray(source.macro.visualTracks)) {
       for (const track of source.macro.visualTracks) {
-        if (visualTracks.length >= MOTION_EVIDENCE_LIMITS.maxVisualTracks) {
-          truncated = true;
-          addGraphGap("budget-truncated");
-          break;
-        }
-        visualTracks.push(track);
+        if (!isObject(track)) continue;
+        const rawTrack = track as unknown as MotionVisualTrack;
+        const candidate: MotionVisualTrack = {
+          ...rawTrack,
+          frames: Array.isArray(rawTrack.frames) ? rawTrack.frames : [],
+          roi: isObject(rawTrack.roi)
+            ? rawTrack.roi
+            : { x: 0, y: 0, width: 0, height: 0 },
+          gaps: Array.isArray(rawTrack.gaps) ? rawTrack.gaps : [],
+          confidence: typeof rawTrack.confidence === "number" ? rawTrack.confidence : 0.3,
+          renderer: rawTrack.renderer ?? "unknown",
+        };
+        upsertVisualTrack(candidate);
       }
     }
 

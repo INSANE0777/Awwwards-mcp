@@ -1,4 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -208,6 +210,139 @@ describe.skipIf(!available)("motion benchmark fixtures (Chromium)", () => {
       await page.close();
     } finally {
       await browser.close();
+    }
+  }, 120_000);
+
+  it("recovers recorded GSAP stagger targets without touching a non-target sibling's own tween", async () => {
+    const { chromium } = await import("playwright");
+    const dir = mkdtempSync(join(tmpdir(), "aww-gsap-targets-"));
+    const html = `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0} body{height:2400px}
+#own,#a,#b{width:80px;height:40px;background:#333;margin:8px}
+</style></head><body>
+<div style="height:300px"></div>
+<section id="stage">
+  <div id="own">own</div>
+  <div id="a" class="target">a</div>
+  <div id="b" class="target">b</div>
+</section>
+<div style="height:1600px"></div>
+<script>
+(function(){
+  var gsap = window.gsap, ScrollTrigger = window.ScrollTrigger;
+  if (!gsap || !ScrollTrigger) return;
+  gsap.registerPlugin(ScrollTrigger);
+  var tl = gsap.timeline({
+    defaults: { ease: "none" },
+    scrollTrigger: { trigger: "#stage", start: "top top", end: "+=800", scrub: true }
+  });
+  tl.fromTo("#own", { opacity: 0 }, { opacity: 1, duration: 0.4, ease: "power1.out" }, 0);
+  tl.fromTo(".target", { opacity: 0 }, { opacity: 1, duration: 0.5, ease: "power2.out", stagger: 0.1 }, 0.1);
+})();
+</script></body></html>`;
+    writeFileSync(join(dir, "targets.html"), html);
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      await page.addInitScript({ path: gsapPath });
+      await page.addInitScript({ path: scrollTriggerPath });
+      const session = await installMotionRecorder(page, { cdp: false });
+      await page.goto(pathToFileURL(join(dir, "targets.html")).href, { waitUntil: "load" });
+      await page.waitForTimeout(150);
+      const scroll = await captureScrollEvidence(page, { recorder: session });
+      const runtime = await session.read();
+      const staggerChild = runtime.gsap[0]?.children.find((child) => child.staggerMs === 100);
+      expect(staggerChild, JSON.stringify(runtime.gsap)).toBeTruthy();
+      expect(staggerChild!.targetSelectors?.length).toBe(2);
+      expect(staggerChild!.targetCount).toBe(2);
+      const { graph } = buildMotionEvidenceGraph({ scroll, runtime });
+      const own = graph.tracks.find((track) =>
+        /section>div:nth-of-type\(1\)$/.test(track.selector),
+      )!;
+      const first = graph.tracks.find((track) =>
+        /section>div:nth-of-type\(2\)$/.test(track.selector),
+      )!;
+      const second = graph.tracks.find((track) =>
+        /section>div:nth-of-type\(3\)$/.test(track.selector),
+      )!;
+      expect(own).toBeTruthy();
+      expect(own.timing.durationMs).toBe(400);
+      expect(own.timing.easing.normalized).toBe("power1.out");
+      expect(own.timing.staggerMs).toBeNull();
+      expect(own.staggerGroup).toBeUndefined();
+      expect(own.staggerIndex).toBeUndefined();
+      expect(first).toBeTruthy();
+      expect(second).toBeTruthy();
+      expect(first.staggerGroup).toBeTruthy();
+      expect(second.staggerGroup).toBe(first.staggerGroup);
+      expect([first.staggerIndex, second.staggerIndex]).toEqual([0, 1]);
+      for (const track of [first, second]) {
+        expect(track.timing.durationMs).toBe(600);
+        expect(track.timing.staggerMs).toBe(100);
+        expect(track.timing.easing.normalized).toBe("power2.out");
+        expect(track.timelinePositionMs).toBeCloseTo(100, 1);
+      }
+
+      const parsed = normalizeScrollCensus({
+        anims: [],
+        gsapTriggers: [],
+        scrubCurves: [],
+        evidence: graph,
+      });
+      if ("error" in parsed) throw new Error(parsed.error);
+      const manifest = buildMotionManifest(splitBuild(html), parsed.census);
+      const triggers = [
+        ...manifest.pageTriggers,
+        ...manifest.sections.flatMap((section) => section.triggers),
+      ];
+      const ownTrigger = triggers.find((trigger) =>
+        /section>div:nth-of-type\(1\)$/.test(trigger.selector),
+      )!;
+      const firstTrigger = triggers.find((trigger) =>
+        /section>div:nth-of-type\(2\)$/.test(trigger.selector),
+      )!;
+      const secondTrigger = triggers.find((trigger) =>
+        /section>div:nth-of-type\(3\)$/.test(trigger.selector),
+      )!;
+      expect(ownTrigger).toBeTruthy();
+      expect(ownTrigger.durationMs).toBe(400);
+      expect(ownTrigger.ease).toBe("power1.out");
+      expect(ownTrigger.staggerGroup).toBeUndefined();
+      expect(ownTrigger.staggerIndex).toBeUndefined();
+      expect(firstTrigger.staggerGroup).toBeTruthy();
+      expect(firstTrigger.staggerGroup).toBe(secondTrigger.staggerGroup);
+      expect([firstTrigger.staggerIndex, secondTrigger.staggerIndex]).toEqual([0, 1]);
+      expect(firstTrigger.staggerMs).toBe(100);
+      expect(secondTrigger.staggerMs).toBe(100);
+
+      const web = Object.fromEntries(
+        webMotionSkeletons(manifest).map((file) => [file.path, file.content]),
+      );
+      const code = Object.values(web).join("\n");
+      const ownLine = code.split("\n").find((line) =>
+        line.includes(`.fromTo("${own.selector}",`),
+      );
+      expect(ownLine).toBeTruthy();
+      expect(ownLine).toContain('ease: "power1.out"');
+      expect(ownLine!.trimEnd().endsWith(", 0)")).toBe(true);
+      const firstLine = code.split("\n").find((line) =>
+        line.includes(`.fromTo("${first.selector}",`),
+      );
+      const secondLine = code.split("\n").find((line) =>
+        line.includes(`.fromTo("${second.selector}",`),
+      );
+      expect(firstLine).toBeTruthy();
+      expect(secondLine).toBeTruthy();
+      expect(firstLine).toContain('ease: "power2.out"');
+      expect(firstLine!.trimEnd().endsWith(", 0.1)")).toBe(true);
+      expect(secondLine).toContain('ease: "power2.out"');
+      expect(secondLine!.trimEnd().endsWith(", 0.2)")).toBe(true);
+      await session.dispose();
+      await page.close();
+    } finally {
+      await browser.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 120_000);
 

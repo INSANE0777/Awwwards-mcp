@@ -115,12 +115,14 @@ describe.skipIf(!available)("motion fidelity (Chromium)", () => {
     });
     expect(canvas.status).toBe("comparable");
     expect(canvas.metrics.visualTracks).not.toBeNull();
-    expect(canvas.metrics.visualTracks!.matched).toBeGreaterThanOrEqual(1);
+    expect(canvas.metrics.visualTracks!.matched).toBe(1);
     expect(canvas.metrics.visualTracks!.missing).toBe(0);
+    expect(canvas.limitations.some((line) => /frames unavailable/i.test(line))).toBe(false);
     expect(canvas.metrics.visualTracks!.frameSimilarity).not.toBeNull();
-    expect(canvas.metrics.visualTracks!.frameSimilarity!).toBeGreaterThanOrEqual(0);
+    expect(canvas.metrics.visualTracks!.frameSimilarity!).toBeGreaterThanOrEqual(0.9);
     expect(canvas.metrics.visualTracks!.frameSimilarity!).toBeLessThanOrEqual(1);
     expect(canvas.metrics.visualTracks!.maxFrameDelta).not.toBeNull();
+    expect(canvas.metrics.visualTracks!.maxFrameDelta!).toBeLessThan(0.05);
     expect(canvas.deltas.some((d) => d.kind === "missing-track")).toBe(false);
   }, 180_000);
 

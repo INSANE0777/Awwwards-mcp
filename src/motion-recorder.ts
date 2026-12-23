@@ -46,6 +46,8 @@ export interface RawGsapTrigger {
   childrenTimeBase?: "relative" | "absolute";
   children: {
     selector: string;
+    targetSelectors?: string[];
+    targetCount?: number;
     startTimeMs: number;
     durationMs: number | null;
     ease: string | null;
@@ -82,6 +84,7 @@ export interface MotionRecorderSession {
 const RECORDER_MAX_WAAPI = 800;
 const RECORDER_MAX_GSAP = 120;
 const RECORDER_MAX_CHILDREN = 40;
+const RECORDER_MAX_TARGET_SELECTORS = 40;
 const RECORDER_MAX_CDP = 200;
 const RECORDER_MAX_KEYFRAMES = MOTION_EVIDENCE_LIMITS.maxKeyframesPerChannel;
 const RECORDER_MAX_PROPS = 24;
@@ -2605,21 +2608,42 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     } catch {
       childVars = null;
     }
-    let target: any = null;
+    let targets: any[] = [];
+    let targetCount = 0;
     try {
       let t = child.targets;
       if (typeof t === "function") t = child.targets();
-      if (Array.isArray(t)) target = t.length > 0 ? t[0] : null;
-      else target = t;
+      if (Array.isArray(t)) {
+        const rawCount = t.length;
+        targetCount = rawCount > 10000 ? 10000 : rawCount;
+        if (rawCount > 40) markTruncated("GSAP child targets capped at 40");
+        const limit = Math.min(rawCount, 40);
+        for (let i = 0; i < limit; i++) targets.push(t[i]);
+      } else if (t) {
+        targetCount = 1;
+        targets = [t];
+      }
     } catch {
       addLimitation("GSAP child targets probe failed");
       return null;
     }
     let selector = "";
-    if (target && target.nodeType === 1) selector = selPath(target, 200);
-    else if (typeof target === "string") selector = scrubLabelValue(target, 200);
+    const targetSelectors: string[] = [];
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      let candidate = "";
+      try {
+        if (target && target.nodeType === 1) candidate = selPath(target, 200);
+        else if (typeof target === "string") candidate = scrubLabelValue(target, 200);
+      } catch {
+        continue;
+      }
+      if (!candidate) continue;
+      if (!selector) selector = candidate;
+      if (targetSelectors.indexOf(candidate) === -1) targetSelectors.push(candidate);
+    }
     if (!selector) {
-      if (target) markTruncated("GSAP child selector exceeded bounds");
+      if (targets.length > 0) markTruncated("GSAP child selector exceeded bounds");
       return null;
     }
     let startTimeMs = 0;
@@ -2713,6 +2737,8 @@ export const MOTION_RECORDER_READ_SNIPPET = function motionRecorderRead(arg: {
     }
     return {
       selector: selector,
+      targetSelectors: targetSelectors,
+      targetCount: targetCount,
       startTimeMs: startTimeMs,
       durationMs: durationMs,
       ease: ease,
@@ -3374,8 +3400,33 @@ function sanitizeGsapTriggers(
         const easeRaw = rawChild.ease;
         const ease =
           typeof easeRaw === "string" ? sanitizeStyle(easeRaw, RECORDER_MAX_VALUE) || null : null;
+        const rawTargetSelectors = Array.isArray(rawChild.targetSelectors)
+          ? rawChild.targetSelectors
+          : [];
+        if (rawTargetSelectors.length > RECORDER_MAX_TARGET_SELECTORS) {
+          onCap(`GSAP child targets capped at ${RECORDER_MAX_TARGET_SELECTORS}`);
+        }
+        const targetSelectors: string[] = [];
+        for (
+          let t = 0;
+          t < rawTargetSelectors.length && targetSelectors.length < RECORDER_MAX_TARGET_SELECTORS;
+          t++
+        ) {
+          const targetSelector = sanitizeSelector(
+            rawTargetSelectors[t],
+            RECORDER_MAX_SELECTOR,
+          );
+          if (targetSelector && !targetSelectors.includes(targetSelector)) {
+            targetSelectors.push(targetSelector);
+          }
+        }
+        const rawTargetCount = nonNegNumber(rawChild.targetCount);
         children.push({
           selector: childSelector,
+          ...(targetSelectors.length > 0 ? { targetSelectors } : {}),
+          ...(rawTargetCount !== null
+            ? { targetCount: Math.min(10000, Math.floor(rawTargetCount)) }
+            : {}),
           startTimeMs: nonNegNumber(rawChild.startTimeMs) ?? 0,
           durationMs: nonNegNumber(rawChild.durationMs),
           ease,

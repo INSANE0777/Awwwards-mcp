@@ -289,6 +289,56 @@ describe("buildMotionEvidenceGraph", () => {
     expect(markedAbsolute.tracks.find((track) => track.selector.endsWith("div:nth-of-type(2)"))!.timelinePositionMs).toBe(100);
   });
 
+  it("recovers only recorded stagger targets and never overwrites another child's plan", () => {
+    const section = "html>body>section";
+    const own = `${section}>div:nth-of-type(1)`;
+    const first = `${section}>div:nth-of-type(2)`;
+    const second = `${section}>div:nth-of-type(3)`;
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [], gsap: [{
+          selector: section, scrub: false, pin: false, startPx: 0, endPx: 900,
+          pinSpacingPx: null, snap: null, timelineId: "tl-stagger", timelinePositionMs: 0,
+          children: [
+            { selector: own, targetSelectors: [own], targetCount: 1, startTimeMs: 0, durationMs: 400, ease: "power1.out", staggerMs: null, props: ["opacity"] },
+            { selector: first, targetSelectors: [first, second], targetCount: 2, startTimeMs: 100, durationMs: 600, ease: "power2.out", staggerMs: 100, props: ["opacity", "y"] },
+          ],
+          vars: { ease: "power2.out" },
+        }],
+        io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const ownTrack = graph.tracks.find((t) => t.selector === own)!;
+    expect(ownTrack.timing.durationMs).toBe(400);
+    expect(ownTrack.timing.easing.normalized).toBe("power1.out");
+    expect(ownTrack.timing.staggerMs).toBeNull();
+    expect(ownTrack.staggerGroup).toBeUndefined();
+    expect(ownTrack.staggerIndex).toBeUndefined();
+    expect(ownTrack.timelinePositionMs).toBe(0);
+
+    const firstTrack = graph.tracks.find((t) => t.selector === first)!;
+    const secondTrack = graph.tracks.find((t) => t.selector === second)!;
+    expect(secondTrack).toBeTruthy();
+    expect(firstTrack.staggerGroup).toBeTruthy();
+    expect(secondTrack.staggerGroup).toBe(firstTrack.staggerGroup);
+    expect(firstTrack.staggerIndex).toBe(0);
+    expect(secondTrack.staggerIndex).toBe(1);
+    for (const track of [firstTrack, secondTrack]) {
+      expect(track.timing.durationMs).toBe(600);
+      expect(track.timing.staggerMs).toBe(100);
+      expect(track.timing.easing.normalized).toBe("power2.out");
+      expect(track.timelinePositionMs).toBe(100);
+      expect(track.timelineId).toBe("tl-stagger");
+      expect(track.channels.map((c) => c.property)).toEqual(expect.arrayContaining(["opacity", "transform.y"]));
+    }
+    const secondTrigger = graph.triggers.find((t) => t.selector === second);
+    expect(secondTrigger).toBeTruthy();
+    expect(secondTrigger!.staggerGroup).toBe(firstTrack.staggerGroup);
+    expect(secondTrigger!.timing.staggerMs).toBe(100);
+    expect(secondTrigger!.timelinePositionMs).toBe(100);
+  });
+
   it("decomposes WAAPI transform function lists into numeric transform channels", () => {
     const { graph } = buildMotionEvidenceGraph({
       runtime: {
@@ -388,6 +438,73 @@ describe("buildMotionEvidenceGraph", () => {
     });
     expect(graph.visualTracks[0]!.gaps).toContain("opaque-renderer");
     expect(graph.gaps).toEqual(expect.arrayContaining(["worker-canvas", "opaque-renderer"]));
+  });
+
+  it("keeps first and last channels when a merged track exceeds the channel cap", () => {
+    const runtimeBase = {
+      gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+      opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+    };
+    const record = (prefix: string) => {
+      const props = (value: string) =>
+        Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`--${prefix}${i}`, value]));
+      return {
+        selector: "html>body>main>div:nth-of-type(1)", tag: "div", animationName: null,
+        keyframes: [
+          { offset: 0, easing: "linear", props: props("0") },
+          { offset: 1, easing: "linear", props: props("1") },
+        ],
+        timing: { durationMs: 200, delayMs: 0, iterations: null, direction: null, fill: null, easing: "linear" },
+        timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+      };
+    };
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: { ...runtimeBase, waapi: [record("a"), record("b")] },
+    });
+    const track = graph.tracks.find((t) => t.selector === "html>body>main>div:nth-of-type(1)")!;
+    expect(track.channels).toHaveLength(MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack);
+    expect(track.channels[0]!.property).toBe("--a0");
+    expect(track.channels[track.channels.length - 1]!.property).toBe("--b9");
+  });
+
+  it("merges macro visual tracks into matching runtime renderer tracks with unique ids", () => {
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [], gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [],
+        renderers: [
+          { selector: "html>body>canvas", renderer: "webgl", roi: { x: 1, y: 2, width: 100, height: 50 } },
+        ],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+      macro: {
+        visualTracks: [
+          {
+            id: "visual-1", selector: "html>body>canvas", renderer: "unknown", opaque: true,
+            roi: { x: 1, y: 2, width: 100, height: 50 },
+            frames: [{ atMs: 0, shotHash: "h0", meanDelta: 0, signature: [0.1, 0.2] }],
+            provenance: "visual-inference", confidence: 0.4, gaps: ["opaque-renderer"],
+          },
+          {
+            id: "visual-1", selector: "html>body>video", renderer: "video", opaque: true,
+            roi: { x: 0, y: 0, width: 20, height: 20 },
+            frames: [{ atMs: 10, shotHash: "v0", meanDelta: 0 }],
+            provenance: "visual-inference", confidence: 0.3, gaps: ["opaque-renderer"],
+          },
+        ],
+      },
+    });
+    expect(graph.visualTracks).toHaveLength(2);
+    expect(new Set(graph.visualTracks.map((track) => track.id)).size).toBe(2);
+    const canvas = graph.visualTracks.find((track) => track.selector === "html>body>canvas")!;
+    expect(canvas.id).toBe("visual-1");
+    expect(canvas.renderer).toBe("webgl");
+    expect(canvas.frames).toHaveLength(1);
+    expect(canvas.frames[0]!.signature).toEqual([0.1, 0.2]);
+    expect(canvas.gaps.filter((gap) => gap === "opaque-renderer")).toHaveLength(1);
+    const video = graph.visualTracks.find((track) => track.selector === "html>body>video")!;
+    expect(video.id).not.toBe("visual-1");
+    expect(video.frames).toHaveLength(1);
+    expect(graph.limitations.filter((line) => /visual tracks capped/.test(line))).toHaveLength(0);
   });
 });
 

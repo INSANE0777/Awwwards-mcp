@@ -2665,14 +2665,15 @@ const withAstroPageMotion = (
   shell: string,
   sectionCount: number,
   hasMicroJs = false,
+  hasPageTriggers = false,
 ): string => {
-  if (sectionCount === 0 && !hasMicroJs) return shell;
+  if (sectionCount === 0 && !hasMicroJs && !hasPageTriggers) return shell;
   const script = astroPageMotionScript(hasMicroJs);
   const marker = `<${nn(0)} />`;
   if (sectionCount > 0 && shell.includes(marker)) {
     return shell.replace(marker, () => `${script}${marker}`);
   }
-  if (hasMicroJs) {
+  if (hasMicroJs || hasPageTriggers) {
     const idx = shell.lastIndexOf("</body>");
     if (idx !== -1) return `${shell.slice(0, idx)}${script}${shell.slice(idx)}`;
   }
@@ -2731,7 +2732,12 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
     // Only reconstructed document tags (Next layout, legacy html templates) are
     // filtered by readDocumentAttrs.
     const shell = authored
-      ? withAstroPageMotion(rehost.shell, rehost.sections.length, hasMicroJs)
+      ? withAstroPageMotion(
+          rehost.shell,
+          rehost.sections.length,
+          hasMicroJs,
+          manifest.pageTriggers.length > 0,
+        )
       : rehost.shell;
     add(
       "src/pages/index.astro",

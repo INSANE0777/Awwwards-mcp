@@ -1,7 +1,17 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
+import { runBenchFixture } from "../scripts/motion-bench/runner.js";
+import { splitBuild } from "../src/build-project.js";
 import { chooseScrollSynthesisTarget, renderCssScrollAnimation } from "../src/motion-emit.js";
 import { webMotionSkeletons } from "../src/motion-skeletons.js";
-import type { MotionManifest, MotionTrigger } from "../src/motion-manifest.js";
+import {
+  buildMotionManifest,
+  normalizeScrollCensus,
+  type MotionManifest,
+  type MotionTrigger,
+} from "../src/motion-manifest.js";
 
 let available = false;
 try {
@@ -108,4 +118,54 @@ describe.skipIf(!available)("CSS scroll/view synthesis execution (Chromium)", ()
       await browser.close();
     }
   }, 60_000);
+
+  it("routes the real css-scroll-translation view() timeline to GSAP in emitted skeletons", async () => {
+    const fixture = MOTION_FIXTURE_CORPUS.find((item) => item.id === "css-scroll-translation")!;
+    let graph: any = null;
+    const result = await runBenchFixture(fixture, {
+      mode: "new",
+      onGraph: (value: any) => {
+        graph = value;
+      },
+    });
+    expect(result.failures).toEqual([]);
+    expect(graph).toBeTruthy();
+    const parsed = normalizeScrollCensus({
+      anims: [],
+      gsapTriggers: [],
+      scrubCurves: [],
+      evidence: graph,
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const fixturePath = join(
+      process.cwd(),
+      "scripts",
+      "motion-bench",
+      "fixtures",
+      "css-scroll-translation.html",
+    );
+    const manifest = buildMotionManifest(
+      splitBuild(await readFile(fixturePath, "utf8")),
+      parsed.census,
+    );
+    const triggers = [
+      ...manifest.pageTriggers,
+      ...manifest.sections.flatMap((section) => section.triggers),
+    ];
+    const boxTrigger = triggers.find((trigger) => /div:nth-of-type\(1\)$/.test(trigger.selector));
+    expect(boxTrigger).toBeTruthy();
+    expect(boxTrigger!.mechanism).toBe("css-view-timeline");
+    expect(chooseScrollSynthesisTarget(boxTrigger!)).toBe("gsap");
+    const web = Object.fromEntries(
+      webMotionSkeletons(manifest).map((file) => [file.path, file.content]),
+    );
+    const css = web["src/animations/motion.initial.css"] ?? "";
+    const js = Object.entries(web)
+      .filter(([path]) => path.endsWith(".js"))
+      .map(([, content]) => content)
+      .join("\n");
+    expect(css).not.toContain("view()");
+    expect(js).toContain(`trigger: "${boxTrigger!.selector}"`);
+    expect(js).toContain(`.fromTo("${boxTrigger!.selector}"`);
+  }, 180_000);
 });

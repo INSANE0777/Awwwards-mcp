@@ -753,16 +753,19 @@ export function mergeMotionEvidenceGraphs(
   overlayInput: MotionEvidenceGraph | null | undefined,
 ): MotionEvidenceGraph {
   const base = baseInput && typeof baseInput === "object" ? baseInput : emptyEvidenceGraph();
+  const claimUniqueId = (used: Set<string>, raw: string): string => {
+    let id = raw;
+    if (used.has(id)) {
+      let n = 2;
+      while (used.has(`${raw}-m${n}`)) n++;
+      id = `${raw}-m${n}`;
+    }
+    used.add(id);
+    return id;
+  };
   const finalize = (graph: MotionEvidenceGraph): MotionEvidenceGraph => {
     const normalized = normalizeMotionEvidence(graph).graph;
     pruneGraphReferences(normalized);
-    const timelineIds = new Set(normalized.timelines.map((timeline) => timeline.id));
-    for (const track of normalized.tracks) {
-      if (track.timelineId && !timelineIds.has(track.timelineId)) delete track.timelineId;
-    }
-    for (const trigger of normalized.triggers) {
-      if (trigger.timelineId && !timelineIds.has(trigger.timelineId)) delete trigger.timelineId;
-    }
     return normalized;
   };
   if (!overlayInput || typeof overlayInput !== "object") {
@@ -810,13 +813,7 @@ export function mergeMotionEvidenceGraphs(
   const usedTimelineIds = new Set(merged.timelines.map((timeline) => timeline.id));
   const timelineIdMap = new Map<string, string>();
   for (const timeline of overlayInput.timelines ?? []) {
-    let id = timeline.id;
-    if (usedTimelineIds.has(id)) {
-      let n = 2;
-      while (usedTimelineIds.has(`${id}-m${n}`)) n++;
-      id = `${id}-m${n}`;
-    }
-    usedTimelineIds.add(id);
+    const id = claimUniqueId(usedTimelineIds, timeline.id);
     timelineIdMap.set(timeline.id, id);
   }
   const mapTimelineId = (value: string | undefined): string | undefined =>
@@ -834,13 +831,7 @@ export function mergeMotionEvidenceGraphs(
       trackIdMap.set(track.id, existing);
       continue;
     }
-    let id = track.id;
-    if (usedTrackIds.has(id)) {
-      let n = 2;
-      while (usedTrackIds.has(`${id}-m${n}`)) n++;
-      id = `${id}-m${n}`;
-    }
-    usedTrackIds.add(id);
+    const id = claimUniqueId(usedTrackIds, track.id);
     trackIdMap.set(track.id, id);
     baseTrackBySelector.set(track.selector, id);
     const mappedTimelineId = mapTimelineId(track.timelineId);
@@ -887,13 +878,7 @@ export function mergeMotionEvidenceGraphs(
       }
       continue;
     }
-    let id = trigger.id;
-    if (usedTriggerIds.has(id)) {
-      let n = 2;
-      while (usedTriggerIds.has(`${id}-m${n}`)) n++;
-      id = `${id}-m${n}`;
-    }
-    usedTriggerIds.add(id);
+    const id = claimUniqueId(usedTriggerIds, trigger.id);
     triggerIdMap.set(trigger.id, id);
     baseTriggerByKey.set(key, id);
     const mappedTimelineId = mapTimelineId(trigger.timelineId);
@@ -960,12 +945,14 @@ export function mergeMotionEvidenceGraphs(
       interaction.pseudo ?? "",
     ].join("|");
   const seenInteractions = new Set(merged.interactions.map(interactionKey));
+  const usedInteractionIds = new Set(merged.interactions.map((interaction) => interaction.id));
   for (const interaction of overlayInput.interactions ?? []) {
     const key = interactionKey(interaction);
     if (seenInteractions.has(key)) continue;
     seenInteractions.add(key);
     merged.interactions.push({
       ...interaction,
+      id: claimUniqueId(usedInteractionIds, interaction.id),
       states: interaction.states.map((state) => ({
         ...state,
         styles: { ...state.styles },
@@ -987,6 +974,7 @@ export function mergeMotionEvidenceGraphs(
     if (!textBySelector.has(text.selector)) textBySelector.set(text.selector, index);
   });
   const seenTextKeys = new Set(merged.textAnimations.map(textKey));
+  const usedTextIds = new Set(merged.textAnimations.map((text) => text.id));
   for (const text of overlayInput.textAnimations ?? []) {
     const key = textKey(text);
     const existingIndex = textBySelector.get(text.selector);
@@ -998,6 +986,7 @@ export function mergeMotionEvidenceGraphs(
       if (text.samples.length > existing.samples.length) {
         merged.textAnimations[existingIndex] = {
           ...text,
+          id: existing.id,
           samples: text.samples.slice(),
           gaps: text.gaps.slice(),
         };
@@ -1007,10 +996,16 @@ export function mergeMotionEvidenceGraphs(
     }
     seenTextKeys.add(key);
     textBySelector.set(text.selector, merged.textAnimations.length);
-    merged.textAnimations.push({ ...text, samples: text.samples.slice(), gaps: text.gaps.slice() });
+    merged.textAnimations.push({
+      ...text,
+      id: claimUniqueId(usedTextIds, text.id),
+      samples: text.samples.slice(),
+      gaps: text.gaps.slice(),
+    });
   }
 
   const seenVisualSelectors = new Map<string, number>();
+  const usedVisualIds = new Set(merged.visualTracks.map((track) => track.id));
   merged.visualTracks.forEach((track, index) => {
     if (!seenVisualSelectors.has(track.selector)) seenVisualSelectors.set(track.selector, index);
   });
@@ -1025,10 +1020,11 @@ export function mergeMotionEvidenceGraphs(
     if (existingIndex !== undefined) {
       const existing = merged.visualTracks[existingIndex]!;
       if (copy.frames.length > existing.frames.length) {
-        merged.visualTracks[existingIndex] = copy;
+        merged.visualTracks[existingIndex] = { ...copy, id: existing.id };
       }
       continue;
     }
+    copy.id = claimUniqueId(usedVisualIds, track.id);
     seenVisualSelectors.set(track.selector, merged.visualTracks.length);
     merged.visualTracks.push(copy);
   }

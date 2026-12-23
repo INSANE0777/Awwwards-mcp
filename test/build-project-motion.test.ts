@@ -491,6 +491,55 @@ describe("--authored", () => {
     expect(inert["src/pages/index.astro"]).not.toContain("motion.initial.css");
   });
 
+  it("emits and loads page motion for a zero-section authored Astro rehost with page triggers", () => {
+    const baseSplit = splitBuild(sample4());
+    const split = {
+      ...baseSplit,
+      sections: { sections: [], detected: "generic" as const },
+      rehost: {
+        shell: "<!doctype html><html><head><title>x</title></head><body><main id=\"main\"></main></body></html>",
+        container: "main#main",
+        sections: [],
+        headHtml: "<title>x</title>",
+        headScripts: [],
+        scripts: [],
+      },
+    };
+    const manifest: MotionManifest = {
+      version: 1,
+      measured: true,
+      sections: [],
+      pageTriggers: [{
+        selector: "#box",
+        start: 100,
+        end: 900,
+        scrub: true,
+        pin: false,
+        durationMs: null,
+        ease: "linear",
+        motionKind: "scrub",
+        mechanism: "gsap-scrolltrigger",
+        channels: [{
+          property: "opacity",
+          provenance: "gsap-registry",
+          confidence: 1,
+          gaps: [],
+          keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+        }],
+        keyframes: [{ progress: 0, styles: { opacity: "0" } }, { progress: 1, styles: { opacity: "1" } }],
+        props: ["opacity"],
+      }],
+      pageAnimatedSelectors: ["#box"],
+      variants: [],
+    };
+    const astro = byPath(emitAstro(split, "", "x", { manifest, authored: true }).files);
+    const page = astro["src/pages/index.astro"] ?? "";
+    expect(page).toContain('import { initPageMotion } from "../animations/page.js";');
+    expect(page).toContain("initPageMotion();");
+    expect(page.indexOf("initPageMotion();")).toBeLessThan(page.indexOf("</body>"));
+    expect(astro["src/animations/page.js"]).toContain('trigger: "#box"');
+  });
+
   it("keeps vendor loaders even without measured triggers; MotionRoot stays absent", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-n2-authored-dom-"));
     try {
