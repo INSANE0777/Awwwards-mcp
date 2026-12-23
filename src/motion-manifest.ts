@@ -981,6 +981,17 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         if (typeof rawTrigger.selector !== "string" || rawTrigger.selector === "") continue;
         validTriggers.push(rawTrigger);
       }
+      const minStaggerIndexForTrigger = (trigger: MotionTriggerEvidence): number => {
+        const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
+        let min = Number.POSITIVE_INFINITY;
+        for (const id of trackIds) {
+          const track = typeof id === "string" ? trackById.get(id) : undefined;
+          if (typeof track?.staggerIndex === "number" && Number.isFinite(track.staggerIndex)) {
+            min = Math.min(min, track.staggerIndex);
+          }
+        }
+        return min;
+      };
       const triggerParentRank = (trigger: MotionTriggerEvidence): number => {
         let score = 0;
         const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
@@ -993,6 +1004,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         ) {
           score += 10;
         }
+        // A pinned stagger that begins on the ScrollTrigger element owns the
+        // group; its track carries staggerIndex 0 when siblings tie on metadata.
+        if (minStaggerIndexForTrigger(trigger) === 0) score += 1;
         if (trigger.mechanism === "gsap-scrolltrigger") score += 2;
         if (trigger.range?.snap) score += 6;
         if (trigger.range?.pin) score += 5;
@@ -1023,15 +1037,29 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         const timelineId = typeof rawTimeline.id === "string" ? rawTimeline.id.trim() : "";
         if (!timelineId || timelineParentSelector.has(timelineId)) continue;
         const triggerIds = Array.isArray(rawTimeline.triggerIds) ? rawTimeline.triggerIds : [];
+        const owners: { selector: string; rank: number; staggerIndex: number; order: number }[] = [];
+        let order = 0;
         for (const triggerId of triggerIds) {
           const owner = typeof triggerId === "string" ? triggerById.get(triggerId) : undefined;
           if (!owner) continue;
           const ownerSelector = manifestLabel(owner.selector);
           if (ownerSelector) {
-            timelineParentSelector.set(timelineId, ownerSelector);
-            break;
+            owners.push({
+              selector: ownerSelector,
+              rank: triggerParentRank(owner),
+              staggerIndex: minStaggerIndexForTrigger(owner),
+              order: order++,
+            });
           }
         }
+        owners.sort(
+          (a, b) =>
+            b.rank - a.rank ||
+            a.staggerIndex - b.staggerIndex ||
+            a.selector.length - b.selector.length ||
+            a.order - b.order,
+        );
+        if (owners[0]) timelineParentSelector.set(timelineId, owners[0].selector);
       }
       for (const trigger of orderedTriggers) {
         const timelineId =

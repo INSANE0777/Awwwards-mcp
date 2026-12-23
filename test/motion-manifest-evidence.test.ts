@@ -287,9 +287,9 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
     endPx: 900,
     scrollMode: "document",
     pin: true,
-    pinSpacingPx: 500,
+    pinSpacingPx: null,
     scrub: true,
-    snap: { points: [0, 0.5, 1], direction: null, delayMs: null },
+    snap: null,
   };
   const ownerTrack = {
     id: "trk-owner",
@@ -303,6 +303,8 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
     }],
     timing,
     timelineId: "tl-pinned",
+    staggerGroup: "tl-pinned-stagger-1",
+    staggerIndex: 0,
     provenance: "gsap-registry",
     confidence: 0.95,
     gaps: [],
@@ -369,6 +371,22 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
   const owner = all.find((t) => t.selector === "#stage")!;
   expect(sibling.scrollTriggerSelector).toBe("#stage");
   expect(owner.scrollTriggerSelector).toBeUndefined();
+
+  const noTimelines = JSON.parse(JSON.stringify(evidence));
+  noTimelines.timelines = [];
+  const parsedNoTimelines = normalizeScrollCensus({
+    anims: [],
+    gsapTriggers: [],
+    scrubCurves: [],
+    evidence: noTimelines,
+  });
+  if ("error" in parsedNoTimelines) throw new Error(parsedNoTimelines.error);
+  const noTimelineManifest = buildMotionManifest(split, parsedNoTimelines.census);
+  const noTimelineAll = [
+    ...noTimelineManifest.pageTriggers,
+    ...noTimelineManifest.sections.flatMap((s) => s.triggers),
+  ];
+  expect(noTimelineAll.find((t) => t.selector === "#stage .tile")!.scrollTriggerSelector).toBe("#stage");
 });
 
 it("prefers the GSAP parent trigger when a child trigger references the shared track first", () => {
