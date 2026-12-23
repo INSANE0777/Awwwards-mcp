@@ -272,6 +272,105 @@ it("propagates timeline parent ownership to sibling triggers sharing a timelineI
   }
 });
 
+it("uses timeline triggerIds owner when a pinned stagger sibling appears first", () => {
+  const timing = {
+    durationMs: 600,
+    delayMs: 0,
+    staggerMs: 80,
+    iterations: 1,
+    direction: "normal",
+    fill: "both",
+    easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 },
+  };
+  const range = {
+    startPx: 100,
+    endPx: 900,
+    scrollMode: "document",
+    pin: true,
+    pinSpacingPx: 500,
+    scrub: true,
+    snap: { points: [0, 0.5, 1], direction: null, delayMs: null },
+  };
+  const ownerTrack = {
+    id: "trk-owner",
+    selector: "#stage",
+    channels: [{
+      property: "opacity",
+      keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    timing,
+    timelineId: "tl-pinned",
+    provenance: "gsap-registry",
+    confidence: 0.95,
+    gaps: [],
+  };
+  const siblingTrack = {
+    ...ownerTrack,
+    id: "trk-sibling",
+    selector: "#stage .tile",
+    staggerGroup: "tl-pinned-stagger-1",
+    staggerIndex: 1,
+  };
+  const evidence = {
+    version: 1,
+    scenes: [],
+    timelines: [{
+      id: "tl-pinned",
+      triggerIds: ["trg-owner"],
+      positionMs: 0,
+      staggerMs: 80,
+    }],
+    triggers: [{
+      id: "trg-sibling",
+      sceneId: "scene-1",
+      selector: "#stage .tile",
+      trackIds: ["trk-sibling"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-scrub",
+      range,
+      timing,
+      timelineId: "tl-pinned",
+      staggerGroup: "tl-pinned-stagger-1",
+      staggerIndex: 1,
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }, {
+      id: "trg-owner",
+      sceneId: "scene-1",
+      selector: "#stage",
+      trackIds: ["trk-owner"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-scrub",
+      range,
+      timing,
+      timelineId: "tl-pinned",
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    tracks: [siblingTrack, ownerTrack],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  } as any;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const all = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)];
+  const sibling = all.find((t) => t.selector === "#stage .tile")!;
+  const owner = all.find((t) => t.selector === "#stage")!;
+  expect(sibling.scrollTriggerSelector).toBe("#stage");
+  expect(owner.scrollTriggerSelector).toBeUndefined();
+});
+
 it("prefers the GSAP parent trigger when a child trigger references the shared track first", () => {
   const timing = {
     durationMs: 600,

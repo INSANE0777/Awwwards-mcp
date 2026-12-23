@@ -1011,11 +1011,32 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         .map((trigger, index) => ({ trigger, index, score: triggerParentRank(trigger) }))
         .sort((a, b) => b.score - a.score || a.index - b.index)
         .map((entry) => entry.trigger);
+      const triggerById = new Map<string, MotionTriggerEvidence>();
+      for (const trigger of validTriggers) {
+        if (typeof trigger.id === "string" && trigger.id) triggerById.set(trigger.id, trigger);
+      }
       const timelineParentSelector = new Map<string, string>();
+      // evidence.timelines[].triggerIds names the primary owner trigger even
+      // when stagger siblings tie on rank and appear earlier in triggers.
+      for (const rawTimeline of Array.isArray(evidence.timelines) ? evidence.timelines : []) {
+        if (!rawTimeline || typeof rawTimeline !== "object") continue;
+        const timelineId = typeof rawTimeline.id === "string" ? rawTimeline.id.trim() : "";
+        if (!timelineId || timelineParentSelector.has(timelineId)) continue;
+        const triggerIds = Array.isArray(rawTimeline.triggerIds) ? rawTimeline.triggerIds : [];
+        for (const triggerId of triggerIds) {
+          const owner = typeof triggerId === "string" ? triggerById.get(triggerId) : undefined;
+          if (!owner) continue;
+          const ownerSelector = manifestLabel(owner.selector);
+          if (ownerSelector) {
+            timelineParentSelector.set(timelineId, ownerSelector);
+            break;
+          }
+        }
+      }
       for (const trigger of orderedTriggers) {
         const timelineId =
           typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
-        if (!timelineId) continue;
+        if (!timelineId || timelineParentSelector.has(timelineId)) continue;
         const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
         const parentOfTrack = trackIds.some((id) => {
           const track = typeof id === "string" ? trackById.get(id) : undefined;
