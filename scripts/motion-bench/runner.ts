@@ -666,6 +666,8 @@ export function enforceFixtureBudgets(
   }
 }
 
+export const TRIGGER_RANGE_MISSING_ERROR_PX = 1_000_000;
+
 export function validateTriggerGroundTruth(
   exp: FixtureExpectedTrigger,
   trigger: MotionTriggerEvidence | undefined,
@@ -675,13 +677,18 @@ export function validateTriggerGroundTruth(
   let startError: number | null = null;
   let endError: number | null = null;
   const range = trigger?.range ?? null;
-  if (
-    range &&
+  const rangeFinite =
+    range !== null &&
     typeof range.startPx === "number" &&
     Number.isFinite(range.startPx) &&
     typeof range.endPx === "number" &&
-    Number.isFinite(range.endPx)
-  ) {
+    Number.isFinite(range.endPx);
+  const expectsRange =
+    typeof exp.tolerancePx === "number" ||
+    exp.kind === "scrub" ||
+    (typeof exp.startPx === "number" && exp.startPx !== 0) ||
+    (typeof exp.endPx === "number" && exp.endPx !== 0);
+  if (rangeFinite) {
     if (typeof exp.startPx === "number") startError = Math.abs(range.startPx - exp.startPx);
     if (typeof exp.endPx === "number") endError = Math.abs(range.endPx - exp.endPx);
     if (typeof exp.tolerancePx === "number" && Number.isFinite(exp.tolerancePx)) {
@@ -696,6 +703,10 @@ export function validateTriggerGroundTruth(
         );
       }
     }
+  } else if (expectsRange) {
+    failures.push(`trigger ${exp.query} range missing`);
+    if (typeof exp.startPx === "number") startError = TRIGGER_RANGE_MISSING_ERROR_PX;
+    if (typeof exp.endPx === "number") endError = TRIGGER_RANGE_MISSING_ERROR_PX;
   }
   const expectedMode = exp.scrollMode ?? "document";
   if (range || exp.scrollMode !== undefined) {
@@ -2382,7 +2393,45 @@ function responseText(res: { content?: unknown }): string {
     .join("");
 }
 
-export async function runToolPathObservation(fixture: MotionFixtureSpec): Promise<ToolObservation | null> {
+async function resolveToolSelectorMap(fixture: MotionFixtureSpec): Promise<Record<string, string>> {
+  const queries = expectedQueryList(fixture);
+  if (queries.length === 0) return {};
+  const { chromium } = await import("playwright" as string);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext({
+      viewport: { width: MOTION_BENCH_VIEWPORT.width, height: MOTION_BENCH_VIEWPORT.height },
+    });
+    const page = await context.newPage();
+    if (hasGsap(fixture)) {
+      await page.addInitScript({ path: GSAP_PATH });
+      await page.addInitScript({ path: SCROLL_TRIGGER_PATH });
+    }
+    await page.goto(pathToFileURL(join(FIXTURE_DIR, fixture.file)).href, {
+      waitUntil: "load",
+      timeout: 30_000,
+    });
+    await page.waitForTimeout(100);
+    return await resolveQueriesInPage(page, queries);
+  } finally {
+    try {
+      await browser.close();
+    } catch {}
+  }
+}
+
+export interface ToolPathObservationOptions {
+  selectorMap?: Record<string, string>;
+  handlers?: {
+    analyzeScrollMap?: typeof analyze_scroll_map;
+    analyzeHoverCensus?: typeof analyze_hover_census;
+  };
+}
+
+export async function runToolPathObservation(
+  fixture: MotionFixtureSpec,
+  opts?: ToolPathObservationOptions,
+): Promise<ToolObservation | null> {
   const isMicro = (fixture.expected.interactions?.length ?? 0) > 0;
   const isScroll = needsScrollCapture(fixture);
   if (!isMicro && !isScroll) return null;
@@ -2392,6 +2441,25 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
   let responseBytes = 0;
   let evidenceSummary: ToolObservation["evidence"];
   const tool: ToolObservation["tool"] = isMicro ? "analyze_hover_census" : "analyze_scroll_map";
+  let selectorMap: Record<string, string>;
+  if (opts?.selectorMap) {
+    selectorMap = opts.selectorMap;
+  } else {
+    try {
+      selectorMap = await resolveToolSelectorMap(fixture);
+    } catch (err) {
+      failures.push(`selector resolution failed: ${errorText(err)}`);
+      selectorMap = {};
+    }
+  }
+  const resolve = (query: string): string => selectorMap[query] ?? query;
+  const canonicalSelector = (value: unknown): string => {
+    const raw = String(value ?? "");
+    const clean = raw.replace(/::(?:before|after)$/i, "");
+    return selectorMap[clean] ?? selectorMap[raw] ?? clean;
+  };
+  const analyzeHover = opts?.handlers?.analyzeHoverCensus ?? analyze_hover_census;
+  const analyzeScroll = opts?.handlers?.analyzeScrollMap ?? analyze_scroll_map;
   try {
     const loader = async () => import("playwright" as string);
     if (isMicro) {
@@ -2403,7 +2471,7 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
             captureMicroInteractions(targetUrl, { ...(opts ?? {}), loader }),
         },
       } as unknown as HandlerContext;
-      const res = await analyze_hover_census(ctx, {
+      const res = await analyzeHover(ctx, {
         url,
         waitStrategy: "load",
         viewport: "desktop",
@@ -2427,6 +2495,10 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
           if (!interactions) {
             failures.push("interactions payload invalid: interactions[] missing");
           } else {
+            if (body.interactionTruncated === true) {
+              valid = false;
+              failures.push("interactions payload truncated");
+            }
             if (interactions.length < expectedCount) {
               valid = false;
               failures.push(
@@ -2446,6 +2518,43 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
               valid = false;
               failures.push(`interactions payload has ${malformed.length} malformed row(s)`);
             }
+            const normalizeAction = (action: unknown): string =>
+              action === "press" ? "active" : String(action ?? "");
+            const rows = interactions.filter(
+              (interaction: any) => interaction && typeof interaction === "object",
+            );
+            for (const exp of fixture.expected.interactions ?? []) {
+              const target = resolve(exp.query);
+              const trigger = resolve(exp.triggerQuery ?? exp.query);
+              const matched = rows.find(
+                (interaction: any) =>
+                  normalizeAction(interaction.action) === exp.action &&
+                  typeof interaction.targetSelector === "string" &&
+                  canonicalSelector(interaction.targetSelector) === target &&
+                  typeof interaction.triggerSelector === "string" &&
+                  canonicalSelector(interaction.triggerSelector) === trigger &&
+                  (interaction.pseudo ?? undefined) === (exp.pseudo ?? undefined),
+              );
+              if (!matched) {
+                valid = false;
+                failures.push(`missing interaction ${exp.action} ${exp.query}${exp.pseudo ?? ""}`);
+                continue;
+              }
+              const capturedProps = Array.isArray(matched.channels)
+                ? uniqueStrings(
+                    matched.channels
+                      .map((channel: any) => channel?.property)
+                      .filter((property: unknown): property is string => typeof property === "string"),
+                  )
+                : [];
+              const missingProps = exp.props.filter((prop) => !capturedProps.includes(prop));
+              if (missingProps.length > 0) {
+                valid = false;
+                failures.push(
+                  `interaction ${exp.action} ${exp.query}${exp.pseudo ?? ""} missing props ${missingProps.join(",")}`,
+                );
+              }
+            }
           }
           evidenceSummary = {
             interactions: interactions?.length ?? 0,
@@ -2460,7 +2569,7 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
             captureScrollCensus(targetUrl, { ...(opts ?? {}), loader }),
         },
       } as unknown as HandlerContext;
-      const res = await analyze_scroll_map(ctx, {
+      const res = await analyzeScroll(ctx, {
         url,
         waitStrategy: "load",
         viewport: "desktop",
@@ -2492,6 +2601,22 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
           if (!shapeValid) {
             failures.push("evidence payload invalid: missing motion-evidence-v1 fields");
           } else {
+            if (evidence.truncated === true) {
+              valid = false;
+              failures.push("evidence payload truncated");
+            }
+            const reducedVariant = evidence.variants.find(
+              (variant: any) => variant && variant.kind === "reducedMotion",
+            );
+            if (!reducedVariant) {
+              valid = false;
+              failures.push("evidence payload missing reduced-motion variant");
+            } else if (!["same", "reduced", "none"].includes(reducedVariant.motion)) {
+              valid = false;
+              failures.push(
+                `evidence payload reduced-motion variant motion ${String(reducedVariant.motion ?? "missing")} is unknown`,
+              );
+            }
             const expectedTriggers = fixture.expected.triggers?.length ?? 0;
             const declaredTracks =
               expectedTriggers + (fixture.expected.tracks?.length ?? 0);
@@ -2506,6 +2631,40 @@ export async function runToolPathObservation(fixture: MotionFixtureSpec): Promis
               failures.push(
                 `evidence payload has ${evidence.tracks.length} tracks < expected ${declaredTracks}`,
               );
+            }
+            const triggerSelectors = new Set(
+              evidence.triggers
+                .map((trigger: any) => trigger?.selector)
+                .filter((selector: unknown): selector is string => typeof selector === "string"),
+            );
+            const trackSelectors = new Set(
+              evidence.tracks
+                .map((track: any) => track?.selector)
+                .filter((selector: unknown): selector is string => typeof selector === "string"),
+            );
+            for (const exp of fixture.expected.triggers ?? []) {
+              const expectedSelector = resolve(exp.query);
+              if (!triggerSelectors.has(expectedSelector)) {
+                valid = false;
+                failures.push(
+                  `evidence payload missing trigger selector ${exp.query} (${expectedSelector})`,
+                );
+              }
+              if (!trackSelectors.has(expectedSelector)) {
+                valid = false;
+                failures.push(
+                  `evidence payload missing trigger track selector ${exp.query} (${expectedSelector})`,
+                );
+              }
+            }
+            for (const exp of fixture.expected.tracks ?? []) {
+              const expectedSelector = resolve(exp.query);
+              if (!trackSelectors.has(expectedSelector)) {
+                valid = false;
+                failures.push(
+                  `evidence payload missing track selector ${exp.query} (${expectedSelector})`,
+                );
+              }
             }
           }
           if (!body.choreography || typeof body.choreography !== "object") {

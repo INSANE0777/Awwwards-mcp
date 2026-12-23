@@ -223,7 +223,11 @@ payloads/verdicts stay unchanged):
    frame similarity/component delta px, micro property/reverse recall, payload
    bytes p95, runtime ms p95, in-page long-task ms p95, plus per-fixture
    failures. Ground truth is enforced per fixture: each trigger's start/end
-   range error must be within its declared `tolerancePx`; captured
+   range error must be within its declared `tolerancePx`, and a trigger that
+   expects `tolerancePx`, scrub behavior, or a non-zero range but has a
+   missing range or null range endpoint fails with `trigger ... range missing`
+   and contributes a finite sentinel error to the start/end denominators so
+   the aggregate cannot pass by shrinking denominators; captured
    `range.scrollMode` and resolved `range.scrollRoot` must match the declared
    document/element root (e.g. inner-scroller `#scroller` structural path);
    `smoothScroll` fixtures require `detected` with `lagPx > 24` while declared
@@ -238,7 +242,10 @@ payloads/verdicts stay unchanged):
    0 for clean fixtures, and instrumentation failures stay null.
    Library fixture results carry `workload: "library"`. Separate tool-path
    observations call the real `analyze_scroll_map` / `analyze_hover_census`
-   handlers with injected loader/deps (evidence payload validated) and report
+   handlers with injected loader/deps and validate the handler output: truncated
+   evidence/interactions, a missing or `unknown` reduced-motion variant, missing
+   expected trigger/track selectors, and missing expected hover
+   actions/targets/properties all fail the observation. They report
    `workload: "tool"` `runtimeMs`/`responseBytes` in their own report section,
    excluded from library runtime/payload p95 thresholds and baseline comparison
    (tool runtime/bytes are not thresholded; tool validity/contract failures

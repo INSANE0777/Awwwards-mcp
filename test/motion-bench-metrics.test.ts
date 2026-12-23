@@ -18,6 +18,7 @@ import {
 } from "../scripts/motion-bench/metrics.js";
 import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
 import {
+  TRIGGER_RANGE_MISSING_ERROR_PX,
   captureLiveUrl,
   computeFixtureCorpusHash,
   computeNewMetrics,
@@ -27,6 +28,7 @@ import {
   matchesExpectedSnapMetadata,
   mergeMotionEvidenceGraphs,
   retainCleanupLimitation,
+  runToolPathObservation,
   sanitizeLiveError,
   validateReducedMotionVariant,
   validateSmoothScrollFixture,
@@ -844,6 +846,117 @@ describe("motion benchmark ground-truth enforcement", () => {
     expect(lenisOver.join(" ")).toMatch(/start range error 65px > tolerancePx 64/);
   });
 
+  it("fails missing or null captured ranges and feeds a finite sentinel error", () => {
+    for (const trigger of [{ range: null } as any, triggerWithRange({ startPx: null, endPx: null })]) {
+      const failures: string[] = [];
+      const checked = validateTriggerGroundTruth(
+        { query: "#x", kind: "scrub", startPx: 500, endPx: 1200, tolerancePx: 16 },
+        trigger,
+        (q) => q,
+        failures,
+      );
+      expect(failures).toEqual(["trigger #x range missing"]);
+      expect(checked.startError).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+      expect(checked.endError).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+      expect(Number.isFinite(checked.startError)).toBe(true);
+      expect(Number.isFinite(checked.endError)).toBe(true);
+    }
+
+    const enterFailures: string[] = [];
+    validateTriggerGroundTruth(
+      { query: "#enter", kind: "enter", startPx: 360, endPx: 900, tolerancePx: 16 },
+      { range: null } as any,
+      (q) => q,
+      enterFailures,
+    );
+    expect(enterFailures.join(" ")).toMatch(/trigger #enter range missing/);
+
+    const nullEndpoints: string[] = [];
+    const enterChecked = validateTriggerGroundTruth(
+      { query: "#enter", kind: "enter", startPx: 0, endPx: 700 },
+      triggerWithRange({ startPx: null, endPx: null }),
+      (q) => q,
+      nullEndpoints,
+    );
+    expect(nullEndpoints.join(" ")).toMatch(/trigger #enter range missing/);
+    expect(enterChecked.startError).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+    expect(enterChecked.endError).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+
+    // Load/animation enter triggers with 0/0 and no tolerance legitimately omit range.
+    const allowed: string[] = [];
+    expect(
+      validateTriggerGroundTruth(
+        { query: "#load", kind: "enter", startPx: 0, endPx: 0 },
+        { range: null } as any,
+        (q) => q,
+        allowed,
+      ),
+    ).toEqual({ startError: null, endError: null });
+    expect(allowed).toEqual([]);
+  });
+
+  it("keeps range denominators and fails the aggregate when captured range is missing", () => {
+    const graph = buildMotionEvidenceGraph({ scroll: scrollRaw() }).graph;
+    const selector = graph.triggers[0]!.selector;
+    const trigger = graph.triggers[0]!;
+    const rawRange = trigger.range!;
+    const fixture = {
+      id: "missing-range",
+      file: "missing-range.html",
+      animwebTypes: [],
+      mechanisms: ["js-raf"],
+      expected: {
+        triggers: [{ query: "#box", kind: "scrub", startPx: 100, endPx: 900, tolerancePx: 16 }],
+      },
+    } as any;
+    for (const range of [null, { ...rawRange, startPx: null, endPx: null }]) {
+      trigger.range = range;
+      const failures: string[] = [];
+      const bag = computeNewMetrics(
+        fixture,
+        graph,
+        { "#box": selector },
+        { macroFrames: [] },
+        failures,
+        [],
+      );
+      expect(failures).toContain("trigger #box range missing");
+      expect(bag.weights.triggerStartMeanErrorPx).toBe(1);
+      expect(bag.weights.triggerEndMeanErrorPx).toBe(1);
+      expect(bag.weights.triggerP95ErrorPx).toBe(2);
+      expect(bag.metrics.triggerStartMeanErrorPx).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+      expect(bag.metrics.triggerEndMeanErrorPx).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+      expect(bag.metrics.triggerP95ErrorPx).toBe(TRIGGER_RANGE_MISSING_ERROR_PX);
+      expect(Number.isFinite(bag.metrics.triggerStartMeanErrorPx)).toBe(true);
+      expect(bag.samples.triggerP95ErrorPx).toEqual([
+        TRIGGER_RANGE_MISSING_ERROR_PX,
+        TRIGGER_RANGE_MISSING_ERROR_PX,
+      ]);
+      const aggregate = aggregateFixtureResults([
+        {
+          fixture: "clean",
+          metrics: { triggerStartMeanErrorPx: 0, triggerEndMeanErrorPx: 0, triggerP95ErrorPx: 0 },
+          denominators: { triggerStartMeanErrorPx: 1, triggerEndMeanErrorPx: 1, triggerP95ErrorPx: 2 },
+        },
+        {
+          fixture: "missing-range",
+          metrics: bag.metrics,
+          denominators: bag.weights,
+          __aggregation: { weights: bag.weights, samples: bag.samples },
+        },
+      ] as any);
+      expect(aggregate.triggerStartMeanErrorPx).toBeGreaterThan(
+        MOTION_BENCH_THRESHOLDS.triggerStartMeanErrorPx,
+      );
+      expect(aggregate.triggerEndMeanErrorPx).toBeGreaterThan(
+        MOTION_BENCH_THRESHOLDS.triggerEndMeanErrorPx,
+      );
+      expect(aggregate.triggerP95ErrorPx).toBeGreaterThan(
+        MOTION_BENCH_THRESHOLDS.triggerP95ErrorPx,
+      );
+    }
+  });
+
   it("asserts captured scrollMode and resolved scrollRoot against expectations", () => {
     const documentOk: string[] = [];
     validateTriggerGroundTruth(
@@ -993,6 +1106,170 @@ describe("motion benchmark ground-truth enforcement", () => {
     );
     expect(unexpectedFailures.join(" ")).toMatch(/unexpected snap metadata/);
     expect(unexpected.metrics.snapPrecision).toBe(0);
+  });
+});
+
+describe("motion benchmark tool-path observation validation", () => {
+  const scrollFixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === "css-scroll-translation")!;
+  const scrollSelectorMap = {
+    "#box": "html>body>main>div:nth-of-type(1)",
+    "#scroll-track": "html>body>main>div:nth-of-type(2)",
+  };
+  const scrollEvidence = (overrides: Record<string, unknown> = {}) => ({
+    version: 1,
+    scenes: [],
+    triggers: [
+      { selector: scrollSelectorMap["#box"] },
+      { selector: scrollSelectorMap["#scroll-track"] },
+    ],
+    tracks: [
+      { selector: scrollSelectorMap["#box"] },
+      { selector: scrollSelectorMap["#scroll-track"] },
+    ],
+    variants: [
+      {
+        kind: "reducedMotion",
+        value: "prefers-reduced-motion: reduce",
+        motion: "same",
+        trackCount: 2,
+        triggerCount: 2,
+        interactionCount: 0,
+        gaps: [],
+      },
+    ],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+    ...overrides,
+  });
+  const jsonResponse = (body: unknown) => ({
+    content: [{ type: "text", text: JSON.stringify(body) }],
+  });
+  const scrollObservation = (
+    evidenceOverrides: Record<string, unknown> = {},
+    bodyOverrides: Record<string, unknown> = {},
+  ) =>
+    runToolPathObservation(scrollFixture, {
+      selectorMap: scrollSelectorMap,
+      handlers: {
+        analyzeScrollMap: (async () =>
+          jsonResponse({
+            evidence: scrollEvidence(evidenceOverrides),
+            choreography: { hints: [], groups: [] },
+            ...bodyOverrides,
+          })) as any,
+      },
+    });
+
+  it("accepts complete scroll evidence and rejects truncated or partial evidence", async () => {
+    const ok = await scrollObservation();
+    expect(ok?.ok, ok?.failures.join("; ")).toBe(true);
+    expect(ok?.failures).toEqual([]);
+    expect(ok?.evidence).toEqual({ triggers: 2, tracks: 2, valid: true });
+
+    const truncated = await scrollObservation({ truncated: true });
+    expect(truncated?.ok).toBe(false);
+    expect(truncated?.failures.join(" ")).toMatch(/truncated/);
+    expect(truncated?.evidence?.valid).toBe(false);
+
+    const missingTrigger = await scrollObservation({
+      triggers: [{ selector: scrollSelectorMap["#scroll-track"] }],
+    });
+    expect(missingTrigger?.ok).toBe(false);
+    expect(missingTrigger?.failures.join(" ")).toMatch(/missing trigger selector #box/);
+
+    const missingTrack = await scrollObservation({
+      tracks: [{ selector: scrollSelectorMap["#box"] }],
+    });
+    expect(missingTrack?.ok).toBe(false);
+    expect(missingTrack?.failures.join(" ")).toMatch(/missing track selector #scroll-track/);
+
+    const missingVariant = await scrollObservation({ variants: [] });
+    expect(missingVariant?.ok).toBe(false);
+    expect(missingVariant?.failures.join(" ")).toMatch(/missing reduced-motion variant/);
+
+    const unknownVariant = await scrollObservation({
+      variants: [
+        { kind: "reducedMotion", value: "prefers-reduced-motion: reduce", motion: "unknown" },
+      ],
+    });
+    expect(unknownVariant?.ok).toBe(false);
+    expect(unknownVariant?.failures.join(" ")).toMatch(/reduced-motion variant motion unknown/);
+  });
+
+  const hoverFixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === "micro-hover")!;
+  const hoverSelectorMap = {
+    "#hover-card": "html>body>main>div",
+    "#hover-card span": "html>body>main>div>span",
+  };
+  const hoverRows = () =>
+    (hoverFixture.expected.interactions ?? []).map((exp) => ({
+      action: exp.action,
+      triggerSelector: exp.triggerQuery ?? exp.query,
+      targetSelector: exp.query,
+      pseudo: exp.pseudo,
+      reverse: exp.reverse,
+      states: [],
+      channels: exp.props.map((property) => ({ property, keyframes: [] })),
+    }));
+  const hoverObservation = (body: unknown) =>
+    runToolPathObservation(hoverFixture, {
+      selectorMap: hoverSelectorMap,
+      handlers: {
+        analyzeHoverCensus: (async () => jsonResponse(body)) as any,
+      },
+    });
+
+  it("accepts complete hover interactions and rejects truncated or partial output", async () => {
+    const ok = await hoverObservation({
+      interactions: hoverRows(),
+      interactionTruncated: false,
+    });
+    expect(ok?.ok, ok?.failures.join("; ")).toBe(true);
+    expect(ok?.failures).toEqual([]);
+    expect(ok?.evidence).toEqual({ interactions: 4, valid: true });
+
+    const truncated = await hoverObservation({
+      interactions: hoverRows(),
+      interactionTruncated: true,
+    });
+    expect(truncated?.ok).toBe(false);
+    expect(truncated?.failures.join(" ")).toMatch(/truncated/);
+    expect(truncated?.evidence?.valid).toBe(false);
+
+    const missingAction = hoverRows();
+    missingAction[0]!.action = "click";
+    const actionObservation = await hoverObservation({ interactions: missingAction });
+    expect(actionObservation?.ok).toBe(false);
+    expect(actionObservation?.failures.join(" ")).toMatch(/missing interaction hover #hover-card/);
+
+    const missingTarget = hoverRows();
+    missingTarget[0]!.targetSelector = "#other";
+    const targetObservation = await hoverObservation({ interactions: missingTarget });
+    expect(targetObservation?.ok).toBe(false);
+    expect(targetObservation?.failures.join(" ")).toMatch(/missing interaction hover #hover-card/);
+
+    const missingTrigger = hoverRows();
+    missingTrigger[0]!.triggerSelector = "#other";
+    const triggerObservation = await hoverObservation({ interactions: missingTrigger });
+    expect(triggerObservation?.ok).toBe(false);
+    expect(triggerObservation?.failures.join(" ")).toMatch(/missing interaction hover #hover-card/);
+
+    const missingProp = hoverRows();
+    missingProp[0]!.channels = missingProp[0]!.channels.filter(
+      (channel) => channel.property !== "boxShadow",
+    );
+    const propObservation = await hoverObservation({ interactions: missingProp });
+    expect(propObservation?.ok).toBe(false);
+    expect(propObservation?.failures.join(" ")).toMatch(/missing props boxShadow/);
+
+    const partial = await hoverObservation({
+      interactions: hoverRows().slice(0, 1),
+      interactionTruncated: false,
+    });
+    expect(partial?.ok).toBe(false);
+    expect(partial?.failures.join(" ")).toMatch(/interactions < expected 4/);
+    expect(partial?.failures.join(" ")).toMatch(/missing interaction hover/);
   });
 });
 
