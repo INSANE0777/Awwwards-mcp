@@ -1365,6 +1365,81 @@ describe("verifyBuild orchestrator", () => {
       }
     });
 
+    it("redacts protocol-relative, backslash and opaque-scheme payloads across fidelity fields", async () => {
+      const raw = {
+        ...fakeFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            status: "matched",
+            kind: "text",
+            label: "//user:pass@host/x?token=SECRET",
+            referenceIndex: 0,
+            buildIndex: 0,
+            referenceRect: { x: 0, y: 0, width: 10, height: 10 },
+            buildRect: { x: 0, y: 0, width: 10, height: 10 },
+            rectDelta: { x: 0, y: 0, width: 0, height: 0 },
+            textSimilarity: 1,
+            overlap: 1,
+            colorDelta: 0,
+            changedStyles: ["javascript:alert(1)", "\\\\user:pass@host/x?token=SECRET"],
+            issues: ["mailto:a@b.test?subject=SECRET", "vbscript:msgbox(SECRET)"],
+            severity: 0.5,
+          },
+        ],
+        limitations: [
+          "lim //user:pass@host/l?token=SECRET javascript:alert(1)",
+          "lim2 \\\\user:pass@host/l2?token=SECRET",
+        ],
+        error: "err //user:pass@host/e?token=SECRET mailto:a@b.test?subject=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => raw as unknown as FidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)", "msgbox("]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.deltas[0]!.label).toBe("//host/x");
+      expect(report.fidelity!.deltas[0]!.changedStyles[0]).toBe("javascript:");
+      expect(report.fidelity!.deltas[0]!.issues[0]).toBe("mailto:");
+      expect(report.fidelity!.deltas[0]!.changedStyles[1]).toContain("host/x");
+      expect(report.fidelity!.error).toContain("//host/e");
+
+      const thrown = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(
+            "boom //user:pass@host/x?token=SECRET mailto:a@b.test?subject=SECRET javascript:alert(1) \\\\user:pass@host/y?token=SECRET",
+          );
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in thrown).toBe(false);
+      if ("error" in thrown) return;
+      const thrownText = JSON.stringify(thrown);
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(thrownText, secret).not.toContain(secret);
+      }
+      const line = fidelityEvidenceLine({
+        ...raw as unknown as FidelityResult,
+        status: "inconclusive",
+        error:
+          "failed javascript:alert(1) //user:pass@host/x?token=SECRET mailto:a@b.test?subject=SECRET \\\\user:pass@host/y?token=SECRET",
+      });
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(line, secret).not.toContain(secret);
+      }
+      expect(line).toContain("javascript:");
+      expect(line).toContain("mailto:");
+    });
+
     it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
       const controller = new AbortController();
       let seen: AbortSignal | undefined;
@@ -1892,6 +1967,74 @@ describe("verifyBuild orchestrator", () => {
       expect(errorReport.motionFidelity!.error!.length).toBeLessThanOrEqual(500);
       expect(JSON.stringify(errorReport)).not.toContain("MOTION_TOKEN_TAIL");
       expect(JSON.stringify(errorReport)).not.toContain("BBBBBBBBBB");
+    });
+
+    it("redacts protocol-relative, backslash and opaque-scheme payloads across motionFidelity fields and evidence", async () => {
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "//user:pass@host/x?token=SECRET",
+            severity: 1,
+            reference: "javascript:alert(1)",
+            build: "mailto:a@b.test?subject=SECRET",
+            detail:
+              "detail //user:pass@host/y?token=SECRET mailto:a@b.test?subject=SECRET javascript:alert(1) \\\\user:pass@host/y2?token=SECRET",
+          },
+        ],
+        aligned: {
+          scrollSamples: 1,
+          timeSamples: 1,
+          interactionSteps: 0,
+          viewport: "//user:pass@host/v?token=SECRET",
+        },
+        limitations: [
+          "lim //user:pass@host/l?token=SECRET javascript:alert(1) mailto:a@b.test?subject=SECRET",
+          "lim2 \\\\user:pass@host/l2?token=SECRET",
+        ],
+        error: "err //user:pass@host/e?token=SECRET mailto:a@b.test?subject=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      const mf = report.motionFidelity!;
+      expect(mf.deltas[0]!.selector).toBe("//host/x");
+      expect(mf.deltas[0]!.reference).toBe("javascript:");
+      expect(mf.deltas[0]!.build).toBe("mailto:");
+      expect(mf.deltas[0]!.detail).toContain("//host/y");
+      expect(mf.deltas[0]!.detail).toContain("mailto:");
+      expect(mf.deltas[0]!.detail).toContain("javascript:");
+      expect(mf.aligned.viewport).toBe("//host/v");
+      expect(mf.error).toContain("//host/e");
+      expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|alert\(1\)|subject=/);
+
+      const thrown = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => {
+          throw new Error(
+            "boom //user:pass@host/x?token=SECRET mailto:a@b.test?subject=SECRET javascript:alert(1) \\\\user:pass@host/y?token=SECRET",
+          );
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in thrown).toBe(false);
+      if ("error" in thrown) return;
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(JSON.stringify(thrown), secret).not.toContain(secret);
+      }
+      expect(thrown.evidence.at(-1)).not.toMatch(/user:pass|SECRET|alert\(1\)|subject=/);
     });
 
     it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {

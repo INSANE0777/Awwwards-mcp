@@ -381,7 +381,7 @@ const AUTHORIZATION_RE =
 const BEARER_RE =
   /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const BASIC_RE =
-  /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]+)/gi;
+  /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const SECRET_PROSE_RE = new RegExp(
   "(^|[^A-Za-z0-9_$])([\"']?)(" +
     SECRET_KEY_SOURCE +

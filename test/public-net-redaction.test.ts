@@ -92,6 +92,30 @@ describe("redactUrl", () => {
     ).toBe('filter: url("blob:javascript:")');
   });
 
+  it("redacts WHATWG backslash network URLs across redactors", () => {
+    const direct = redactUrl("\\\\user:pass@host/x?token=SECRET#frag");
+    expect(direct).not.toMatch(/user:pass|token=|SECRET|frag/);
+    expect(direct).toBe("\\\\host/x");
+    expect(redactUrl("https:\\\\user:pass@host/x?token=SECRET#frag")).toBe(
+      "https://host/x",
+    );
+    expect(redactUrl("https:\\user:pass@host/x?token=SECRET#frag")).toBe(
+      "https://host/x",
+    );
+    const text = redactUrlsInText(
+      "failed at \\\\user:pass@host/x?token=SECRET and https:\\\\user:pass@host/y?token=SECRET now",
+    );
+    expect(text).not.toMatch(/user:pass|token=|SECRET/);
+    expect(text).toContain("\\\\host/x");
+    expect(text).toContain("https://host/y");
+    expect(redactCssUrls('url("\\\\user:pass@host/x?token=SECRET")')).toBe(
+      'url("\\\\host/x")',
+    );
+    expect(
+      redactHtmlUrls('<img src="\\\\user:pass@host/x?token=SECRET" alt="ok">'),
+    ).toBe('<img src="\\\\host/x" alt="ok">');
+  });
+
   it("preprocesses WHATWG tabs/newlines in every scanner and handles nested opaque schemes", () => {
     const tabUrl = "https://user:p\tass@host/x?token=SECRET";
     expect(redactUrlsInText(`open ${tabUrl} now`)).toBe("open https://host/x now");

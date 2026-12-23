@@ -763,9 +763,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text;
-        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
-        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -773,7 +771,7 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -789,17 +787,17 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
-      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+      s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
       s = s.replace(
-        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
         function (_m: string, scheme: string): string {
           return String(scheme).toLowerCase() + ":";
         },
       );
       s = s.replace(
-        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        /(^|[\s"'(=,;])((?:[\\/]{2})[^\s"'<>`)]*)/g,
         function (_m: string, lead: string, url: string): string {
           return lead + redactUrlToken(url);
         },
@@ -1664,9 +1662,7 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text;
-        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
-        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -1674,7 +1670,7 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -1690,17 +1686,17 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
-      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+      s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
       s = s.replace(
-        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
         function (_m: string, scheme: string): string {
           return String(scheme).toLowerCase() + ":";
         },
       );
       s = s.replace(
-        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        /(^|[\s"'(=,;])((?:[\\/]{2})[^\s"'<>`)]*)/g,
         function (_m: string, lead: string, url: string): string {
           return lead + redactUrlToken(url);
         },
@@ -2212,9 +2208,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text;
-        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
-        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -2222,7 +2216,7 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -2238,17 +2232,17 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
-      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+      s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
       s = s.replace(
-        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
         function (_m: string, scheme: string): string {
           return String(scheme).toLowerCase() + ":";
         },
       );
       s = s.replace(
-        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        /(^|[\s"'(=,;])((?:[\\/]{2})[^\s"'<>`)]*)/g,
         function (_m: string, lead: string, url: string): string {
           return lead + redactUrlToken(url);
         },
@@ -2975,9 +2969,7 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text;
-        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
-        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -2985,7 +2977,7 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -3001,17 +2993,17 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
-      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+      s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
       s = s.replace(
-        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
         function (_m: string, scheme: string): string {
           return String(scheme).toLowerCase() + ":";
         },
       );
       s = s.replace(
-        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        /(^|[\s"'(=,;])((?:[\\/]{2})[^\s"'<>`)]*)/g,
         function (_m: string, lead: string, url: string): string {
           return lead + redactUrlToken(url);
         },
@@ -3274,9 +3266,7 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
         if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
           return scheme[1].toLowerCase() + ":";
         }
-        let out = text;
-        if (out.slice(0, 2) === "//") out = out.replace(/^\/\/[^\/\s?#]*@/, "//");
-        else out = out.replace(/\/\/[^\/\s?#]*@/g, "//");
+        let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
         const cut = out.search(/[?#]/);
         if (cut !== -1) out = out.slice(0, cut);
         return out;
@@ -3284,7 +3274,7 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
       const redactRef = function (raw: string): string {
         const v = String(raw || "").trim();
         if (!v || v.charAt(0) === "#") return v;
-        if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(v)) return redactUrlToken(v);
+        if (/^([a-z][a-z0-9+.-]*:|\/\/|\\\\)/i.test(v)) return redactUrlToken(v);
         return stripTail(v);
       };
       s = s.replace(/\bdata:[^\s"'<>`)]*/gi, function (m: string): string {
@@ -3300,17 +3290,17 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
           return "url(" + quote + redactRef(trimmed) + quote + (closer === ")" ? ")" : "");
         },
       );
-      s = s.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`)]*/gi, function (m: string): string {
+      s = s.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>`)]*/gi, function (m: string): string {
         return redactUrlToken(m);
       });
       s = s.replace(
-        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`)]*/gi,
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
         function (_m: string, scheme: string): string {
           return String(scheme).toLowerCase() + ":";
         },
       );
       s = s.replace(
-        /(^|[\s"'(=,;])(\/\/[^\s"'<>`)]*)/g,
+        /(^|[\s"'(=,;])((?:[\\/]{2})[^\s"'<>`)]*)/g,
         function (_m: string, lead: string, url: string): string {
           return lead + redactUrlToken(url);
         },

@@ -518,7 +518,9 @@ function sceneErrorResult(reason: string): Scene3dVerifyResult {
 // imports (see module header), so this mirrors public-net's redactUrlsInText
 // contract in a linear scan: credentials, query, hash and data payloads are
 // stripped from the FULL string before any length cap.
-const EVIDENCE_URL_START = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:)/i;
+const EVIDENCE_URL_START =
+  /(?:[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/|\\\\)/i;
+const EVIDENCE_NETWORK_SCHEMES = new Set(["http", "https", "ftp", "ws", "wss", "file"]);
 
 function trimEvidenceUrlInput(value: unknown): string {
   return String(value ?? "")
@@ -528,24 +530,24 @@ function trimEvidenceUrlInput(value: unknown): string {
 
 function redactBareEvidenceUrl(value: string): string {
   let out = value.replace(/[?#][\s\S]*$/, "");
-  out = out.replace(/\/\/[^/\s?#]*@/g, "//");
+  out = out.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
   return out;
 }
 
 function redactOpaqueEvidenceUrl(scheme: string, rest: string): string {
   const body = rest.trim();
   if (!body) return `${scheme}:`;
-  if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)) {
     return `${scheme}:${redactEvidenceUrl(body)}`;
   }
-  const httpIndex = body.search(/https?:\/\//i);
+  const httpIndex = body.search(/https?:(?:\/\/|[\\/]{1,2})/i);
   if (httpIndex !== -1) return `${scheme}:${redactEvidenceUrl(body.slice(httpIndex))}`;
   const cleaned = redactBareEvidenceUrl(body).replace(/^[^/@\s]+@/, "");
   return `${scheme}:${cleaned}`;
 }
 
 function redactEvidenceUrl(value: string): string {
-  const raw = trimEvidenceUrlInput(value);
+  const raw = trimEvidenceUrlInput(value).replace(/[\t\n\r]/g, "");
   if (/^data:/i.test(raw)) {
     const match = /^data:([^;,#?]*)/i.exec(raw);
     let mime = match && match[1] ? match[1].trim().toLowerCase() : "";
@@ -554,6 +556,10 @@ function redactEvidenceUrl(value: string): string {
   }
   const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
   if (opaque) return redactOpaqueEvidenceUrl(opaque[1]!.toLowerCase(), opaque[2]!);
+  const schemeOnly = /^([a-z][a-z0-9+.-]*):([\s\S]*)$/i.exec(raw);
+  if (schemeOnly && !EVIDENCE_NETWORK_SCHEMES.has(schemeOnly[1]!.toLowerCase())) {
+    return `${schemeOnly[1]!.toLowerCase()}:`;
+  }
   try {
     const url = new URL(raw);
     url.username = "";
@@ -564,6 +570,63 @@ function redactEvidenceUrl(value: string): string {
   } catch {
     return redactBareEvidenceUrl(raw);
   }
+}
+
+function scanEvidenceOpaquePayloadEnd(text: string, start: number, opener: string): number {
+  const len = text.length;
+  const outer = opener === '"' || opener === "'" || opener === "`" ? opener : "";
+  let i = start;
+  let quote = "";
+  let escaped = false;
+  let depth = 0;
+  while (i < len) {
+    const c = text.charAt(i);
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        escaped = true;
+        i++;
+        continue;
+      }
+      if (c === quote) {
+        quote = "";
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (outer && c === outer) return i;
+    if (c === '"' || c === "'" || c === "`") {
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === "\\") {
+      i += i + 1 < len ? 2 : 1;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (c === ")" || c === "]" || c === "}") {
+      if (depth > 0) {
+        depth--;
+        i++;
+        continue;
+      }
+      return i;
+    }
+    if (depth === 0 && (/\s/.test(c) || c === "<" || c === ">")) return i;
+    i++;
+  }
+  return len;
 }
 
 function findEvidenceDataUrlEnd(text: string, start: number): number {
@@ -672,37 +735,80 @@ function redactEvidenceSecrets(value: string): string {
   return text;
 }
 
-function redactEvidenceText(value: unknown): string {
+function redactEvidenceUrlsInText(value: string): string {
   const text = String(value ?? "");
+  let scan = text;
+  let offsets: number[] | null = null;
+  if (/[\t\n\r]/.test(text)) {
+    const mapped: number[] = [];
+    let chars = "";
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charAt(i);
+      if (c === "\t" || c === "\n" || c === "\r") continue;
+      chars += c;
+      mapped.push(i);
+    }
+    scan = chars;
+    offsets = mapped;
+  }
+  const origStart = (idx: number): number => (offsets ? (offsets[idx] ?? text.length) : idx);
+  const origEnd = (end: number): number =>
+    offsets ? (end <= 0 ? 0 : (offsets[end - 1] ?? text.length) + 1) : end;
   let out = "";
   let cursor = 0;
-  while (cursor < text.length) {
-    const rest = text.slice(cursor);
+  let origCursor = 0;
+  while (cursor < scan.length) {
+    const rest = scan.slice(cursor);
     const match = EVIDENCE_URL_START.exec(rest);
-    if (!match) {
-      out += rest;
-      break;
-    }
+    if (!match) break;
     const start = cursor + match.index;
-    out += text.slice(cursor, start);
+    out += text.slice(origCursor, origStart(start));
     if (/^data:/i.test(match[0])) {
-      const end = findEvidenceDataUrlEnd(text, start);
-      out += redactEvidenceUrl(text.slice(start, end));
+      let end = findEvidenceDataUrlEnd(scan, start);
+      const dataOpener = start > 0 ? scan.charAt(start - 1) : "";
+      const quotedData = dataOpener === '"' || dataOpener === "'" || dataOpener === "`";
+      if (offsets && !quotedData) {
+        for (let k = start + 1; k < end; k++) {
+          if (offsets[k]! > offsets[k - 1]! + 1) {
+            const gap = text.slice(offsets[k - 1]! + 1, offsets[k]);
+            if (/[\n\r]/.test(gap)) {
+              end = k;
+              break;
+            }
+          }
+        }
+      }
+      out += redactEvidenceUrl(scan.slice(start, end));
       cursor = end;
+      origCursor = origEnd(end);
+      continue;
+    }
+    if (/^(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):/i.test(match[0])) {
+      const opener = start > 0 ? scan.charAt(start - 1) : "";
+      const end = Math.max(start + match[0].length, scanEvidenceOpaquePayloadEnd(scan, start, opener));
+      out += redactEvidenceUrl(scan.slice(start, end));
+      cursor = end;
+      origCursor = origEnd(end);
       continue;
     }
     let end = start + match[0].length;
-    while (end < text.length && !/[\s"'<>`]/.test(text.charAt(end))) end++;
+    while (end < scan.length && !/[\s"'<>`]/.test(scan.charAt(end))) end++;
     let trimmed = end;
-    while (trimmed > start && /[),.;:\]}]$/.test(text.charAt(trimmed - 1))) trimmed--;
+    while (trimmed > start && /[),.;:\]}]$/.test(scan.charAt(trimmed - 1))) trimmed--;
     if (trimmed <= start) {
-      out += text.slice(start, end);
+      out += scan.slice(start, end);
     } else {
-      out += redactEvidenceUrl(text.slice(start, trimmed)) + text.slice(trimmed, end);
+      out += redactEvidenceUrl(scan.slice(start, trimmed)) + scan.slice(trimmed, end);
     }
     cursor = end;
+    origCursor = origEnd(end);
   }
-  return redactEvidenceSecrets(out);
+  out += text.slice(origCursor);
+  return out;
+}
+
+function redactEvidenceText(value: unknown): string {
+  return redactEvidenceSecrets(redactEvidenceUrlsInText(String(value ?? "")));
 }
 
 const sanitizeEvidenceReason = (value: unknown, maxChars = 500): string =>

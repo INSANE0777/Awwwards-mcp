@@ -80,6 +80,15 @@ describe("motion evidence redaction", () => {
     expect(redactMotionText("see blob:https://user:pass@host/a?token=TOPSECRET now")).not.toMatch(
       /TOPSECRET|pass|user/,
     );
+    expect(redactMotionText("see \\\\user:pass@host/a?token=SECRET now")).not.toMatch(
+      /user:pass|token=|SECRET/,
+    );
+    expect(redactMotionStyle('background: url("\\\\user:pass@host/a?token=SECRET")')).not.toMatch(
+      /user:pass|token=|SECRET/,
+    );
+    expect(redactMotionLabel('[href="\\\\user:pass@host/a?token=SECRET"]')).toBe("");
+    expect(redactMotionText("Basic abc_def==")).toBe("Basic [redacted]");
+    expect(redactMotionText("pre Basic abc_def== post")).toBe("pre Basic [redacted] post");
   });
 
   it("redacts full strings before clipping at a boundary that would split userinfo", () => {

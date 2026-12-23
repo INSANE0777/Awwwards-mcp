@@ -174,8 +174,8 @@ const createCollector = (): SynthesisCollector => {
 
 const isReservedGsapKey = (key: string): boolean => {
   if (typeof key !== "string" || !key) return false;
-  if (/^on[A-Z]/.test(key) || key.toLowerCase() === "on") return true;
   const lower = key.toLowerCase();
+  if (lower.startsWith("on")) return true;
   if (GSAP_RESERVED_EXACT.has(lower)) return true;
   return (
     lower.startsWith("repeat") ||

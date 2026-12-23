@@ -72,6 +72,8 @@ export interface MacroCaptureOptions {
   loader?: () => Promise<any>;
   proxyServer?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
+  registerCleanup?: (close: () => unknown) => void;
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -918,7 +920,7 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
     const BEARER_RE =
       /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
     const BASIC_RE =
-      /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?=[0-9+/=A-Z])[A-Za-z0-9+/=]+)/gi;
+      /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
     const SECRET_PROSE_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
@@ -1003,31 +1005,35 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         );
       } catch {}
       try {
-        text = text.replace(/\b(https?):\/\/[^\s"'<>`]+/gi, function (match: string, scheme: string) {
-          let host = match.slice(scheme.length + 3);
-          const at = host.lastIndexOf("@");
-          if (at !== -1) host = host.slice(at + 1);
-          const slash = host.search(/[\/?#]/);
-          if (slash !== -1) host = host.slice(0, slash);
-          return scheme + "://" + host;
-        });
+        text = text.replace(
+          /\b(https?):(\/\/|[\\/]{1,2})[^\s"'<>`]+/gi,
+          function (match: string, scheme: string, sep: string) {
+            let host = match.slice(scheme.length + 1 + sep.length);
+            const at = host.lastIndexOf("@");
+            if (at !== -1) host = host.slice(at + 1);
+            const slash = host.search(/[\/\\?#]/);
+            if (slash !== -1) host = host.slice(0, slash);
+            return scheme + ":" + sep + host;
+          },
+        );
       } catch {}
       try {
         text = text.replace(
-          /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>`]*/gi,
+          /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
           function (_match: string, scheme: string) {
             return String(scheme).toLowerCase() + ":";
           },
         );
       } catch {}
       try {
-        text = text.replace(/\/\/[^\s"'<>`]+/g, function (match: string) {
+        text = text.replace(/(?:[\\/]{2})[^\s"'<>`]+/g, function (match: string) {
+          const prefix = match.slice(0, 2);
           let rest = match.slice(2);
           const at = rest.lastIndexOf("@");
           if (at !== -1) rest = rest.slice(at + 1);
-          const slash = rest.search(/[\/?#]/);
+          const slash = rest.search(/[\/\\?#]/);
           if (slash !== -1) rest = rest.slice(0, slash);
-          return "//" + rest;
+          return prefix + rest;
         });
       } catch {}
       try {
@@ -1950,27 +1956,39 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      Promise.resolve(promise).catch(() => {});
+      reject(new Error("macro motion capture cancelled"));
+      return;
+    }
     let settled = false;
-    const timer = setTimeout(() => {
+    const cleanups: Array<() => void> = [];
+    const finish = (cb: () => void): void => {
       if (settled) return;
       settled = true;
-      reject(new Error(label + " timed out"));
-    }, ms);
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      },
+      for (const cleanup of cleanups) cleanup();
+      cb();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(label + " timed out")));
+    }, Math.max(1, ms));
+    timer.unref?.();
+    cleanups.push(() => clearTimeout(timer));
+    if (signal) {
+      const onAbort = () => finish(() => reject(new Error("macro motion capture cancelled")));
+      signal.addEventListener("abort", onAbort, { once: true });
+      cleanups.push(() => signal.removeEventListener("abort", onAbort));
+    }
+    Promise.resolve(promise).then(
+      (value) => finish(() => resolve(value)),
+      (err) => finish(() => reject(err)),
     );
   });
 }
@@ -2677,6 +2695,14 @@ export async function captureMacroMotion(
   const durationMs = clampNumber(opts?.durationMs, 0, MACRO_LIMITS.maxDurationMs, MACRO_LIMITS.defaultDurationMs);
   const fps: 30 | 60 = opts?.fps === 60 ? 60 : 30;
   const timeoutMs = clampNumber(opts?.timeoutMs, 1_000, 300_000, 45_000);
+  const signal = opts?.signal;
+  const setupDeadline = Date.now() + timeoutMs;
+  const setupLimit = (): number => Math.max(1, setupDeadline - Date.now());
+  const checkAborted = (): void => {
+    if (signal?.aborted) throw new Error("macro motion capture cancelled");
+  };
+  const boundedSetup = <T>(promise: Promise<T>, label: string): Promise<T> =>
+    withTimeout(promise, setupLimit(), label, signal);
   const viewportProfile = resolveViewport(opts?.viewport ?? "desktop");
   const macro: MacroRawCapture = {
     durationMs,
@@ -2726,7 +2752,7 @@ export async function captureMacroMotion(
       if (Array.isArray(events)) cdpEvents = events.map((event) => ({ ...event }));
     } catch {}
   };
-  const cleanup = async (): Promise<void> => {
+  const runCleanup = async (): Promise<void> => {
     const tasks: Promise<boolean>[] = [];
     let timedOut = false;
     try {
@@ -2766,31 +2792,59 @@ export async function captureMacroMotion(
     }
     if (timedOut) markTruncated("cleanup timed out; resources closed best-effort");
   };
+  let cleanupPromise: Promise<void> | null = null;
+  const cleanup = (): Promise<void> => {
+    if (!cleanupPromise) cleanupPromise = runCleanup();
+    return cleanupPromise;
+  };
+  try {
+    opts?.registerCleanup?.(cleanup);
+  } catch {}
 
   // Collection phase.
   try {
+    checkAborted();
     const loader = opts?.loader ?? (() => import("playwright" as string));
     let chromium: any;
     try {
-      ({ chromium } = await loader());
+      ({ chromium } = await boundedSetup(
+        Promise.resolve().then(() => loader()),
+        "playwright loader",
+      ));
     } catch (err) {
       markTruncated("playwright unavailable: " + errorText(err));
       throw err;
     }
+    checkAborted();
+    let launchPromise: Promise<any> | null = null;
     try {
-      browser = await chromium.launch(
-        opts?.proxyServer
-          ? {
-              headless: true,
-              proxy: { server: opts.proxyServer, bypass: "<-loopback>" },
-              args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
-            }
-          : { headless: true },
+      launchPromise = Promise.resolve().then(() =>
+        chromium.launch(
+          opts?.proxyServer
+            ? {
+                headless: true,
+                proxy: { server: opts.proxyServer, bypass: "<-loopback>" },
+                args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+              }
+            : { headless: true },
+        ),
       );
+      browser = await boundedSetup(launchPromise, "browser launch");
     } catch (err) {
+      if (launchPromise) {
+        launchPromise.then(
+          (lateBrowser) => {
+            if (lateBrowser && typeof lateBrowser.close === "function") {
+              void runBoundedCleanup(() => lateBrowser.close(), 2000);
+            }
+          },
+          () => {},
+        );
+      }
       markTruncated("browser launch failed: " + errorText(err));
       throw err;
     }
+    checkAborted();
 
     let navError: string | null = null;
     let lastAcceptedAtMs: number | null = null;
@@ -2807,11 +2861,26 @@ export async function captureMacroMotion(
 
     try {
       const { width, height, ...contextOpts } = viewportProfile;
-      page = await browser.newPage({
-        viewport: { width, height },
-        ...contextOpts,
-        ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
-      });
+      const pagePromise = Promise.resolve().then(() =>
+        browser.newPage({
+          viewport: { width, height },
+          ...contextOpts,
+          ...(opts?.reducedMotion ? { reducedMotion: "reduce" as const } : {}),
+        }),
+      );
+      try {
+        page = await boundedSetup(pagePromise, "new page");
+      } catch (err) {
+        pagePromise.then(
+          (latePage) => {
+            if (latePage && typeof latePage.close === "function") {
+              void runBoundedCleanup(() => latePage.close(), 1500);
+            }
+          },
+          () => {},
+        );
+        throw err;
+      }
       try {
         // Ignore screencast frames from the previous document before navigation commits.
         page.on("framenavigated", (frame: any) => {
@@ -2825,15 +2894,23 @@ export async function captureMacroMotion(
       } catch {}
 
       try {
-        recorder = await installMotionRecorder(page, { cdp: true, clock: false });
+        recorder = await boundedSetup(
+          Promise.resolve(installMotionRecorder(page, { cdp: true, clock: false })),
+          "motion recorder",
+        );
       } catch (err) {
+        checkAborted();
+        if (/timed out/i.test(errorText(err))) throw err;
         markTruncated("motion recorder unavailable: " + errorText(err));
         recorder = null;
       }
 
       try {
         const context = page.context();
-        cdp = await context.newCDPSession(page);
+        cdp = await boundedSetup(
+          Promise.resolve().then(() => context.newCDPSession(page)),
+          "CDP session",
+        );
         frameEventHandler = (params: any) => {
           try {
             const sid = params && params.sessionId;
@@ -2870,17 +2947,27 @@ export async function captureMacroMotion(
         };
         cdp.on("Page.screencastFrame", frameEventHandler);
         try {
-          await cdp.send("Page.enable");
-        } catch {}
-        await cdp.send("Page.startScreencast", {
-          format: "jpeg",
-          quality: 55,
-          maxWidth: 960,
-          maxHeight: 600,
-          everyNthFrame: 1,
-        });
+          await boundedSetup(Promise.resolve(cdp.send("Page.enable")), "CDP enable");
+        } catch (err) {
+          checkAborted();
+          if (/timed out/i.test(errorText(err))) throw err;
+        }
+        await boundedSetup(
+          Promise.resolve(
+            cdp.send("Page.startScreencast", {
+              format: "jpeg",
+              quality: 55,
+              maxWidth: 960,
+              maxHeight: 600,
+              everyNthFrame: 1,
+            }),
+          ),
+          "start screencast",
+        );
         screencastStarted = true;
       } catch (err) {
+        checkAborted();
+        if (/timed out/i.test(errorText(err))) throw err;
         addLimitation("screencast unavailable: " + errorText(err));
       }
 
@@ -2888,42 +2975,73 @@ export async function captureMacroMotion(
       navigated = false;
       navigatedAtWall = 0;
       t0Wall = Date.now();
+      checkAborted();
       try {
-        await page.addInitScript(MACRO_SAMPLER_INIT, {
-          key: samplerKey,
-          t0Wall,
-          durationMs,
-          maxTextChars: MACRO_LIMITS.maxTextChars,
-          maxCandidates: 40,
-          maxTextSamples: MACRO_LIMITS.maxTextSamples,
-          maxSvgSamples: MACRO_LIMITS.maxTextSamples,
-        });
+        await boundedSetup(
+          Promise.resolve(
+            page.addInitScript(MACRO_SAMPLER_INIT, {
+              key: samplerKey,
+              t0Wall,
+              durationMs,
+              maxTextChars: MACRO_LIMITS.maxTextChars,
+              maxCandidates: 40,
+              maxTextSamples: MACRO_LIMITS.maxTextSamples,
+              maxSvgSamples: MACRO_LIMITS.maxTextSamples,
+            }),
+          ),
+          "sampler init script",
+        );
       } catch (err) {
+        checkAborted();
+        if (/timed out/i.test(errorText(err))) throw err;
         markTruncated("dom sampler install failed: " + errorText(err));
       }
 
       collecting = true;
-      const gotoPromise = Promise.resolve(page.goto(url, { waitUntil: "load", timeout: timeoutMs })).then(
+      const gotoPromise = withTimeout(
+        Promise.resolve(page.goto(url, { waitUntil: "load", timeout: timeoutMs })),
+        timeoutMs,
+        "navigation",
+        signal,
+      ).then(
         () => null,
         (err: unknown) => errorText(err),
       );
       const deadline = t0Wall + durationMs;
       while (Date.now() < deadline && !capReached) {
+        if (signal?.aborted) break;
         await sleepMs(20);
       }
       collecting = false;
+      checkAborted();
       if (screencastStarted && cdp) {
         try {
-          await withTimeout(Promise.resolve(cdp.send("Page.stopScreencast")), 1500, "stop screencast");
+          await withTimeout(
+            Promise.resolve(cdp.send("Page.stopScreencast")),
+            1500,
+            "stop screencast",
+            signal,
+          );
         } catch {}
         screencastStarted = false;
       }
+      checkAborted();
       if (!capReached && page && typeof page.screenshot === "function") {
         try {
           const shotPromise = Promise.resolve(
             page.screenshot({ type: "jpeg", quality: 55 }),
           ).catch(() => null);
-          const shot = await Promise.race([shotPromise, sleepMs(800).then(() => null)]);
+          const shot = await Promise.race([
+            shotPromise,
+            sleepMs(800).then(() => null),
+            signal
+              ? new Promise<null>((resolve) => {
+                  if (signal.aborted) resolve(null);
+                  else signal.addEventListener("abort", () => resolve(null), { once: true });
+                })
+              : new Promise<null>(() => {}),
+          ]);
+          if (signal?.aborted) throw new Error("macro motion capture cancelled");
           if (shot && typeof shot.length === "number" && shot.length > 0) {
             const data = Buffer.from(shot).toString("base64");
             const bytes = shot.length;
@@ -2935,7 +3053,8 @@ export async function captureMacroMotion(
           } else {
             addLimitation("final screenshot unavailable");
           }
-        } catch {
+        } catch (err) {
+          checkAborted();
           addLimitation("final screenshot unavailable");
         }
       }
@@ -2947,6 +3066,7 @@ export async function captureMacroMotion(
         gotoPromise,
         sleepMs(200).then(() => "__timeout__"),
       ]);
+      checkAborted();
       if (typeof navResult === "string" && navResult !== "__timeout__") navError = navResult;
       if (navError) markTruncated("navigation failed: " + navError);
 
@@ -2957,8 +3077,10 @@ export async function captureMacroMotion(
             Promise.resolve(page.evaluate(MACRO_SAMPLER_READ, { key: samplerKey })),
             2000,
             "dom sampler read",
+            signal,
           );
         } catch (err) {
+          checkAborted();
           const msg = errorText(err);
           markTruncated("dom sampler read failed: " + msg);
           if (/timed out/i.test(msg)) pageUnresponsive = true;
@@ -2971,9 +3093,15 @@ export async function captureMacroMotion(
           markTruncated("recorder read skipped: page unresponsive");
         } else {
           try {
-            const capture = await withTimeout(Promise.resolve(recorder.read()), 2500, "recorder read");
+            const capture = await withTimeout(
+              Promise.resolve(recorder.read()),
+              2500,
+              "recorder read",
+              signal,
+            );
             if (isObject(capture)) runtime = capture as unknown as RawRuntimeCapture;
           } catch (err) {
+            checkAborted();
             markTruncated("recorder read failed: " + errorText(err));
           }
           copyCdpEvents();
@@ -2991,8 +3119,10 @@ export async function captureMacroMotion(
             ),
             5000,
             "frame decode",
+            signal,
           );
         } catch (err) {
+          checkAborted();
           markTruncated("frame decode failed: " + errorText(err));
         }
       }
@@ -3002,6 +3132,9 @@ export async function captureMacroMotion(
     }
   } catch (err) {
     markTruncated("macro capture failed: " + errorText(err));
+  } finally {
+    copyCdpEvents();
+    await cleanup();
   }
 
   // Analysis phase: always process whatever was collected.

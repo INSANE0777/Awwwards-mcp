@@ -10,6 +10,7 @@ import { diffRgbaYiq } from "./fidelity.js";
 import {
   MOTION_EVIDENCE_LIMITS,
   redactMotionLabel,
+  redactMotionStyle,
   redactMotionText,
   type MotionEvidenceGraph,
   type MotionInteraction,
@@ -836,9 +837,13 @@ function compareVisualTrackFrames(
   const buildFrames = capFrameList(listOf(buildRaw), MOTION_EVIDENCE_LIMITS.maxVisualFrames).filter(
     (f) => finiteOrNull(f.atMs) !== null,
   );
+  const limitationLabel = safeLabel(selector) ?? "(selector)";
   if (refFrames.length === 0 && buildFrames.length === 0) {
     limitations.push(
-      `Visual track ${selector} has no captured frames on either side; frame deltas were not compared.`,
+      redactMotionText(
+        `Visual track ${limitationLabel} has no captured frames on either side; frame deltas were not compared.`,
+        MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
+      ),
     );
     return { similarity: null, maxMeanDelta: null };
   }
@@ -852,7 +857,10 @@ function compareVisualTrackFrames(
       detail: `visual track frames unavailable on the ${refFrames.length === 0 ? "reference" : "build"} side`,
     });
     limitations.push(
-      `Visual track ${selector} frames unavailable on the ${refFrames.length === 0 ? "reference" : "build"} side; frame deltas were not compared.`,
+      redactMotionText(
+        `Visual track ${limitationLabel} frames unavailable on the ${refFrames.length === 0 ? "reference" : "build"} side; frame deltas were not compared.`,
+        MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
+      ),
     );
     return { similarity: null, maxMeanDelta: null };
   }
@@ -956,9 +964,12 @@ function compareVisualTrackFrames(
   }
   if (comparableFrames === 0) {
     limitations.push(
-      hashComparable === 0
-        ? `Visual track ${selector} frames lack signatures and shot hashes; only meanDelta was compared.`
-        : `Visual track ${selector} frames were not comparable.`,
+      redactMotionText(
+        hashComparable === 0
+          ? `Visual track ${limitationLabel} frames lack signatures and shot hashes; only meanDelta was compared.`
+          : `Visual track ${limitationLabel} frames were not comparable.`,
+        MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
+      ),
     );
   }
   const similarity = mean(similarities);
@@ -1629,8 +1640,8 @@ function compareMotionEvidenceInner(
             kind: "text-animation",
             selector: safe,
             severity: 0.5,
-            reference: refText.finalText.slice(0, 80),
-            build: buildFinal === null ? null : buildFinal.slice(0, 80),
+            reference: redactMotionText(refText.finalText).slice(0, 80),
+            build: buildFinal === null ? null : redactMotionText(buildFinal).slice(0, 80),
             detail: "text animation final text differs",
           });
         }
@@ -1638,7 +1649,10 @@ function compareMotionEvidenceInner(
       const sequenceSimilarity = textSequenceSimilarity(refText.samples, buildText.samples);
       if (sequenceSimilarity === null) {
         limitations.push(
-          `Text animation ${selector} has no sampled text on either side; sequence similarity was not compared.`,
+          redactMotionText(
+            `Text animation ${safe ?? "(selector)"} has no sampled text on either side; sequence similarity was not compared.`,
+            MOTION_EVIDENCE_LIMITS.maxFreeTextChars,
+          ),
         );
       } else {
         sequenceScores.push(sequenceSimilarity);
@@ -1879,13 +1893,67 @@ export interface MotionEvidenceComparisonDetail {
   limitations: string[];
 }
 
+function sanitizeComparisonGraph(input: MotionEvidenceGraph): MotionEvidenceGraph {
+  const rec = obj(input);
+  if (!rec) return input;
+  const scrubSelector = (value: unknown): unknown =>
+    typeof value === "string" ? (safeLabel(value) ?? "") : value;
+  const scrubRows = (
+    value: unknown,
+    scrub: (row: Record<string, any>) => Record<string, any>,
+  ): unknown =>
+    Array.isArray(value)
+      ? value.map((item) => {
+          const row = obj(item);
+          return row ? scrub(row) : item;
+        })
+      : value;
+  return {
+    ...input,
+    tracks: scrubRows(rec.tracks, (row) => ({
+      ...row,
+      selector: scrubSelector(row.selector),
+    })) as MotionEvidenceGraph["tracks"],
+    triggers: scrubRows(rec.triggers, (row) => ({
+      ...row,
+      selector: scrubSelector(row.selector),
+    })) as MotionEvidenceGraph["triggers"],
+    interactions: scrubRows(rec.interactions, (row) => ({
+      ...row,
+      triggerSelector: scrubSelector(row.triggerSelector),
+      targetSelector: scrubSelector(row.targetSelector),
+    })) as MotionEvidenceGraph["interactions"],
+    textAnimations: scrubRows(rec.textAnimations, (row) => ({
+      ...row,
+      selector: scrubSelector(row.selector),
+      ...(typeof row.finalText === "string"
+        ? { finalText: redactMotionText(row.finalText) }
+        : {}),
+    })) as MotionEvidenceGraph["textAnimations"],
+    visualTracks: scrubRows(rec.visualTracks, (row) => ({
+      ...row,
+      selector: scrubSelector(row.selector),
+    })) as MotionEvidenceGraph["visualTracks"],
+    scenes: scrubRows(rec.scenes, (row) => ({
+      ...row,
+      ...(typeof row.label === "string"
+        ? { label: redactMotionText(row.label) }
+        : {}),
+    })) as MotionEvidenceGraph["scenes"],
+  };
+}
+
 export function compareMotionEvidenceDetailed(
   ref: MotionEvidenceGraph,
   build: MotionEvidenceGraph,
   opts?: { maxDeltas?: number },
 ): MotionEvidenceComparisonDetail {
   try {
-    return compareMotionEvidenceInner(ref, build, opts);
+    return compareMotionEvidenceInner(
+      sanitizeComparisonGraph(ref),
+      sanitizeComparisonGraph(build),
+      opts,
+    );
   } catch {
     return {
       metrics: emptyMetrics(),
@@ -2320,12 +2388,48 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       }
       const opaque = /^(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):/i.exec(text);
       if (opaque) return opaque[1].toLowerCase() + ":";
-      let out = text.replace(/\/\/[^/\s?#]*@/g, "//");
+      const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+      if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+        return scheme[1].toLowerCase() + ":";
+      }
+      let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
       out = out.replace(/[?#][\s\S]*$/, "");
       return out;
     };
     const scrubValue = function (value: any): string {
       let text = String(value == null ? "" : value);
+      const SECRET_KEY_SOURCE =
+        "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+      const AUTH_RE =
+        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BEARER_RE =
+        /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+      const BASIC_RE =
+        /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+      const redactValueToken = function (v: string): string {
+        if (!v) return v;
+        const first = v.charAt(0);
+        if (first === '"' || first === "'") {
+          return v.length >= 2 && v.charAt(v.length - 1) === first
+            ? first + "[redacted]" + first
+            : "[redacted]";
+        }
+        let end = v.length;
+        while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
+        return "[redacted]" + v.slice(end);
+      };
+      const PROSE_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s+(?:is|are|was|were)\\s+)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
+      const KV_RE = new RegExp(
+        "(^|[^A-Za-z0-9_$])([\"']?)(" +
+          SECRET_KEY_SOURCE +
+          ")\\2(\\s*[:=]\\s*)((?:\\[redacted\\]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]<>\"']+))",
+        "gi",
+      );
       text = text.replace(/data:[^\s"'<>)]*/gi, function (m: string): string {
         return scrubUrlToken(m);
       });
@@ -2336,67 +2440,46 @@ export const ALIGNED_SWEEP_SNIPPET = async function (arg: {
       ): string {
         return "url(" + scrubUrlToken(inner) + ")";
       });
-      text = text.replace(/(?:https?|blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>)]*/gi, function (
+      text = text.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2})[^\s"'<>)]*/gi, function (
         m: string,
       ): string {
         return scrubUrlToken(m);
       });
-      text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
-        return scrubUrlToken(m);
-      });
       text = text.replace(
-        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>)]*/gi,
+        /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
         function (_m: string, scheme: string): string {
           return String(scheme).toLowerCase() + ":";
         },
       );
-      text = text.replace(/(^|[\s"'(=,])(\/\/[^\s"'<>)]*)/g, function (
+      text = text.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>)]*/gi, function (m: string): string {
+        return scrubUrlToken(m);
+      });
+      text = text.replace(/(^|[\s"'(=,])((?:[\\/]{2})[^\s"'<>)]*)/g, function (
         _m: string,
         lead: string,
         url: string,
       ): string {
         return lead + scrubUrlToken(url);
       });
+      text = text.replace(AUTH_RE, function (_m: string, key: string, sep: string): string {
+        return key + sep + "[redacted]";
+      });
+      text = text.replace(BEARER_RE, function (_m: string, prefix: string): string {
+        return prefix + " [redacted]";
+      });
+      text = text.replace(BASIC_RE, function (_m: string, prefix: string): string {
+        return prefix + " [redacted]";
+      });
       text = text.replace(
-        /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"[^"]*"|'[^']*'|[^\s,;}\]<>"']+)/gi,
-        function (_m: string, key: string, sep: string): string {
-          return key + sep + "[redacted]";
+        PROSE_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
         },
       );
       text = text.replace(
-        /\b(Bearer)\s+(?:\[redacted\]|"[^"]*"|'[^']*'|[A-Za-z0-9._~+\/=%:@-]+)/gi,
-        function (_m: string, prefix: string): string {
-          return prefix + " [redacted]";
-        },
-      );
-      text = text.replace(
-        /\b(Basic)\s+(?:\[redacted\]|"[^"]*"|'[^']*'|[A-Za-z0-9._~+\/=%:@-]+)/gi,
-        function (_m: string, prefix: string): string {
-          return prefix + " [redacted]";
-        },
-      );
-      text = text.replace(
-        /\b([A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)\b(\s+(?:is|are|was|were)\s+)("?)([^\s"'&;]+)/gi,
-        function (_m: string, key: string, sep: string, quote: string): string {
-          return key + sep + quote + "[redacted]";
-        },
-      );
-      text = text.replace(
-        /\b([A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)\b(\s*[:=]\s*)("?)([^\s"'&;]{1,})/gi,
-        function (_m: string, key: string, sep: string, quote: string): string {
-          return key + sep + quote + "[redacted]";
-        },
-      );
-      text = text.replace(
-        /\b([A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret|token|key|authorization|credential|bearer|auth))\b(\s+(?:is|are|was|were)\s+)("?)([^\s"'&;}]+)/gi,
-        function (_m: string, key: string, sep: string, quote: string): string {
-          return key + sep + quote + "[redacted]";
-        },
-      );
-      text = text.replace(
-        /\b((?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?))\b(\s+(?:is|are|was|were)\s+)("?)([^\s"'&;}]+)/gi,
-        function (_m: string, key: string, sep: string, quote: string): string {
-          return key + sep + quote + "[redacted]";
+        KV_RE,
+        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
+          return p + q + k + q + sep + redactValueToken(v);
         },
       );
       text = text.replace(
@@ -2864,14 +2947,18 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
       if (/^(?:blob|filesystem|view-source|data):/i.test(rest.trim())) {
         return scheme + ":" + scrubUrlToken(rest.trim());
       }
-      const httpIdx = rest.search(/https?:\/\//i);
+      const httpIdx = rest.search(/https?:(?:\/\/|[\\/]{1,2})/i);
       const inner = httpIdx >= 0 ? rest.slice(httpIdx) : rest;
-      return scheme + ":" + inner.replace(/\/\/[^/\s?#]*@/g, "//").replace(/[?#][\s\S]*$/, "");
+      return scheme + ":" + inner.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1").replace(/[?#][\s\S]*$/, "");
     }
     if (/^(javascript|vbscript|mailto|tel|urn):/i.test(text)) {
       return text.slice(0, text.indexOf(":")).toLowerCase() + ":";
     }
-    let out = text.replace(/\/\/[^/\s?#]*@/g, "//");
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(text);
+    if (scheme && !/^(https?|wss?|ftp|file)$/i.test(scheme[1])) {
+      return scheme[1].toLowerCase() + ":";
+    }
+    let out = text.replace(/((?:[a-z][a-z0-9+.-]+:[\\/])|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
     out = out.replace(/[?#][\s\S]*$/, "");
     return out;
   };
@@ -2919,21 +3006,21 @@ export const INTERACTION_SNAPSHOT_SNIPPET = function (arg: {
     ): string {
       return "url(" + scrubUrlToken(inner) + ")";
     });
-    text = text.replace(/(?:https?|blob|filesystem|view-source):[^\s"'<>)]*/gi, function (
+    text = text.replace(/\b(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2})[^\s"'<>)]*/gi, function (
       m: string,
     ): string {
       return scrubUrlToken(m);
     });
-    text = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, function (m: string): string {
-      return scrubUrlToken(m);
-    });
     text = text.replace(
-      /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):[^\s"'<>)]*/gi,
+      /\b(blob|filesystem|view-source|javascript|vbscript|mailto|tel|urn):(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^\s"'<>`])*/gi,
       function (_m: string, scheme: string): string {
         return String(scheme).toLowerCase() + ":";
       },
     );
-    text = text.replace(/(^|[\s"'(=,])(\/\/[^\s"'<>)]*)/g, function (
+    text = text.replace(/\b[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})[^\s"'<>)]*/gi, function (m: string): string {
+      return scrubUrlToken(m);
+    });
+    text = text.replace(/(^|[\s"'(=,])((?:[\\/]{2})[^\s"'<>)]*)/g, function (
       _m: string,
       lead: string,
       url: string,
@@ -3123,6 +3210,7 @@ export function withStepTimeout<T>(
       cb();
     };
     if (signal?.aborted) {
+      Promise.resolve(promise).catch(() => {});
       finish(() => reject(new Error("motion fidelity verification cancelled")));
       return;
     }
@@ -3289,6 +3377,8 @@ export function sanitizeAlignedSweep(raw: unknown): AlignedSweepRaw {
   for (const rawTrack of rawTracks) {
     const track = obj(rawTrack);
     if (!track || typeof track.selector !== "string" || !track.selector) continue;
+    const selector = redactMotionLabel(track.selector, MAX_SELECTOR_CHARS);
+    if (!selector) continue;
     const channels: AlignedSweepRaw["tracks"][number]["channels"] = [];
     for (const rawChannel of listOf(track.channels)) {
       const channel = obj(rawChannel);
@@ -3311,7 +3401,10 @@ export function sanitizeAlignedSweep(raw: unknown): AlignedSweepRaw {
         if (y === null) continue;
         samples.push({
           y,
-          value: typeof sample.value === "string" ? sample.value : String(sample.value ?? ""),
+          value: redactMotionStyle(
+            typeof sample.value === "string" ? sample.value : String(sample.value ?? ""),
+            MOTION_EVIDENCE_LIMITS.maxValueChars,
+          ),
         });
         if (samples.length >= 12) break;
       }
@@ -3325,8 +3418,8 @@ export function sanitizeAlignedSweep(raw: unknown): AlignedSweepRaw {
       break;
     }
     tracks.push({
-      selector: track.selector,
-      tag: typeof track.tag === "string" ? track.tag : "",
+      selector,
+      tag: typeof track.tag === "string" ? redactMotionLabel(track.tag, 120) : "",
       kind: track.kind === "enter" ? "enter" : "scrub",
       startPx: finiteOrNull(track.startPx) ?? 0,
       endPx: finiteOrNull(track.endPx) ?? 0,
@@ -3936,6 +4029,10 @@ export async function verifyMotionFidelity(
           const macroPromise = captureMacroMotion(url, {
             durationMs: MOTION_FIDELITY_LIMITS.macroDurationMs,
             timeoutMs: MOTION_FIDELITY_LIMITS.macroTimeoutMs,
+            signal: stopController.signal,
+            registerCleanup: (close) => {
+              own({ close });
+            },
             ...(args.viewport ? { viewport: args.viewport } : {}),
             ...(args.proxyServer ? { proxyServer: args.proxyServer } : {}),
             ...(args.loader ? { loader: args.loader } : {}),

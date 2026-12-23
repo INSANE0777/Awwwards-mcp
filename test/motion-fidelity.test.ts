@@ -649,6 +649,44 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
     }
   });
 
+  it("scrubs WHATWG backslash URLs and Basic token punctuation before capping", () => {
+    const g = globalThis as any;
+    const saved = { document: g.document, getComputedStyle: g.getComputedStyle, __name: g.__name };
+    const styles: Record<string, string> = {
+      "background-image": 'url("\\\\user:pass@host.test/bg.png?token=ABC")',
+      color: `Basic abc_def== https://host.test/a\\\\b ${"x".repeat(200)}`,
+      filter: 'javascript:alert("SECRET")',
+    };
+    const attrs: Record<string, string> = {
+      class: "\\\\user:pass@host.test/x?token=ABC",
+    };
+    try {
+      g.__name = typeof g.__name === "function" ? g.__name : (target: any) => target;
+      g.document = {
+        querySelector: () => ({ getAttribute: (name: string) => attrs[name] ?? null }),
+      };
+      g.getComputedStyle = () => ({ getPropertyValue: (prop: string) => styles[prop] ?? "" });
+      const snap = (INTERACTION_SNAPSHOT_SNIPPET as any)({ selector: "button" });
+      const blob = JSON.stringify(snap);
+      for (const secret of ["user:pass", "token=ABC", "ABC", "SECRET", "abc_def"]) {
+        expect(blob, secret).not.toContain(secret);
+      }
+      expect(blob).toContain("Basic [redacted]");
+      expect(blob).toContain("\\\\host.test/x");
+      expect(snap.styles.filter).toContain("javascript:");
+      for (const value of Object.values(snap.styles) as string[]) {
+        expect(value.length).toBeLessThanOrEqual(160);
+      }
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
+
   it("scrubs headers, compound keys, JSON secrets and opaque schemes before the 160-char cap", () => {
     const g = globalThis as any;
     const saved = { document: g.document, getComputedStyle: g.getComputedStyle, __name: g.__name };
@@ -807,6 +845,130 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
       expect(values.some((v) => v.includes("//host.test/short.png"))).toBe(true);
       expect(values.some((v) => v.includes("//host.test/long.png"))).toBe(true);
       expect(values.some((v) => v.includes("url(//host.test/"))).toBe(true);
+    } finally {
+      if (saved.document === undefined) delete g.document;
+      else g.document = saved.document;
+      if (saved.getComputedStyle === undefined) delete g.getComputedStyle;
+      else g.getComputedStyle = saved.getComputedStyle;
+      if (saved.setTimeout === undefined) delete g.setTimeout;
+      else g.setTimeout = saved.setTimeout;
+      if (saved.clearTimeout === undefined) delete g.clearTimeout;
+      else g.clearTimeout = saved.clearTimeout;
+      if (saved.requestAnimationFrame === undefined) delete g.requestAnimationFrame;
+      else g.requestAnimationFrame = saved.requestAnimationFrame;
+      if (saved.innerHeight === undefined) delete g.innerHeight;
+      else g.innerHeight = saved.innerHeight;
+      if (saved.scrollY === undefined) delete g.scrollY;
+      else g.scrollY = saved.scrollY;
+      if (saved.scrollTo === undefined) delete g.scrollTo;
+      else g.scrollTo = saved.scrollTo;
+      if (saved.__name === undefined) delete g.__name;
+      else g.__name = saved.__name;
+    }
+  });
+
+  it("redacts quoted JSON secrets before the 160-char cap and re-redacts sanitized sweeps", async () => {
+    const g = globalThis as any;
+    const saved = {
+      document: g.document,
+      getComputedStyle: g.getComputedStyle,
+      setTimeout: g.setTimeout,
+      clearTimeout: g.clearTimeout,
+      requestAnimationFrame: g.requestAnimationFrame,
+      innerHeight: g.innerHeight,
+      scrollY: g.scrollY,
+      scrollTo: g.scrollTo,
+      __name: g.__name,
+    };
+    try {
+      g.__name = typeof g.__name === "function" ? g.__name : (target: any) => target;
+      const scrollEl = { scrollHeight: 1000, scrollTop: 0 };
+      g.innerHeight = 500;
+      g.scrollY = 0;
+      g.scrollTo = (_x: number, y: number) => {
+        g.scrollY = y;
+        scrollEl.scrollTop = y;
+      };
+      g.setTimeout = (fn: () => void) => {
+        fn();
+        return 1;
+      };
+      g.clearTimeout = () => {};
+      g.requestAnimationFrame = (cb: () => void) => {
+        cb();
+        return 1;
+      };
+      const el = { tagName: "DIV", parentElement: null };
+      g.document = {
+        scrollingElement: scrollEl,
+        documentElement: scrollEl,
+        body: scrollEl,
+        querySelectorAll: () => [el],
+      };
+      g.getComputedStyle = () => ({
+        getPropertyValue: (prop: string) =>
+          prop === "color"
+            ? `{"token":"${"Z".repeat(220)}TAIL_SECRET","v":"${g.scrollY > 0 ? "b" : "a"}"}`
+            : "",
+      });
+      const raw = await (ALIGNED_SWEEP_SNIPPET as any)({
+        fractions: [0, 1],
+        settleMs: 0,
+        maxElements: 10,
+        maxTracks: 10,
+      });
+      const values: string[] = [];
+      for (const track of raw.tracks) {
+        for (const channel of track.channels) {
+          for (const sample of channel.samples) values.push(sample.value);
+        }
+      }
+      expect(values.length).toBeGreaterThan(0);
+      const rawBlob = JSON.stringify(raw);
+      expect(rawBlob).not.toMatch(/Z{20}|TAIL_SECRET/);
+      expect(values.every((v) => v.length <= 160)).toBe(true);
+      expect(values.some((v) => v.includes('"token":"[redacted]"'))).toBe(true);
+
+      const longSecret = '{"token":"' + "Q".repeat(220) + 'SANITIZE_TAIL"}';
+      const sweep = sanitizeAlignedSweep({
+        maxScrollPx: 100,
+        fractions: [0, 1],
+        scrollYs: [0, 100],
+        tracks: [
+          {
+            selector: "https://user:SECRETPW@host.test/a?token=SECRET",
+            tag: "div",
+            kind: "scrub",
+            startPx: 0,
+            endPx: 100,
+            channels: [
+              {
+                property: "color",
+                samples: [
+                  { y: 0, value: longSecret },
+                  {
+                    y: 100,
+                    value: 'url("https://user:SECRETPW@host.test/b?token=SECRET")',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        truncated: false,
+        limitations: [],
+      });
+      expect(sweep.tracks).toHaveLength(1);
+      expect(sweep.tracks[0]!.selector).toBe("https://host.test/a");
+      const cleanedBlob = JSON.stringify(sweep);
+      expect(cleanedBlob).not.toMatch(/SECRETPW|SANITIZE_TAIL|Q{20}|token=SECRET/);
+      for (const channel of sweep.tracks[0]!.channels) {
+        for (const sample of channel.samples) expect(sample.value.length).toBeLessThanOrEqual(160);
+      }
+      expect(sweep.tracks[0]!.channels[0]!.samples[0]!.value).toContain("[redacted]");
+      expect(sweep.tracks[0]!.channels[0]!.samples[1]!.value).toBe(
+        'url("https://host.test/b")',
+      );
     } finally {
       if (saved.document === undefined) delete g.document;
       else g.document = saved.document;
@@ -1316,6 +1478,68 @@ describe("compareMotionEvidence visual tracks, text animations, scenes and CDP",
     expect(partialDiff.limitations.some((line) => /unavailable on the build side/i.test(line))).toBe(true);
     expect(partialDiff.limitations.some((line) => /unavailable on both sides/i.test(line))).toBe(true);
     expect(partialDiff.limitations.some((line) => /skipped for 3 field/i.test(line))).toBe(true);
+  });
+
+  it("redacts direct-API selector credentials in limitations and finalText before clipping", () => {
+    const visualRef = emptyGraph();
+    visualRef.visualTracks = [
+      visualTrack({
+        selector: "https://user:SECRETPW@host.test/track?token=SECRET_TOKEN",
+        frames: [],
+      }) as any,
+    ];
+    const noFrames = compareMotionEvidenceDetailed(visualRef, structuredClone(visualRef));
+    expect(noFrames.limitations.some((line) => /no captured frames/i.test(line))).toBe(true);
+    expect(JSON.stringify(noFrames)).not.toMatch(/SECRETPW|SECRET_TOKEN|user:/);
+    expect(noFrames.limitations.join(" ")).toContain("https://host.test/track");
+
+    const withFrames = structuredClone(visualRef);
+    withFrames.visualTracks[0]!.frames = [
+      { atMs: 0, shotHash: "h0", meanDelta: 0 },
+    ] as any;
+    const oneSide = compareMotionEvidenceDetailed(visualRef, withFrames);
+    expect(oneSide.limitations.some((line) => /frames unavailable on the reference/i.test(line))).toBe(
+      true,
+    );
+    expect(JSON.stringify(oneSide)).not.toMatch(/SECRETPW|SECRET_TOKEN|user:/);
+
+    const unsignedRef = emptyGraph();
+    unsignedRef.visualTracks = [
+      visualTrack({
+        selector: "https://user:SECRETPW@host.test/t2?token=TOK2",
+        frames: [{ atMs: 0, shotHash: "", meanDelta: 0 }],
+      }) as any,
+    ];
+    const unsigned = compareMotionEvidenceDetailed(unsignedRef, structuredClone(unsignedRef));
+    expect(unsigned.limitations.some((line) => /lack signatures/i.test(line))).toBe(true);
+    expect(JSON.stringify(unsigned)).not.toMatch(/SECRETPW|TOK2|user:/);
+
+    const longFinal = '{"token":"' + "J".repeat(200) + 'FINAL_TAIL"}';
+    const textRef = emptyGraph();
+    textRef.textAnimations = [
+      textAnimation({
+        selector: "https://user:SECRETPW@host.test/txt?token=TXT",
+        finalText: longFinal,
+        samples: [],
+      }) as any,
+    ];
+    const textBuild = emptyGraph();
+    textBuild.textAnimations = [
+      textAnimation({
+        selector: "https://user:SECRETPW@host.test/txt?token=TXT",
+        finalText: "different",
+        samples: [],
+      }) as any,
+    ];
+    const textDiff = compareMotionEvidenceDetailed(textRef, textBuild);
+    expect(textDiff.limitations.some((line) => /no sampled text/i.test(line))).toBe(true);
+    const blob = JSON.stringify(textDiff);
+    expect(blob).not.toMatch(/J{20}|FINAL_TAIL|SECRETPW|user:|\?token=/);
+    const finalDelta = textDiff.deltas.find(
+      (delta) => delta.kind === "text-animation" && /final text/i.test(delta.detail),
+    );
+    expect(finalDelta).toBeTruthy();
+    expect(String(finalDelta!.reference)).toContain("[redacted]");
   });
 
   it("compares CDP-only animation evidence from graph build through comparison", () => {

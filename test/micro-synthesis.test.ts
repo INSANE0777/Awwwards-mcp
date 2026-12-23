@@ -761,6 +761,10 @@ describe("micro synthesis", () => {
           styles: {
             opacity: "0",
             onComplete: "alert(1)",
+            onclick: "alert(3)",
+            onload: "alert(4)",
+            onanimationstart: "alert(5)",
+            "--on-custom": "0",
             repeat: "9",
             yoyo: "true",
             ease: "power1.in",
@@ -774,6 +778,10 @@ describe("micro synthesis", () => {
           styles: {
             opacity: "1",
             onComplete: "alert(2)",
+            onclick: "alert(3)",
+            onload: "alert(4)",
+            onanimationstart: "alert(5)",
+            "--on-custom": "1",
             repeat: "2",
             yoyo: "false",
             ease: "power2.out",
@@ -787,6 +795,10 @@ describe("micro synthesis", () => {
     const reservedOut = synthesizeMicroInteraction(reserved)!;
     expect(reservedOut.target).toBe("gsap");
     expect(reservedOut.js).not.toContain("onComplete");
+    expect(reservedOut.js).not.toContain("onclick");
+    expect(reservedOut.js).not.toContain("onload");
+    expect(reservedOut.js).not.toContain("onanimationstart");
+    expect(reservedOut.js).toContain("--on-custom");
     expect(reservedOut.js).not.toMatch(/repeat:\s*9|yoyo:\s*true/);
     expect(reservedOut.js).not.toContain("alert(");
     expect(reservedOut.gaps).toContain("unsupported-css");

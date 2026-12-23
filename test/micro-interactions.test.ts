@@ -82,6 +82,20 @@ describe("extractInteractionCandidates edge handling", () => {
     }
   });
 
+  it("drops selectors whose attribute values carry WHATWG backslash URL credentials", () => {
+    const out = extractInteractionCandidates([
+      ".card:hover",
+      '[data-src="\\\\user:pass@host/x?token=SECRET"]:hover',
+      `[data-src="\\\\${"u".repeat(260)}:secret@host.test/x"]:hover`,
+      '[data-src="https:\\\\user:pass@host/y?token=SECRET"]:hover',
+    ]);
+    expect(out).toEqual([{ triggerSelector: ".card", actions: ["hover"] }]);
+    const blob = JSON.stringify(out);
+    for (const secret of ["user:pass", "SECRET", "token=", "secret@", "uuuuuuuu"]) {
+      expect(blob, secret).not.toContain(secret);
+    }
+  });
+
   it("drops unbalanced or partial selectors instead of truncating them", () => {
     const out = extractInteractionCandidates([
       '[data-x="a":hover',

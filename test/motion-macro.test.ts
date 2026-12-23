@@ -373,6 +373,68 @@ it("marks unexpected setup failures partial and closes the browser", async () =>
   expect(graph.limitations.some((item) => item.includes("newPage boom"))).toBe(true);
 });
 
+it("bounds a hanging newPage setup by timeoutMs and closes the browser", async () => {
+  let closed = false;
+  const loader = async () => ({
+    chromium: {
+      launch: async () => ({
+        newPage: () => new Promise(() => {}),
+        close: async () => {
+          closed = true;
+        },
+      }),
+    },
+  });
+  const started = Date.now();
+  const { macro, graph } = await captureMacroMotion("http://example.invalid", {
+    loader,
+    durationMs: 50,
+    timeoutMs: 1000,
+  });
+  expect(Date.now() - started).toBeLessThan(1400);
+  expect(closed).toBe(true);
+  expect(macro.truncated).toBe(true);
+  expect(macro.limitations.some((item) => /new page timed out/i.test(item))).toBe(true);
+  expect(graph.truncated).toBe(true);
+}, 10_000);
+
+it("aborts hanging setup on signal, closes the browser and registers cleanup", async () => {
+  let closed = false;
+  let registered: (() => unknown) | null = null;
+  const ac = new AbortController();
+  const loader = async () => ({
+    chromium: {
+      launch: async () => ({
+        newPage: () => new Promise(() => {}),
+        close: async () => {
+          closed = true;
+        },
+      }),
+    },
+  });
+  const timer = setTimeout(() => ac.abort(), 40);
+  try {
+    const started = Date.now();
+    const { macro, graph } = await captureMacroMotion("http://example.invalid", {
+      loader,
+      durationMs: 50,
+      timeoutMs: 5000,
+      signal: ac.signal,
+      registerCleanup: (close) => {
+        registered = close;
+      },
+    });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(closed).toBe(true);
+    expect(typeof registered).toBe("function");
+    expect(macro.truncated).toBe(true);
+    expect(macro.limitations.some((item) => /cancel/i.test(item))).toBe(true);
+    expect(graph.truncated).toBe(true);
+  } finally {
+    clearTimeout(timer);
+  }
+}, 10_000);
+
 it("samples over-cap filmstrip frames evenly while preserving the first and last frame", async () => {
   const pageHandlers: Record<string, (...args: any[]) => void> = {};
   const cdpHandlers: Record<string, (...args: any[]) => void> = {};
