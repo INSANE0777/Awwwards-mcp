@@ -1244,7 +1244,12 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
                 Number.isFinite(referencedOwner.pinSpacingPx)));
           let finalStart = existingStart;
           let finalEnd = existingEnd;
-          if (!preserveParentScrollConfig && candHasRange && !(candCollapsed && existingNonZero)) {
+          if (preserveParentScrollConfig) {
+            // Keep measured parent bounds, but fill null parent bounds from the
+            // metadata-only child trigger instead of discarding a usable range.
+            finalStart = existingStart ?? candStart ?? null;
+            finalEnd = existingEnd ?? candEnd ?? null;
+          } else if (candHasRange && !(candCollapsed && existingNonZero)) {
             finalStart = candStart ?? existingStart;
             finalEnd = candEnd ?? existingEnd;
           }

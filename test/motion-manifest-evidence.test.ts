@@ -144,6 +144,21 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   const code = synthesizeTimelineCode(trigger)!;
   expect(code).toContain('trigger: "#hero"');
   expect(code).not.toContain('trigger: "#hero .card"');
+
+  const nullBounds = JSON.parse(JSON.stringify(evidence));
+  nullBounds.triggers[0].range.startPx = null;
+  nullBounds.triggers[0].range.endPx = null;
+  const parsedNull = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence: nullBounds });
+  if ("error" in parsedNull) throw new Error(parsedNull.error);
+  const nullManifest = buildMotionManifest(split, parsedNull.census);
+  const nullTrigger = [...nullManifest.pageTriggers, ...nullManifest.sections.flatMap((s) => s.triggers)].find(
+    (t) => t.selector === "#hero .card",
+  )!;
+  expect(nullTrigger.start).toBe(300);
+  expect(nullTrigger.end).toBe(700);
+  expect(nullTrigger.pin).toBe(true);
+  expect(nullTrigger.snap?.points).toEqual([0, 0.5, 1]);
+  expect(nullTrigger.scrollTriggerSelector).toBe("#hero");
 });
 
 it("prefers the GSAP parent trigger when a child trigger references the shared track first", () => {
