@@ -604,6 +604,7 @@ function looksLikeSelector(value: string): boolean {
   ) {
     return false;
   }
+  if (/\burl\(/i.test(trimmed) && !trimmed.includes("[")) return false;
   if (/^[\\/]{2}/.test(trimmed) && !trimmed.includes("[")) return false;
   return (
     /[\[\]>+~]/.test(trimmed) ||

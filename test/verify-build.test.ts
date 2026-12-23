@@ -1535,6 +1535,21 @@ describe("verifyBuild orchestrator", () => {
       expect(JSON.stringify(first)).toBe(JSON.stringify(second));
     });
 
+    it("preserves CSS declaration prefixes while redacting style URLs in evidence lines", () => {
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error:
+          "failed background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f) " +
+          "background:url(\\/user:pass@cdn.example/bg2.png?token=bg2#f) " +
+          "custom://user:pass@host.test/x?token=SECRET",
+      });
+      expect(line).toContain("background-image:url(https://cdn.example/bg.png)");
+      expect(line).toContain("background:url(\\/cdn.example/bg2.png)");
+      expect(line).not.toMatch(/background-image:\)|background:\)|user:pass|token=bg|token=SECRET/);
+      expect(line).toContain("custom:");
+    });
+
     it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
       const controller = new AbortController();
       let seen: AbortSignal | undefined;

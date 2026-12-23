@@ -327,6 +327,30 @@ describe("redactCssUrls", () => {
     expect(redactCssUrls("url(/img/bg.png?token=secret#frag)")).toBe("url(/img/bg.png)");
     expect(redactCssUrls("url(#filter)")).toBe("url(#filter)");
   });
+
+  it("preserves CSS declaration property prefixes while redacting URLs", () => {
+    expect(
+      redactCssUrls(
+        "background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f)",
+      ),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactCssUrls("background:url(https://user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background:url(https://cdn.example/bg.png)");
+    expect(
+      redactCssUrls("background-image:url(https:user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactCssUrls(
+        "background:url(\\/user:pass@cdn.example/bg.png?token=bg#f)",
+      ),
+    ).toBe("background:url(\\/cdn.example/bg.png)");
+    const generic = redactUrlsInText(
+      "custom://user:pass@host.test/x?token=SECRET and custom:\\\\user:pass@host.test/y?token=SECRET",
+    );
+    expect(generic).not.toMatch(/user:pass|token=|SECRET/);
+    expect(generic).toBe("custom: and custom:");
+  });
 });
 
 describe("redactHtmlUrls", () => {
@@ -345,6 +369,18 @@ describe("redactHtmlUrls", () => {
     for (const secret of ["user:pass", "token=", "#f", "SECRET"]) {
       expect(out).not.toContain(secret);
     }
+  });
+
+  it("redacts HTML style URLs without collapsing CSS property names", () => {
+    const html =
+      '<div style="background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f)"></div>' +
+      '<div style="background:url(https://user:pass@cdn.example/bg2.png?token=bg2#g)"></div>' +
+      '<img src="https://user:pass@cdn.example/i.png?token=img">';
+    const out = redactHtmlUrls(html);
+    expect(out).toContain("background-image:url(https://cdn.example/bg.png)");
+    expect(out).toContain("background:url(https://cdn.example/bg2.png)");
+    expect(out).toContain('src="https://cdn.example/i.png"');
+    expect(out).not.toMatch(/background-image:\)|background:\)|user:pass|token=/);
   });
 
   it("redacts unclosed quoted and unquoted truncated URL attributes", () => {

@@ -130,6 +130,28 @@ describe("motion evidence redaction", () => {
     }
   });
 
+  it("preserves CSS declaration property prefixes while redacting style URLs", () => {
+    expect(
+      redactMotionStyle(
+        "background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f)",
+      ),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactMotionStyle("background:url(https://user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background:url(https://cdn.example/bg.png)");
+    expect(
+      redactMotionStyle("background-image:url(https:user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactMotionLabel(
+        "background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f)",
+      ),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactMotionLabel("background:url(https://user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background:url(https://cdn.example/bg.png)");
+  });
+
   it("redacts 5/6/10-level nested containers, quoted delimiters and unbalanced deep input idempotently", () => {
     for (const depth of [5, 6, 10]) {
       for (const open of ["[", "{"]) {

@@ -170,6 +170,8 @@ describe("extractInteractionCandidates edge handling", () => {
       );
       expect(docBlob).toContain("[redacted]");
       expect(docBlob).toContain("host.test/s");
+      expect(docBlob).toContain("background:url(");
+      expect(docBlob).not.toContain("background:)");
     } finally {
       if (saved.document === undefined) delete g.document;
       else g.document = saved.document;

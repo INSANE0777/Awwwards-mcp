@@ -694,6 +694,7 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
     const long2 = "Q".repeat(120) + "NEST_TAIL_2";
     const styles: Record<string, string> = {
       "background-image": 'url("http:user:pass@host.test/a?token=SECRET")',
+      "background-color": "background:url(https://user:pass@host.test/bgc.png?token=BGC)",
       "box-shadow": `0 0 1px ${String.raw`\/user:pass@host.test/b?token=SECRET`}`,
       color: `{"token":${"[".repeat(10)}"${long1}"${"]".repeat(10)}}`,
       filter: `{"password":${"{".repeat(10)}"${long2}"${"}".repeat(10)}}`,
@@ -716,6 +717,7 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
         "user:pass",
         "SECRET",
         "token=",
+        "BGC",
         "NEST_TAIL",
         "ZZZZZZZZZZ",
         "QQQQQQQQQQ",
@@ -727,6 +729,8 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
       }
       expect(blob).toContain("[redacted]");
       expect(snap.styles["background-image"]).toContain("host.test/a");
+      expect(snap.styles["background-color"]).toContain("background:url(https://host.test/bgc.png)");
+      expect(snap.styles["background-color"]).not.toContain("background:)");
       expect(snap.attrs.class).toContain("host.test/c");
       for (const value of Object.values(snap.styles) as string[]) {
         expect(value.length).toBeLessThanOrEqual(160);
