@@ -8,6 +8,7 @@ export const MOTION_BENCH_THRESHOLDS = {
   pinRecall: 0.95,
   pinPrecision: 0.95,
   snapRecall: 0.90,
+  snapPrecision: 0.95,
   durationMeanErrorMs: 25,
   durationP95ErrorMs: 50,
   easingCurveRms: 0.06,
@@ -38,6 +39,7 @@ export interface BenchMetrics {
   pinRecall: number | null;
   pinPrecision: number | null;
   snapRecall: number | null;
+  snapPrecision: number | null;
   durationMeanErrorMs: number | null;
   durationP95ErrorMs: number | null;
   easingCurveRms: number | null;
@@ -78,6 +80,7 @@ export const BENCH_METRIC_DIRECTIONS: Record<BenchMetricKey, BenchMetricDirectio
   pinRecall: "min",
   pinPrecision: "min",
   snapRecall: "min",
+  snapPrecision: "min",
   durationMeanErrorMs: "max",
   durationP95ErrorMs: "max",
   easingCurveRms: "max",
@@ -104,6 +107,7 @@ const MEAN_METRICS = new Set<BenchMetricKey>([
   "pinRecall",
   "pinPrecision",
   "snapRecall",
+  "snapPrecision",
   "durationMeanErrorMs",
   "easingCurveRms",
   "trajectoryRmsMean",
@@ -196,6 +200,7 @@ interface FixtureAggregation {
 interface FixtureResultLike {
   metrics?: Partial<BenchMetrics>;
   denominators?: Partial<Record<BenchMetricKey, number>>;
+  longTaskSamples?: number;
   __aggregation?: FixtureAggregation;
 }
 
@@ -266,6 +271,10 @@ export function aggregateFixtureResults(
   }
 
   for (const key of P95_METRICS) {
+    if (key === "inPageLongTaskMsP95") {
+      out[key] = aggregateRawLongTaskP95(list);
+      continue;
+    }
     const values: number[] = [];
     let applicableMissing = false;
     for (const result of list) {
@@ -296,6 +305,42 @@ export function aggregateFixtureResults(
   return out;
 }
 
+// inPageLongTaskMsP95 is a true p95 over raw in-page long-task entries across
+// all fixtures, not a p95 over per-fixture maxima. Fixtures with zero entries
+// contribute no synthetic zero sample once any task exists; an all-clean run
+// with no long tasks is honestly 0, while missing instrumentation stays null.
+function aggregateRawLongTaskP95(list: FixtureResultLike[]): number | null {
+  const rawSamples: number[] = [];
+  let observedFixtures = 0;
+  let applicableMissing = false;
+  for (const result of list) {
+    const denominator = fixtureDenominator(result, "inPageLongTaskMsP95", false);
+    const raw = result?.metrics?.inPageLongTaskMsP95;
+    const hasKey = Boolean(
+      result?.metrics &&
+        Object.prototype.hasOwnProperty.call(result.metrics, "inPageLongTaskMsP95"),
+    );
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      if (denominator !== null || hasKey) applicableMissing = true;
+      continue;
+    }
+    observedFixtures++;
+    const samples = result?.__aggregation?.samples?.inPageLongTaskMsP95;
+    if (Array.isArray(samples)) {
+      for (const sample of samples) {
+        if (typeof sample === "number" && Number.isFinite(sample) && sample > 0) {
+          rawSamples.push(sample);
+        }
+      }
+    } else if (raw > 0) {
+      rawSamples.push(raw);
+    }
+  }
+  if (applicableMissing) return null;
+  if (rawSamples.length > 0) return percentile(rawSamples, 0.95);
+  return observedFixtures > 0 ? 0 : null;
+}
+
 export function aggregateDenominators(
   results: (FixtureResultLike & { fixture?: string })[],
 ): Partial<Record<BenchMetricKey, number>> {
@@ -322,6 +367,28 @@ export function aggregateDenominators(
   return out;
 }
 
+export function aggregateSampleCounts(
+  results: (FixtureResultLike & { fixture?: string })[],
+): Partial<Record<BenchMetricKey, number>> {
+  const out: Partial<Record<BenchMetricKey, number>> = {};
+  const list = Array.isArray(results) ? results : [];
+  let total = 0;
+  let seen = false;
+  for (const result of list) {
+    const explicit = result?.longTaskSamples;
+    const samples = result?.__aggregation?.samples?.inPageLongTaskMsP95;
+    if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 0) {
+      total += Math.floor(explicit);
+      seen = true;
+    } else if (Array.isArray(samples)) {
+      total += samples.filter((sample) => typeof sample === "number" && Number.isFinite(sample)).length;
+      seen = true;
+    }
+  }
+  if (seen) out.inPageLongTaskMsP95 = total;
+  return out;
+}
+
 export function validateCliOptions(opts: {
   legacy: boolean;
   writeBaseline: boolean;
@@ -335,6 +402,59 @@ export function validateCliOptions(opts: {
     return "--write-baseline cannot be combined with --fixture (baseline must cover the full corpus)";
   }
   return null;
+}
+
+export function validateBaselineWorktree(
+  opts: { writeBaseline: boolean },
+  readGitStatus: () => string,
+): string | null {
+  if (!opts.writeBaseline) return null;
+  let status = "";
+  try {
+    status = String(readGitStatus() ?? "");
+  } catch (err) {
+    return `--write-baseline could not verify a clean worktree (git status failed: ${
+      err instanceof Error ? err.message : String(err)
+    })`;
+  }
+  if (status.trim().length > 0) {
+    const preview = status
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter(Boolean)
+      .slice(0, 12)
+      .join("\n");
+    return `--write-baseline requires a clean worktree; commit or stash changes first (git status --porcelain):\n${preview}`;
+  }
+  return null;
+}
+
+export function evaluateBaselineIntegrity(
+  baseline: { corpusHash?: unknown } | null | undefined,
+  currentCorpusHash: string,
+): { ok: boolean; baselineCorpusHash: string | null; message?: string } {
+  if (!baseline || typeof baseline !== "object") {
+    return { ok: true, baselineCorpusHash: null };
+  }
+  const baselineCorpusHash =
+    typeof baseline.corpusHash === "string" && baseline.corpusHash.trim()
+      ? baseline.corpusHash.trim()
+      : null;
+  if (!baselineCorpusHash) {
+    return {
+      ok: false,
+      baselineCorpusHash: null,
+      message: `stale baseline: baseline.json has no corpusHash; current fixture corpus is ${currentCorpusHash}; regenerate with npm run motion:bench -- --legacy --write-baseline on a clean tree`,
+    };
+  }
+  if (baselineCorpusHash !== currentCorpusHash) {
+    return {
+      ok: false,
+      baselineCorpusHash,
+      message: `stale baseline: baseline.json corpusHash ${baselineCorpusHash} != current fixture corpus ${currentCorpusHash}; regenerate with npm run motion:bench -- --legacy --write-baseline on a clean tree`,
+    };
+  }
+  return { ok: true, baselineCorpusHash };
 }
 
 export function gateBenchMetrics(
@@ -353,13 +473,41 @@ export function gateBenchMetrics(
 export interface SummaryFixture {
   fixture: string;
   mode: string;
+  workload?: "library";
   runtimeMs: number;
   payloadBytes: number;
   longTaskMs: number;
+  longTaskSamples?: number;
   truncated: boolean;
   failures: string[];
   gaps: string[];
   denominators?: Partial<Record<BenchMetricKey, number>>;
+  smoothScroll?: { detected: boolean; lagPx: number | null } | null;
+  reducedMotion?: {
+    kind: string;
+    value: string;
+    motion: string;
+    trackCount: number;
+    triggerCount: number;
+    interactionCount: number;
+    gaps: string[];
+  } | null;
+}
+
+export interface ToolObservation {
+  fixture: string;
+  tool: "analyze_scroll_map" | "analyze_hover_census";
+  workload: "tool";
+  runtimeMs: number;
+  responseBytes: number;
+  ok: boolean;
+  failures: string[];
+  evidence?: {
+    triggers?: number;
+    tracks?: number;
+    interactions?: number;
+    valid: boolean;
+  };
 }
 
 export interface SummaryReport {
@@ -367,15 +515,19 @@ export interface SummaryReport {
   mode: string;
   generatedAt?: string;
   ref?: string;
+  corpusHash?: string;
   fixtures: SummaryFixture[];
   metrics: BenchMetrics;
   denominators?: Partial<Record<BenchMetricKey, number>>;
+  sampleCounts?: Partial<Record<BenchMetricKey, number>>;
   thresholds: {
     passed: boolean;
     failures: ThresholdFailure[];
     fixtureFailures?: FixtureFailure[];
   };
   baseline?: Partial<BenchMetrics>;
+  baselineIntegrity?: { ok: boolean; baselineCorpusHash: string | null; message?: string };
+  toolObservations?: ToolObservation[];
   live?: unknown[];
 }
 
@@ -393,6 +545,11 @@ export function formatSummary(report: SummaryReport): string {
   if (report.ref) lines.push(`- Ref: ${report.ref}`);
   if (report.generatedAt) lines.push(`- Generated: ${report.generatedAt}`);
   lines.push(`- Fixtures: ${report.fixtures.length}`);
+  if (report.baselineIntegrity) {
+    lines.push(
+      `- Baseline integrity: ${report.baselineIntegrity.ok ? "OK" : "STALE"}${report.baselineIntegrity.ok ? "" : ` (${report.baselineIntegrity.message ?? "corpus hash mismatch"})`}`,
+    );
+  }
   lines.push(
     `- Thresholds: ${report.thresholds.passed ? "PASS" : "FAIL"} (${report.thresholds.failures.length} failures)`,
   );
@@ -433,6 +590,12 @@ export function formatSummary(report: SummaryReport): string {
     );
   }
   lines.push("");
+  if (report.sampleCounts?.inPageLongTaskMsP95 !== undefined) {
+    lines.push(
+      `- inPageLongTaskMsP95 raw long-task samples: ${report.sampleCounts.inPageLongTaskMsP95} (true p95 of raw in-page long-task entries across all fixtures; 0 with every fixture clean and no entries)`,
+    );
+    lines.push("");
+  }
 
   if (comparison) {
     lines.push("## Baseline comparison");
@@ -473,6 +636,23 @@ export function formatSummary(report: SummaryReport): string {
       }
       for (const gap of fixture.gaps) {
         lines.push(`- gap ${fixture.fixture}: ${gap}`);
+      }
+    }
+  }
+  if (report.toolObservations && report.toolObservations.length > 0) {
+    lines.push("");
+    lines.push("## Tool-path observations (not thresholded; excluded from library p95/baseline)");
+    lines.push("");
+    lines.push("| Fixture | Tool | Workload | Runtime ms | Response bytes | Valid | Failures |");
+    lines.push("| --- | --- | --- | ---: | ---: | --- | --- |");
+    for (const observation of report.toolObservations) {
+      lines.push(
+        `| ${observation.fixture} | ${observation.tool} | ${observation.workload} | ${fmtNumber(observation.runtimeMs)} | ${fmtNumber(observation.responseBytes)} | ${observation.ok ? "yes" : "no"} | ${observation.failures.length} |`,
+      );
+    }
+    for (const observation of report.toolObservations) {
+      for (const failure of observation.failures) {
+        lines.push(`- tool failure ${observation.fixture} (${observation.tool}): ${failure}`);
       }
     }
   }

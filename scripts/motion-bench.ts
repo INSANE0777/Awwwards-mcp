@@ -1,7 +1,12 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { runMotionBench } from "./motion-bench/runner.js";
-import { formatSummary, validateCliOptions } from "./motion-bench/metrics.js";
+import {
+  formatSummary,
+  validateBaselineWorktree,
+  validateCliOptions,
+} from "./motion-bench/metrics.js";
 
 interface CliOptions {
   legacy: boolean;
@@ -84,6 +89,15 @@ async function main(): Promise<void> {
   const validation = validateCliOptions(opts);
   if (validation) throw new Error(validation);
   const cwd = process.cwd();
+  const worktreeError = validateBaselineWorktree(opts, () =>
+    execFileSync("git", ["status", "--porcelain"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    }),
+  );
+  if (worktreeError) throw new Error(worktreeError);
   const report = await runMotionBench({
     mode: opts.legacy ? "legacy" : "new",
     ...(opts.fixture ? { fixture: opts.fixture } : {}),
@@ -104,8 +118,10 @@ async function main(): Promise<void> {
       mode: report.mode,
       ref: report.ref,
       generatedAt: report.generatedAt,
+      corpusHash: report.corpusHash,
       metrics: report.metrics,
       denominators: report.denominators,
+      sampleCounts: report.sampleCounts,
       fixtures: report.fixtures,
     };
     writeJson(join(cwd, "scripts", "motion-bench", "baseline.json"), baseline);

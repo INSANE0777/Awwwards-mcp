@@ -3,12 +3,14 @@
 // the pre-existing PR #121 captureObservedMotion/captureHoverCensus paths.
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   MOTION_BENCH_VIEWPORT,
   MOTION_FIXTURE_CORPUS,
+  type FixtureExpectedTrigger,
   type MotionFixtureSpec,
 } from "./corpus.js";
 import { structuralSelectorPath } from "./selectors.js";
@@ -16,14 +18,18 @@ import {
   MOTION_BENCH_THRESHOLDS,
   aggregateDenominators,
   aggregateFixtureResults,
+  aggregateSampleCounts,
+  evaluateBaselineIntegrity,
   gateBenchMetrics,
   p95,
   type BenchMetricKey,
   type BenchMetrics,
   type FixtureFailure,
   type ThresholdFailure,
+  type ToolObservation,
 } from "./metrics.js";
-import { captureScrollEvidence } from "../../src/motion-scroll.js";
+import { captureScrollCensus } from "../../src/census.js";
+import { captureScrollEvidence, type ScrollEvidenceRaw } from "../../src/motion-scroll.js";
 import { installMotionRecorder } from "../../src/motion-recorder.js";
 import { buildMotionEvidenceGraph } from "../../src/motion-graph.js";
 import { captureMacroMotion, type FilmstripFrame } from "../../src/motion-macro.js";
@@ -31,6 +37,9 @@ import { captureMicroInteractions } from "../../src/micro-interactions.js";
 import { captureReducedMotionVariant } from "../../src/motion-reduced.js";
 import { captureObservedMotion, type ObservedMotionTrack } from "../../src/observed-motion.js";
 import { captureHoverCensus } from "../../src/hover-census.js";
+import { analyze_scroll_map } from "../../src/server/handlers/motion.js";
+import { analyze_hover_census } from "../../src/server/handlers/capture.js";
+import type { HandlerContext } from "../../src/server/context.js";
 import { sampleEasing, fitEasing } from "../../src/motion-curves.js";
 import { compareFilmstripFrames } from "../../src/motion-fidelity.js";
 import {
@@ -58,14 +67,18 @@ import type {
 export interface BenchFixtureResult {
   fixture: string;
   mode: "new" | "legacy";
+  workload: "library";
   runtimeMs: number;
   payloadBytes: number;
   longTaskMs: number;
+  longTaskSamples: number;
   metrics: Partial<BenchMetrics>;
   denominators: Partial<Record<BenchMetricKey, number>>;
   failures: string[];
   gaps: string[];
   truncated: boolean;
+  smoothScroll?: { detected: boolean; lagPx: number | null } | null;
+  reducedMotion?: MotionVariant | null;
 }
 
 export interface MotionBenchReport {
@@ -73,15 +86,19 @@ export interface MotionBenchReport {
   mode: "new" | "legacy";
   generatedAt: string;
   ref: string;
+  corpusHash: string;
   fixtures: BenchFixtureResult[];
   metrics: BenchMetrics;
   denominators: Partial<Record<BenchMetricKey, number>>;
+  sampleCounts: Partial<Record<BenchMetricKey, number>>;
   thresholds: {
     passed: boolean;
     failures: ThresholdFailure[];
     fixtureFailures: FixtureFailure[];
   };
   baseline?: Partial<BenchMetrics>;
+  baselineIntegrity?: { ok: boolean; baselineCorpusHash: string | null; message?: string };
+  toolObservations?: ToolObservation[];
   live?: unknown[];
 }
 
@@ -588,6 +605,138 @@ export function validateReducedMotionVariant(
   if (expected && variant.motion !== expected) {
     failures.push(`reduced-motion variant ${variant.motion} != expected ${expected}`);
   }
+}
+
+export const SMOOTH_SCROLL_LAG_THRESHOLD_PX = 24;
+
+export function validateSmoothScrollFixture(
+  expected: boolean | undefined,
+  observed: { detected: boolean; lagPx: number | null } | null | undefined,
+  failures: string[],
+): void {
+  if (expected === true) {
+    if (!observed) {
+      failures.push("smoothScroll expected detected=true but scroll evidence recorded no smoothScroll summary");
+      return;
+    }
+    if (observed.detected !== true) {
+      failures.push(
+        `smoothScroll detected false (lagPx ${observed.lagPx ?? "null"}), expected true`,
+      );
+      return;
+    }
+    if (
+      typeof observed.lagPx !== "number" ||
+      !Number.isFinite(observed.lagPx) ||
+      observed.lagPx <= SMOOTH_SCROLL_LAG_THRESHOLD_PX
+    ) {
+      failures.push(
+        `smoothScroll lagPx ${observed.lagPx ?? "null"} <= ${SMOOTH_SCROLL_LAG_THRESHOLD_PX} for expected smoothScroll=true`,
+      );
+    }
+    return;
+  }
+  if (expected === false && observed?.detected === true) {
+    failures.push(
+      `smoothScroll detected true (lagPx ${observed.lagPx ?? "null"}), expected false`,
+    );
+  }
+}
+
+export function enforceFixtureBudgets(
+  fixtureId: string,
+  budget: { runtimeMs: number; longTaskMs: number; longTaskMeasured?: boolean },
+  failures: string[],
+): void {
+  const runtimeCeiling = MOTION_BENCH_THRESHOLDS.runtimeMsP95;
+  const longTaskCeiling = MOTION_BENCH_THRESHOLDS.inPageLongTaskMsP95;
+  if (Number.isFinite(budget.runtimeMs) && budget.runtimeMs > runtimeCeiling) {
+    failures.push(
+      `fixture ${fixtureId} metric runtimeMs value ${budget.runtimeMs} exceeds per-fixture ceiling ${runtimeCeiling}`,
+    );
+  }
+  if (
+    budget.longTaskMeasured !== false &&
+    Number.isFinite(budget.longTaskMs) &&
+    budget.longTaskMs > longTaskCeiling
+  ) {
+    failures.push(
+      `fixture ${fixtureId} metric inPageLongTaskMsP95 value ${budget.longTaskMs} exceeds per-fixture ceiling ${longTaskCeiling}`,
+    );
+  }
+}
+
+export function validateTriggerGroundTruth(
+  exp: FixtureExpectedTrigger,
+  trigger: MotionTriggerEvidence | undefined,
+  resolve: (query: string) => string,
+  failures: string[],
+): { startError: number | null; endError: number | null } {
+  let startError: number | null = null;
+  let endError: number | null = null;
+  const range = trigger?.range ?? null;
+  if (
+    range &&
+    typeof range.startPx === "number" &&
+    Number.isFinite(range.startPx) &&
+    typeof range.endPx === "number" &&
+    Number.isFinite(range.endPx)
+  ) {
+    if (typeof exp.startPx === "number") startError = Math.abs(range.startPx - exp.startPx);
+    if (typeof exp.endPx === "number") endError = Math.abs(range.endPx - exp.endPx);
+    if (typeof exp.tolerancePx === "number" && Number.isFinite(exp.tolerancePx)) {
+      if (startError !== null && startError > exp.tolerancePx) {
+        failures.push(
+          `trigger ${exp.query} start range error ${round6(startError)}px > tolerancePx ${exp.tolerancePx}`,
+        );
+      }
+      if (endError !== null && endError > exp.tolerancePx) {
+        failures.push(
+          `trigger ${exp.query} end range error ${round6(endError)}px > tolerancePx ${exp.tolerancePx}`,
+        );
+      }
+    }
+  }
+  const expectedMode = exp.scrollMode ?? "document";
+  if (range || exp.scrollMode !== undefined) {
+    const capturedMode = range?.scrollMode;
+    if (capturedMode !== expectedMode) {
+      failures.push(
+        `trigger ${exp.query} scrollMode expected ${expectedMode} got ${capturedMode ?? "missing"}`,
+      );
+    }
+  }
+  if (exp.scrollRootQuery) {
+    const expectedRoot = resolve(exp.scrollRootQuery);
+    const capturedRoot = range?.scrollRoot;
+    if (capturedRoot !== expectedRoot) {
+      failures.push(
+        `trigger ${exp.query} scrollRoot expected ${expectedRoot} got ${capturedRoot ?? "missing"}`,
+      );
+    }
+  } else if (expectedMode === "document" && range?.scrollRoot) {
+    failures.push(
+      `trigger ${exp.query} scrollRoot expected none for document mode got ${range.scrollRoot}`,
+    );
+  }
+  return { startError, endError };
+}
+
+export function matchesExpectedSnapMetadata(
+  exp: Pick<FixtureExpectedTrigger, "snap" | "snapPoints">,
+  snap: { points: number[] } | null | undefined,
+): boolean {
+  if (exp.snap !== true) return false;
+  if (!snap || !Array.isArray(snap.points)) return false;
+  const expected = exp.snapPoints ?? [];
+  if (expected.length === 0) return false;
+  const captured = snap.points.filter(
+    (point): point is number => typeof point === "number" && Number.isFinite(point),
+  );
+  if (captured.length !== expected.length) return false;
+  return expected.every((point) =>
+    captured.some((candidate) => Math.abs(candidate - point) <= 0.05 + 1e-9),
+  );
 }
 
 const emptyEvidenceGraph = (): MotionEvidenceGraph =>
@@ -1162,12 +1311,12 @@ function pearsonVelocity(expected: number[], captured: number[]): number {
   return Math.max(-1, Math.min(1, corr));
 }
 
-interface NewExtras {
+export interface NewExtras {
   filmstripReference?: FilmstripReferenceFixture | null;
   macroFrames: FilmstripFrame[];
 }
 
-function computeNewMetrics(
+export function computeNewMetrics(
   fixture: MotionFixtureSpec,
   graph: MotionEvidenceGraph,
   selectorMap: Record<string, string>,
@@ -1196,6 +1345,7 @@ function computeNewMetrics(
   let pinTruePositive = 0;
   let snapExpected = 0;
   let snapMatched = 0;
+  let snapCapturedPositive = 0;
 
   for (const exp of expectedTriggers) {
     const selector = resolve(exp.query);
@@ -1213,16 +1363,9 @@ function computeNewMetrics(
     if (capturedKind === exp.kind) kindCorrect++;
     else failures.push(`trigger ${exp.query} kind expected ${exp.kind} got ${capturedKind ?? "missing"}`);
 
-    if (
-      trigger?.range &&
-      typeof trigger.range.startPx === "number" &&
-      Number.isFinite(trigger.range.startPx) &&
-      typeof trigger.range.endPx === "number" &&
-      Number.isFinite(trigger.range.endPx)
-    ) {
-      if (typeof exp.startPx === "number") startErrors.push(Math.abs(trigger.range.startPx - exp.startPx));
-      if (typeof exp.endPx === "number") endErrors.push(Math.abs(trigger.range.endPx - exp.endPx));
-    }
+    const rangeCheck = validateTriggerGroundTruth(exp, trigger, resolve, failures);
+    if (rangeCheck.startError !== null) startErrors.push(rangeCheck.startError);
+    if (rangeCheck.endError !== null) endErrors.push(rangeCheck.endError);
 
     const expectedPin = exp.pin === true;
     const capturedPin = trigger?.range?.pin === true;
@@ -1234,14 +1377,7 @@ function computeNewMetrics(
 
     if (exp.snap === true) {
       snapExpected++;
-      const expectedPoints = exp.snapPoints ?? [];
-      const capturedPoints = trigger?.range?.snap?.points;
-      const ok =
-        Array.isArray(capturedPoints) &&
-        expectedPoints.length > 0 &&
-        expectedPoints.every((point) =>
-          capturedPoints.some((captured) => Math.abs(captured - point) <= 0.05 + 1e-9),
-        );
+      const ok = matchesExpectedSnapMetadata(exp, trigger?.range?.snap ?? null);
       if (ok) snapMatched++;
       else failures.push(`trigger ${exp.query} snap points missing or mismatch`);
     }
@@ -1271,6 +1407,18 @@ function computeNewMetrics(
         easingErrors.push(1);
         failures.push(`trigger ${exp.query} easing unavailable`);
       }
+    }
+  }
+
+  const expectedSnapSelectors = new Set<string>();
+  for (const exp of expectedTriggers) {
+    if (exp.snap === true) expectedSnapSelectors.add(resolve(exp.query));
+  }
+  for (const trigger of graph.triggers) {
+    if (trigger.range?.snap == null) continue;
+    snapCapturedPositive++;
+    if (!expectedSnapSelectors.has(trigger.selector)) {
+      failures.push(`trigger ${trigger.selector} unexpected snap metadata (expected none)`);
     }
   }
 
@@ -1311,6 +1459,15 @@ function computeNewMetrics(
   if (snapExpected > 0) {
     metrics.snapRecall = round6(snapMatched / snapExpected);
     weights.snapRecall = snapExpected;
+  }
+  if (snapExpected > 0 || snapCapturedPositive > 0) {
+    if (snapCapturedPositive > 0) {
+      metrics.snapPrecision = round6(snapMatched / snapCapturedPositive);
+      weights.snapPrecision = snapCapturedPositive;
+    } else if (snapExpected > 0) {
+      metrics.snapPrecision = 0;
+      weights.snapPrecision = snapExpected;
+    }
   }
   if (durationErrors.length > 0) {
     metrics.durationMeanErrorMs = round6(mean(durationErrors));
@@ -1632,6 +1789,8 @@ function computeLegacyScrollMetrics(
   if (snapExpected > 0) {
     metrics.snapRecall = 0;
     weights.snapRecall = snapExpected;
+    metrics.snapPrecision = 0;
+    weights.snapPrecision = snapExpected;
   }
 
   const macroFixture = hasMacroExpected(fixture);
@@ -1681,6 +1840,8 @@ async function runNewFixture(
   let selectorMap: Record<string, string> = {};
   let macroFrames: FilmstripFrame[] = [];
   let macroScenesCount = 0;
+  let smoothScrollSummary: { detected: boolean; lagPx: number | null } | null = null;
+  let reducedMotionVariant: MotionVariant | null = null;
   const addGap = (message: unknown): void => {
     const clean = String(message ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
     if (clean && !gaps.includes(clean) && gaps.length < 40) gaps.push(clean);
@@ -1709,11 +1870,22 @@ async function runNewFixture(
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
         await verifyLongTaskInstrumentation(page, tracker);
         await page.waitForTimeout(120);
+        // Ensure the first paint/frame ran before sampling so CSS view()
+        // timeline styles are active on cold launches.
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              const raf = (globalThis as any).requestAnimationFrame;
+              if (typeof raf === "function") raf(() => raf(() => resolve()));
+              else resolve();
+            }),
+        );
         selectorMap = {
           ...selectorMap,
           ...(await resolveQueriesInPage(page, expectedQueryList(fixture))),
         };
-        const scroll = await captureScrollEvidence(page, { recorder: session, denseMs: 180 });
+        const scroll: ScrollEvidenceRaw = await captureScrollEvidence(page, { recorder: session, denseMs: 180 });
+        smoothScrollSummary = scroll.smoothScroll ?? null;
         const runtime = await session.read();
         const cdpEvents = session.cdp?.events ?? [];
         const built = buildMotionEvidenceGraph({ scroll, runtime, cdp: cdpEvents });
@@ -1803,6 +1975,7 @@ async function runNewFixture(
       initScriptPaths: hasGsap(fixture) ? [GSAP_PATH, SCROLL_TRIGGER_PATH] : [],
     });
     graph.variants = [reduced.variant];
+    reducedMotionVariant = reduced.variant;
     // Reduced-observation incompleteness is reported through variant/graph/result
     // gaps and expected.reducedMotion validation rather than flipping the whole
     // fixture's primary capture truncation flag (which covers scroll/macro/micro).
@@ -1823,6 +1996,7 @@ async function runNewFixture(
       gaps: ["verification-partial"],
     };
     graph.variants = [missingVariant];
+    reducedMotionVariant = missingVariant;
     graph.gaps = Array.from(new Set([...graph.gaps, "verification-partial"]));
     addGap(`reduced-motion benchmark observation failed: ${errorText(err)}`);
     addGap("reduced-motion variant gap: verification-partial");
@@ -1899,9 +2073,13 @@ async function runNewFixture(
   // Capture-level truncation flags fail the fixture. Downstream channel keyframe
   // caps still surface as graph gaps (budget-truncated) without hiding capture.
   if (truncated) failures.push("evidence capture marked truncated");
+  validateSmoothScrollFixture(fixture.expected.smoothScroll, smoothScrollSummary, failures);
   if (!tracker.probe.exercised && tracker.issues.length === 0) {
     addLongTaskIssue(tracker, "long-task instrumentation probe was not exercised");
   }
+  const rawLongTasks = tracker.tasks.filter(
+    (ms) => typeof ms === "number" && Number.isFinite(ms) && ms > 0,
+  );
   let longTaskMs = 0;
   bag.weights.inPageLongTaskMsP95 = 1;
   if (tracker.issues.length > 0) {
@@ -1910,11 +2088,18 @@ async function runNewFixture(
       failures.push(`long-task instrumentation: ${issue}`);
     }
     bag.metrics.inPageLongTaskMsP95 = null;
+    bag.samples.inPageLongTaskMsP95 = [];
   } else {
-    longTaskMs = tracker.tasks.length > 0 ? round6(Math.max(...tracker.tasks)) : 0;
+    longTaskMs = rawLongTasks.length > 0 ? round6(Math.max(...rawLongTasks)) : 0;
     bag.metrics.inPageLongTaskMsP95 = longTaskMs;
+    bag.samples.inPageLongTaskMsP95 = rawLongTasks.slice();
   }
   const runtimeMs = Math.max(1, Math.round(performance.now() - t0));
+  enforceFixtureBudgets(
+    fixture.id,
+    { runtimeMs, longTaskMs, longTaskMeasured: tracker.issues.length === 0 },
+    failures,
+  );
   const payloadBytes = Buffer.byteLength(JSON.stringify(graph), "utf8");
   bag.metrics.payloadBytesP95 = payloadBytes;
   bag.weights.payloadBytesP95 = 1;
@@ -1924,14 +2109,18 @@ async function runNewFixture(
   const result: BenchFixtureResult = {
     fixture: fixture.id,
     mode: "new",
+    workload: "library",
     runtimeMs,
     payloadBytes,
     longTaskMs,
+    longTaskSamples: rawLongTasks.length,
     metrics: bag.metrics,
     denominators: { ...bag.weights },
     failures: uniqueStrings(failures),
     gaps: uniqueStrings(gaps),
     truncated,
+    smoothScroll: smoothScrollSummary,
+    reducedMotion: reducedMotionVariant,
   };
   attachAggregation(result, bag.weights, bag.samples);
   return result;
@@ -2091,6 +2280,9 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
   if (!tracker.probe.exercised && tracker.issues.length === 0) {
     addLongTaskIssue(tracker, "long-task instrumentation probe was not exercised");
   }
+  const rawLongTasks = tracker.tasks.filter(
+    (ms) => typeof ms === "number" && Number.isFinite(ms) && ms > 0,
+  );
   let longTaskMs = 0;
   weights.inPageLongTaskMsP95 = 1;
   if (tracker.issues.length > 0) {
@@ -2099,11 +2291,18 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
       failures.push(`long-task instrumentation: ${issue}`);
     }
     metrics.inPageLongTaskMsP95 = null;
+    samples.inPageLongTaskMsP95 = [];
   } else {
-    longTaskMs = tracker.tasks.length > 0 ? round6(Math.max(...tracker.tasks)) : 0;
+    longTaskMs = rawLongTasks.length > 0 ? round6(Math.max(...rawLongTasks)) : 0;
     metrics.inPageLongTaskMsP95 = longTaskMs;
+    samples.inPageLongTaskMsP95 = rawLongTasks.slice();
   }
   const runtimeMs = Math.max(1, Math.round(performance.now() - t0));
+  enforceFixtureBudgets(
+    fixture.id,
+    { runtimeMs, longTaskMs, longTaskMeasured: tracker.issues.length === 0 },
+    failures,
+  );
   metrics.payloadBytesP95 = payloadBytes;
   weights.payloadBytesP95 = 1;
   metrics.runtimeMsP95 = runtimeMs;
@@ -2112,9 +2311,11 @@ async function runLegacyFixture(fixture: MotionFixtureSpec): Promise<BenchFixtur
   const result: BenchFixtureResult = {
     fixture: fixture.id,
     mode: "legacy",
+    workload: "library",
     runtimeMs,
     payloadBytes,
     longTaskMs,
+    longTaskSamples: rawLongTasks.length,
     metrics,
     denominators: { ...weights },
     failures: uniqueStrings(failures),
@@ -2148,18 +2349,199 @@ function resolveRef(): string {
   }
 }
 
-function readBaselineMetrics(): Partial<BenchMetrics> | undefined {
+function readBaselineFile(): {
+  metrics?: Partial<BenchMetrics>;
+  corpusHash?: unknown;
+} | null {
   try {
-    if (!existsSync(BASELINE_PATH)) return undefined;
+    if (!existsSync(BASELINE_PATH)) return null;
     const parsed = JSON.parse(readFileSync(BASELINE_PATH, "utf8")) as {
       metrics?: Partial<BenchMetrics>;
+      corpusHash?: unknown;
     };
-    return parsed && parsed.metrics && typeof parsed.metrics === "object"
-      ? parsed.metrics
-      : undefined;
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
-    return undefined;
+    return null;
   }
+}
+
+export function computeFixtureCorpusHash(root = ROOT): string {
+  const hash = createHash("sha256");
+  const corpusPath = join(root, "scripts", "motion-bench", "corpus.ts");
+  hash.update("corpus.ts\0");
+  hash.update(readFileSync(corpusPath));
+  for (const fixture of MOTION_FIXTURE_CORPUS) {
+    hash.update(`\0fixture:${fixture.id}:${fixture.file}\0`);
+    hash.update(readFileSync(join(root, "scripts", "motion-bench", "fixtures", fixture.file)));
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
+export const MOTION_BENCH_TOOL_OBSERVATION_IDS = [
+  "css-scroll-translation",
+  "micro-hover",
+] as const;
+
+function responseText(res: { content?: unknown }): string {
+  const content = Array.isArray(res?.content) ? res.content : [];
+  return content
+    .filter((block: any) => block && block.type === "text" && typeof block.text === "string")
+    .map((block: any) => String(block.text))
+    .join("");
+}
+
+export async function runToolPathObservation(fixture: MotionFixtureSpec): Promise<ToolObservation | null> {
+  const isMicro = (fixture.expected.interactions?.length ?? 0) > 0;
+  const isScroll = needsScrollCapture(fixture);
+  if (!isMicro && !isScroll) return null;
+  const t0 = performance.now();
+  const url = pathToFileURL(join(FIXTURE_DIR, fixture.file)).href;
+  const failures: string[] = [];
+  let responseBytes = 0;
+  let evidenceSummary: ToolObservation["evidence"];
+  const tool: ToolObservation["tool"] = isMicro ? "analyze_hover_census" : "analyze_scroll_map";
+  try {
+    const loader = async () => import("playwright" as string);
+    if (isMicro) {
+      const ctx = {
+        deps: {
+          hoverCensusFn: (targetUrl: string, opts?: any) =>
+            captureHoverCensus(targetUrl, { ...(opts ?? {}), loader }),
+          microInteractionsFn: (targetUrl: string, opts?: any) =>
+            captureMicroInteractions(targetUrl, { ...(opts ?? {}), loader }),
+        },
+      } as unknown as HandlerContext;
+      const res = await analyze_hover_census(ctx, {
+        url,
+        waitStrategy: "load",
+        viewport: "desktop",
+        interactions: true,
+      });
+      const text = responseText(res as any);
+      responseBytes = Buffer.byteLength(text, "utf8");
+      if (res.isError) {
+        failures.push(`handler error: ${text.replace(/\s+/g, " ").slice(0, 240)}`);
+      } else {
+        let body: any = null;
+        try {
+          body = JSON.parse(text);
+        } catch (err) {
+          failures.push(`handler returned non-JSON response: ${errorText(err)}`);
+        }
+        if (body) {
+          const interactions = Array.isArray(body.interactions) ? body.interactions : null;
+          const expectedCount = fixture.expected.interactions?.length ?? 0;
+          let valid = interactions !== null;
+          if (!interactions) {
+            failures.push("interactions payload invalid: interactions[] missing");
+          } else {
+            if (interactions.length < expectedCount) {
+              valid = false;
+              failures.push(
+                `interactions payload has ${interactions.length} interactions < expected ${expectedCount}`,
+              );
+            }
+            const malformed = interactions.filter(
+              (interaction: any) =>
+                !interaction ||
+                typeof interaction.action !== "string" ||
+                typeof interaction.triggerSelector !== "string" ||
+                typeof interaction.targetSelector !== "string" ||
+                !Array.isArray(interaction.channels) ||
+                !Array.isArray(interaction.states),
+            );
+            if (malformed.length > 0) {
+              valid = false;
+              failures.push(`interactions payload has ${malformed.length} malformed row(s)`);
+            }
+          }
+          evidenceSummary = {
+            interactions: interactions?.length ?? 0,
+            valid: valid && failures.length === 0,
+          };
+        }
+      }
+    } else {
+      const ctx = {
+        deps: {
+          scrollMapFn: (targetUrl: string, opts?: any) =>
+            captureScrollCensus(targetUrl, { ...(opts ?? {}), loader }),
+        },
+      } as unknown as HandlerContext;
+      const res = await analyze_scroll_map(ctx, {
+        url,
+        waitStrategy: "load",
+        viewport: "desktop",
+        motionEvidence: true,
+      });
+      const text = responseText(res as any);
+      responseBytes = Buffer.byteLength(text, "utf8");
+      if (res.isError) {
+        failures.push(`handler error: ${text.replace(/\s+/g, " ").slice(0, 240)}`);
+      } else {
+        let body: any = null;
+        try {
+          body = JSON.parse(text);
+        } catch (err) {
+          failures.push(`handler returned non-JSON response: ${errorText(err)}`);
+        }
+        if (body) {
+          const evidence = body.evidence;
+          const shapeValid = Boolean(
+            evidence &&
+              evidence.version === 1 &&
+              Array.isArray(evidence.scenes) &&
+              Array.isArray(evidence.triggers) &&
+              Array.isArray(evidence.tracks) &&
+              Array.isArray(evidence.variants) &&
+              typeof evidence.truncated === "boolean",
+          );
+          let valid = shapeValid;
+          if (!shapeValid) {
+            failures.push("evidence payload invalid: missing motion-evidence-v1 fields");
+          } else {
+            const expectedTriggers = fixture.expected.triggers?.length ?? 0;
+            const declaredTracks =
+              expectedTriggers + (fixture.expected.tracks?.length ?? 0);
+            if (evidence.triggers.length < expectedTriggers) {
+              valid = false;
+              failures.push(
+                `evidence payload has ${evidence.triggers.length} triggers < expected ${expectedTriggers}`,
+              );
+            }
+            if (evidence.tracks.length < declaredTracks) {
+              valid = false;
+              failures.push(
+                `evidence payload has ${evidence.tracks.length} tracks < expected ${declaredTracks}`,
+              );
+            }
+          }
+          if (!body.choreography || typeof body.choreography !== "object") {
+            valid = false;
+            failures.push("handler response missing choreography block");
+          }
+          evidenceSummary = {
+            triggers: Array.isArray(evidence?.triggers) ? evidence.triggers.length : 0,
+            tracks: Array.isArray(evidence?.tracks) ? evidence.tracks.length : 0,
+            valid: valid && failures.length === 0,
+          };
+        }
+      }
+    }
+  } catch (err) {
+    failures.push(`tool observation failed: ${errorText(err)}`);
+  }
+  const runtimeMs = Math.max(1, Math.round(performance.now() - t0));
+  return {
+    fixture: fixture.id,
+    tool,
+    workload: "tool",
+    runtimeMs,
+    responseBytes,
+    ok: failures.length === 0,
+    failures: uniqueStrings(failures),
+    ...(evidenceSummary ? { evidence: evidenceSummary } : {}),
+  };
 }
 
 export interface LiveCaptureDeps {
@@ -2365,9 +2747,39 @@ export async function runMotionBench(opts?: {
   }
   const metrics = aggregateFixtureResults(results);
   const denominators = aggregateDenominators(results);
+  const sampleCounts = aggregateSampleCounts(results);
+  const corpusHash = computeFixtureCorpusHash();
+  const baselineFile = readBaselineFile();
+  const baseline =
+    baselineFile?.metrics && typeof baselineFile.metrics === "object"
+      ? baselineFile.metrics
+      : undefined;
+  const baselineIntegrity = baselineFile
+    ? evaluateBaselineIntegrity(baselineFile, corpusHash)
+    : undefined;
+  const toolObservations: ToolObservation[] = [];
+  if (mode === "new") {
+    for (const fixture of fixtures) {
+      if (!(MOTION_BENCH_TOOL_OBSERVATION_IDS as readonly string[]).includes(fixture.id)) continue;
+      if (opts?.signal?.aborted) throw new Error("motion benchmark aborted");
+      const observation = await runToolPathObservation(fixture);
+      if (observation) toolObservations.push(observation);
+    }
+  }
   const fixtureFailures: FixtureFailure[] = results.flatMap((result) =>
     result.failures.map((message) => ({ fixture: result.fixture, message })),
   );
+  for (const observation of toolObservations) {
+    for (const message of observation.failures) {
+      fixtureFailures.push({ fixture: `tool:${observation.fixture}`, message });
+    }
+  }
+  if (baselineIntegrity && !baselineIntegrity.ok) {
+    fixtureFailures.push({
+      fixture: "baseline",
+      message: baselineIntegrity.message ?? "stale baseline: corpus hash mismatch",
+    });
+  }
   const gate = gateBenchMetrics(metrics, fixtureFailures);
   const thresholds = {
     passed: gate.passed,
@@ -2377,7 +2789,6 @@ export async function runMotionBench(opts?: {
     })),
     fixtureFailures: gate.fixtureFailures,
   };
-  const baseline = readBaselineMetrics();
   let live: unknown[] | undefined;
   if (opts?.liveUrls && opts.liveUrls.length > 0) {
     live = [];
@@ -2395,11 +2806,15 @@ export async function runMotionBench(opts?: {
     mode,
     generatedAt: new Date().toISOString(),
     ref: resolveRef(),
+    corpusHash,
     fixtures: results,
     metrics,
     denominators,
+    sampleCounts,
     thresholds,
     ...(baseline ? { baseline } : {}),
+    ...(baselineIntegrity ? { baselineIntegrity } : {}),
+    ...(toolObservations.length > 0 ? { toolObservations } : {}),
     ...(live ? { live } : {}),
   };
 }

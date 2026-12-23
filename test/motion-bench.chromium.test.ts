@@ -6,6 +6,7 @@ import {
   createLongTaskTracker,
   instrumentContextForLongTasks,
   runBenchFixture,
+  runToolPathObservation,
   verifyLongTaskInstrumentation,
 } from "../scripts/motion-bench/runner.js";
 
@@ -28,6 +29,8 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
     expect(result.metrics.trackRecall).toBe(1);
     expect(result.metrics.trajectoryRmsMean).not.toBeNull();
     expect(result.metrics.inPageLongTaskMsP95).toBe(0);
+    expect(result.workload).toBe("library");
+    expect(result.longTaskSamples).toBe(0);
     expect(result.failures).toEqual([]);
     expect(result.truncated).toBe(false);
     expect(result.gaps.some((gap) => /mutation events capped|capped at 200|input was marked truncated/i.test(gap))).toBe(false);
@@ -38,6 +41,8 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
     const result = await runBenchFixture(fixture, { mode: "new" });
     expect(result.truncated).toBe(false);
     expect(result.failures).toEqual([]);
+    expect(result.smoothScroll?.detected).toBe(true);
+    expect(result.smoothScroll?.lagPx).toBeGreaterThan(24);
     expect(result.metrics.trajectoryRmsMean).not.toBeNull();
     expect(result.metrics.trajectoryRmsMean!).toBeLessThanOrEqual(0.06);
     expect(result.metrics.trajectoryRmsP95!).toBeLessThanOrEqual(0.12);
@@ -171,12 +176,18 @@ requestAnimationFrame(raf);
     const waapiResult = await runBenchFixture(waapi, { mode: "new", onGraph: (g) => { waapiGraph = g; } });
     expect(waapiGraph.variants).toHaveLength(1);
     expect(waapiGraph.variants[0]!.value).toBe("prefers-reduced-motion: reduce");
+    expect(waapiResult.reducedMotion).toEqual(waapiGraph.variants[0]);
     expect(waapiResult.failures).toEqual([]);
 
     const reduced = MOTION_FIXTURE_CORPUS.find((f) => f.id === "reduced-motion")!;
     let reducedGraph: any = null;
     const okResult = await runBenchFixture(reduced, { mode: "new", onGraph: (g) => { reducedGraph = g; } });
     expect(reducedGraph.variants[0]!.motion).toBe("none");
+    expect(reducedGraph.variants[0]!.value).toBe("prefers-reduced-motion: reduce");
+    expect(reducedGraph.variants[0]!.trackCount).toBe(0);
+    expect(reducedGraph.variants[0]!.triggerCount).toBe(0);
+    expect(okResult.reducedMotion).toEqual(reducedGraph.variants[0]);
+    expect(okResult.reducedMotion!.motion).toBe("none");
     expect(okResult.failures).toEqual([]);
 
     const mismatched = {
@@ -185,6 +196,36 @@ requestAnimationFrame(raf);
     };
     const bad = await runBenchFixture(mismatched, { mode: "new" });
     expect(bad.failures.some((f) => /reduced-motion variant none != expected same/.test(f))).toBe(true);
+    expect(bad.reducedMotion?.motion).toBe("none");
+  }, 240_000);
+
+  it("asserts non-smooth scroll fixtures do not falsely report smoothScroll lag", async () => {
+    const fixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === "js-raf-scroll")!;
+    const result = await runBenchFixture(fixture, { mode: "new" });
+    expect(result.smoothScroll?.detected).toBe(false);
+    expect(result.failures).toEqual([]);
+  }, 90_000);
+
+  it("observes real tool-handler paths with response bytes/runtime reported separately", async () => {
+    for (const id of ["css-scroll-translation", "micro-hover"]) {
+      const fixture = MOTION_FIXTURE_CORPUS.find((f) => f.id === id)!;
+      const observation = await runToolPathObservation(fixture);
+      expect(observation, id).toBeTruthy();
+      expect(observation!.workload).toBe("tool");
+      expect(observation!.ok, observation!.failures.join("; ")).toBe(true);
+      expect(observation!.failures).toEqual([]);
+      expect(observation!.runtimeMs).toBeGreaterThan(0);
+      expect(observation!.responseBytes).toBeGreaterThan(0);
+      expect(observation!.evidence?.valid).toBe(true);
+      if (id === "css-scroll-translation") {
+        expect(observation!.tool).toBe("analyze_scroll_map");
+        expect(observation!.evidence?.triggers).toBeGreaterThanOrEqual(1);
+        expect(observation!.evidence?.tracks).toBeGreaterThanOrEqual(2);
+      } else {
+        expect(observation!.tool).toBe("analyze_hover_census");
+        expect(observation!.evidence?.interactions).toBeGreaterThanOrEqual(4);
+      }
+    }
   }, 240_000);
 
   it("records legacy failures for expected text and visual fallback fixtures", async () => {

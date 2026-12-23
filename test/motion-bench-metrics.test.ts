@@ -5,23 +5,32 @@ import {
   MOTION_BENCH_THRESHOLDS,
   aggregateDenominators,
   aggregateFixtureResults,
+  aggregateSampleCounts,
   compareToBaseline,
   emptyBenchMetrics,
+  evaluateBaselineIntegrity,
   evaluateBenchThresholds,
   formatSummary,
   gateBenchMetrics,
+  validateBaselineWorktree,
   validateCliOptions,
   type BenchMetrics,
 } from "../scripts/motion-bench/metrics.js";
 import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
 import {
   captureLiveUrl,
+  computeFixtureCorpusHash,
+  computeNewMetrics,
+  enforceFixtureBudgets,
   evaluateFilmstripAgainstReference,
   findOffendingFixtureIds,
+  matchesExpectedSnapMetadata,
   mergeMotionEvidenceGraphs,
   retainCleanupLimitation,
   sanitizeLiveError,
   validateReducedMotionVariant,
+  validateSmoothScrollFixture,
+  validateTriggerGroundTruth,
 } from "../scripts/motion-bench/runner.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
 import { scrollRaw } from "./fixtures/motion-graph-fixture.js";
@@ -35,6 +44,7 @@ const passing: BenchMetrics = {
   pinRecall: 1,
   pinPrecision: 1,
   snapRecall: 1,
+  snapPrecision: 1,
   durationMeanErrorMs: 5,
   durationP95ErrorMs: 12,
   easingCurveRms: 0.02,
@@ -90,6 +100,7 @@ describe("motion benchmark metrics", () => {
       pinRecall: 0.95,
       pinPrecision: 0.95,
       snapRecall: 0.9,
+      snapPrecision: 0.95,
       durationMeanErrorMs: 25,
       durationP95ErrorMs: 50,
       easingCurveRms: 0.06,
@@ -189,6 +200,48 @@ describe("motion benchmark metrics", () => {
     expect(text).toContain("Improved: trackRecall");
     expect(text).toContain("Denominators");
     expect(text).toContain("trackRecall=2");
+  });
+
+  it("formats sample counts and separate tool-path observations without mixing them into library metrics", () => {
+    const text = formatSummary({
+      mode: "new",
+      ref: "abc123",
+      fixtures: [
+        {
+          fixture: "css-scroll-translation",
+          mode: "new",
+          workload: "library",
+          runtimeMs: 1000,
+          payloadBytes: 100,
+          longTaskMs: 0,
+          longTaskSamples: 0,
+          truncated: false,
+          failures: [],
+          gaps: [],
+        },
+      ],
+      metrics: passing,
+      denominators: { runtimeMsP95: 1, payloadBytesP95: 1, inPageLongTaskMsP95: 1 },
+      sampleCounts: { inPageLongTaskMsP95: 3 },
+      thresholds: { passed: true, failures: [], fixtureFailures: [] },
+      baselineIntegrity: { ok: true, baselineCorpusHash: "sha256:abc" },
+      toolObservations: [
+        {
+          fixture: "css-scroll-translation",
+          tool: "analyze_scroll_map",
+          workload: "tool",
+          runtimeMs: 4321,
+          responseBytes: 9876,
+          ok: true,
+          failures: [],
+          evidence: { triggers: 2, tracks: 2, valid: true },
+        },
+      ],
+    });
+    expect(text).toContain("Baseline integrity: OK");
+    expect(text).toContain("raw long-task samples: 3");
+    expect(text).toContain("Tool-path observations (not thresholded; excluded from library p95/baseline)");
+    expect(text).toContain("| css-scroll-translation | analyze_scroll_map | tool | 4321 | 9876 | yes | 0 |");
   });
 
   it("serializes denominators and treats applicable null fixture metrics as failures, not skipped", () => {
@@ -530,7 +583,7 @@ describe("motion benchmark metrics", () => {
     expect(reference.generator).not.toMatch(/captureMacroMotion/);
   });
 
-  it("records the measured legacy baseline with denominators and legacy text/visual failures", () => {
+  it("records the measured legacy baseline with denominators, corpus hash and legacy text/visual failures", () => {
     const baseline = JSON.parse(
       readFileSync(join(process.cwd(), "scripts/motion-bench/baseline.json"), "utf8"),
     );
@@ -539,10 +592,369 @@ describe("motion benchmark metrics", () => {
     expect(baseline.fixtures).toHaveLength(18);
     expect(baseline.denominators).toBeTruthy();
     expect(baseline.fixtures.every((f: any) => f.denominators && typeof f.denominators === "object")).toBe(true);
+    expect(baseline.fixtures.every((f: any) => f.workload === "library")).toBe(true);
+    expect(baseline.metrics.snapPrecision).toBe(0);
+    expect(baseline.denominators.snapPrecision).toBeGreaterThan(0);
+    expect(baseline.corpusHash).toBe(computeFixtureCorpusHash());
+    expect(baseline.sampleCounts.inPageLongTaskMsP95).toBeGreaterThanOrEqual(0);
+    expect(evaluateBaselineIntegrity(baseline, computeFixtureCorpusHash()).ok).toBe(true);
+    expect(evaluateBaselineIntegrity(baseline, "sha256:other").ok).toBe(false);
     const text = baseline.fixtures.find((f: any) => f.fixture === "text-counter-scramble");
     const canvas = baseline.fixtures.find((f: any) => f.fixture === "canvas-visual-fallback");
     expect(text.failures.some((m: string) => /text animation/i.test(m))).toBe(true);
     expect(canvas.failures.some((m: string) => /visual track/i.test(m))).toBe(true);
+  });
+
+  it("aggregates inPageLongTaskMsP95 from raw long-task samples across all fixtures", () => {
+    const results = Array.from({ length: 18 }, (_, index) => ({
+      fixture: `f${index}`,
+      metrics: { inPageLongTaskMsP95: index === 0 ? 500 : 0 },
+      denominators: { inPageLongTaskMsP95: 1 },
+      longTaskSamples: index === 0 ? 1 : 0,
+      __aggregation: {
+        weights: { inPageLongTaskMsP95: 1 },
+        samples: { inPageLongTaskMsP95: index === 0 ? [500] : [] },
+      },
+    }));
+    const aggregated = aggregateFixtureResults(results);
+    // p95 over 18 fixture maxima would be ~75 and slip under the 200ms ceiling.
+    expect(aggregated.inPageLongTaskMsP95).toBe(500);
+    expect(aggregateSampleCounts(results)).toEqual({ inPageLongTaskMsP95: 1 });
+
+    const manySamples = [
+      {
+        fixture: "a",
+        metrics: { inPageLongTaskMsP95: 100 },
+        denominators: { inPageLongTaskMsP95: 1 },
+        longTaskSamples: 20,
+        __aggregation: {
+          weights: { inPageLongTaskMsP95: 1 },
+          samples: { inPageLongTaskMsP95: Array.from({ length: 20 }, () => 100) },
+        },
+      },
+      {
+        fixture: "b",
+        metrics: { inPageLongTaskMsP95: 150 },
+        denominators: { inPageLongTaskMsP95: 1 },
+        longTaskSamples: 1,
+        __aggregation: {
+          weights: { inPageLongTaskMsP95: 1 },
+          samples: { inPageLongTaskMsP95: [150] },
+        },
+      },
+    ];
+    expect(aggregateFixtureResults(manySamples).inPageLongTaskMsP95).toBe(100);
+    expect(aggregateSampleCounts(manySamples)).toEqual({ inPageLongTaskMsP95: 21 });
+  });
+
+  it("keeps no-long-task runs honestly at 0 and instrumentation failures null", () => {
+    const clean = [
+      {
+        fixture: "a",
+        metrics: { inPageLongTaskMsP95: 0 },
+        denominators: { inPageLongTaskMsP95: 1 },
+        longTaskSamples: 0,
+        __aggregation: {
+          weights: { inPageLongTaskMsP95: 1 },
+          samples: { inPageLongTaskMsP95: [] as number[] },
+        },
+      },
+      {
+        fixture: "b",
+        metrics: { inPageLongTaskMsP95: 0 },
+        denominators: { inPageLongTaskMsP95: 1 },
+        longTaskSamples: 0,
+        __aggregation: {
+          weights: { inPageLongTaskMsP95: 1 },
+          samples: { inPageLongTaskMsP95: [] as number[] },
+        },
+      },
+    ];
+    const zero = aggregateFixtureResults(clean);
+    expect(zero.inPageLongTaskMsP95).toBe(0);
+    expect(aggregateSampleCounts(clean)).toEqual({ inPageLongTaskMsP95: 0 });
+
+    const failed = aggregateFixtureResults([
+      ...clean,
+      {
+        fixture: "c",
+        metrics: { inPageLongTaskMsP95: null },
+        denominators: { inPageLongTaskMsP95: 1 },
+        longTaskSamples: 0,
+      },
+    ]);
+    expect(failed.inPageLongTaskMsP95).toBeNull();
+    const serialized = JSON.parse(
+      JSON.stringify([
+        { fixture: "a", metrics: { inPageLongTaskMsP95: 0 }, denominators: { inPageLongTaskMsP95: 1 }, longTaskSamples: 2 },
+      ]),
+    );
+    expect(aggregateSampleCounts(serialized)).toEqual({ inPageLongTaskMsP95: 2 });
+  });
+
+  it("enforces per-fixture runtime and long-task ceilings with clear fixture/metric/value/ceiling text", () => {
+    const failures: string[] = [];
+    enforceFixtureBudgets(
+      "slow-fixture",
+      { runtimeMs: 45_001, longTaskMs: 201, longTaskMeasured: true },
+      failures,
+    );
+    expect(failures).toHaveLength(2);
+    expect(failures[0]).toMatch(/fixture slow-fixture/);
+    expect(failures[0]).toMatch(/runtimeMs/);
+    expect(failures[0]).toMatch(/45001/);
+    expect(failures[0]).toMatch(/ceiling 45000/);
+    expect(failures[1]).toMatch(/fixture slow-fixture/);
+    expect(failures[1]).toMatch(/inPageLongTaskMsP95/);
+    expect(failures[1]).toMatch(/201/);
+    expect(failures[1]).toMatch(/ceiling 200/);
+
+    const atCeiling: string[] = [];
+    enforceFixtureBudgets(
+      "edge-fixture",
+      { runtimeMs: 45_000, longTaskMs: 200, longTaskMeasured: true },
+      atCeiling,
+    );
+    expect(atCeiling).toEqual([]);
+    const unmeasured: string[] = [];
+    enforceFixtureBudgets(
+      "unmeasured",
+      { runtimeMs: 1000, longTaskMs: 500, longTaskMeasured: false },
+      unmeasured,
+    );
+    expect(unmeasured).toEqual([]);
+  });
+
+  it("refuses dirty-worktree baseline writes via an injectable git status probe", () => {
+    expect(
+      validateBaselineWorktree({ writeBaseline: true }, () => " M scripts/motion-bench/runner.ts\n"),
+    ).toMatch(/clean worktree/i);
+    expect(
+      validateBaselineWorktree({ writeBaseline: true }, () => " M scripts/motion-bench/runner.ts\n"),
+    ).toContain("runner.ts");
+    expect(validateBaselineWorktree({ writeBaseline: true }, () => "")).toBeNull();
+    expect(validateBaselineWorktree({ writeBaseline: false }, () => " M dirty\n")).toBeNull();
+    expect(
+      validateBaselineWorktree({ writeBaseline: true }, () => {
+        throw new Error("git missing");
+      }),
+    ).toMatch(/could not verify a clean worktree/i);
+  });
+
+  it("flags missing or mismatched baseline corpus hashes as stale", () => {
+    expect(evaluateBaselineIntegrity(null, "sha256:x")).toEqual({
+      ok: true,
+      baselineCorpusHash: null,
+    });
+    expect(evaluateBaselineIntegrity({}, "sha256:x")).toMatchObject({
+      ok: false,
+      baselineCorpusHash: null,
+    });
+    expect(evaluateBaselineIntegrity({ corpusHash: "sha256:x" }, "sha256:x")).toEqual({
+      ok: true,
+      baselineCorpusHash: "sha256:x",
+    });
+    const stale = evaluateBaselineIntegrity({ corpusHash: "sha256:old" }, "sha256:new");
+    expect(stale.ok).toBe(false);
+    expect(stale.message).toMatch(/stale baseline/i);
+    expect(stale.message).toContain("sha256:old");
+    expect(stale.message).toContain("sha256:new");
+  });
+});
+
+describe("motion benchmark ground-truth enforcement", () => {
+  const triggerWithRange = (range: Record<string, unknown>) =>
+    ({
+      range: {
+        startPx: 500,
+        endPx: 1200,
+        scrollMode: "document",
+        pin: false,
+        pinSpacingPx: null,
+        scrub: true,
+        snap: null,
+        ...range,
+      },
+    }) as any;
+
+  it("fails per-trigger range errors above tolerancePx and passes within it", () => {
+    const bad: string[] = [];
+    validateTriggerGroundTruth(
+      { query: "#x", kind: "scrub", startPx: 500, endPx: 1200, tolerancePx: 16 },
+      triggerWithRange({ startPx: 517, endPx: 1200 }),
+      (q) => q,
+      bad,
+    );
+    expect(bad.join(" ")).toMatch(/start range error 17px > tolerancePx 16/);
+
+    const tolerated: string[] = [];
+    validateTriggerGroundTruth(
+      { query: "#lenis", kind: "scrub", startPx: 500, endPx: 1200, tolerancePx: 64 },
+      triggerWithRange({ startPx: 490, endPx: 1205 }),
+      (q) => q,
+      tolerated,
+    );
+    expect(tolerated).toEqual([]);
+
+    const lenisOver: string[] = [];
+    validateTriggerGroundTruth(
+      { query: "#lenis", kind: "scrub", startPx: 500, endPx: 1200, tolerancePx: 64 },
+      triggerWithRange({ startPx: 565, endPx: 1200 }),
+      (q) => q,
+      lenisOver,
+    );
+    expect(lenisOver.join(" ")).toMatch(/start range error 65px > tolerancePx 64/);
+  });
+
+  it("asserts captured scrollMode and resolved scrollRoot against expectations", () => {
+    const documentOk: string[] = [];
+    validateTriggerGroundTruth(
+      { query: "#box", kind: "scrub", startPx: 500, endPx: 700, tolerancePx: 16 },
+      triggerWithRange({ endPx: 700 }),
+      (q) => q,
+      documentOk,
+    );
+    expect(documentOk).toEqual([]);
+
+    const wrongMode: string[] = [];
+    validateTriggerGroundTruth(
+      { query: "#box", kind: "scrub", startPx: 500, endPx: 700, tolerancePx: 16 },
+      triggerWithRange({ endPx: 700, scrollMode: "element", scrollRoot: "html>body>div" }),
+      (q) => q,
+      wrongMode,
+    );
+    expect(wrongMode.join(" ")).toMatch(/scrollMode expected document got element/);
+
+    const elementOk: string[] = [];
+    validateTriggerGroundTruth(
+      {
+        query: "#inner-card",
+        kind: "scrub",
+        startPx: 0,
+        endPx: 1200,
+        tolerancePx: 24,
+        scrollMode: "element",
+        scrollRootQuery: "#scroller",
+      },
+      triggerWithRange({ startPx: 0, endPx: 1200, scrollMode: "element", scrollRoot: "html>body>div" }),
+      (query) => (query === "#scroller" ? "html>body>div" : query),
+      elementOk,
+    );
+    expect(elementOk).toEqual([]);
+
+    const wrongRoot: string[] = [];
+    validateTriggerGroundTruth(
+      {
+        query: "#inner-card",
+        kind: "scrub",
+        startPx: 0,
+        endPx: 1200,
+        tolerancePx: 24,
+        scrollMode: "element",
+        scrollRootQuery: "#scroller",
+      },
+      triggerWithRange({ startPx: 0, endPx: 1200, scrollMode: "element", scrollRoot: "html>body>main" }),
+      (query) => (query === "#scroller" ? "html>body>div" : query),
+      wrongRoot,
+    );
+    expect(wrongRoot.join(" ")).toMatch(/scrollRoot expected html>body>div got html>body>main/);
+  });
+
+  it("validates smoothScroll expectations and lag threshold", () => {
+    const ok: string[] = [];
+    validateSmoothScrollFixture(true, { detected: true, lagPx: 53 }, ok);
+    expect(ok).toEqual([]);
+    const lowLag: string[] = [];
+    validateSmoothScrollFixture(true, { detected: true, lagPx: 24 }, lowLag);
+    expect(lowLag.join(" ")).toMatch(/lagPx 24 <= 24/);
+    const undetected: string[] = [];
+    validateSmoothScrollFixture(true, { detected: false, lagPx: 0 }, undetected);
+    expect(undetected.join(" ")).toMatch(/detected false/);
+    const missing: string[] = [];
+    validateSmoothScrollFixture(true, null, missing);
+    expect(missing.join(" ")).toMatch(/no smoothScroll summary/);
+    const falsePositive: string[] = [];
+    validateSmoothScrollFixture(false, { detected: true, lagPx: 30 }, falsePositive);
+    expect(falsePositive.join(" ")).toMatch(/detected true.*expected false/);
+    const nonSmooth: string[] = [];
+    validateSmoothScrollFixture(false, { detected: false, lagPx: 0 }, nonSmooth);
+    expect(nonSmooth).toEqual([]);
+  });
+
+  it("computes snapRecall/snapPrecision and fails unexpected snap metadata", () => {
+    const graphWithSnap = (points: number[] | null) => {
+      const raw = scrollRaw();
+      raw.tracks[0]!.snap = points ? { points, direction: null, delayMs: null } : null;
+      return buildMotionEvidenceGraph({ scroll: raw }).graph;
+    };
+    const triggerSelector = scrollRaw().tracks[0]!.selector;
+    const fixture = (snap: boolean, snapPoints?: number[]) =>
+      ({
+        id: "snap-check",
+        file: "snap-check.html",
+        animwebTypes: [],
+        mechanisms: ["gsap"],
+        expected: {
+          triggers: [
+            {
+              query: "#box",
+              kind: "scrub" as const,
+              startPx: 100,
+              endPx: 900,
+              tolerancePx: 16,
+              ...(snap ? { snap: true, snapPoints: snapPoints ?? [0, 0.5, 1] } : {}),
+            },
+          ],
+        },
+      }) as any;
+
+    expect(
+      matchesExpectedSnapMetadata(
+        { snap: true, snapPoints: [0, 0.5, 1] },
+        { points: [0, 0.5, 1] },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpectedSnapMetadata({ snap: true, snapPoints: [0, 0.5, 1] }, { points: [0, 1] }),
+    ).toBe(false);
+
+    const matchedFailures: string[] = [];
+    const matched = computeNewMetrics(
+      fixture(true),
+      graphWithSnap([0, 0.5, 1]),
+      { "#box": triggerSelector },
+      { macroFrames: [] },
+      matchedFailures,
+      [],
+    );
+    expect(matched.metrics.snapRecall).toBe(1);
+    expect(matched.metrics.snapPrecision).toBe(1);
+    expect(matchedFailures).toEqual([]);
+
+    const mismatchFailures: string[] = [];
+    const mismatched = computeNewMetrics(
+      fixture(true),
+      graphWithSnap([0, 0.25, 1]),
+      { "#box": triggerSelector },
+      { macroFrames: [] },
+      mismatchFailures,
+      [],
+    );
+    expect(mismatched.metrics.snapRecall).toBe(0);
+    expect(mismatched.metrics.snapPrecision).toBe(0);
+    expect(mismatchFailures.join(" ")).toMatch(/snap points missing or mismatch/);
+
+    const unexpectedFailures: string[] = [];
+    const unexpected = computeNewMetrics(
+      fixture(false),
+      graphWithSnap([0, 0.5, 1]),
+      { "#box": triggerSelector },
+      { macroFrames: [] },
+      unexpectedFailures,
+      [],
+    );
+    expect(unexpectedFailures.join(" ")).toMatch(/unexpected snap metadata/);
+    expect(unexpected.metrics.snapPrecision).toBe(0);
   });
 });
 

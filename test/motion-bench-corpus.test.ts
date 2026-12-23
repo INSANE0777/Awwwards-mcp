@@ -275,7 +275,15 @@ describe("motion benchmark corpus", () => {
     });
     expect(readFixture("inner-scroller.html")).toContain('id="scroller"');
     expect(fixtureById("lenis-like-smooth-scroll").expected.smoothScroll).toBe(true);
+    expect(fixtureById("js-raf-scroll").expected.smoothScroll).toBe(false);
     expect(fixtureById("reduced-motion").expected.reducedMotion).toBe("none");
+    for (const fixture of MOTION_FIXTURE_CORPUS) {
+      for (const trigger of fixture.expected.triggers ?? []) {
+        if (trigger.kind === "scrub") {
+          expect(trigger.tolerancePx, `${fixture.id} ${trigger.query} tolerancePx`).toBeGreaterThan(0);
+        }
+      }
+    }
   });
 
   it("declares resolvable ground truth with concrete ranges, timings, channels, actions and renderers", () => {
@@ -457,6 +465,7 @@ describe("motion benchmark corpus", () => {
     const reduced = readFixture("reduced-motion.html");
     expect(reduced).toMatch(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
     expect(reduced).toMatch(/animation\s*:\s*none|transform\s*:\s*none|opacity\s*:\s*1/);
+    expect(fixtureById("reduced-motion").notes).toMatch(/static variant/i);
 
     for (const fixture of fixtures.filter((f) => f.mechanisms.includes("gsap"))) {
       const html = readFixture(fixture.file);

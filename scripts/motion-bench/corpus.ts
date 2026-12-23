@@ -287,6 +287,7 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
     animwebTypes: ["Translation", "Rotation", "Scale Up", "Background Transition"],
     mechanisms: ["js-raf"],
     expected: {
+      smoothScroll: false,
       triggers: [
         {
           query: "#raf-panel",
@@ -303,7 +304,7 @@ export const MOTION_FIXTURE_CORPUS: readonly MotionFixtureSpec[] = [
         },
       ],
     },
-    notes: "Viewport 1440x900 desktop. Scroll handler queues rAF; progress = clamp((scrollY - 400) / 600, 0, 1). Captured scroll evidence: 1 track (#raf-panel), color/background color nonnumeric channels omitted from numeric ground truth.",
+    notes: "Viewport 1440x900 desktop. Scroll handler queues rAF; progress = clamp((scrollY - 400) / 600, 0, 1). Captured scroll evidence: 1 track (#raf-panel), color/background color nonnumeric channels omitted from numeric ground truth. Native scroll has no smoothing (smoothScroll false expected; no lag false positive).",
   },
   {
     id: "intersection-enter",
