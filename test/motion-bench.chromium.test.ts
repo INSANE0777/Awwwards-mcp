@@ -126,7 +126,7 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
         `<main>
   <canvas id="fx-canvas" width="1440" height="900"></canvas>
   <div id="counter" style="position:fixed;top:10px;left:10px;z-index:2;font:24px monospace;color:#fff">0</div>
-  <div id="scroll-box" style="position:absolute;top:400px;left:160px;width:120px;height:80px;background:#e33;z-index:2"></div>
+  <div id="scroll-box" style="position:absolute;top:400px;left:160px;width:120px;height:80px;background:#e33;z-index:2;transform:translateX(0px);opacity:0.3"></div>
 </main>
 <script>
 const sb=document.getElementById("scroll-box");
