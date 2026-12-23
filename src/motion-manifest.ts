@@ -981,6 +981,20 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         if (typeof rawTrigger.selector !== "string" || rawTrigger.selector === "") continue;
         validTriggers.push(rawTrigger);
       }
+      const triggerById = new Map<string, MotionTriggerEvidence>();
+      for (const trigger of validTriggers) {
+        if (typeof trigger.id === "string" && trigger.id) triggerById.set(trigger.id, trigger);
+      }
+      const timelineGroups = Array.isArray(evidence.timelines) ? evidence.timelines : [];
+      const primaryTimelineTriggerIds = new Set<string>();
+      for (const rawTimeline of timelineGroups) {
+        if (!rawTimeline || typeof rawTimeline !== "object") continue;
+        const triggerIds = Array.isArray(rawTimeline.triggerIds) ? rawTimeline.triggerIds : [];
+        const primaryTriggerId = triggerIds.find(
+          (id): id is string => typeof id === "string" && id.trim() !== "",
+        );
+        if (primaryTriggerId) primaryTimelineTriggerIds.add(primaryTriggerId);
+      }
       const minStaggerIndexForTrigger = (trigger: MotionTriggerEvidence): number => {
         const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
         let min = Number.POSITIVE_INFINITY;
@@ -994,6 +1008,11 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       };
       const triggerParentRank = (trigger: MotionTriggerEvidence): number => {
         let score = 0;
+        // timelines[].triggerIds names the primary owner trigger; it must claim
+        // its track and header position before sibling/child triggers.
+        if (typeof trigger.id === "string" && primaryTimelineTriggerIds.has(trigger.id)) {
+          score += 40;
+        }
         const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
         if (trackIds.length > 1) score += 4;
         if (
@@ -1025,14 +1044,10 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         .map((trigger, index) => ({ trigger, index, score: triggerParentRank(trigger) }))
         .sort((a, b) => b.score - a.score || a.index - b.index)
         .map((entry) => entry.trigger);
-      const triggerById = new Map<string, MotionTriggerEvidence>();
-      for (const trigger of validTriggers) {
-        if (typeof trigger.id === "string" && trigger.id) triggerById.set(trigger.id, trigger);
-      }
       const timelineParentSelector = new Map<string, string>();
       // evidence.timelines[].triggerIds names the primary owner trigger first
       // even when stagger siblings tie on rank and appear earlier in triggers.
-      for (const rawTimeline of Array.isArray(evidence.timelines) ? evidence.timelines : []) {
+      for (const rawTimeline of timelineGroups) {
         if (!rawTimeline || typeof rawTimeline !== "object") continue;
         const timelineId = typeof rawTimeline.id === "string" ? rawTimeline.id.trim() : "";
         if (!timelineId || timelineParentSelector.has(timelineId)) continue;

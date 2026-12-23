@@ -367,6 +367,7 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
   const all = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)];
   const sibling = all.find((t) => t.selector === "#s")!;
   const owner = all.find((t) => t.selector === "#stage")!;
+  expect(all[0]?.selector).toBe("#stage");
   expect(sibling.scrollTriggerSelector).toBe("#stage");
   expect(owner.scrollTriggerSelector).toBeUndefined();
 
