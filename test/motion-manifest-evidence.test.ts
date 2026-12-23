@@ -183,6 +183,95 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   expect(differentTrigger.snap?.points).toEqual([0, 0.5, 1]);
 });
 
+it("propagates timeline parent ownership to sibling triggers sharing a timelineId", () => {
+  const timing = {
+    durationMs: 600,
+    delayMs: 0,
+    staggerMs: null,
+    iterations: 1,
+    direction: "normal",
+    fill: "both",
+    easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 },
+  };
+  const range = {
+    startPx: 100,
+    endPx: 900,
+    scrollMode: "document",
+    pin: false,
+    pinSpacingPx: null,
+    scrub: false,
+    snap: null,
+  };
+  const track = (id: string, selector: string) => ({
+    id,
+    selector,
+    channels: [{
+      property: "opacity",
+      keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    timing,
+    timelineId: "tl-parent",
+    provenance: "gsap-registry",
+    confidence: 0.95,
+    gaps: [],
+  });
+  const evidence = {
+    version: 1,
+    scenes: [],
+    triggers: [{
+      id: "trg-parent",
+      sceneId: "scene-1",
+      selector: "#stage",
+      trackIds: ["trk-stage", "trk-mask"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-enter",
+      range,
+      timing,
+      timelineId: "tl-parent",
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }, {
+      id: "trg-sibling",
+      sceneId: "scene-1",
+      selector: "#stage .tile-2",
+      trackIds: ["trk-tile-2"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-enter",
+      range,
+      timing,
+      timelineId: "tl-parent",
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    tracks: [
+      track("trk-stage", "#stage"),
+      track("trk-mask", "#stage .mask"),
+      track("trk-tile-2", "#stage .tile-2"),
+    ],
+    timelines: [],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  } as any;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const all = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)];
+  for (const selector of ["#stage .mask", "#stage .tile-2"]) {
+    const trigger = all.find((t) => t.selector === selector)!;
+    expect(trigger.scrollTriggerSelector).toBe("#stage");
+  }
+});
+
 it("prefers the GSAP parent trigger when a child trigger references the shared track first", () => {
   const timing = {
     durationMs: 600,

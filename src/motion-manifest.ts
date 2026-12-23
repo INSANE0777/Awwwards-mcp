@@ -1011,6 +1011,27 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         .map((trigger, index) => ({ trigger, index, score: triggerParentRank(trigger) }))
         .sort((a, b) => b.score - a.score || a.index - b.index)
         .map((entry) => entry.trigger);
+      const timelineParentSelector = new Map<string, string>();
+      for (const trigger of orderedTriggers) {
+        const timelineId =
+          typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
+        if (!timelineId) continue;
+        const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
+        const parentOfTrack = trackIds.some((id) => {
+          const track = typeof id === "string" ? trackById.get(id) : undefined;
+          return track !== undefined && track.selector !== trigger.selector;
+        });
+        const hasParentMetadata =
+          (trigger.range?.snap !== null && trigger.range?.snap !== undefined) ||
+          trigger.range?.pin === true ||
+          (typeof trigger.range?.pinSpacingPx === "number" &&
+            Number.isFinite(trigger.range.pinSpacingPx));
+        if (!parentOfTrack && !hasParentMetadata) continue;
+        if (!timelineParentSelector.has(timelineId)) {
+          const ownerSelector = manifestLabel(trigger.selector);
+          if (ownerSelector) timelineParentSelector.set(timelineId, ownerSelector);
+        }
+      }
       const usedTracks = new Set<MotionTrackEvidence>();
       const candidates: { trigger: MotionTriggerEvidence | null; track: MotionTrackEvidence | null }[] = [];
       for (const trigger of orderedTriggers) {
@@ -1051,8 +1072,19 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           const selector = manifestLabel(rawSelector);
           if (!selector) continue;
           const triggerSelector = trigger?.selector ? manifestLabel(trigger.selector) : "";
+          const timelineIdForOwner =
+            (typeof trigger?.timelineId === "string" && trigger.timelineId.trim()) ||
+            (typeof track?.timelineId === "string" && track.timelineId.trim()) ||
+            "";
+          const timelineOwnerSelector = timelineIdForOwner
+            ? timelineParentSelector.get(timelineIdForOwner)
+            : undefined;
           const scrollTriggerSelector =
-            triggerSelector && triggerSelector !== selector ? triggerSelector : "";
+            triggerSelector && triggerSelector !== selector
+              ? triggerSelector
+              : timelineOwnerSelector && timelineOwnerSelector !== selector
+                ? timelineOwnerSelector
+                : "";
           const range = trigger?.range ?? null;
           const channels =
             track && Array.isArray(track.channels)
