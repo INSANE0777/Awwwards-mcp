@@ -389,6 +389,127 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
   expect(noTimelineAll.find((t) => t.selector === "#s")!.scrollTriggerSelector).toBe("#stage");
 });
 
+it("orders same-timeline primary owner transitively past unrelated higher-rank triggers", () => {
+  const timing = {
+    durationMs: 600,
+    delayMs: 0,
+    staggerMs: null,
+    iterations: 1,
+    direction: "normal",
+    fill: "both",
+    easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 },
+  };
+  const track = (id: string, selector: string) => ({
+    id,
+    selector,
+    channels: [{
+      property: "opacity",
+      keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    timing,
+    provenance: "gsap-registry",
+    confidence: 0.95,
+    gaps: [],
+  });
+  const evidence = {
+    version: 1,
+    scenes: [],
+    timelines: [{
+      id: "tl-owner",
+      triggerIds: ["trg-owner"],
+      positionMs: 0,
+      staggerMs: null,
+    }],
+    triggers: [
+      {
+        id: "trg-sibling",
+        sceneId: "scene-1",
+        selector: "#sibling",
+        trackIds: ["trk-shared"],
+        mechanism: "gsap-scrolltrigger",
+        kind: "scroll-scrub",
+        range: {
+          startPx: 200,
+          endPx: 800,
+          scrollMode: "document",
+          pin: true,
+          pinSpacingPx: 100,
+          scrub: true,
+          snap: null,
+        },
+        timing,
+        timelineId: "tl-owner",
+        provenance: "gsap-registry",
+        confidence: 0.95,
+        gaps: [],
+      },
+      {
+        id: "trg-unrelated",
+        sceneId: "scene-1",
+        selector: "#other",
+        trackIds: ["trk-other"],
+        mechanism: "gsap-scrolltrigger",
+        kind: "scroll-scrub",
+        range: {
+          startPx: 300,
+          endPx: 700,
+          scrollMode: "document",
+          pin: true,
+          pinSpacingPx: null,
+          scrub: true,
+          snap: null,
+        },
+        timing,
+        timelineId: "tl-other",
+        provenance: "gsap-registry",
+        confidence: 0.95,
+        gaps: [],
+      },
+      {
+        id: "trg-owner",
+        sceneId: "scene-1",
+        selector: "#owner",
+        trackIds: ["trk-shared"],
+        mechanism: "gsap-scrolltrigger",
+        kind: "scroll-enter",
+        range: {
+          startPx: 10,
+          endPx: 900,
+          scrollMode: "document",
+          pin: false,
+          pinSpacingPx: null,
+          scrub: false,
+          snap: null,
+        },
+        timing,
+        timelineId: "tl-owner",
+        provenance: "gsap-registry",
+        confidence: 0.95,
+        gaps: [],
+      },
+    ],
+    tracks: [track("trk-shared", "#shared"), track("trk-other", "#other")],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  } as any;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const all = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)];
+  const sharedTrigger = all.find((t) => t.selector === "#shared")!;
+  expect(sharedTrigger.scrollTriggerSelector).toBe("#owner");
+  expect(sharedTrigger.start).toBe(10);
+  expect(sharedTrigger.end).toBe(900);
+});
+
 it("does not let another timeline's primary owner outrank a pinned parent sharing a track", () => {
   const timing = {
     durationMs: 600,

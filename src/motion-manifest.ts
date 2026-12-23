@@ -1035,21 +1035,40 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       };
       // A GSAP parent ScrollTrigger targeting child tracks must claim shared
       // tracks before child/scroll triggers so parent range/snap stay attached.
+      const triggerScore = new Map<MotionTriggerEvidence, number>();
+      const timelineGroupMaxScore = new Map<string, number>();
+      for (const trigger of validTriggers) {
+        const score = triggerParentRank(trigger);
+        triggerScore.set(trigger, score);
+        const timelineId = typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
+        if (timelineId) {
+          timelineGroupMaxScore.set(
+            timelineId,
+            Math.max(timelineGroupMaxScore.get(timelineId) ?? Number.NEGATIVE_INFINITY, score),
+          );
+        }
+      }
+      // Transitive sort key: the primary timeline trigger inherits its group's
+      // peak precedence (so siblings in the same timeline cannot win ties by
+      // score), while groups still compete by their real parent precedence.
       const orderedTriggers = validTriggers
-        .map((trigger, index) => ({
-          trigger,
-          index,
-          score: triggerParentRank(trigger),
-          timelineId: typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "",
-        }))
-        .sort((a, b) => {
-          if (a.timelineId && a.timelineId === b.timelineId) {
-            const aPrimary = primaryTimelineTriggerIds.has(a.trigger.id);
-            const bPrimary = primaryTimelineTriggerIds.has(b.trigger.id);
-            if (aPrimary !== bPrimary) return aPrimary ? -1 : 1;
-          }
-          return b.score - a.score || a.index - b.index;
+        .map((trigger, index) => {
+          const baseScore = triggerScore.get(trigger) ?? 0;
+          const timelineId = typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
+          const primary =
+            typeof trigger.id === "string" && primaryTimelineTriggerIds.has(trigger.id);
+          const score =
+            primary && timelineId
+              ? Math.max(baseScore, timelineGroupMaxScore.get(timelineId) ?? baseScore)
+              : baseScore;
+          return { trigger, index, score, primary };
         })
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            Number(b.primary) - Number(a.primary) ||
+            a.index - b.index,
+        )
         .map((entry) => entry.trigger);
       const timelineParentSelector = new Map<string, string>();
       // evidence.timelines[].triggerIds names the primary owner trigger first
