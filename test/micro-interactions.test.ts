@@ -140,7 +140,7 @@ describe("extractInteractionCandidates edge handling", () => {
                 getTiming: () => ({
                   duration: 100,
                   iterations: 1,
-                  easing: `${String.raw`\/user:pass@host.test/e?token=SECRET`} http:user:pass@host.test/f?token=SECRET`,
+                  easing: `${String.raw`\/user:pass@host.test/e?token=SECRET`} http:user:pass@host.test/f?token=SECRET {"token":${"[".repeat(10)}"ANIM_DEEP_SECRET"${"]".repeat(10)}}`,
                 }),
                 getKeyframes: () => [{ opacity: "1" }],
               },
@@ -148,7 +148,7 @@ describe("extractInteractionCandidates edge handling", () => {
           ],
           getAttribute: (name: string) =>
             name === "style"
-              ? `background:url("http:user:pass@host.test/s?token=SECRET"); color:{"token":["${long1}"]}`
+              ? `background:url("http:user:pass@host.test/s?token=SECRET"); color:{"token":${"[".repeat(10)}"${long1}"${"]".repeat(10)}}; border:{"password":[{"a":"}]MICRO_MIX_ONE","b":['[}MICRO_MIX_TWO']}]}; outline:{"token":${"[".repeat(600)}"MICRO_UNBALANCED"`
               : null,
         },
         body: {
@@ -158,14 +158,16 @@ describe("extractInteractionCandidates edge handling", () => {
       };
       const animations = MICRO_ANIMATION_SNAPSHOT_SNIPPET();
       const animBlob = JSON.stringify(animations);
-      expect(animBlob).not.toMatch(/user:pass|SECRET|token=/);
+      expect(animBlob).not.toMatch(/user:pass|SECRET|token=|ANIM_DEEP/);
       expect(animBlob).toContain("host.test/a");
       expect(animBlob).toContain("host.test/e");
       expect(animBlob).toContain("host.test/f");
 
       const docState = MICRO_DOC_STATE_SNIPPET();
       const docBlob = JSON.stringify(docState);
-      expect(docBlob).not.toMatch(/user:pass|SECRET|token=|DOC_TAIL|ZZZZZZZZZZ/);
+      expect(docBlob).not.toMatch(
+        /user:pass|SECRET|token=|DOC_TAIL|ZZZZZZZZZZ|MICRO_MIX_|MICRO_UNBALANCED/,
+      );
       expect(docBlob).toContain("[redacted]");
       expect(docBlob).toContain("host.test/s");
     } finally {

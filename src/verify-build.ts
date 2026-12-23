@@ -682,36 +682,95 @@ const EVIDENCE_BEARER_RE =
   /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const EVIDENCE_BASIC_RE =
   /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
-function buildEvidenceSecretValueSource(): string {
-  const stringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let containerSource = "";
-  for (let depth = 0; depth < 4; depth++) {
-    const body =
-      "(?:[^\\[\\]{}\"']|" +
-      stringSource +
-      (containerSource ? "|" + containerSource : "") +
-      ")*";
-    containerSource = "(?:\\{" + body + "\\}|\\[" + body + "\\])";
+const EVIDENCE_SECRET_PROSE_PREFIX_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    EVIDENCE_SECRET_KEY_SOURCE +
+    ")\\2(\\s+(?:is|are|was|were)\\s+)",
+  "gi",
+);
+const EVIDENCE_SECRET_KV_PREFIX_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    EVIDENCE_SECRET_KEY_SOURCE +
+    ")\\2(\\s*[:=]\\s*)",
+  "gi",
+);
+
+function scanEvidenceSecretValue(text: string, start: number): number {
+  const len = text.length;
+  const first = text.charAt(start);
+  if (first === '"' || first === "'") {
+    let i = start + 1;
+    let escaped = false;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === first) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    return i;
   }
-  return "(?:\\[redacted\\]|" + stringSource + "|" + containerSource + "|[^\\s,;}\\]<>\"']+)";
+  if (first === "{" || first === "[") {
+    let depth = 0;
+    let quote = "";
+    let escaped = false;
+    let i = start;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === "`") {
+        quote = c;
+        i++;
+        continue;
+      }
+      if (c === "{" || c === "[") depth++;
+      else if (c === "}" || c === "]") {
+        depth--;
+        if (depth <= 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    return i;
+  }
+  let end = start;
+  while (end < len && !/[\s,;}\]<>"']/.test(text.charAt(end))) end++;
+  return end;
 }
-const EVIDENCE_SECRET_VALUE_SOURCE = buildEvidenceSecretValueSource();
-const EVIDENCE_SECRET_PROSE_RE = new RegExp(
-  "(^|[^A-Za-z0-9_$])([\"']?)(" +
-    EVIDENCE_SECRET_KEY_SOURCE +
-    ")\\2(\\s+(?:is|are|was|were)\\s+)(" +
-    EVIDENCE_SECRET_VALUE_SOURCE +
-    ")",
-  "gi",
-);
-const EVIDENCE_SECRET_KV_RE = new RegExp(
-  "(^|[^A-Za-z0-9_$])([\"']?)(" +
-    EVIDENCE_SECRET_KEY_SOURCE +
-    ")\\2(\\s*[:=]\\s*)(" +
-    EVIDENCE_SECRET_VALUE_SOURCE +
-    ")",
-  "gi",
-);
+
+function redactEvidenceSecretAssignments(
+  text: string,
+  pattern: RegExp,
+  redactValue: (value: string) => string,
+): string {
+  let out = "";
+  let cursor = 0;
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const prefixEnd = match.index + match[0].length;
+    if (prefixEnd >= text.length) {
+      pattern.lastIndex = prefixEnd + 1;
+      continue;
+    }
+    const valueEnd = Math.max(prefixEnd + 1, scanEvidenceSecretValue(text, prefixEnd));
+    out += text.slice(cursor, prefixEnd) + redactValue(text.slice(prefixEnd, valueEnd));
+    cursor = valueEnd;
+    pattern.lastIndex = valueEnd;
+  }
+  return out + text.slice(cursor);
+}
 
 function redactEvidenceSecretValue(value: string): string {
   if (!value) return value;
@@ -739,17 +798,17 @@ function redactEvidenceSecrets(value: string): string {
     text = text.replace(EVIDENCE_BASIC_RE, (_m, scheme: string) => `${scheme} [redacted]`);
   } catch {}
   try {
-    text = text.replace(
-      EVIDENCE_SECRET_PROSE_RE,
-      (_m, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
-        prefix + quote + key + quote + sep + redactEvidenceSecretValue(secretValue),
+    text = redactEvidenceSecretAssignments(
+      text,
+      EVIDENCE_SECRET_PROSE_PREFIX_RE,
+      redactEvidenceSecretValue,
     );
   } catch {}
   try {
-    text = text.replace(
-      EVIDENCE_SECRET_KV_RE,
-      (_m, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
-        prefix + quote + key + quote + sep + redactEvidenceSecretValue(secretValue),
+    text = redactEvidenceSecretAssignments(
+      text,
+      EVIDENCE_SECRET_KV_PREFIX_RE,
+      redactEvidenceSecretValue,
     );
   } catch {}
   return text;

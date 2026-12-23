@@ -701,18 +701,6 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
     return !hasWanted || wanted[action] === true;
   }
   const pressExplicit = hasWanted && wanted["press"] === true;
-  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let secretContainerSource = "";
-  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
-    const secretBody =
-      "(?:[^\\[\\]{}\"']|" +
-      secretStringSource +
-      (secretContainerSource ? "|" + secretContainerSource : "") +
-      ")*";
-    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
-  }
-  const secretValueSource =
-    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -737,18 +725,89 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
         while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
         return "[redacted]" + v.slice(end);
       };
-      const PROSE_RE = new RegExp(
+      const PROSE_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)",
         "gi",
       );
-      const KV_RE = new RegExp(
+      const KV_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
+          ")\\2(\\s*[:=]\\s*)",
         "gi",
       );
+      const scanSecretValue = function (input: string, start: number): number {
+        const len = input.length;
+        const first = input.charAt(start);
+        if (first === '"' || first === "'") {
+          let i = start + 1;
+          let escaped = false;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === first) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          return i;
+        }
+        if (first === "{" || first === "[") {
+          let depth = 0;
+          let quote = "";
+          let escaped = false;
+          let i = start;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (quote) {
+              if (escaped) escaped = false;
+              else if (c === "\\") escaped = true;
+              else if (c === quote) quote = "";
+              i++;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              quote = c;
+              i++;
+              continue;
+            }
+            if (c === "{" || c === "[") depth++;
+            else if (c === "}" || c === "]") {
+              depth--;
+              if (depth <= 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          return i;
+        }
+        let end = start;
+        while (end < len && !/[\s,;}\]<>"']/.test(input.charAt(end))) end++;
+        return end;
+      };
+      const redactAssignments = function (input: string, re: RegExp): string {
+        let out = "";
+        let cursor = 0;
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(input)) !== null) {
+          const prefixEnd = match.index + match[0].length;
+          if (prefixEnd >= input.length) {
+            re.lastIndex = prefixEnd + 1;
+            continue;
+          }
+          const valueEnd = Math.max(prefixEnd + 1, scanSecretValue(input, prefixEnd));
+          out += input.slice(cursor, prefixEnd) + redactValueToken(input.slice(prefixEnd, valueEnd));
+          cursor = valueEnd;
+          re.lastIndex = valueEnd;
+        }
+        return out + input.slice(cursor);
+      };
       const stripTail = function (v: string): string {
         let out = v;
         const q = out.indexOf("?");
@@ -843,18 +902,8 @@ export const MICRO_DISCOVERY_SNIPPET = function (arg?: {
       s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
         return scheme + " [redacted]";
       });
-      s = s.replace(
-        PROSE_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
-      s = s.replace(
-        KV_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
+      s = redactAssignments(s, PROSE_PREFIX_RE);
+      s = redactAssignments(s, KV_PREFIX_RE);
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s.trim();
@@ -1615,18 +1664,6 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
   const KEY_ATTR = "data-__mkey";
   const maxDesc = Math.max(0, Math.min(24, Math.floor(Number(arg && arg.maxDescendants) || 24)));
   const MAX_SCAN = 120;
-  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let secretContainerSource = "";
-  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
-    const secretBody =
-      "(?:[^\\[\\]{}\"']|" +
-      secretStringSource +
-      (secretContainerSource ? "|" + secretContainerSource : "") +
-      ")*";
-    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
-  }
-  const secretValueSource =
-    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -1651,18 +1688,89 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
         while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
         return "[redacted]" + v.slice(end);
       };
-      const PROSE_RE = new RegExp(
+      const PROSE_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)",
         "gi",
       );
-      const KV_RE = new RegExp(
+      const KV_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
+          ")\\2(\\s*[:=]\\s*)",
         "gi",
       );
+      const scanSecretValue = function (input: string, start: number): number {
+        const len = input.length;
+        const first = input.charAt(start);
+        if (first === '"' || first === "'") {
+          let i = start + 1;
+          let escaped = false;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === first) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          return i;
+        }
+        if (first === "{" || first === "[") {
+          let depth = 0;
+          let quote = "";
+          let escaped = false;
+          let i = start;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (quote) {
+              if (escaped) escaped = false;
+              else if (c === "\\") escaped = true;
+              else if (c === quote) quote = "";
+              i++;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              quote = c;
+              i++;
+              continue;
+            }
+            if (c === "{" || c === "[") depth++;
+            else if (c === "}" || c === "]") {
+              depth--;
+              if (depth <= 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          return i;
+        }
+        let end = start;
+        while (end < len && !/[\s,;}\]<>"']/.test(input.charAt(end))) end++;
+        return end;
+      };
+      const redactAssignments = function (input: string, re: RegExp): string {
+        let out = "";
+        let cursor = 0;
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(input)) !== null) {
+          const prefixEnd = match.index + match[0].length;
+          if (prefixEnd >= input.length) {
+            re.lastIndex = prefixEnd + 1;
+            continue;
+          }
+          const valueEnd = Math.max(prefixEnd + 1, scanSecretValue(input, prefixEnd));
+          out += input.slice(cursor, prefixEnd) + redactValueToken(input.slice(prefixEnd, valueEnd));
+          cursor = valueEnd;
+          re.lastIndex = valueEnd;
+        }
+        return out + input.slice(cursor);
+      };
       const stripTail = function (v: string): string {
         let out = v;
         const q = out.indexOf("?");
@@ -1757,18 +1865,8 @@ export const MICRO_SNAPSHOT_SNIPPET = function (arg: {
       s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
         return scheme + " [redacted]";
       });
-      s = s.replace(
-        PROSE_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
-      s = s.replace(
-        KV_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
+      s = redactAssignments(s, PROSE_PREFIX_RE);
+      s = redactAssignments(s, KV_PREFIX_RE);
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s;
@@ -2176,18 +2274,6 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
     Math.min(1200, Math.floor(Number(arg && arg.maxDurationMs) || 1200)),
   );
   const maxDesc = Math.max(0, Math.min(24, Math.floor(Number(arg && arg.maxDescendants) || 24)));
-  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let secretContainerSource = "";
-  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
-    const secretBody =
-      "(?:[^\\[\\]{}\"']|" +
-      secretStringSource +
-      (secretContainerSource ? "|" + secretContainerSource : "") +
-      ")*";
-    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
-  }
-  const secretValueSource =
-    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -2212,18 +2298,89 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
         while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
         return "[redacted]" + v.slice(end);
       };
-      const PROSE_RE = new RegExp(
+      const PROSE_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)",
         "gi",
       );
-      const KV_RE = new RegExp(
+      const KV_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
+          ")\\2(\\s*[:=]\\s*)",
         "gi",
       );
+      const scanSecretValue = function (input: string, start: number): number {
+        const len = input.length;
+        const first = input.charAt(start);
+        if (first === '"' || first === "'") {
+          let i = start + 1;
+          let escaped = false;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === first) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          return i;
+        }
+        if (first === "{" || first === "[") {
+          let depth = 0;
+          let quote = "";
+          let escaped = false;
+          let i = start;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (quote) {
+              if (escaped) escaped = false;
+              else if (c === "\\") escaped = true;
+              else if (c === quote) quote = "";
+              i++;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              quote = c;
+              i++;
+              continue;
+            }
+            if (c === "{" || c === "[") depth++;
+            else if (c === "}" || c === "]") {
+              depth--;
+              if (depth <= 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          return i;
+        }
+        let end = start;
+        while (end < len && !/[\s,;}\]<>"']/.test(input.charAt(end))) end++;
+        return end;
+      };
+      const redactAssignments = function (input: string, re: RegExp): string {
+        let out = "";
+        let cursor = 0;
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(input)) !== null) {
+          const prefixEnd = match.index + match[0].length;
+          if (prefixEnd >= input.length) {
+            re.lastIndex = prefixEnd + 1;
+            continue;
+          }
+          const valueEnd = Math.max(prefixEnd + 1, scanSecretValue(input, prefixEnd));
+          out += input.slice(cursor, prefixEnd) + redactValueToken(input.slice(prefixEnd, valueEnd));
+          cursor = valueEnd;
+          re.lastIndex = valueEnd;
+        }
+        return out + input.slice(cursor);
+      };
       const stripTail = function (v: string): string {
         let out = v;
         const q = out.indexOf("?");
@@ -2318,18 +2475,8 @@ export const MICRO_SAMPLER_START_SNIPPET = function (arg: {
       s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
         return scheme + " [redacted]";
       });
-      s = s.replace(
-        PROSE_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
-      s = s.replace(
-        KV_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
+      s = redactAssignments(s, PROSE_PREFIX_RE);
+      s = redactAssignments(s, KV_PREFIX_RE);
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s;
@@ -2952,18 +3099,6 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
   const doc = g.document;
   const out: any[] = [];
   let truncated = false;
-  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let secretContainerSource = "";
-  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
-    const secretBody =
-      "(?:[^\\[\\]{}\"']|" +
-      secretStringSource +
-      (secretContainerSource ? "|" + secretContainerSource : "") +
-      ")*";
-    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
-  }
-  const secretValueSource =
-    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -2988,18 +3123,89 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
         while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
         return "[redacted]" + v.slice(end);
       };
-      const PROSE_RE = new RegExp(
+      const PROSE_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)",
         "gi",
       );
-      const KV_RE = new RegExp(
+      const KV_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
+          ")\\2(\\s*[:=]\\s*)",
         "gi",
       );
+      const scanSecretValue = function (input: string, start: number): number {
+        const len = input.length;
+        const first = input.charAt(start);
+        if (first === '"' || first === "'") {
+          let i = start + 1;
+          let escaped = false;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === first) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          return i;
+        }
+        if (first === "{" || first === "[") {
+          let depth = 0;
+          let quote = "";
+          let escaped = false;
+          let i = start;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (quote) {
+              if (escaped) escaped = false;
+              else if (c === "\\") escaped = true;
+              else if (c === quote) quote = "";
+              i++;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              quote = c;
+              i++;
+              continue;
+            }
+            if (c === "{" || c === "[") depth++;
+            else if (c === "}" || c === "]") {
+              depth--;
+              if (depth <= 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          return i;
+        }
+        let end = start;
+        while (end < len && !/[\s,;}\]<>"']/.test(input.charAt(end))) end++;
+        return end;
+      };
+      const redactAssignments = function (input: string, re: RegExp): string {
+        let out = "";
+        let cursor = 0;
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(input)) !== null) {
+          const prefixEnd = match.index + match[0].length;
+          if (prefixEnd >= input.length) {
+            re.lastIndex = prefixEnd + 1;
+            continue;
+          }
+          const valueEnd = Math.max(prefixEnd + 1, scanSecretValue(input, prefixEnd));
+          out += input.slice(cursor, prefixEnd) + redactValueToken(input.slice(prefixEnd, valueEnd));
+          cursor = valueEnd;
+          re.lastIndex = valueEnd;
+        }
+        return out + input.slice(cursor);
+      };
       const stripTail = function (v: string): string {
         let out = v;
         const q = out.indexOf("?");
@@ -3094,18 +3300,8 @@ export const MICRO_ANIMATION_SNAPSHOT_SNIPPET = function (): {
       s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
         return scheme + " [redacted]";
       });
-      s = s.replace(
-        PROSE_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
-      s = s.replace(
-        KV_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
+      s = redactAssignments(s, PROSE_PREFIX_RE);
+      s = redactAssignments(s, KV_PREFIX_RE);
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s;
@@ -3264,18 +3460,6 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
     html: {},
   };
   const ATTRS = ["class", "data-state", "aria-expanded", "aria-hidden", "style"];
-  const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let secretContainerSource = "";
-  for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
-    const secretBody =
-      "(?:[^\\[\\]{}\"']|" +
-      secretStringSource +
-      (secretContainerSource ? "|" + secretContainerSource : "") +
-      ")*";
-    secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
-  }
-  const secretValueSource =
-    "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
   function scrub(value: any, max: number): string {
     let s = "";
     try {
@@ -3300,18 +3484,89 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
         while (end > 0 && /[.,:;!?]/.test(v.charAt(end - 1))) end--;
         return "[redacted]" + v.slice(end);
       };
-      const PROSE_RE = new RegExp(
+      const PROSE_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
+          ")\\2(\\s+(?:is|are|was|were)\\s+)",
         "gi",
       );
-      const KV_RE = new RegExp(
+      const KV_PREFIX_RE = new RegExp(
         "(^|[^A-Za-z0-9_$])([\"']?)(" +
           SECRET_KEY_SOURCE +
-          ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
+          ")\\2(\\s*[:=]\\s*)",
         "gi",
       );
+      const scanSecretValue = function (input: string, start: number): number {
+        const len = input.length;
+        const first = input.charAt(start);
+        if (first === '"' || first === "'") {
+          let i = start + 1;
+          let escaped = false;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === first) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          return i;
+        }
+        if (first === "{" || first === "[") {
+          let depth = 0;
+          let quote = "";
+          let escaped = false;
+          let i = start;
+          while (i < len) {
+            const c = input.charAt(i);
+            if (quote) {
+              if (escaped) escaped = false;
+              else if (c === "\\") escaped = true;
+              else if (c === quote) quote = "";
+              i++;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              quote = c;
+              i++;
+              continue;
+            }
+            if (c === "{" || c === "[") depth++;
+            else if (c === "}" || c === "]") {
+              depth--;
+              if (depth <= 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          return i;
+        }
+        let end = start;
+        while (end < len && !/[\s,;}\]<>"']/.test(input.charAt(end))) end++;
+        return end;
+      };
+      const redactAssignments = function (input: string, re: RegExp): string {
+        let out = "";
+        let cursor = 0;
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(input)) !== null) {
+          const prefixEnd = match.index + match[0].length;
+          if (prefixEnd >= input.length) {
+            re.lastIndex = prefixEnd + 1;
+            continue;
+          }
+          const valueEnd = Math.max(prefixEnd + 1, scanSecretValue(input, prefixEnd));
+          out += input.slice(cursor, prefixEnd) + redactValueToken(input.slice(prefixEnd, valueEnd));
+          cursor = valueEnd;
+          re.lastIndex = valueEnd;
+        }
+        return out + input.slice(cursor);
+      };
       const stripTail = function (v: string): string {
         let out = v;
         const q = out.indexOf("?");
@@ -3406,18 +3661,8 @@ export const MICRO_DOC_STATE_SNIPPET = function (): {
       s = s.replace(BASIC_RE, function (_m: string, scheme: string): string {
         return scheme + " [redacted]";
       });
-      s = s.replace(
-        PROSE_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
-      s = s.replace(
-        KV_RE,
-        function (_m: string, p: string, q: string, k: string, sep: string, v: string): string {
-          return p + q + k + q + sep + redactValueToken(v);
-        },
-      );
+      s = redactAssignments(s, PROSE_PREFIX_RE);
+      s = redactAssignments(s, KV_PREFIX_RE);
     } catch {}
     if (s.length > max) s = s.slice(0, max);
     return s;

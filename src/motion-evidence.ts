@@ -382,36 +382,95 @@ const BEARER_RE =
   /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
 const BASIC_RE =
   /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
-function buildSecretValueSource(): string {
-  const stringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-  let containerSource = "";
-  for (let depth = 0; depth < 4; depth++) {
-    const body =
-      "(?:[^\\[\\]{}\"']|" +
-      stringSource +
-      (containerSource ? "|" + containerSource : "") +
-      ")*";
-    containerSource = "(?:\\{" + body + "\\}|\\[" + body + "\\])";
+const SECRET_PROSE_PREFIX_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    SECRET_KEY_SOURCE +
+    ")\\2(\\s+(?:is|are|was|were)\\s+)",
+  "gi",
+);
+const SECRET_KV_PREFIX_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    SECRET_KEY_SOURCE +
+    ")\\2(\\s*[:=]\\s*)",
+  "gi",
+);
+
+function scanSecretValue(text: string, start: number): number {
+  const len = text.length;
+  const first = text.charAt(start);
+  if (first === '"' || first === "'") {
+    let i = start + 1;
+    let escaped = false;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === first) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    return i;
   }
-  return "(?:\\[redacted\\]|" + stringSource + "|" + containerSource + "|[^\\s,;}\\]<>\"']+)";
+  if (first === "{" || first === "[") {
+    let depth = 0;
+    let quote = "";
+    let escaped = false;
+    let i = start;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === "`") {
+        quote = c;
+        i++;
+        continue;
+      }
+      if (c === "{" || c === "[") depth++;
+      else if (c === "}" || c === "]") {
+        depth--;
+        if (depth <= 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    return i;
+  }
+  let end = start;
+  while (end < len && !/[\s,;}\]<>"']/.test(text.charAt(end))) end++;
+  return end;
 }
-const SECRET_VALUE_SOURCE = buildSecretValueSource();
-const SECRET_PROSE_RE = new RegExp(
-  "(^|[^A-Za-z0-9_$])([\"']?)(" +
-    SECRET_KEY_SOURCE +
-    ")\\2(\\s+(?:is|are|was|were)\\s+)(" +
-    SECRET_VALUE_SOURCE +
-    ")",
-  "gi",
-);
-const SECRET_KV_RE = new RegExp(
-  "(^|[^A-Za-z0-9_$])([\"']?)(" +
-    SECRET_KEY_SOURCE +
-    ")\\2(\\s*[:=]\\s*)(" +
-    SECRET_VALUE_SOURCE +
-    ")",
-  "gi",
-);
+
+function redactSecretAssignments(
+  text: string,
+  pattern: RegExp,
+  redactValue: (value: string) => string,
+): string {
+  let out = "";
+  let cursor = 0;
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const prefixEnd = match.index + match[0].length;
+    if (prefixEnd >= text.length) {
+      pattern.lastIndex = prefixEnd + 1;
+      continue;
+    }
+    const valueEnd = Math.max(prefixEnd + 1, scanSecretValue(text, prefixEnd));
+    out += text.slice(cursor, prefixEnd) + redactValue(text.slice(prefixEnd, valueEnd));
+    cursor = valueEnd;
+    pattern.lastIndex = valueEnd;
+  }
+  return out + text.slice(cursor);
+}
 
 function redactSecretValueToken(value: string): string {
   if (!value) return value;
@@ -439,18 +498,10 @@ function scrubSecretPatterns(value: string): string {
     text = text.replace(BASIC_RE, (_match, scheme: string) => `${scheme} [redacted]`);
   } catch {}
   try {
-    text = text.replace(
-      SECRET_PROSE_RE,
-      (_match, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
-        prefix + quote + key + quote + sep + redactSecretValueToken(secretValue),
-    );
+    text = redactSecretAssignments(text, SECRET_PROSE_PREFIX_RE, redactSecretValueToken);
   } catch {}
   try {
-    text = text.replace(
-      SECRET_KV_RE,
-      (_match, prefix: string, quote: string, key: string, sep: string, secretValue: string) =>
-        prefix + quote + key + quote + sep + redactSecretValueToken(secretValue),
-    );
+    text = redactSecretAssignments(text, SECRET_KV_PREFIX_RE, redactSecretValueToken);
   } catch {}
   return text;
 }

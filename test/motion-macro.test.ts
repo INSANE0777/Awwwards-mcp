@@ -196,6 +196,27 @@ it("scrubs headers, bearer/basic, prose, key/value, JSON pairs and opaque scheme
     expect(out, container).not.toMatch(/MACRO_NEST_TAIL|ZZZZZZZZZZ/);
     expect(out, container).toContain("[redacted]");
   }
+  for (const depth of [5, 6, 10]) {
+    for (const open of ["[", "{"]) {
+      const close = open === "[" ? "]" : "}";
+      const secret = `MACRO_DEEP_${depth}_${open === "[" ? "ARR" : "OBJ"}`;
+      const out = redactMotionText(
+        `pre {"password":${open.repeat(depth)}"${secret}"${close.repeat(depth)}} post`,
+        20_000,
+      );
+      expect(out, secret).not.toContain(secret);
+      expect(out).toContain("[redacted]");
+      expect(redactMotionText(out, 20_000)).toBe(out);
+    }
+  }
+  const mixed = `pre {"password":[{"a":"}]MACRO_MIX_ONE","b":['[}MACRO_MIX_TWO']}]} post`;
+  const mixedOut = redactMotionText(mixed, 20_000);
+  expect(mixedOut).not.toMatch(/MACRO_MIX_ONE|MACRO_MIX_TWO/);
+  expect(redactMotionText(mixedOut, 20_000)).toBe(mixedOut);
+  const unbalanced = `{"token":${"[".repeat(3000)}"MACRO_UNBALANCED"`;
+  const unbalancedOut = redactMotionText(unbalanced, 50_000);
+  expect(unbalancedOut).not.toContain("MACRO_UNBALANCED");
+  expect(redactMotionText(unbalancedOut, 50_000)).toBe(unbalancedOut);
 
   const animations = inferTextAnimations([
     { selector: "#t", atMs: 0, text: "Authorization: Bearer sk-live-SECRET123" },

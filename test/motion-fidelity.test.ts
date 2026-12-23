@@ -695,8 +695,10 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
     const styles: Record<string, string> = {
       "background-image": 'url("http:user:pass@host.test/a?token=SECRET")',
       "box-shadow": `0 0 1px ${String.raw`\/user:pass@host.test/b?token=SECRET`}`,
-      color: `{"token":["${long1}"]}`,
-      filter: `{"password":{"value":"${long2}"}}`,
+      color: `{"token":${"[".repeat(10)}"${long1}"${"]".repeat(10)}}`,
+      filter: `{"password":${"{".repeat(10)}"${long2}"${"}".repeat(10)}}`,
+      "border-radius": `{"token":[{"a":"}]MIXED_CONTAINER_ONE","b":['[}MIXED_CONTAINER_TWO']}]}`,
+      "outline-color": `{"password":${"[".repeat(1000)}"UNBALANCED_CONTAINER"`,
     };
     const attrs: Record<string, string> = {
       class: String.raw`/\user:pass@host.test/c?token=SECRET`,
@@ -717,6 +719,9 @@ describe("INTERACTION_SNAPSHOT_SNIPPET redaction and bounds", () => {
         "NEST_TAIL",
         "ZZZZZZZZZZ",
         "QQQQQQQQQQ",
+        "MIXED_CONTAINER_ONE",
+        "MIXED_CONTAINER_TWO",
+        "UNBALANCED_CONTAINER",
       ]) {
         expect(blob, secret).not.toContain(secret);
       }
@@ -958,10 +963,16 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
         getPropertyValue: (prop: string) => {
           const suffix = g.scrollY > 0 ? "b" : "a";
           if (prop === "color") {
-            return `{"token":["${"Z".repeat(220)}TAIL_SECRET"],"v":"${suffix}"}`;
+            return `{"token":${"[".repeat(10)}"${"Z".repeat(220)}TAIL_SECRET"${"]".repeat(10)},"v":"${suffix}"}`;
           }
           if (prop === "filter") {
-            return `{"password":{"value":"${"W".repeat(220)}W_TAIL"},"v":"${suffix}"}`;
+            return `{"password":${"{".repeat(10)}"${"W".repeat(220)}W_TAIL"${"}".repeat(10)},"v":"${suffix}"}`;
+          }
+          if (prop === "clip-path") {
+            return `{"token":[{"a":"}]MIXED_SWEEP_ONE","b":['[}MIXED_SWEEP_TWO']}],"v":"${suffix}"}`;
+          }
+          if (prop === "box-shadow") {
+            return `{"password":${"[".repeat(1000)}"UNBALANCED_SWEEP","v":"${suffix}"}`;
           }
           return "";
         },
@@ -980,10 +991,15 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
       }
       expect(values.length).toBeGreaterThan(0);
       const rawBlob = JSON.stringify(raw);
-      expect(rawBlob).not.toMatch(/Z{20}|TAIL_SECRET|W{20}|W_TAIL/);
+      expect(rawBlob).not.toMatch(
+        /Z{20}|TAIL_SECRET|W{20}|W_TAIL|MIXED_SWEEP_|UNBALANCED_SWEEP/,
+      );
       expect(values.every((v) => v.length <= 160)).toBe(true);
       expect(values.some((v) => v.includes('"token":[redacted]'))).toBe(true);
       expect(values.some((v) => v.includes('"password":[redacted]'))).toBe(true);
+      expect(values.some((v) => v.includes("MIXED_SWEEP") || v.includes("UNBALANCED_SWEEP"))).toBe(
+        false,
+      );
 
       const sweep = sanitizeAlignedSweep({
         maxScrollPx: 100,
@@ -1000,12 +1016,20 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
               {
                 property: "color",
                 samples: [
-                  { y: 0, value: '{"token":["' + "Q".repeat(220) + 'SANITIZE_TAIL"]}' },
-                  { y: 1, value: '{"password":{"value":"' + "R".repeat(220) + 'NEST_OBJ_TAIL"}}' },
+                  { y: 0, value: '{"token":' + "[".repeat(10) + '"' + "Q".repeat(220) + 'SANITIZE_TAIL"' + "]".repeat(10) + "}" },
+                  { y: 1, value: '{"password":' + "{".repeat(10) + '"' + "R".repeat(220) + 'NEST_OBJ_TAIL"' + "}".repeat(10) + "}" },
                   { y: 2, value: 'url("http:user:pass@host.test/b?token=SECRET")' },
                   {
                     y: 3,
                     value: String.raw`url("\/user:pass@host.test/m?token=SECRET")`,
+                  },
+                  {
+                    y: 4,
+                    value: `{"password":[{"a":"}]MIXED_SANITIZE_ONE","b":['[}MIXED_SANITIZE_TWO']}]}`,
+                  },
+                  {
+                    y: 5,
+                    value: `{"token":${"[".repeat(1500)}"UNBALANCED_SANITIZE"`,
                   },
                 ],
               },
@@ -1020,7 +1044,7 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
       expect(sweep.tracks[0]!.selector).toContain("host.test/a");
       const cleanedBlob = JSON.stringify(sweep);
       expect(cleanedBlob).not.toMatch(
-        /SECRETPW|SANITIZE_TAIL|NEST_OBJ_TAIL|Q{20}|R{20}|token=SECRET|user:pass/,
+        /SECRETPW|SANITIZE_TAIL|NEST_OBJ_TAIL|MIXED_SANITIZE_|UNBALANCED_SANITIZE|Q{20}|R{20}|token=SECRET|user:pass/,
       );
       for (const channel of sweep.tracks[0]!.channels) {
         for (const sample of channel.samples) expect(sample.value.length).toBeLessThanOrEqual(160);
@@ -1031,6 +1055,11 @@ describe("ALIGNED_SWEEP_SNIPPET redaction and bounds", () => {
       expect(cleanedValues[2]).toBe('url("http://host.test/b")');
       expect(cleanedValues[3]).toContain("host.test/m");
       expect(cleanedValues[3]).not.toContain("token=SECRET");
+      expect(cleanedValues[4]).toBe('{"password":[redacted]}');
+      expect(cleanedValues[5]).toContain("[redacted]");
+      expect(cleanedValues[5]).not.toContain("UNBALANCED");
+      const resanitized = sanitizeAlignedSweep(sweep);
+      expect(JSON.stringify(resanitized)).toBe(JSON.stringify(sweep));
     } finally {
       if (saved.document === undefined) delete g.document;
       else g.document = saved.document;

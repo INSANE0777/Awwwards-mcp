@@ -921,28 +921,16 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
     const BASIC_RE =
       /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
-    const secretStringSource = "\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'";
-    let secretContainerSource = "";
-    for (let secretDepth = 0; secretDepth < 4; secretDepth++) {
-      const secretBody =
-        "(?:[^\\[\\]{}\"']|" +
-        secretStringSource +
-        (secretContainerSource ? "|" + secretContainerSource : "") +
-        ")*";
-      secretContainerSource = "(?:\\{" + secretBody + "\\}|\\[" + secretBody + "\\])";
-    }
-    const secretValueSource =
-      "(?:\\[redacted\\]|" + secretStringSource + "|" + secretContainerSource + "|[^\\s,;}\\]<>\"']+)";
-    const SECRET_PROSE_RE = new RegExp(
+    const SECRET_PROSE_PREFIX_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s+(?:is|are|was|were)\\s+)(" + secretValueSource + ")",
+        ")\\2(\\s+(?:is|are|was|were)\\s+)",
       "gi",
     );
-    const SECRET_KV_RE = new RegExp(
+    const SECRET_KV_PREFIX_RE = new RegExp(
       "(^|[^A-Za-z0-9_$])([\"']?)(" +
         SECRET_KEY_SOURCE +
-        ")\\2(\\s*[:=]\\s*)(" + secretValueSource + ")",
+        ")\\2(\\s*[:=]\\s*)",
       "gi",
     );
 
@@ -958,6 +946,81 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
       let end = value.length;
       while (end > 0 && /[.,:;!?]/.test(value.charAt(end - 1))) end--;
       return "[redacted]" + value.slice(end);
+    }
+
+    function scanSecretValueLocal(input: string, start: number): number {
+      const len = input.length;
+      const first = input.charAt(start);
+      if (first === '"' || first === "'") {
+        let i = start + 1;
+        let escaped = false;
+        while (i < len) {
+          const c = input.charAt(i);
+          if (escaped) escaped = false;
+          else if (c === "\\") escaped = true;
+          else if (c === first) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        return i;
+      }
+      if (first === "{" || first === "[") {
+        let depth = 0;
+        let quote = "";
+        let escaped = false;
+        let i = start;
+        while (i < len) {
+          const c = input.charAt(i);
+          if (quote) {
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === quote) quote = "";
+            i++;
+            continue;
+          }
+          if (c === '"' || c === "'" || c === "`") {
+            quote = c;
+            i++;
+            continue;
+          }
+          if (c === "{" || c === "[") depth++;
+          else if (c === "}" || c === "]") {
+            depth--;
+            if (depth <= 0) {
+              i++;
+              break;
+            }
+          }
+          i++;
+        }
+        return i;
+      }
+      let end = start;
+      while (end < len && !/[\s,;}\]<>"']/.test(input.charAt(end))) end++;
+      return end;
+    }
+
+    function redactSecretAssignmentsLocal(input: string, re: RegExp): string {
+      let out = "";
+      let cursor = 0;
+      re.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(input)) !== null) {
+        const prefixEnd = match.index + match[0].length;
+        if (prefixEnd >= input.length) {
+          re.lastIndex = prefixEnd + 1;
+          continue;
+        }
+        const valueEnd = Math.max(prefixEnd + 1, scanSecretValueLocal(input, prefixEnd));
+        out +=
+          input.slice(cursor, prefixEnd) +
+          redactSecretValueTokenLocal(input.slice(prefixEnd, valueEnd));
+        cursor = valueEnd;
+        re.lastIndex = valueEnd;
+      }
+      return out + input.slice(cursor);
     }
 
     function scrubSecretPatternsLocal(value: string): string {
@@ -978,20 +1041,10 @@ const MACRO_SAMPLER_INIT = function macroSamplerInit(arg: {
         });
       } catch {}
       try {
-        text = text.replace(
-          SECRET_PROSE_RE,
-          function (_m: string, prefix: string, quote: string, k: string, sep: string, v: string) {
-            return prefix + quote + k + quote + sep + redactSecretValueTokenLocal(v);
-          },
-        );
+        text = redactSecretAssignmentsLocal(text, SECRET_PROSE_PREFIX_RE);
       } catch {}
       try {
-        text = text.replace(
-          SECRET_KV_RE,
-          function (_m: string, prefix: string, quote: string, k: string, sep: string, v: string) {
-            return prefix + quote + k + quote + sep + redactSecretValueTokenLocal(v);
-          },
-        );
+        text = redactSecretAssignmentsLocal(text, SECRET_KV_PREFIX_RE);
       } catch {}
       return text;
     }

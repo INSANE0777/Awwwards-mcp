@@ -130,6 +130,43 @@ describe("motion evidence redaction", () => {
     }
   });
 
+  it("redacts 5/6/10-level nested containers, quoted delimiters and unbalanced deep input idempotently", () => {
+    for (const depth of [5, 6, 10]) {
+      for (const open of ["[", "{"]) {
+        const close = open === "[" ? "]" : "}";
+        const secret = `DEEP_SECRET_${depth}_${open === "[" ? "ARR" : "OBJ"}`;
+        const value = open.repeat(depth) + `"${secret}"` + close.repeat(depth);
+        const input = `{"password":${value}}`;
+        const out = redactMotionText(input, 20_000);
+        expect(out, input).not.toContain(secret);
+        expect(out, input).toContain("[redacted]");
+        expect(redactMotionText(out, 20_000), out).toBe(out);
+        const style = redactMotionStyle(`color: ${input}`, 20_000);
+        expect(style, input).not.toContain(secret);
+        expect(style, input).toContain("[redacted]");
+        expect(redactMotionStyle(style, 20_000), style).toBe(style);
+        const label = redactMotionLabel(input, 20_000);
+        expect(label, input).not.toContain(secret);
+      }
+    }
+
+    const mixedQuoted = `{"password":[{"a":"}]MIXED_SECRET_ONE","b":['[}MIXED_SECRET_TWO']}]}`;
+    const mixedOut = redactMotionText(`pre ${mixedQuoted} post`, 20_000);
+    expect(mixedOut).not.toMatch(/MIXED_SECRET_ONE|MIXED_SECRET_TWO/);
+    expect(mixedOut).toContain("[redacted]");
+    expect(redactMotionText(mixedOut, 20_000)).toBe(mixedOut);
+
+    const unbalancedArray = `{"password":${"[".repeat(5000)}"UNBALANCED_SECRET_A"`;
+    const unbalancedObject = `{"token":${'{"a":"x"'.repeat(2000)}"UNBALANCED_SECRET_B"`;
+    for (const input of [unbalancedArray, unbalancedObject]) {
+      const started = Date.now();
+      const out = redactMotionText(input, 50_000);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(out, input).not.toContain("UNBALANCED_SECRET");
+      expect(redactMotionText(out, 50_000), out).toBe(out);
+    }
+  });
+
   it("redacts full strings before clipping at a boundary that would split userinfo", () => {
     const user = "u".repeat(80);
     const pass = "p".repeat(80);

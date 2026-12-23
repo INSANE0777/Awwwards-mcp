@@ -12,6 +12,7 @@ import {
   compactScrollCensus,
   compactHoverCensus,
   fidelityEvidenceLine,
+  motionFidelityEvidenceLine,
 } from "../src/verify-build.js";
 import type { BandRow, MotionCensusInput, DomDiffResult } from "../src/verify-build.js";
 import type { FidelityResult } from "../src/fidelity.js";
@@ -1495,6 +1496,45 @@ describe("verifyBuild orchestrator", () => {
       expect(line).not.toMatch(/user:pass|SECRET|NEST_TAIL|ZZZZZZZZZZ|token=/);
     });
 
+    it("redacts deep nested containers, quoted delimiters and unbalanced input across evidence lines", async () => {
+      const payloads: string[] = [];
+      for (const depth of [5, 6, 10]) {
+        payloads.push(
+          `{"password":${"[".repeat(depth)}"DEEP_ARR_${depth}"${"]".repeat(depth)}}`,
+          `{"token":${"{".repeat(depth)}"DEEP_OBJ_${depth}"${"}".repeat(depth)}}`,
+        );
+      }
+      payloads.push(`{"password":[{"a":"}]MIXED_ONE","b":['[}MIXED_TWO']}]}`);
+      payloads.push(`{"password":${"[".repeat(4000)}"UNBALANCED_DEEP"`);
+      const error = `failed ${payloads.join(" ")}`;
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error,
+      });
+      expect(line).not.toMatch(/DEEP_ARR_|DEEP_OBJ_|MIXED_|UNBALANCED_DEEP/);
+
+      const raw = {
+        ...fakeFidelity(),
+        status: "comparable",
+        limitations: [payloads.join(" ")],
+        error,
+      };
+      const run = () =>
+        verifyBuild({
+          ...common,
+          fidelity: true,
+          fidelityFn: async () => raw as unknown as FidelityResult,
+          ...offlineEvidence,
+        });
+      const first = await run();
+      const second = await run();
+      expect("error" in first).toBe(false);
+      if ("error" in first) return;
+      expect(JSON.stringify(first)).not.toMatch(/DEEP_ARR_|DEEP_OBJ_|MIXED_|UNBALANCED_DEEP/);
+      expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    });
+
     it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
       const controller = new AbortController();
       let seen: AbortSignal | undefined;
@@ -2135,6 +2175,42 @@ describe("verifyBuild orchestrator", () => {
       expect(mf.deltas[0]!.detail).toContain("[redacted]");
       expect(mf.limitations[0]).toContain("[redacted]");
       expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|MF_NEST_TAIL|token=/);
+
+      const payloads: string[] = [];
+      for (const depth of [5, 6, 10]) {
+        payloads.push(
+          `{"password":${"[".repeat(depth)}"MF_DEEP_ARR_${depth}"${"]".repeat(depth)}}`,
+          `{"token":${"{".repeat(depth)}"MF_DEEP_OBJ_${depth}"${"}".repeat(depth)}}`,
+        );
+      }
+      payloads.push(`{"password":[{"a":"}]MF_MIXED_ONE","b":['[}MF_MIXED_TWO']}]}`);
+      payloads.push(`{"password":${"[".repeat(4000)}"MF_UNBALANCED_DEEP"`);
+      const deepError = `failed ${payloads.join(" ")}`;
+      const mfLine = motionFidelityEvidenceLine({
+        ...fakeMotionFidelity(),
+        status: "inconclusive",
+        error: deepError,
+      });
+      expect(mfLine).not.toMatch(/MF_DEEP_|MF_MIXED_|MF_UNBALANCED_DEEP/);
+      const mfRaw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        limitations: [payloads.join(" ")],
+        error: deepError,
+      };
+      const mfRun = () =>
+        verifyBuild({
+          ...common,
+          motionFidelity: true,
+          motionFidelityFn: async () => mfRaw as unknown as MotionFidelityResult,
+          ...offlineEvidence,
+        });
+      const mfFirst = await mfRun();
+      const mfSecond = await mfRun();
+      expect("error" in mfFirst).toBe(false);
+      if ("error" in mfFirst) return;
+      expect(JSON.stringify(mfFirst)).not.toMatch(/MF_DEEP_|MF_MIXED_|MF_UNBALANCED_DEEP/);
+      expect(JSON.stringify(mfFirst)).toBe(JSON.stringify(mfSecond));
     });
 
     it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {
