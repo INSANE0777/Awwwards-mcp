@@ -113,6 +113,46 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   expect(code).not.toContain('trigger: "#hero .card"');
 });
 
+it("keeps distinct evidence tracks on the same selector as separate triggers", () => {
+  const selector = "#hero .card";
+  const record = (durationMs: number, property: string, from: string, to: string) => ({
+    selector,
+    tag: "div",
+    animationName: null,
+    keyframes: [
+      { offset: 0, easing: "linear", props: { [property]: from } },
+      { offset: 1, easing: "linear", props: { [property]: to } },
+    ],
+    timing: { durationMs, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "linear" },
+    timeline: "document",
+    timelineRange: null,
+    pseudoElement: null,
+    playState: "running",
+  });
+  const graph = buildMotionEvidenceGraph({
+    runtime: {
+      waapi: [record(300, "opacity", "0", "1"), record(900, "transform", "translateX(0px)", "translateX(100px)")],
+      gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+      opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+    },
+  }).graph;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence: graph });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const triggers = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)].filter(
+    (t) => t.selector === selector,
+  );
+  expect(triggers).toHaveLength(2);
+  const opacity = triggers.find((t) => t.channels?.some((c) => c.property === "opacity"))!;
+  const transform = triggers.find((t) => t.channels?.some((c) => c.property === "transform.x"))!;
+  expect(opacity).toBeTruthy();
+  expect(transform).toBeTruthy();
+  expect(opacity.durationMs).toBe(300);
+  expect(transform.durationMs).toBe(900);
+  expect(opacity.channels?.find((c) => c.property === "opacity")?.keyframes.map((k) => k.value)).toEqual(["0", "1"]);
+  expect(transform.channels?.find((c) => c.property === "transform.x")?.keyframes.map((k) => k.value)).toEqual([0, 100]);
+});
+
 it("preserves measured pin/scrub and non-zero range when merging with observed/census", () => {
   const raw = scrollRaw();
   raw.tracks[0]!.pin = true;

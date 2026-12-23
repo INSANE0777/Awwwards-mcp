@@ -702,8 +702,16 @@ const structuralOwner = (selector: string, sectionCount: number): number => {
 const sectionId = (section: RebuildSection, i: number): string =>
   section.id || section.className || `section-${i + 1}`;
 
-const pushTrigger = (list: MotionTrigger[], trigger: MotionTrigger): void => {
+const pushTrigger = (
+  list: MotionTrigger[],
+  trigger: MotionTrigger,
+  allowSameRange = false,
+): void => {
   if (list.length >= MAX_SECTION_TRIGGERS) return;
+  if (allowSameRange) {
+    list.push(trigger);
+    return;
+  }
   const key = `${trigger.selector}|${trigger.start}|${trigger.end}`;
   const found = list.find((t) => `${t.selector}|${t.start}|${t.end}` === key);
   if (!found) {
@@ -764,9 +772,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     animatedSeen.add(`${section.id}::${selector}`);
     section.animatedSelectors.push(selector);
   };
-  const add = (index: number, trigger: MotionTrigger) => {
+  const add = (index: number, trigger: MotionTrigger, allowSameRange = false) => {
     if (index === -1) {
-      pushTrigger(pageTriggers, trigger);
+      pushTrigger(pageTriggers, trigger, allowSameRange);
       if (pageAnimatedSelectors.length < MAX_SELECTORS && !pageAnimatedSeen.has(trigger.selector)) {
         pageAnimatedSeen.add(trigger.selector);
         pageAnimatedSelectors.push(trigger.selector);
@@ -775,7 +783,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     }
     const section = result[index];
     if (!section) return;
-    pushTrigger(section.triggers, trigger);
+    pushTrigger(section.triggers, trigger, allowSameRange);
     addAnimated(section, trigger.selector);
   };
 
@@ -1001,6 +1009,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         candidates.push({ trigger: null, track });
       }
 
+      const evidenceOwners = new WeakMap<MotionTrigger, string>();
       for (const candidate of candidates) {
         try {
           const trigger = candidate.trigger;
@@ -1086,7 +1095,16 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           const list = index === -1 ? pageTriggers : result[index]?.triggers;
           if (!list) continue;
           const matches = list.filter((t) => t.selector === selector);
-          if (matches.length === 0) {
+          const evidenceIdentity =
+            track && typeof track.id === "string" && track.id
+              ? `track:${track.id}`
+              : trigger && typeof trigger.id === "string" && trigger.id
+                ? `trigger:${trigger.id}`
+                : `candidate:${candidates.indexOf(candidate)}`;
+          const base =
+            matches.find((m) => evidenceOwners.get(m) === evidenceIdentity) ??
+            matches.find((m) => !evidenceOwners.has(m));
+          if (!base) {
             const next: MotionTrigger = {
               selector,
               start: range?.startPx ?? null,
@@ -1115,12 +1133,17 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
               ...(candConfidence !== undefined ? { confidence: candConfidence } : {}),
               gaps: candGaps,
             };
-            add(index, next);
+            add(index, next, true);
+            evidenceOwners.set(next, evidenceIdentity);
             continue;
           }
-
-          const base = matches[0]!;
-          const existingRanges = matches.filter(
+          evidenceOwners.set(base, evidenceIdentity);
+          // Merge legacy duplicates for this selector, but keep other distinct
+          // evidence tracks on the same element as separate MotionTriggers.
+          const relatedMatches = matches.filter(
+            (m) => m === base || !evidenceOwners.has(m) || evidenceOwners.get(m) === evidenceIdentity,
+          );
+          const existingRanges = relatedMatches.filter(
             (m) => typeof m.start === "number" && typeof m.end === "number",
           );
           const existingNonZeroMatch = existingRanges.find(
@@ -1128,9 +1151,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           );
           const existingMeasuredRange = existingNonZeroMatch ?? existingRanges[0] ?? null;
           const existingStart =
-            existingMeasuredRange?.start ?? matches.find((m) => m.start !== null)?.start ?? null;
+            existingMeasuredRange?.start ?? relatedMatches.find((m) => m.start !== null)?.start ?? null;
           const existingEnd =
-            existingMeasuredRange?.end ?? matches.find((m) => m.end !== null)?.end ?? null;
+            existingMeasuredRange?.end ?? relatedMatches.find((m) => m.end !== null)?.end ?? null;
           const existingNonZero =
             typeof existingStart === "number" &&
             typeof existingEnd === "number" &&
@@ -1146,15 +1169,15 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
             finalStart = candStart ?? existingStart;
             finalEnd = candEnd ?? existingEnd;
           }
-          const finalScrub = base.scrub || matches.some((m) => m.scrub) || candScrub;
-          const finalPin = base.pin || matches.some((m) => m.pin) || candPin;
-          const existingDuration = matches.find((m) => m.durationMs !== null)?.durationMs ?? null;
+          const finalScrub = base.scrub || relatedMatches.some((m) => m.scrub) || candScrub;
+          const finalPin = base.pin || relatedMatches.some((m) => m.pin) || candPin;
+          const existingDuration = relatedMatches.find((m) => m.durationMs !== null)?.durationMs ?? null;
           const finalDuration = candDuration !== null ? candDuration : existingDuration;
-          const existingEase = matches.find((m) => m.ease !== null)?.ease ?? null;
+          const existingEase = relatedMatches.find((m) => m.ease !== null)?.ease ?? null;
           const finalEase = candEase ?? existingEase;
-          const existingKeyframes = matches.find((m) => Array.isArray(m.keyframes))?.keyframes;
+          const existingKeyframes = relatedMatches.find((m) => Array.isArray(m.keyframes))?.keyframes;
           const finalKeyframes = keyframes.length > 0 ? keyframes : existingKeyframes;
-          const existingProps = matches.find((m) => Array.isArray(m.props))?.props;
+          const existingProps = relatedMatches.find((m) => Array.isArray(m.props))?.props;
           const finalProps = props.length > 0 ? props : existingProps;
 
           base.start = finalStart;
@@ -1198,7 +1221,8 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           if (candConfidence !== undefined) base.confidence = candConfidence;
           base.gaps = mergeGapLists(base.gaps, candGaps);
 
-          for (const duplicate of matches.slice(1)) {
+          for (const duplicate of relatedMatches) {
+            if (duplicate === base) continue;
             const at = list.indexOf(duplicate);
             if (at !== -1) list.splice(at, 1);
           }

@@ -1346,6 +1346,11 @@ export function synthesizeTimelineGroupCode(
           : null,
     };
   };
+  const hasExplicitScrollTrigger = candidates.some(
+    (candidate) =>
+      typeof candidate.trigger.scrollTriggerSelector === "string" &&
+      candidate.trigger.scrollTriggerSelector.trim().length > 0,
+  );
   const scrollConfigSignature = (trigger: SynthesizeTriggerInput): string => {
     const scrub =
       trigger.motionKind === "scrub" ? true : trigger.motionKind === "enter" ? false : trigger.scrub === true;
@@ -1362,10 +1367,9 @@ export function synthesizeTimelineGroupCode(
       end: clampScrollSig(trigger.end),
       scrollMode: trigger.scrollMode === "element" ? "element" : "document",
       scrollRoot: scrollRootOf(trigger),
-      scrollTrigger:
-        typeof trigger.scrollTriggerSelector === "string"
-          ? trigger.scrollTriggerSelector.trim()
-          : "",
+      // When a parent owner is explicit, compare resolved owners so a pinned
+      // parent track and its child tracks stay in one shared timeline.
+      scrollTrigger: hasExplicitScrollTrigger ? scrollTriggerSelectorOf(trigger) : "",
     });
   };
   const sharedConfig = scrollConfigSignature(candidates[0]!.trigger);
