@@ -50,9 +50,9 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
         endPx: 900,
         scrollMode: "document",
         pin: true,
-        pinSpacingPx: null,
+        pinSpacingPx: 500,
         scrub: true,
-        snap: null,
+        snap: { points: [0, 0.5, 1], direction: "directional", delayMs: 50 },
       },
       timing: {
         durationMs: 600,
@@ -73,7 +73,15 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
       trackIds: ["trk-1"],
       mechanism: "gsap-scrolltrigger",
       kind: "scroll-enter",
-      range: null,
+      range: {
+        startPx: 300,
+        endPx: 700,
+        scrollMode: "document",
+        pin: false,
+        pinSpacingPx: null,
+        scrub: false,
+        snap: null,
+      },
       timing: {
         durationMs: 123,
         delayMs: 0,
@@ -129,9 +137,110 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   const trigger = matching[0]!;
   expect(trigger.pin).toBe(true);
   expect(trigger.scrollTriggerSelector).toBe("#hero");
+  expect(trigger.snap?.points).toEqual([0, 0.5, 1]);
+  expect(trigger.pinSpacingPx).toBe(500);
   const code = synthesizeTimelineCode(trigger)!;
   expect(code).toContain('trigger: "#hero"');
   expect(code).not.toContain('trigger: "#hero .card"');
+});
+
+it("keeps distinct ScrollTriggers sharing a track id separate", () => {
+  const timing = (durationMs: number, ease: string) => ({
+    durationMs,
+    delayMs: 0,
+    staggerMs: null,
+    iterations: 1,
+    direction: "normal",
+    fill: "both",
+    easing: { raw: ease, normalized: ease, source: "exact", fitError: 0 },
+  });
+  const evidence = {
+    version: 1,
+    scenes: [],
+    triggers: [{
+      id: "trg-a",
+      sceneId: "scene-1",
+      selector: "#hero",
+      trackIds: ["trk-shared"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-scrub",
+      range: {
+        startPx: 100,
+        endPx: 900,
+        scrollMode: "document",
+        pin: true,
+        pinSpacingPx: 500,
+        scrub: true,
+        snap: { points: [0, 1], direction: null, delayMs: null },
+      },
+      timing: timing(600, "power2.out"),
+      timelineId: "tl-a",
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }, {
+      id: "trg-b",
+      sceneId: "scene-2",
+      selector: "#other",
+      trackIds: ["trk-shared"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-enter",
+      range: {
+        startPx: 200,
+        endPx: 600,
+        scrollMode: "document",
+        pin: false,
+        pinSpacingPx: null,
+        scrub: false,
+        snap: null,
+      },
+      timing: timing(400, "power1.out"),
+      timelineId: "tl-b",
+      provenance: "gsap-registry",
+      confidence: 0.9,
+      gaps: [],
+    }],
+    tracks: [{
+      id: "trk-shared",
+      selector: "#hero .card",
+      channels: [{
+        property: "opacity",
+        keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+        provenance: "gsap-registry",
+        confidence: 0.95,
+        gaps: [],
+      }],
+      timing: timing(600, "power2.out"),
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    timelines: [],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  } as any;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const first = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)].find(
+    (t) => t.selector === "#hero .card",
+  )!;
+  expect(first).toBeTruthy();
+  expect(first.start).toBe(100);
+  expect(first.end).toBe(900);
+  expect(first.timelineId).toBe("tl-a");
+  expect(first.scrollTriggerSelector).toBe("#hero");
+  const second = manifest.pageTriggers.find((t) => t.selector === "#other")!;
+  expect(second).toBeTruthy();
+  expect(second.start).toBe(200);
+  expect(second.end).toBe(600);
+  expect(second.timelineId).toBe("tl-b");
+  expect(second.scrollTriggerSelector).toBeUndefined();
 });
 
 it("keeps distinct evidence tracks on the same selector as separate triggers", () => {
