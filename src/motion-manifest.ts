@@ -1008,11 +1008,6 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       };
       const triggerParentRank = (trigger: MotionTriggerEvidence): number => {
         let score = 0;
-        // timelines[].triggerIds names the primary owner trigger; it must claim
-        // its track and header position before sibling/child triggers.
-        if (typeof trigger.id === "string" && primaryTimelineTriggerIds.has(trigger.id)) {
-          score += 40;
-        }
         const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
         if (trackIds.length > 1) score += 4;
         if (
@@ -1041,8 +1036,20 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       // A GSAP parent ScrollTrigger targeting child tracks must claim shared
       // tracks before child/scroll triggers so parent range/snap stay attached.
       const orderedTriggers = validTriggers
-        .map((trigger, index) => ({ trigger, index, score: triggerParentRank(trigger) }))
-        .sort((a, b) => b.score - a.score || a.index - b.index)
+        .map((trigger, index) => ({
+          trigger,
+          index,
+          score: triggerParentRank(trigger),
+          timelineId: typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "",
+        }))
+        .sort((a, b) => {
+          if (a.timelineId && a.timelineId === b.timelineId) {
+            const aPrimary = primaryTimelineTriggerIds.has(a.trigger.id);
+            const bPrimary = primaryTimelineTriggerIds.has(b.trigger.id);
+            if (aPrimary !== bPrimary) return aPrimary ? -1 : 1;
+          }
+          return b.score - a.score || a.index - b.index;
+        })
         .map((entry) => entry.trigger);
       const timelineParentSelector = new Map<string, string>();
       // evidence.timelines[].triggerIds names the primary owner trigger first
