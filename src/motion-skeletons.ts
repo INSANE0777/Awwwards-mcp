@@ -43,6 +43,7 @@ const triggerLiteral = (t: MotionTrigger): string =>
     ease: t.ease,
     ...(t.scrollMode ? { scrollMode: t.scrollMode } : {}),
     ...(t.scrollRoot ? { scrollRoot: t.scrollRoot } : {}),
+    ...(t.scrollTriggerSelector ? { scrollTriggerSelector: t.scrollTriggerSelector } : {}),
   });
 
 const triggerListOf = (triggers: MotionTrigger[]): string =>
@@ -68,6 +69,9 @@ const remapNextTrigger = (trigger: MotionTrigger, remap: (selector: string) => s
   ...trigger,
   selector: remap(trigger.selector),
   ...(trigger.scrollRoot ? { scrollRoot: remap(trigger.scrollRoot) } : {}),
+  ...(trigger.scrollTriggerSelector
+    ? { scrollTriggerSelector: remap(trigger.scrollTriggerSelector) }
+    : {}),
 });
 
 export interface NextMotionSkeletonOptions {
@@ -258,6 +262,9 @@ const remapMotionManifest = (
     ...trigger,
     selector: remap(trigger.selector),
     ...(trigger.scrollRoot ? { scrollRoot: remap(trigger.scrollRoot) } : {}),
+    ...(trigger.scrollTriggerSelector
+      ? { scrollTriggerSelector: remap(trigger.scrollTriggerSelector) }
+      : {}),
   });
   const evidence = manifest.evidence
     ? {

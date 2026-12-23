@@ -38,6 +38,8 @@ export interface MotionTrigger {
   staggerGroup?: string;
   scrollMode?: "document" | "element";
   scrollRoot?: string;
+  /** Parent ScrollTrigger owner when the tween target selector differs (e.g. pinned parent with child tracks). */
+  scrollTriggerSelector?: string;
   channels?: MotionPropertyChannel[];
   mechanism?: MotionMechanism;
   timelineId?: string;
@@ -1007,6 +1009,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           const rawSelector = track?.selector ?? trigger?.selector;
           const selector = manifestLabel(rawSelector);
           if (!selector) continue;
+          const triggerSelector = trigger?.selector ? manifestLabel(trigger.selector) : "";
+          const scrollTriggerSelector =
+            triggerSelector && triggerSelector !== selector ? triggerSelector : "";
           const range = trigger?.range ?? null;
           const channels =
             track && Array.isArray(track.channels)
@@ -1096,6 +1101,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
               ...(candStaggerGroup ? { staggerGroup: candStaggerGroup } : {}),
               ...(candScrollMode ? { scrollMode: candScrollMode } : {}),
               ...(candScrollMode === "element" && candScrollRoot ? { scrollRoot: candScrollRoot } : {}),
+              ...(scrollTriggerSelector ? { scrollTriggerSelector } : {}),
               ...(track ? { channels } : {}),
               ...(candMechanism ? { mechanism: candMechanism } : {}),
               ...(candTimelineId ? { timelineId: manifestLabel(candTimelineId, MAX_OBSERVED_VALUE_CHARS) } : {}),
@@ -1168,6 +1174,8 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
             base.scrollMode = "document";
             delete base.scrollRoot;
           }
+          if (scrollTriggerSelector) base.scrollTriggerSelector = scrollTriggerSelector;
+          else if (triggerSelector === selector) delete base.scrollTriggerSelector;
           if (
             track &&
             (channels.length > 0 ||

@@ -138,8 +138,15 @@ const buildEvidenceStubData = (
       gapSeen.add(gap);
       mergedGaps.push(gap as MotionGapCode);
     }
+    const triggerSelector =
+      trigger && typeof trigger.selector === "string" && trigger.selector.trim()
+        ? trigger.selector.trim()
+        : "";
     const row: EvidenceRow = {
       selector: track.selector,
+      ...(triggerSelector && triggerSelector !== track.selector.trim()
+        ? { scrollTriggerSelector: triggerSelector }
+        : {}),
       start: range?.startPx ?? null,
       end: range?.endPx ?? null,
       scrub,

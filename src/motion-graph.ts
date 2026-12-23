@@ -384,6 +384,7 @@ interface BuildState {
   tracks: MotionTrackEvidence[];
   triggers: MotionTriggerEvidence[];
   trackBySelector: Map<string, MotionTrackEvidence>;
+  trackByKey: Map<string, MotionTrackEvidence>;
   triggerBySelector: Map<string, MotionTriggerEvidence>;
   limitations: string[];
   conflictKeys: Set<string>;
@@ -406,12 +407,22 @@ function noteConflict(
   );
 }
 
-function upsertTrack(state: BuildState, candidate: MotionTrackEvidence): MotionTrackEvidence {
-  const existing = state.trackBySelector.get(candidate.selector);
+function upsertTrack(
+  state: BuildState,
+  candidate: MotionTrackEvidence,
+  mergeKey: string = candidate.selector,
+): MotionTrackEvidence {
+  const existing = state.trackByKey.get(mergeKey);
   if (!existing) {
     state.tracks.push(candidate);
-    state.trackBySelector.set(candidate.selector, candidate);
+    state.trackByKey.set(mergeKey, candidate);
+    if (!state.trackBySelector.has(candidate.selector)) {
+      state.trackBySelector.set(candidate.selector, candidate);
+    }
     return candidate;
+  }
+  if (!state.trackBySelector.has(existing.selector)) {
+    state.trackBySelector.set(existing.selector, existing);
   }
   const candRank = PRIORITY[candidate.provenance] ?? 0;
   const existRank = PRIORITY[existing.provenance] ?? 0;
@@ -763,6 +774,7 @@ function waapiMechanism(record: RawWaapiRecord): MotionMechanism {
 function mapRuntimeWaapi(
   state: BuildState,
   record: RawWaapiRecord,
+  recordIndex: number,
   runtimeScene: { triggerIds: string[]; trackIds: string[] },
 ): void {
   if (!isObject(record)) return;
@@ -799,7 +811,13 @@ function mapRuntimeWaapi(
   for (const [property, samples] of propertySamples) {
     channels.push(...channelsFromPropertySamples(property, samples, "runtime-api", 1, []));
   }
-  channels.splice(MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack);
+  if (channels.length > MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack) {
+    channels.splice(
+      0,
+      channels.length,
+      ...sampleEndpointPreserving(channels, MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack),
+    );
+  }
 
   const rawTiming: Record<string, unknown> = isObject(record.timing) ? record.timing : {};
   let effectiveEasingRaw: unknown = rawTiming.easing;
@@ -848,7 +866,10 @@ function mapRuntimeWaapi(
     confidence: 1,
     gaps: gaps.slice(),
   };
-  const mergedTrack = upsertTrack(state, track);
+  // Distinct WAAPI animations on one element carry their own timing and
+  // keyframes; keep one track per recorded animation instead of merging by
+  // selector alone.
+  const mergedTrack = upsertTrack(state, track, `waapi:${recordIndex}`);
   runtimeScene.trackIds.push(mergedTrack.id);
 
   const trigger: MotionTriggerEvidence = {
@@ -1371,6 +1392,7 @@ function mapRuntimeGsap(
         };
         state.tracks.push(track);
         state.trackBySelector.set(track.selector, track);
+        state.trackByKey.set(track.selector, track);
         runtimeScene.trackIds.push(track.id);
       } else {
         track.staggerGroup = group.id;
@@ -1608,6 +1630,7 @@ export function buildMotionEvidenceGraph(input: MotionGraphInput): {
       tracks: [],
       triggers: [],
       trackBySelector: new Map(),
+      trackByKey: new Map(),
       triggerBySelector: new Map(),
       limitations: stateLimitations,
       conflictKeys: new Set(),
@@ -1649,7 +1672,9 @@ export function buildMotionEvidenceGraph(input: MotionGraphInput): {
         }
         if (runtime.truncated === true) addGraphGap("budget-truncated");
         if (Array.isArray(runtime.waapi)) {
-          for (const record of runtime.waapi) mapRuntimeWaapi(state, record, runtimeScene);
+          runtime.waapi.forEach((record, index) =>
+            mapRuntimeWaapi(state, record, index, runtimeScene),
+          );
         }
         if (Array.isArray(runtime.gsap)) {
           runtime.gsap.forEach((record, index) =>

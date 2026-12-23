@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildMotionManifest, normalizeScrollCensus, scaffoldMotionManifest } from "../src/motion-manifest.js";
 import { buildMotionEvidenceGraph } from "../src/motion-graph.js";
+import { synthesizeTimelineCode } from "../src/motion-synthesis.js";
 import { MOTION_EVIDENCE_LIMITS } from "../src/motion-evidence.js";
 import { scrollRaw } from "./fixtures/motion-graph-fixture.js";
 
@@ -31,6 +32,85 @@ it("maps evidence channels into additive trigger fields and legacy projection", 
   expect(trigger!.easeEvidence).toBeDefined();
   expect(trigger!.provenance).toBe("gsap-registry");
   expect(manifest.evidence).toBeTruthy();
+});
+
+it("preserves a pinned parent ScrollTrigger selector when mapping child tracks", () => {
+  const evidence = {
+    version: 1,
+    scenes: [],
+    triggers: [{
+      id: "trg-1",
+      sceneId: "scene-1",
+      selector: "#hero",
+      trackIds: ["trk-1"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-scrub",
+      range: {
+        startPx: 100,
+        endPx: 900,
+        scrollMode: "document",
+        pin: true,
+        pinSpacingPx: null,
+        scrub: true,
+        snap: null,
+      },
+      timing: {
+        durationMs: 600,
+        delayMs: 0,
+        staggerMs: null,
+        iterations: 1,
+        direction: "normal",
+        fill: "both",
+        easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 },
+      },
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    tracks: [{
+      id: "trk-1",
+      selector: "#hero .card",
+      channels: [{
+        property: "opacity",
+        keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+        provenance: "gsap-registry",
+        confidence: 0.95,
+        gaps: [],
+      }],
+      timing: {
+        durationMs: 600,
+        delayMs: 0,
+        staggerMs: null,
+        iterations: 1,
+        direction: "normal",
+        fill: "both",
+        easing: { raw: "power2.out", normalized: "power2.out", source: "exact", fitError: 0 },
+      },
+      provenance: "gsap-registry",
+      confidence: 0.95,
+      gaps: [],
+    }],
+    timelines: [],
+    interactions: [],
+    textAnimations: [],
+    visualTracks: [],
+    variants: [],
+    truncated: false,
+    gaps: [],
+    limitations: [],
+  } as any;
+  const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
+  if ("error" in parsed) throw new Error(parsed.error);
+  const manifest = buildMotionManifest(split, parsed.census);
+  const trigger = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)].find(
+    (t) => t.selector === "#hero .card",
+  )!;
+  expect(trigger).toBeTruthy();
+  expect(trigger.pin).toBe(true);
+  expect(trigger.scrollTriggerSelector).toBe("#hero");
+  const code = synthesizeTimelineCode(trigger)!;
+  expect(code).toContain('trigger: "#hero"');
+  expect(code).not.toContain('trigger: "#hero .card"');
 });
 
 it("preserves measured pin/scrub and non-zero range when merging with observed/census", () => {

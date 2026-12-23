@@ -98,6 +98,7 @@ export interface SynthesizeTriggerInput {
   motionKind?: "scrub" | "enter" | "census";
   scrollMode?: "document" | "element";
   scrollRoot?: string;
+  scrollTriggerSelector?: string;
   channels?: MotionPropertyChannel[];
   mechanism?: MotionMechanism;
   timelineId?: string;
@@ -389,6 +390,12 @@ const scrollPosition = (value: number | null | undefined, fallback: string): str
   return String(roundNumber(Math.max(0, Math.min(NUM_LIMIT, value)), 2));
 };
 
+const scrollTriggerSelectorOf = (trigger: SynthesizeTriggerInput): string => {
+  const raw =
+    typeof trigger.scrollTriggerSelector === "string" ? trigger.scrollTriggerSelector.trim() : "";
+  return raw || trigger.selector.trim();
+};
+
 /**
  * Generate a runnable GSAP timeline for a trigger carrying >=2 usable
  * keyframes. Returns null when there is nothing to synthesize (no keyframes or
@@ -452,7 +459,7 @@ export function synthesizeTimelineCode(trigger: SynthesizeTriggerInput, indent =
       ? jsString("bottom top")
       : end;
   const st = [
-    `trigger: ${sel}`,
+    `trigger: ${jsString(scrollTriggerSelectorOf(trigger))}`,
     `start: ${start}`,
     `end: ${endValue}`,
     ...(scrub ? ["scrub: true"] : [`toggleActions: ${jsString("play none none reverse")}`]),
@@ -1103,7 +1110,7 @@ const buildEnrichedScrollTriggerLines = (
       : end;
   const snapValue = formatSnapValue(trigger.snap);
   const lines = [
-    `trigger: ${jsString(selector)}`,
+    `trigger: ${jsString(scrollTriggerSelectorOf(trigger) || selector)}`,
     `start: ${start}`,
     `end: ${endValue}`,
     ...(scrub ? ["scrub: true"] : [`toggleActions: ${jsString("play none none reverse")}`]),
@@ -1355,6 +1362,10 @@ export function synthesizeTimelineGroupCode(
       end: clampScrollSig(trigger.end),
       scrollMode: trigger.scrollMode === "element" ? "element" : "document",
       scrollRoot: scrollRootOf(trigger),
+      scrollTrigger:
+        typeof trigger.scrollTriggerSelector === "string"
+          ? trigger.scrollTriggerSelector.trim()
+          : "",
     });
   };
   const sharedConfig = scrollConfigSignature(candidates[0]!.trigger);

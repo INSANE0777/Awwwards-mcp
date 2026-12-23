@@ -495,31 +495,63 @@ describe("buildMotionEvidenceGraph", () => {
     expect(graph.gaps).toEqual(expect.arrayContaining(["worker-canvas", "opaque-renderer"]));
   });
 
-  it("keeps first and last channels when a merged track exceeds the channel cap", () => {
+  it("keeps first and last channels when one WAAPI animation exceeds the channel cap", () => {
     const runtimeBase = {
       gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
       opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
     };
-    const record = (prefix: string) => {
-      const props = (value: string) =>
-        Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`--${prefix}${i}`, value]));
-      return {
-        selector: "html>body>main>div:nth-of-type(1)", tag: "div", animationName: null,
-        keyframes: [
-          { offset: 0, easing: "linear", props: props("0") },
-          { offset: 1, easing: "linear", props: props("1") },
-        ],
-        timing: { durationMs: 200, delayMs: 0, iterations: null, direction: null, fill: null, easing: "linear" },
-        timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
-      };
-    };
+    const props = (value: string) =>
+      Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`--p${i}`, value]));
     const { graph } = buildMotionEvidenceGraph({
-      runtime: { ...runtimeBase, waapi: [record("a"), record("b")] },
+      runtime: {
+        ...runtimeBase,
+        waapi: [{
+          selector: "html>body>main>div:nth-of-type(1)", tag: "div", animationName: null,
+          keyframes: [
+            { offset: 0, easing: "linear", props: props("0") },
+            { offset: 1, easing: "linear", props: props("1") },
+          ],
+          timing: { durationMs: 200, delayMs: 0, iterations: null, direction: null, fill: null, easing: "linear" },
+          timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+        }],
+      },
     });
     const track = graph.tracks.find((t) => t.selector === "html>body>main>div:nth-of-type(1)")!;
     expect(track.channels).toHaveLength(MOTION_EVIDENCE_LIMITS.maxChannelsPerTrack);
-    expect(track.channels[0]!.property).toBe("--a0");
-    expect(track.channels[track.channels.length - 1]!.property).toBe("--b9");
+    expect(track.channels[0]!.property).toBe("--p0");
+    expect(track.channels[track.channels.length - 1]!.property).toBe("--p19");
+  });
+
+  it("keeps distinct WAAPI animations on the same selector as separate tracks", () => {
+    const selector = "html>body>main>div:nth-of-type(1)";
+    const record = (durationMs: number, from: string, to: string) => ({
+      selector, tag: "div", animationName: null,
+      keyframes: [
+        { offset: 0, easing: "linear", props: { opacity: from } },
+        { offset: 1, easing: "linear", props: { opacity: to } },
+      ],
+      timing: { durationMs, delayMs: 0, iterations: 1, direction: "normal", fill: "both", easing: "linear" },
+      timeline: "document", timelineRange: null, pseudoElement: null, playState: "running",
+    });
+    const { graph } = buildMotionEvidenceGraph({
+      runtime: {
+        waapi: [record(300, "0", "1"), record(900, "0.2", "0.8")],
+        gsap: [], io: [], mutations: [], viewTransitions: [], routeChanges: [], renderers: [],
+        opaque: { crossOriginIframes: 0, workers: 0, offscreenCanvases: 0 }, truncated: false, limitations: [],
+      },
+    });
+    const tracks = graph.tracks.filter((t) => t.selector === selector);
+    expect(tracks).toHaveLength(2);
+    expect(new Set(tracks.map((t) => t.id)).size).toBe(2);
+    const fast = tracks.find((t) => t.timing.durationMs === 300)!;
+    const slow = tracks.find((t) => t.timing.durationMs === 900)!;
+    expect(fast).toBeTruthy();
+    expect(slow).toBeTruthy();
+    expect(fast.channels.find((c) => c.property === "opacity")!.keyframes.map((k) => k.value)).toEqual(["0", "1"]);
+    expect(slow.channels.find((c) => c.property === "opacity")!.keyframes.map((k) => k.value)).toEqual(["0.2", "0.8"]);
+    const triggers = graph.triggers.filter((t) => t.selector === selector);
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]!.trackIds).toEqual(expect.arrayContaining([fast.id, slow.id]));
   });
 
   it("merges macro visual tracks into matching runtime renderer tracks with unique ids", () => {
