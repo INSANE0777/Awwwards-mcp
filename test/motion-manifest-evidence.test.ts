@@ -66,6 +66,26 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
       provenance: "gsap-registry",
       confidence: 0.95,
       gaps: [],
+    }, {
+      id: "trg-child",
+      sceneId: "scene-2",
+      selector: "#hero .card",
+      trackIds: ["trk-1"],
+      mechanism: "gsap-scrolltrigger",
+      kind: "scroll-enter",
+      range: null,
+      timing: {
+        durationMs: 123,
+        delayMs: 0,
+        staggerMs: null,
+        iterations: 1,
+        direction: "normal",
+        fill: "both",
+        easing: { raw: null, normalized: null, source: "unknown", fitError: null },
+      },
+      provenance: "gsap-registry",
+      confidence: 0.8,
+      gaps: [],
     }],
     tracks: [{
       id: "trk-1",
@@ -102,10 +122,11 @@ it("preserves a pinned parent ScrollTrigger selector when mapping child tracks",
   const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], scrubCurves: [], evidence });
   if ("error" in parsed) throw new Error(parsed.error);
   const manifest = buildMotionManifest(split, parsed.census);
-  const trigger = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)].find(
+  const matching = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)].filter(
     (t) => t.selector === "#hero .card",
-  )!;
-  expect(trigger).toBeTruthy();
+  );
+  expect(matching).toHaveLength(1);
+  const trigger = matching[0]!;
   expect(trigger.pin).toBe(true);
   expect(trigger.scrollTriggerSelector).toBe("#hero");
   const code = synthesizeTimelineCode(trigger)!;

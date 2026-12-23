@@ -1010,6 +1010,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
       }
 
       const evidenceOwners = new WeakMap<MotionTrigger, string>();
+      const trackOwnerByTrackId = new Map<string, MotionTrigger>();
       for (const candidate of candidates) {
         try {
           const trigger = candidate.trigger;
@@ -1101,7 +1102,16 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
               : trigger && typeof trigger.id === "string" && trigger.id
                 ? `trigger:${trigger.id}`
                 : `candidate:${candidates.indexOf(candidate)}`;
+          // A metadata-only child trigger can reference a track already claimed
+          // by a parent trigger; merge into that owner instead of duplicating it.
+          const referencedOwner =
+            !track && trigger && Array.isArray(trigger.trackIds)
+              ? trigger.trackIds
+                  .map((id) => (typeof id === "string" ? trackOwnerByTrackId.get(id) : undefined))
+                  .find((owner): owner is MotionTrigger => owner !== undefined)
+              : undefined;
           const base =
+            referencedOwner ??
             matches.find((m) => evidenceOwners.get(m) === evidenceIdentity) ??
             matches.find((m) => !evidenceOwners.has(m));
           if (!base) {
@@ -1135,14 +1145,25 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
             };
             add(index, next, true);
             evidenceOwners.set(next, evidenceIdentity);
+            if (track && typeof track.id === "string" && track.id) {
+              trackOwnerByTrackId.set(track.id, next);
+            }
             continue;
           }
-          evidenceOwners.set(base, evidenceIdentity);
+          if (!evidenceOwners.has(base)) evidenceOwners.set(base, evidenceIdentity);
+          if (track && typeof track.id === "string" && track.id) {
+            trackOwnerByTrackId.set(track.id, base);
+          }
           // Merge legacy duplicates for this selector, but keep other distinct
           // evidence tracks on the same element as separate MotionTriggers.
-          const relatedMatches = matches.filter(
-            (m) => m === base || !evidenceOwners.has(m) || evidenceOwners.get(m) === evidenceIdentity,
-          );
+          const relatedMatches = [
+            base,
+            ...matches.filter(
+              (m) =>
+                m !== base &&
+                (!evidenceOwners.has(m) || evidenceOwners.get(m) === evidenceIdentity),
+            ),
+          ];
           const existingRanges = relatedMatches.filter(
             (m) => typeof m.start === "number" && typeof m.end === "number",
           );
@@ -1198,7 +1219,6 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
             delete base.scrollRoot;
           }
           if (scrollTriggerSelector) base.scrollTriggerSelector = scrollTriggerSelector;
-          else if (triggerSelector === selector) delete base.scrollTriggerSelector;
           if (
             track &&
             (channels.length > 0 ||
@@ -1214,8 +1234,10 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
           if (candStaggerIndex !== undefined) base.staggerIndex = candStaggerIndex;
           if (candStaggerMs !== null) base.staggerMs = candStaggerMs;
           else if (base.staggerMs === undefined) base.staggerMs = null;
-          base.snap = candSnap;
-          base.pinSpacingPx = candPinSpacing;
+          if (track || range) {
+            base.snap = candSnap;
+            base.pinSpacingPx = candPinSpacing;
+          }
           if (easing) base.easeEvidence = easing;
           if (candProvenance) base.provenance = candProvenance;
           if (candConfidence !== undefined) base.confidence = candConfidence;

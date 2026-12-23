@@ -967,6 +967,7 @@ const emitChainTweens = (
   indent: string,
   triggerEase: ResolvedEaseInfo,
   scrubTimeScale: number = 1,
+  explicitPosition: boolean = false,
 ): TweenPlan => {
   const lines: string[] = [];
   const commentSet = new Set<string>();
@@ -1011,7 +1012,8 @@ const emitChainTweens = (
       toVars.duration = duration;
       if (includeEase) toVars.ease = easeInfo.ease;
       if (!chainStarted) {
-        const posArg = scrub || position !== 0 ? `, ${safeNumber(position)}` : "";
+        const posArg =
+          scrub || position !== 0 || explicitPosition ? `, ${safeNumber(position)}` : "";
         lines.push(
           `${indent}.fromTo(${sel}, ${formatVars(fromVars)}, ${formatVars(toVars)}${posArg})`,
         );
@@ -1227,6 +1229,7 @@ const prepareTweenPlan = (
   trigger: SynthesizeTriggerInput,
   selector: string,
   indent: string,
+  explicitPosition: boolean = false,
 ): TweenPlan | null => {
   const scrub =
     trigger.motionKind === "scrub" ? true : trigger.motionKind === "enter" ? false : trigger.scrub === true;
@@ -1260,6 +1263,7 @@ const prepareTweenPlan = (
     indent,
     triggerEase,
     scrubTimeScale,
+    explicitPosition,
   );
   if (!plan.hasTweens) return null;
   return addPlanHeaderComments(trigger, plan, truncated);
@@ -1388,7 +1392,7 @@ export function synthesizeTimelineGroupCode(
 
   const usable: { trigger: SynthesizeTriggerInput; selector: string; plan: TweenPlan }[] = [];
   for (const candidate of candidates) {
-    const plan = prepareTweenPlan(candidate.trigger, candidate.selector, `${indent}  `);
+    const plan = prepareTweenPlan(candidate.trigger, candidate.selector, `${indent}  `, true);
     if (plan) usable.push({ trigger: candidate.trigger, selector: candidate.selector, plan });
   }
   if (usable.length === 0) return null;
@@ -1431,7 +1435,7 @@ export function synthesizeTimelineGroupCode(
       ordered[i] = {
         trigger: adjusted,
         selector: entry.selector,
-        plan: prepareTweenPlan(adjusted, entry.selector, `${indent}  `) ?? entry.plan,
+        plan: prepareTweenPlan(adjusted, entry.selector, `${indent}  `, true) ?? entry.plan,
       };
     }
   }

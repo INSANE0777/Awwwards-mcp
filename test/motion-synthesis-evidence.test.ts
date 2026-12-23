@@ -71,6 +71,24 @@ it("preserves exact ease/pin/snap/pinSpacing and groups stagger timelines withou
   expect(pinnedGroup).toContain('trigger: "html>body>section:nth-of-type(1)"');
   expect(pinnedGroup).toContain("pin: true");
   expect(pinnedGroup).not.toContain('trigger: "html>body>section:nth-of-type(1)>div:nth-of-type(1)"');
+  const enterA = base({
+    selector: "html>body>section:nth-of-type(1)>div:nth-of-type(1)",
+    motionKind: "enter",
+    scrub: false,
+    timelineId: "tl-enter",
+    scrollTriggerSelector: "html>body>section:nth-of-type(1)",
+  });
+  const enterB = base({
+    selector: "html>body>section:nth-of-type(1)>div:nth-of-type(2)",
+    motionKind: "enter",
+    scrub: false,
+    timelineId: "tl-enter",
+    scrollTriggerSelector: "html>body>section:nth-of-type(1)",
+  });
+  const enterGroup = synthesizeTimelineGroupCode([enterA, enterB])!;
+  expect(enterGroup.match(/gsap\.timeline\(/g)).toHaveLength(1);
+  expect(enterGroup).toContain('trigger: "html>body>section:nth-of-type(1)"');
+  expect(enterGroup.match(/\.fromTo\("[^"]+", \{[^}]*\}, \{[^}]*\}, 0\)/g)).toHaveLength(2);
 });
 
 it("marks approximate GSAP easing fallback instead of hiding it", () => {
