@@ -303,8 +303,6 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
     }],
     timing,
     timelineId: "tl-pinned",
-    staggerGroup: "tl-pinned-stagger-1",
-    staggerIndex: 0,
     provenance: "gsap-registry",
     confidence: 0.95,
     gaps: [],
@@ -312,7 +310,7 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
   const siblingTrack = {
     ...ownerTrack,
     id: "trk-sibling",
-    selector: "#stage .tile",
+    selector: "#s",
     staggerGroup: "tl-pinned-stagger-1",
     staggerIndex: 1,
   };
@@ -321,14 +319,14 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
     scenes: [],
     timelines: [{
       id: "tl-pinned",
-      triggerIds: ["trg-owner"],
+      triggerIds: ["trg-owner", "trg-sibling"],
       positionMs: 0,
       staggerMs: 80,
     }],
     triggers: [{
       id: "trg-sibling",
       sceneId: "scene-1",
-      selector: "#stage .tile",
+      selector: "#s",
       trackIds: ["trk-sibling"],
       mechanism: "gsap-scrolltrigger",
       kind: "scroll-scrub",
@@ -367,13 +365,14 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
   if ("error" in parsed) throw new Error(parsed.error);
   const manifest = buildMotionManifest(split, parsed.census);
   const all = [...manifest.pageTriggers, ...manifest.sections.flatMap((s) => s.triggers)];
-  const sibling = all.find((t) => t.selector === "#stage .tile")!;
+  const sibling = all.find((t) => t.selector === "#s")!;
   const owner = all.find((t) => t.selector === "#stage")!;
   expect(sibling.scrollTriggerSelector).toBe("#stage");
   expect(owner.scrollTriggerSelector).toBeUndefined();
 
   const noTimelines = JSON.parse(JSON.stringify(evidence));
   noTimelines.timelines = [];
+  noTimelines.tracks.find((track: any) => track.id === "trk-owner").staggerIndex = 0;
   const parsedNoTimelines = normalizeScrollCensus({
     anims: [],
     gsapTriggers: [],
@@ -386,7 +385,7 @@ it("uses timeline triggerIds owner when a pinned stagger sibling appears first",
     ...noTimelineManifest.pageTriggers,
     ...noTimelineManifest.sections.flatMap((s) => s.triggers),
   ];
-  expect(noTimelineAll.find((t) => t.selector === "#stage .tile")!.scrollTriggerSelector).toBe("#stage");
+  expect(noTimelineAll.find((t) => t.selector === "#s")!.scrollTriggerSelector).toBe("#stage");
 });
 
 it("prefers the GSAP parent trigger when a child trigger references the shared track first", () => {

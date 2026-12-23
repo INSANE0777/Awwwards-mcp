@@ -1030,36 +1030,22 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
         if (typeof trigger.id === "string" && trigger.id) triggerById.set(trigger.id, trigger);
       }
       const timelineParentSelector = new Map<string, string>();
-      // evidence.timelines[].triggerIds names the primary owner trigger even
-      // when stagger siblings tie on rank and appear earlier in triggers.
+      // evidence.timelines[].triggerIds names the primary owner trigger first
+      // even when stagger siblings tie on rank and appear earlier in triggers.
       for (const rawTimeline of Array.isArray(evidence.timelines) ? evidence.timelines : []) {
         if (!rawTimeline || typeof rawTimeline !== "object") continue;
         const timelineId = typeof rawTimeline.id === "string" ? rawTimeline.id.trim() : "";
         if (!timelineId || timelineParentSelector.has(timelineId)) continue;
         const triggerIds = Array.isArray(rawTimeline.triggerIds) ? rawTimeline.triggerIds : [];
-        const owners: { selector: string; rank: number; staggerIndex: number; order: number }[] = [];
-        let order = 0;
         for (const triggerId of triggerIds) {
           const owner = typeof triggerId === "string" ? triggerById.get(triggerId) : undefined;
           if (!owner) continue;
           const ownerSelector = manifestLabel(owner.selector);
           if (ownerSelector) {
-            owners.push({
-              selector: ownerSelector,
-              rank: triggerParentRank(owner),
-              staggerIndex: minStaggerIndexForTrigger(owner),
-              order: order++,
-            });
+            timelineParentSelector.set(timelineId, ownerSelector);
+            break;
           }
         }
-        owners.sort(
-          (a, b) =>
-            b.rank - a.rank ||
-            a.staggerIndex - b.staggerIndex ||
-            a.selector.length - b.selector.length ||
-            a.order - b.order,
-        );
-        if (owners[0]) timelineParentSelector.set(timelineId, owners[0].selector);
       }
       for (const trigger of orderedTriggers) {
         const timelineId =
