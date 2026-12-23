@@ -1242,13 +1242,22 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
               (referencedOwner.snap !== null && referencedOwner.snap !== undefined) ||
               (typeof referencedOwner.pinSpacingPx === "number" &&
                 Number.isFinite(referencedOwner.pinSpacingPx)));
+          const parentScrollMode = base.scrollMode === "element" ? "element" : "document";
+          const candEffectiveScrollMode =
+            candScrollMode === "element" ? "element" : "document";
+          const sameScroller =
+            parentScrollMode === candEffectiveScrollMode &&
+            (parentScrollMode !== "element" ||
+              (base.scrollRoot ?? "") === (candScrollRoot ?? ""));
           let finalStart = existingStart;
           let finalEnd = existingEnd;
           if (preserveParentScrollConfig) {
             // Keep measured parent bounds, but fill null parent bounds from the
-            // metadata-only child trigger instead of discarding a usable range.
-            finalStart = existingStart ?? candStart ?? null;
-            finalEnd = existingEnd ?? candEnd ?? null;
+            // metadata-only child trigger only when both use the same scroller.
+            const fallbackStart = sameScroller ? candStart : null;
+            const fallbackEnd = sameScroller ? candEnd : null;
+            finalStart = existingStart ?? fallbackStart ?? null;
+            finalEnd = existingEnd ?? fallbackEnd ?? null;
           } else if (candHasRange && !(candCollapsed && existingNonZero)) {
             finalStart = candStart ?? existingStart;
             finalEnd = candEnd ?? existingEnd;
