@@ -173,8 +173,10 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
       fixturePath,
       `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0}body{height:2400px;background:#fff}</style></head><body><main><div id="noop">ok</div></main><script>
       if (!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
-        var end = performance.now() + 260;
-        while (performance.now() < end) {}
+        setTimeout(function () {
+          var end = performance.now() + 260;
+          while (performance.now() < end) {}
+        }, 10);
       }
       </script></body></html>`,
     );

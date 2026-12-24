@@ -216,7 +216,9 @@ export async function instrumentContextForLongTasks(
 export async function drainBufferedLongTasks(page: any, tracker: LongTaskTracker): Promise<void> {
   try {
     if (!page || typeof page.evaluate !== "function") return;
-    const buffered = await page.evaluate(() => {
+    const buffered = await page.evaluate(async () => {
+      // Yield one macrotask so queued longtask observer callbacks flush before reading.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       const g = globalThis as any;
       const list = Array.isArray(g.__benchLongTasks) ? g.__benchLongTasks : [];
       const out: number[] = [];
