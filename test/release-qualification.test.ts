@@ -553,6 +553,12 @@ describe("release workflow ordering", () => {
     expect(publishJob).toContain("needs.artifacts.outputs.filename");
     expect(publishJob).toMatch(/actions\/download-artifact@[0-9a-f]{40}/);
     expect(publishJob).toContain("npm publish");
+    // Failed-job reruns recheck npm and verify the artifact instead of trusting
+    // the stale artifacts job output.
+    expect(publishJob).toContain("npm-published-gate.mjs");
+    expect(publishJob).toContain("verify-published-artifact.mjs");
+    expect(publishJob).toContain("if: steps.npmcheck.outputs.published != 'true'");
+    expect(publishJob).not.toContain("needs.artifacts.outputs.published");
   });
 
   it("keeps the evidence upload unconditional and failing when empty", () => {

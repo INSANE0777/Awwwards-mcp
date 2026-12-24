@@ -84,8 +84,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      published: ${{ steps.npmcheck.outputs.published }}
-      integrity: ${{ steps.npmcheck.outputs.integrity }}
       filename: ${{ steps.artifact.outputs.filename }}
     env:
       AWWWARDS_CHROMIUM_SMOKE: "1"
@@ -186,6 +184,7 @@ jobs:
             .release-artifact/qualification-report.json
             .release-artifact/qualification-gate.json
           if-no-files-found: error
+          include-hidden-files: true
 
       - name: Upload packed release artifact
         if: always()
@@ -194,6 +193,7 @@ jobs:
           name: release-artifacts
           path: .release-artifact/
           if-no-files-found: error
+          include-hidden-files: true
 
   # Provenance publication must stay on GitHub-hosted: npm --provenance needs
   # GitHub OIDC, which Namespace self-hosted runners do not provide.
@@ -211,17 +211,31 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org/
 
+      # Recheck npm in this job: a failed-job rerun must see a version published
+      # by an earlier run of publish instead of reusing a stale artifacts output.
+      - name: Gate - version already on npm? (recheck on publish)
+        id: npmcheck
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/npm-published-gate.mjs "$VERSION"
+
       - name: Download packed release artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-artifacts
           path: .release-artifact
 
+      - name: Verify downloaded artifact matches the registry
+        if: steps.npmcheck.outputs.published == 'true'
+        env:
+          REGISTRY_INTEGRITY: ${{ steps.npmcheck.outputs.integrity }}
+        run: node scripts/verify-published-artifact.mjs .release-artifact/pack.json "$REGISTRY_INTEGRITY"
+
       # The gate hashes the tarball path once. Publication re-reads the same
       # path from the gated artifact, so it must not be swapped between the
       # qualification gate and npm publish.
       - name: Publish (beta tag when prerelease)
-        if: needs.artifacts.outputs.published != 'true'
+        if: steps.npmcheck.outputs.published != 'true'
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             npm publish ".release-artifact/${{ needs.artifacts.outputs.filename }}" --tag beta --provenance

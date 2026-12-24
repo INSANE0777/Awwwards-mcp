@@ -60,6 +60,10 @@ describe("CI workflow routing and cost controls", () => {
     expect(publish).toContain("contents: write");
   });
 
+  it("includes hidden release artifact files in both release uploads", () => {
+    expect((release.match(/include-hidden-files: true/g) ?? []).length).toBe(2);
+  });
+
   it("pins GitHub Actions to commit SHAs", () => {
     const uses = [ci, release, parserDrift]
       .flatMap((workflow) => workflow.split("\n"))
