@@ -52,6 +52,10 @@ describe("changelog section extraction", () => {
   it("falls back to a short intro or heading list when Highlights is absent", () => {
     const intro = extractReleaseNotes("Short intro.\n\n### Details\n\n- long detail");
     expect(intro).toBe("Short intro.");
+    const wrapped = extractReleaseNotes(
+      "Robots compliance, an opt-in\nconsolidated v2 surface,\nand fixes.\n\n### Details\n\n- long detail",
+    );
+    expect(wrapped).toBe("Robots compliance, an opt-in consolidated v2 surface, and fixes.");
     const headings = extractReleaseNotes("### First area\n\n- long detail\n\n### Second area\n\n- more");
     expect(headings).toBe("### Highlights\n- First area\n- Second area");
     expect(extractReleaseNotes("x".repeat(3000), 100).length).toBeLessThanOrEqual(102);

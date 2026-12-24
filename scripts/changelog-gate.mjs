@@ -45,11 +45,22 @@ export function extractReleaseNotes(section, maxChars = MAX_RELEASE_NOTES_CHARS)
     notes = lines.slice(start, end).join("\n");
   } else {
     const firstHeading = lines.findIndex((line) => /^#{2,3}\s/.test(line.trim()));
-    const intro = (firstHeading >= 0 ? lines.slice(0, firstHeading) : lines)
-      .map((line) => line.trim())
-      .filter(Boolean);
-    if (intro.length > 0 && !intro[0].startsWith("#")) {
-      notes = intro[0];
+    const beforeHeading = firstHeading >= 0 ? lines.slice(0, firstHeading) : lines;
+    const paragraph = [];
+    for (const line of beforeHeading) {
+      const trimmedLine = line.trim();
+      if (trimmedLine === "") {
+        if (paragraph.length > 0) break;
+        continue;
+      }
+      if (trimmedLine.startsWith("#")) {
+        if (paragraph.length > 0) break;
+        continue;
+      }
+      paragraph.push(trimmedLine);
+    }
+    if (paragraph.length > 0) {
+      notes = paragraph.join(" ");
     } else {
       const headings = lines
         .filter((line) => /^###\s+/.test(line.trim()))
