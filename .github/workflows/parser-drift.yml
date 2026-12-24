@@ -53,6 +53,7 @@ jobs:
           path: .drift/status.json
           if-no-files-found: warn
           include-hidden-files: true
+          overwrite: true
           retention-days: 30
       - name: Write verdict summary
         if: always()

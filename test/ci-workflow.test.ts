@@ -62,6 +62,8 @@ describe("CI workflow routing and cost controls", () => {
 
   it("includes hidden release artifact files in both release uploads", () => {
     expect((release.match(/include-hidden-files: true/g) ?? []).length).toBe(2);
+    expect((release.match(/overwrite: true/g) ?? []).length).toBe(2);
+    expect(parserDrift).toContain("overwrite: true");
   });
 
   it("pins GitHub Actions to commit SHAs", () => {

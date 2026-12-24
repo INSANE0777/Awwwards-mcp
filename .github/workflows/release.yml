@@ -185,6 +185,7 @@ jobs:
             .release-artifact/qualification-gate.json
           if-no-files-found: error
           include-hidden-files: true
+          overwrite: true
 
       - name: Upload packed release artifact
         if: always()
@@ -194,6 +195,7 @@ jobs:
           path: .release-artifact/
           if-no-files-found: error
           include-hidden-files: true
+          overwrite: true
 
   # Provenance publication must stay on GitHub-hosted: npm --provenance needs
   # GitHub OIDC, which Namespace self-hosted runners do not provide.
