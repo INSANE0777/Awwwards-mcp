@@ -876,23 +876,18 @@ Install them with the [`skills` CLI](https://skills.sh):
 npx skills add INSANE0777/awwwards-skills
 ```
 
-Documented pairing: **`awwwards-mcp@1.25.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
+Documented pairing: **`awwwards-mcp@1.25.0` + [`skills-v2026.12.24`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.24)**.
 `1.25.0` adds the rebuild probe tools, rebuild precision and measured/observed
-motion learning on top of the 1.24.0 surface. The skills tag was checked
-against the 1.24.0 routing, so the three new full-profile v1-only probe tools
-are not yet documented there (core and v2 counts are unchanged).
-The tag was checked manually on **2026-12-05**: all nine routing copies are
-byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.24.0, and the
-skills structural validator passes against the live v1.23.0 fixture. It covers
-the 1.24.0 routing (before the rebuild probes), `shortlist_references` in
-full/core, the 3D rebuild dossier, the local triage report, and the unchanged
-v2 surface. This is a one-time manual catalog/routing check, not an automated
-cross-repo test or a replay of every skill workflow; rerun it before a later
-release changes either side. The three full-profile rebuild probe tools added
-after 1.24.0 are not yet in that skills tag; current surfaces are **45 / 14 /
-15** (**49 / 14 / 16** with `AWWWARDS_MCP_ATLAS=1`), so mirror the updated
-routing table (45/14) and the "Not available in v2" section before the next
-skills release.
+motion learning on top of the 1.24.0 surface.
+The tag was checked on **2026-12-24**: all nine routing copies are
+byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.25.0, and the
+skills structural validator passes against the live v1.25.0 fixture. It covers
+the 1.25.0 routing (including the three full-profile v1-only probe tools),
+`shortlist_references` in full/core, the 3D rebuild dossier, the local triage
+report, and the unchanged v2 surface. This is a one-time manual catalog/routing
+check, not an automated cross-repo test or a replay of every skill workflow;
+rerun it before a later release changes either side. Current surfaces are
+**45 / 14 / 15** (**49 / 14 / 16** with `AWWWARDS_MCP_ATLAS=1`).
 
 The CLI detects your agents and lets you choose a project or user-level
 install, then links each skill into that agent's skills directory. Useful
