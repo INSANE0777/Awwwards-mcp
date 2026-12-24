@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startMcpClient } from "./qualify/mcp-client.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,12 +27,20 @@ const caches = {
   legacy: join(root, "cache-legacy"),
   v2: join(root, "cache-v2"),
 };
+const { Cache } = await import(pathToFileURL(join(repo, "dist", "cache.js")).href);
+const lockStartedAt = Date.now();
 for (const dir of Object.values(caches)) {
   mkdirSync(dir, { recursive: true });
   if (hasSourceCache) copyFileSync(realCache, join(dir, "cache.db"));
   const now = Date.now();
   writeFileSync(join(dir, "version-check.json"), JSON.stringify({ checkedAt: now, latest: pkg.version }));
   writeFileSync(join(dir, "env-check.json"), JSON.stringify({ checkedAt: now }));
+  // No cache snapshot (or a stale one) would make both children start live
+  // background crawls and diverge; a fresh lock disables auto-indexing.
+  const cache = new Cache(dir);
+  const status = cache.getMeta("index:status", Number.POSITIVE_INFINITY);
+  const stale = !status?.finishedAt || Date.now() - Number(status.finishedAt) >= 7 * 24 * 60 * 60 * 1000;
+  if (stale) cache.setMeta("index:lock", { startedAt: lockStartedAt });
 }
 
 const fixtures = new Map();
@@ -216,9 +224,12 @@ async function parity(id, legacy, v2, options = {}) {
     const na = normalizeResult(a, "legacy", options);
     const nb = normalizeResult(b, "v2", options);
     const diff = firstDiff(na, nb);
-    const ok = diff === null && !a.rpcError && !b.rpcError;
-    results.push({ id, ok, ms: Date.now() - started, diff });
-    console.log(`${ok ? "PASS" : "FAIL"} ${id} (${Date.now() - started}ms)${diff ? ` ${diff}` : ""}`);
+    const toolError = a.isError === true || b.isError === true;
+    const rpcError = a.rpcError !== undefined || b.rpcError !== undefined;
+    const ok = diff === null && !rpcError && !toolError;
+    const reason = diff ?? (rpcError ? `rpcError legacy=${JSON.stringify(a.rpcError)} v2=${JSON.stringify(b.rpcError)}` : toolError ? `isError legacy=${a.isError} v2=${b.isError}` : null);
+    results.push({ id, ok, ms: Date.now() - started, diff: reason });
+    console.log(`${ok ? "PASS" : "FAIL"} ${id} (${Date.now() - started}ms)${reason ? ` ${reason}` : ""}`);
   } catch (error) {
     results.push({ id, ok: false, ms: Date.now() - started, diff: error instanceof Error ? error.message : String(error) });
     console.log(`FAIL ${id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -389,8 +400,12 @@ writeFileSync(buildHtml, page("build", body));
     const na = normalizeResult(a, "legacy", { replace: [[legacyOut, "<OUT>"]] });
     const nb = normalizeResult(b, "v2", { replace: [[v2Out, "<OUT>"]] });
     const diff = firstDiff(na, nb);
-    results.push({ id: "build_project", ok: diff === null, diff, ms: 0 });
-    console.log(`${diff === null ? "PASS" : "FAIL"} build_project${diff ? ` ${diff}` : ""}`);
+    const toolError = a.isError === true || b.isError === true;
+    const rpcError = a.rpcError !== undefined || b.rpcError !== undefined;
+    const ok = diff === null && !rpcError && !toolError;
+    const reason = diff ?? (rpcError ? `rpcError legacy=${JSON.stringify(a.rpcError)} v2=${JSON.stringify(b.rpcError)}` : toolError ? `isError legacy=${a.isError} v2=${b.isError}` : null);
+    results.push({ id: "build_project", ok, diff: reason, ms: 0 });
+    console.log(`${ok ? "PASS" : "FAIL"} build_project${reason ? ` ${reason}` : ""}`);
   } catch (error) {
     results.push({ id: "build_project", ok: false, diff: String(error) });
     console.log(`FAIL build_project: ${error instanceof Error ? error.message : String(error)}`);
