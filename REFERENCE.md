@@ -876,10 +876,11 @@ Install them with the [`skills` CLI](https://skills.sh):
 npx skills add INSANE0777/awwwards-skills
 ```
 
-Documented pairing: **`awwwards-mcp@1.24.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
-`1.24.0` adds conditional CSS fidelity, the parser-drift request fix,
-evidence-tool fixes and the triage agent picker without changing the MCP
-surface, so the same skills remain compatible.
+Documented pairing: **`awwwards-mcp@1.25.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
+`1.25.0` adds the rebuild probe tools, rebuild precision and measured/observed
+motion learning on top of the 1.24.0 surface. The skills tag was checked
+against the 1.24.0 routing, so the three new full-profile v1-only probe tools
+are not yet documented there (core and v2 counts are unchanged).
 The tag was checked manually on **2026-12-05**: all nine routing copies are
 byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.24.0, and the
 skills structural validator passes against the live v1.23.0 fixture. It covers

@@ -238,7 +238,7 @@ describe("install documentation", () => {
 
   it("README names the shipped skills pairing and its manual check", () => {
     const text = flatten(README);
-    expect(text).toContain("Documented pairing: **`awwwards-mcp@1.24.0`");
+    expect(text).toContain("Documented pairing: **`awwwards-mcp@1.25.0`");
     expect(text).toContain("skills-v2026.12.05");
     expect(text).toContain(
       "all nine routing copies are byte-identical to the `test/fixtures/v2-routing.md` shipped in 1.24.0",
@@ -360,9 +360,9 @@ describe("install documentation", () => {
     expect(text).not.toContain("no bodies downloaded");
   });
 
-  it("CHANGELOG Unreleased documents the rebuild probes and motion fixes", () => {
+  it("CHANGELOG v1.25.0 documents the rebuild probes and motion fixes", () => {
     const section = CHANGELOG.slice(0, CHANGELOG.indexOf("## v1.24.0"));
-    expect(section).toContain("## Unreleased");
+    expect(section).toContain("## v1.25.0 - 2026-12-24");
     for (const token of [
       "probe_page",
       "dump_computed",

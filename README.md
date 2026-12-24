@@ -108,7 +108,7 @@ Install the nine agent skills from the [awwwards-skills repository](https://gith
 npx skills add INSANE0777/awwwards-skills
 ```
 
-Documented pairing: **`awwwards-mcp@1.24.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
+Documented pairing: **`awwwards-mcp@1.25.0` + [`skills-v2026.12.05`](https://github.com/INSANE0777/awwwards-skills/tree/skills-v2026.12.05)**.
 
 ## Sponsor
 
