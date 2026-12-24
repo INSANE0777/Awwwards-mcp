@@ -706,9 +706,9 @@ export function motionEvidenceBudgetMs(timeoutMs?: number): number {
   return Math.min(45_000, Math.max(evalTimeoutMs, 8000, timeoutMs));
 }
 
-// Keep enough time after a fresh-page settle for a minimum scroll sweep
-// (12 coarse + 12 reverse waits of 150 ms = 3600 ms) plus recorder read overhead.
-export const FRESH_PAGE_CAPTURE_RESERVE_MS = 4500;
+// Keep enough time after a fresh-page settle for a scroll sweep
+// (3600 ms of waits plus dense/evaluate overhead) and recorder read.
+export const FRESH_PAGE_CAPTURE_RESERVE_MS = 6000;
 // Return before the host census deadline so partial evidence can be assembled.
 export const SCROLL_EVIDENCE_FINALIZE_MARGIN_MS = 500;
 

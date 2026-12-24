@@ -1547,14 +1547,23 @@ export async function captureScrollEvidence(
     deadlineAt?: number;
   },
 ): Promise<ScrollEvidenceRaw> {
-  const settleMs = clampInt(opts?.settleMs, 60, 300, SCROLL_EVIDENCE_LIMITS.settleMs);
-  const denseMs = clampInt(opts?.denseMs, 0, 180, SCROLL_EVIDENCE_LIMITS.denseMs);
-  const maxPositions = clampInt(opts?.maxPositions, 2, SCROLL_EVIDENCE_LIMITS.maxPositions, SCROLL_EVIDENCE_LIMITS.maxPositions);
+  let settleMs = clampInt(opts?.settleMs, 60, 300, SCROLL_EVIDENCE_LIMITS.settleMs);
+  let denseMs = clampInt(opts?.denseMs, 0, 180, SCROLL_EVIDENCE_LIMITS.denseMs);
+  let maxPositions = clampInt(opts?.maxPositions, 2, SCROLL_EVIDENCE_LIMITS.maxPositions, SCROLL_EVIDENCE_LIMITS.maxPositions);
   const tolerancePx = SCROLL_EVIDENCE_LIMITS.tolerancePx;
   const maxProbes = SCROLL_EVIDENCE_LIMITS.maxProbes;
   const maxTracks = SCROLL_EVIDENCE_LIMITS.maxTracks;
   const maxChannels = SCROLL_EVIDENCE_LIMITS.maxChannelsPerTrack;
   const deadlineAt = finiteNumber(opts?.deadlineAt);
+  let skipSweepForBudget = false;
+  const initialBudgetMs = deadlineAt === null ? null : deadlineAt - Date.now();
+  if (initialBudgetMs !== null && initialBudgetMs > 0 && initialBudgetMs < 12_000) {
+    // Size a sweep near the deadline so it can finish instead of being cut off.
+    const perSampleCost = Math.max(300, settleMs + denseMs + 120);
+    const affordable = Math.floor(initialBudgetMs / (2 * perSampleCost));
+    if (affordable < 2) skipSweepForBudget = true;
+    else maxPositions = Math.max(2, Math.min(maxPositions, affordable));
+  }
 
   const key = makeScrollSessionKey();
   let mode: "document" | "element" = "document";
@@ -2262,6 +2271,11 @@ export async function captureScrollEvidence(
     if (!page || typeof page.evaluate !== "function") {
       addLimitation("scroll evidence capture unavailable: page.evaluate missing");
       truncated = true;
+      return done(finalize());
+    }
+    if (skipSweepForBudget) {
+      truncated = true;
+      addLimitation("scroll evidence deadline too short for a sweep; skipped");
       return done(finalize());
     }
     if (deadlineExpired()) {

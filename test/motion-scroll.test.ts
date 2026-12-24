@@ -185,6 +185,45 @@ describe("captureScrollEvidence bounded guards", () => {
     expect(samples).toBe(0);
   });
 
+  it("sizes the sweep to fit a tight deadline budget", async () => {
+    const sampled: number[] = [];
+    const page = makeFakePage({
+      root: () => ({ mode: "document", scrollHeight: 3200, clientHeight: 600, maxScroll: 2600 }),
+      init: () => ({ candidates: [{ selector: "html>body>div", tag: "div" }], truncated: false }),
+      sample: (y) => {
+        sampled.push(y);
+        return fakeSample(y);
+      },
+    });
+    const raw = await captureScrollEvidence(page, {
+      settleMs: 150,
+      denseMs: 180,
+      deadlineAt: Date.now() + 3000,
+    });
+    expect(sampled.length).toBeLessThanOrEqual(6);
+    expect(raw.truncated).toBe(false);
+  });
+
+  it("skips the sweep when less than two positions fit the deadline", async () => {
+    let samples = 0;
+    const page = makeFakePage({
+      root: () => ({ mode: "document", scrollHeight: 3200, clientHeight: 600, maxScroll: 2600 }),
+      init: () => ({ candidates: [{ selector: "html>body>div", tag: "div" }], truncated: false }),
+      sample: (y) => {
+        samples++;
+        return fakeSample(y);
+      },
+    });
+    const raw = await captureScrollEvidence(page, {
+      settleMs: 150,
+      denseMs: 180,
+      deadlineAt: Date.now() + 900,
+    });
+    expect(samples).toBe(0);
+    expect(raw.truncated).toBe(true);
+    expect(raw.limitations.some((l) => /deadline too short.*skipped/i.test(l))).toBe(true);
+  });
+
   it("flags pre-slice candidate lists above 800 as capped", async () => {
     const candidates = Array.from({ length: 801 }, (_, i) => ({
       selector: `html>body>div:nth-of-type(${i + 1})`,
