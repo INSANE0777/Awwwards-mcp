@@ -170,6 +170,14 @@ Hard constraints the codebase enforces (keep them in new code):
   14 core / 15 v2**, keep Atlas off by default, and do not present candidate
   labels or the F9 component gate as settled.
 
+## Release notes
+
+Keep GitHub Release notes short: add a `### Highlights` block with 2-5 short
+bullets at the top of each new `## vX.Y.Z` CHANGELOG section. The release
+workflow extracts only that block for the GitHub Release and links to
+`CHANGELOG.md` for the full details. Do not paste the whole changelog into the
+release body, and keep CHANGELOG entries concise.
+
 ## How to create a PR
 
 1. **Fork & branch.** Fork the repo, then from your fork:
