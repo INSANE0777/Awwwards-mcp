@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startMcpClient } from "./qualify/mcp-client.mjs";
 
@@ -162,6 +163,7 @@ function normalizeResult(result, profile, options = {}) {
   const normalized = normalizeValue(copy, profile, options.replace ?? []);
   const drop = [
     "capturedAt",
+    "fetchedAt",
     "ageMs",
     "fetchedNewestAt",
     "fetchedOldestAt",
@@ -236,45 +238,79 @@ async function parity(id, legacy, v2, options = {}) {
   }
 }
 
-const cachedSlug = "ethiack";
-const cachedSlug2 = "brunos-portfolio";
-const elementId = "site-jesper-landberg-4-1a0b0b0b3b28f488b104c3836e63926b1a3b72526c93473685b6ca456e64c0d9";
+let cachedSlug = null;
+let cachedSlug2 = null;
+let elementId = null;
+const stats = { sites: 0, elements: 0, motion: 0, categories: false, annualCategories: false };
+if (hasSourceCache) {
+  const db = new DatabaseSync(join(caches.v2, "cache.db"), { readOnly: true });
+  try {
+    const detailKeys = db.prepare("select key from meta where key like 'detail:%' order by key limit 2").all();
+    const slugs = detailKeys.map((row) => row.key.slice("detail:".length));
+    cachedSlug = slugs[0] ?? null;
+    cachedSlug2 = slugs[1] ?? null;
+    elementId = db.prepare("select slug from elements order by slug limit 1").get()?.slug ?? null;
+    stats.sites = Number(db.prepare("select count(*) c from sites").get().c);
+    stats.elements = Number(db.prepare("select count(*) c from elements").get().c);
+    stats.motion = Number(db.prepare("select count(*) c from motion_dna").get().c);
+    stats.categories = Boolean(db.prepare("select 1 from meta where key='categories'").get());
+    stats.annualCategories = Boolean(db.prepare("select 1 from meta where key='annual:categories'").get());
+  } finally {
+    db.close();
+  }
+}
 
 // Cached real Awwwards data (from the local cache snapshot).
 if (hasSourceCache) {
+if (stats.sites > 0) {
 await parity("search sites (cached real data)",
   { tool: "search_sites", args: { query: "portfolio", count: 3, responseMode: "compact" } },
   { tool: "search_references", args: { request: { kind: "sites", query: "portfolio", count: 3, responseMode: "compact" } } });
+} else console.log("SKIP search sites (cached real data): no cached sites");
+if (stats.elements > 0) {
 await parity("search elements (cached)",
   { tool: "search_elements", args: { query: "project", limit: 3 } },
   { tool: "search_references", args: { request: { kind: "elements", query: "project", limit: 3 } } });
+} else console.log("SKIP search elements (cached): no cached elements");
+if (stats.motion > 0) {
 await parity("search motion (cached)",
   { tool: "search_motion", args: { limit: 5 } },
   { tool: "search_references", args: { request: { kind: "motion", limit: 5 } } });
+} else console.log("SKIP search motion (cached): no cached motion rows");
+if (cachedSlug) {
 await parity("site details (cached)",
   { tool: "get_site_details", args: { slug: cachedSlug } },
   { tool: "get_reference", args: { request: { kind: "site_details", slug: cachedSlug } } });
+} else console.log("SKIP site details (cached): no cached detail slug");
+if (cachedSlug && cachedSlug2) {
 await parity("site details batch compact (cached)",
   { tool: "get_site_details", args: { slugs: [cachedSlug, cachedSlug2], compact: true } },
   { tool: "get_reference", args: { request: { kind: "site_details", slugs: [cachedSlug, cachedSlug2], compact: true } } });
 await parity("compare sites (cached)",
   { tool: "compare_sites", args: { slugs: [cachedSlug, cachedSlug2] } },
   { tool: "get_reference", args: { request: { kind: "comparison", slugs: [cachedSlug, cachedSlug2] } } });
+} else console.log("SKIP batch/compare (cached): fewer than 2 cached detail slugs");
+if (elementId) {
 await parity("get element (cached)",
   { tool: "get_element", args: { id: elementId } },
   { tool: "get_reference", args: { request: { kind: "element", id: elementId } } });
+} else console.log("SKIP get element (cached): no cached element");
 await parity("get index status",
   { tool: "get_index_status", args: {} },
   { tool: "get_index", args: { request: { kind: "status" } } });
 await parity("get index stats",
   { tool: "get_index_stats", args: {} },
   { tool: "get_index", args: { request: { kind: "stats" } } });
+if (stats.categories) {
 await parity("list categories",
   { tool: "list_categories", args: {} },
   { tool: "browse_awards", args: { request: { kind: "filters" } } });
+} else console.log("SKIP list categories: no cached categories");
+if (stats.annualCategories) {
 await parity("annual categories",
   { tool: "get_annual_categories", args: {} },
   { tool: "browse_awards", args: { request: { kind: "annual_categories" } } });
+} else console.log("SKIP annual categories: no cached annual categories");
 await parity("list watches",
   { tool: "watch_site", args: { action: "list" } },
   { tool: "monitor_awards", args: { request: { action: "list_watches" } } });
@@ -377,9 +413,11 @@ await parity("build pose stub",
   });
 
 // Retained flat tools.
+if (cachedSlug && cachedSlug2) {
 await parity("create_design_brief",
   { tool: "create_design_brief", args: { slugs: [cachedSlug, cachedSlug2], goal: "a portfolio for a type foundry" } },
   { tool: "create_design_brief", args: { slugs: [cachedSlug, cachedSlug2], goal: "a portfolio for a type foundry" } });
+} else console.log("SKIP create_design_brief: fewer than 2 cached detail slugs");
 await parity("verify_build",
   { tool: "verify_build", args: { buildUrl: `${base}/build.html`, referenceUrl: `${base}/reference.html` } },
   { tool: "verify_build", args: { buildUrl: `${base}/build.html`, referenceUrl: `${base}/reference.html` } },
