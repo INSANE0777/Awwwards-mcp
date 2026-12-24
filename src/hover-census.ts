@@ -1,3 +1,4 @@
+import type { MotionGapCode, MotionInteraction } from "./motion-evidence.js";
 import { installSnippetShims } from "./structure.js";
 import { resolveViewport, type ViewportName } from "./viewport.js";
 
@@ -59,6 +60,11 @@ export interface HoverCensus {
   skippedSheets?: number;
   /** B4: touch-only viewports skip the hover loop (pointer events don't reliably fire); records why samples is empty. */
   note?: string;
+  /** Opt-in micro-interaction captures (additive; only present when interactions=true). */
+  interactions?: MotionInteraction[];
+  interactionGaps?: MotionGapCode[];
+  interactionTruncated?: boolean;
+  interactionLimitations?: string[];
 }
 
 /** Serialized getComputedStyle row: the 13 watched props + transition metadata. */

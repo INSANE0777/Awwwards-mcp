@@ -92,6 +92,30 @@ describe("redactUrl", () => {
     ).toBe('filter: url("blob:javascript:")');
   });
 
+  it("redacts WHATWG backslash network URLs across redactors", () => {
+    const direct = redactUrl("\\\\user:pass@host/x?token=SECRET#frag");
+    expect(direct).not.toMatch(/user:pass|token=|SECRET|frag/);
+    expect(direct).toBe("\\\\host/x");
+    expect(redactUrl("https:\\\\user:pass@host/x?token=SECRET#frag")).toBe(
+      "https://host/x",
+    );
+    expect(redactUrl("https:\\user:pass@host/x?token=SECRET#frag")).toBe(
+      "https://host/x",
+    );
+    const text = redactUrlsInText(
+      "failed at \\\\user:pass@host/x?token=SECRET and https:\\\\user:pass@host/y?token=SECRET now",
+    );
+    expect(text).not.toMatch(/user:pass|token=|SECRET/);
+    expect(text).toContain("\\\\host/x");
+    expect(text).toContain("https://host/y");
+    expect(redactCssUrls('url("\\\\user:pass@host/x?token=SECRET")')).toBe(
+      'url("\\\\host/x")',
+    );
+    expect(
+      redactHtmlUrls('<img src="\\\\user:pass@host/x?token=SECRET" alt="ok">'),
+    ).toBe('<img src="\\\\host/x" alt="ok">');
+  });
+
   it("preprocesses WHATWG tabs/newlines in every scanner and handles nested opaque schemes", () => {
     const tabUrl = "https://user:p\tass@host/x?token=SECRET";
     expect(redactUrlsInText(`open ${tabUrl} now`)).toBe("open https://host/x now");
@@ -135,6 +159,64 @@ describe("redactUrl", () => {
     ).toBe("filesystem:https://example.com/temporary/file");
     expect(redactUrl("blob:null/uuid?token=secret#frag")).toBe("blob:null/uuid");
     expect(redactUrl("blob:user:pass@origin/uuid?token=secret")).toBe("blob:origin/uuid");
+  });
+});
+
+describe("redactUrl mixed slashes and slashless special schemes", () => {
+  it("redacts mixed / and \\ protocol-relative credentials", () => {
+    for (const input of [
+      "\\/user:pass@host/x?token=SECRET#frag",
+      "/\\user:pass@host/x?token=SECRET#frag",
+    ]) {
+      const direct = redactUrl(input);
+      expect(direct, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(direct, input).toContain("host/x");
+
+      const text = redactUrlsInText(`failed at ${input} now`);
+      expect(text, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(text, input).toContain("host/x");
+
+      const css = redactCssUrls(`url("${input}")`);
+      expect(css, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+
+      const html = redactHtmlUrls(`<img src="${input}" alt="ok">`);
+      expect(html, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(html, input).toContain("host/x");
+    }
+  });
+
+  it("redacts credentials from slashless WHATWG special-scheme authorities", () => {
+    for (const scheme of ["http", "https", "ftp", "wss", "ws"]) {
+      const input = `${scheme}:user:pass@host/x?token=SECRET#frag`;
+      const direct = redactUrl(input);
+      expect(direct, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(direct, input).toContain("host/x");
+
+      const text = redactUrlsInText(`failed at ${input} now`);
+      expect(text, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+      expect(text, input).toContain("host/x");
+
+      const css = redactCssUrls(`url("${input}")`);
+      expect(css, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+
+      const html = redactHtmlUrls(`<img src="${input}" alt="ok">`);
+      expect(html, input).not.toMatch(/user:pass|token=|SECRET|frag/);
+    }
+    for (const input of [
+      "http:host.test/path?token=SECRET_QUERY#frag",
+      "https:host.test/path?token=SECRET_QUERY#frag",
+      "ftp:host.test/path?token=SECRET_QUERY#frag",
+    ]) {
+      const text = redactUrlsInText(`see ${input} now`);
+      expect(text, input).not.toMatch(/SECRET_QUERY|token=|frag/);
+      expect(text, input).toContain("host.test/path");
+    }
+    expect(
+      redactUrl("blob:http:user:pass@host/x?token=SECRET#frag"),
+    ).not.toMatch(/user:pass|token=|SECRET|frag/);
+    expect(redactUrl("blob:http:user:pass@host/x?token=SECRET#frag")).toContain(
+      "http://host/x",
+    );
   });
 });
 
@@ -245,6 +327,30 @@ describe("redactCssUrls", () => {
     expect(redactCssUrls("url(/img/bg.png?token=secret#frag)")).toBe("url(/img/bg.png)");
     expect(redactCssUrls("url(#filter)")).toBe("url(#filter)");
   });
+
+  it("preserves CSS declaration property prefixes while redacting URLs", () => {
+    expect(
+      redactCssUrls(
+        "background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f)",
+      ),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactCssUrls("background:url(https://user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background:url(https://cdn.example/bg.png)");
+    expect(
+      redactCssUrls("background-image:url(https:user:pass@cdn.example/bg.png?token=bg#f)"),
+    ).toBe("background-image:url(https://cdn.example/bg.png)");
+    expect(
+      redactCssUrls(
+        "background:url(\\/user:pass@cdn.example/bg.png?token=bg#f)",
+      ),
+    ).toBe("background:url(\\/cdn.example/bg.png)");
+    const generic = redactUrlsInText(
+      "custom://user:pass@host.test/x?token=SECRET and custom:\\\\user:pass@host.test/y?token=SECRET",
+    );
+    expect(generic).not.toMatch(/user:pass|token=|SECRET/);
+    expect(generic).toBe("custom: and custom:");
+  });
 });
 
 describe("redactHtmlUrls", () => {
@@ -263,6 +369,18 @@ describe("redactHtmlUrls", () => {
     for (const secret of ["user:pass", "token=", "#f", "SECRET"]) {
       expect(out).not.toContain(secret);
     }
+  });
+
+  it("redacts HTML style URLs without collapsing CSS property names", () => {
+    const html =
+      '<div style="background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f)"></div>' +
+      '<div style="background:url(https://user:pass@cdn.example/bg2.png?token=bg2#g)"></div>' +
+      '<img src="https://user:pass@cdn.example/i.png?token=img">';
+    const out = redactHtmlUrls(html);
+    expect(out).toContain("background-image:url(https://cdn.example/bg.png)");
+    expect(out).toContain("background:url(https://cdn.example/bg2.png)");
+    expect(out).toContain('src="https://cdn.example/i.png"');
+    expect(out).not.toMatch(/background-image:\)|background:\)|user:pass|token=/);
   });
 
   it("redacts unclosed quoted and unquoted truncated URL attributes", () => {

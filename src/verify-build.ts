@@ -24,6 +24,7 @@ import type {
 } from "./scene-verify.js";
 import type { SceneNetworkGuard } from "./scene-capture.js";
 import type { FidelityResult, VerifyFidelityFn } from "./fidelity.js";
+import type { MotionFidelityResult, VerifyMotionFidelityFn } from "./motion-fidelity.js";
 
 export interface MotionCensusInput {
   counts: Record<string, number>;
@@ -88,6 +89,8 @@ export interface VerifyReport {
   scene3d?: Scene3dVerifyResult;
   /** Opt-in DOM+visual fidelity evidence; key absent unless fidelity was requested. */
   fidelity?: FidelityResult;
+  /** Opt-in aligned motion evidence comparison; key absent unless motionFidelity was requested. */
+  motionFidelity?: MotionFidelityResult;
 }
 
 // Fixed order = positional tr tokens ("g3" = 3 gsap-scrolltrigger anims);
@@ -458,6 +461,10 @@ export type VerifyBuildFn = (
     domDiff?: boolean;
     /** Opt-in DOM+visual fidelity gate (evidence only). */
     fidelity?: boolean;
+    fidelityFn?: VerifyFidelityFn;
+    /** Opt-in aligned motion fidelity gate (evidence only). */
+    motionFidelity?: boolean;
+    motionFidelityFn?: VerifyMotionFidelityFn;
     /** Client cancellation, forwarded to the scene gate. */
     signal?: AbortSignal;
   },
@@ -511,7 +518,9 @@ function sceneErrorResult(reason: string): Scene3dVerifyResult {
 // imports (see module header), so this mirrors public-net's redactUrlsInText
 // contract in a linear scan: credentials, query, hash and data payloads are
 // stripped from the FULL string before any length cap.
-const EVIDENCE_URL_START = /(?:[a-z][a-z0-9+.-]*:\/\/|(?:blob|view-source|filesystem):|data:)/i;
+const EVIDENCE_URL_START =
+  /(?:(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))|[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|[\\/]{2})/i;
+const EVIDENCE_NETWORK_SCHEMES = new Set(["http", "https", "ftp", "ws", "wss", "file"]);
 
 function trimEvidenceUrlInput(value: unknown): string {
   return String(value ?? "")
@@ -521,24 +530,26 @@ function trimEvidenceUrlInput(value: unknown): string {
 
 function redactBareEvidenceUrl(value: string): string {
   let out = value.replace(/[?#][\s\S]*$/, "");
-  out = out.replace(/\/\/[^/\s?#]*@/g, "//");
+  out = out.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
   return out;
 }
 
 function redactOpaqueEvidenceUrl(scheme: string, rest: string): string {
   const body = rest.trim();
   if (!body) return `${scheme}:`;
-  if (/^(?:blob|view-source|filesystem|data):/i.test(body)) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)) {
     return `${scheme}:${redactEvidenceUrl(body)}`;
   }
-  const httpIndex = body.search(/https?:\/\//i);
+  const httpIndex = body.search(
+    /(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))/i,
+  );
   if (httpIndex !== -1) return `${scheme}:${redactEvidenceUrl(body.slice(httpIndex))}`;
-  const cleaned = redactBareEvidenceUrl(body).replace(/^[^/@\s]+@/, "");
+  const cleaned = redactBareEvidenceUrl(body.replace(/^[^/@\s]+@/, ""));
   return `${scheme}:${cleaned}`;
 }
 
 function redactEvidenceUrl(value: string): string {
-  const raw = trimEvidenceUrlInput(value);
+  const raw = trimEvidenceUrlInput(value).replace(/[\t\n\r]/g, "");
   if (/^data:/i.test(raw)) {
     const match = /^data:([^;,#?]*)/i.exec(raw);
     let mime = match && match[1] ? match[1].trim().toLowerCase() : "";
@@ -547,6 +558,10 @@ function redactEvidenceUrl(value: string): string {
   }
   const opaque = /^(blob|view-source|filesystem):([\s\S]*)$/i.exec(raw);
   if (opaque) return redactOpaqueEvidenceUrl(opaque[1]!.toLowerCase(), opaque[2]!);
+  const schemeOnly = /^([a-z][a-z0-9+.-]*):([\s\S]*)$/i.exec(raw);
+  if (schemeOnly && !EVIDENCE_NETWORK_SCHEMES.has(schemeOnly[1]!.toLowerCase())) {
+    return `${schemeOnly[1]!.toLowerCase()}:`;
+  }
   try {
     const url = new URL(raw);
     url.username = "";
@@ -557,6 +572,63 @@ function redactEvidenceUrl(value: string): string {
   } catch {
     return redactBareEvidenceUrl(raw);
   }
+}
+
+function scanEvidenceOpaquePayloadEnd(text: string, start: number, opener: string): number {
+  const len = text.length;
+  const outer = opener === '"' || opener === "'" || opener === "`" ? opener : "";
+  let i = start;
+  let quote = "";
+  let escaped = false;
+  let depth = 0;
+  while (i < len) {
+    const c = text.charAt(i);
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        escaped = true;
+        i++;
+        continue;
+      }
+      if (c === quote) {
+        quote = "";
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (outer && c === outer) return i;
+    if (c === '"' || c === "'" || c === "`") {
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === "\\") {
+      i += i + 1 < len ? 2 : 1;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (c === ")" || c === "]" || c === "}") {
+      if (depth > 0) {
+        depth--;
+        i++;
+        continue;
+      }
+      return i;
+    }
+    if (depth === 0 && (/\s/.test(c) || c === "<" || c === ">")) return i;
+    i++;
+  }
+  return len;
 }
 
 function findEvidenceDataUrlEnd(text: string, start: number): number {
@@ -602,37 +674,220 @@ function findEvidenceDataUrlEnd(text: string, start: number): number {
   return len;
 }
 
-function redactEvidenceText(value: unknown): string {
-  const text = String(value ?? "");
+const EVIDENCE_SECRET_KEY_SOURCE =
+  "(?:[A-Za-z0-9_.$-]*(?:password|passwd|pwd|passcode|secret(?:[_-]?key)?|token|(?:private|secret|ssh|access|encryption|signing|client|master|session|auth|api)[_-]?key|authorization|proxyauthorization|credential|session[_-]?id|sessionid|cookie|bearer)|key|auth|credentials?)";
+const EVIDENCE_AUTHORIZATION_RE =
+  /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?:(?:bearer|basic|digest|token|oauth)\s+)?(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]<>"']+)/gi;
+const EVIDENCE_BEARER_RE =
+  /\b(Bearer)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+const EVIDENCE_BASIC_RE =
+  /\b(Basic)\s+(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9._~+/=:%@-]+)/gi;
+const EVIDENCE_SECRET_PROSE_PREFIX_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    EVIDENCE_SECRET_KEY_SOURCE +
+    ")\\2(\\s+(?:is|are|was|were)\\s+)",
+  "gi",
+);
+const EVIDENCE_SECRET_KV_PREFIX_RE = new RegExp(
+  "(^|[^A-Za-z0-9_$])([\"']?)(" +
+    EVIDENCE_SECRET_KEY_SOURCE +
+    ")\\2(\\s*[:=]\\s*)",
+  "gi",
+);
+
+function scanEvidenceSecretValue(text: string, start: number): number {
+  const len = text.length;
+  const first = text.charAt(start);
+  if (first === '"' || first === "'") {
+    let i = start + 1;
+    let escaped = false;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === first) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    return i;
+  }
+  if (first === "{" || first === "[") {
+    let depth = 0;
+    let quote = "";
+    let escaped = false;
+    let i = start;
+    while (i < len) {
+      const c = text.charAt(i);
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (c === "\\") escaped = true;
+        else if (c === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === "`") {
+        quote = c;
+        i++;
+        continue;
+      }
+      if (c === "{" || c === "[") depth++;
+      else if (c === "}" || c === "]") {
+        depth--;
+        if (depth <= 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    return i;
+  }
+  let end = start;
+  while (end < len && !/[\s,;}\]<>"']/.test(text.charAt(end))) end++;
+  return end;
+}
+
+function redactEvidenceSecretAssignments(
+  text: string,
+  pattern: RegExp,
+  redactValue: (value: string) => string,
+): string {
   let out = "";
   let cursor = 0;
-  while (cursor < text.length) {
-    const rest = text.slice(cursor);
-    const match = EVIDENCE_URL_START.exec(rest);
-    if (!match) {
-      out += rest;
-      break;
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const prefixEnd = match.index + match[0].length;
+    if (prefixEnd >= text.length) {
+      pattern.lastIndex = prefixEnd + 1;
+      continue;
     }
+    const valueEnd = Math.max(prefixEnd + 1, scanEvidenceSecretValue(text, prefixEnd));
+    out += text.slice(cursor, prefixEnd) + redactValue(text.slice(prefixEnd, valueEnd));
+    cursor = valueEnd;
+    pattern.lastIndex = valueEnd;
+  }
+  return out + text.slice(cursor);
+}
+
+function redactEvidenceSecretValue(value: string): string {
+  if (!value) return value;
+  const first = value.charAt(0);
+  if (first === '"' || first === "'") {
+    if (value.length >= 2 && value.charAt(value.length - 1) === first) {
+      return first + "[redacted]" + first;
+    }
+    return "[redacted]";
+  }
+  let end = value.length;
+  while (end > 0 && /[.,:;!?]/.test(value.charAt(end - 1))) end--;
+  return "[redacted]" + value.slice(end);
+}
+
+function redactEvidenceSecrets(value: string): string {
+  let text = value;
+  try {
+    text = text.replace(EVIDENCE_AUTHORIZATION_RE, (_m, key: string, sep: string) => `${key}${sep}[redacted]`);
+  } catch {}
+  try {
+    text = text.replace(EVIDENCE_BEARER_RE, (_m, scheme: string) => `${scheme} [redacted]`);
+  } catch {}
+  try {
+    text = text.replace(EVIDENCE_BASIC_RE, (_m, scheme: string) => `${scheme} [redacted]`);
+  } catch {}
+  try {
+    text = redactEvidenceSecretAssignments(
+      text,
+      EVIDENCE_SECRET_PROSE_PREFIX_RE,
+      redactEvidenceSecretValue,
+    );
+  } catch {}
+  try {
+    text = redactEvidenceSecretAssignments(
+      text,
+      EVIDENCE_SECRET_KV_PREFIX_RE,
+      redactEvidenceSecretValue,
+    );
+  } catch {}
+  return text;
+}
+
+function redactEvidenceUrlsInText(value: string): string {
+  const text = String(value ?? "");
+  let scan = text;
+  let offsets: number[] | null = null;
+  if (/[\t\n\r]/.test(text)) {
+    const mapped: number[] = [];
+    let chars = "";
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charAt(i);
+      if (c === "\t" || c === "\n" || c === "\r") continue;
+      chars += c;
+      mapped.push(i);
+    }
+    scan = chars;
+    offsets = mapped;
+  }
+  const origStart = (idx: number): number => (offsets ? (offsets[idx] ?? text.length) : idx);
+  const origEnd = (end: number): number =>
+    offsets ? (end <= 0 ? 0 : (offsets[end - 1] ?? text.length) + 1) : end;
+  let out = "";
+  let cursor = 0;
+  let origCursor = 0;
+  while (cursor < scan.length) {
+    const rest = scan.slice(cursor);
+    const match = EVIDENCE_URL_START.exec(rest);
+    if (!match) break;
     const start = cursor + match.index;
-    out += text.slice(cursor, start);
+    out += text.slice(origCursor, origStart(start));
     if (/^data:/i.test(match[0])) {
-      const end = findEvidenceDataUrlEnd(text, start);
-      out += redactEvidenceUrl(text.slice(start, end));
+      let end = findEvidenceDataUrlEnd(scan, start);
+      const dataOpener = start > 0 ? scan.charAt(start - 1) : "";
+      const quotedData = dataOpener === '"' || dataOpener === "'" || dataOpener === "`";
+      if (offsets && !quotedData) {
+        for (let k = start + 1; k < end; k++) {
+          if (offsets[k]! > offsets[k - 1]! + 1) {
+            const gap = text.slice(offsets[k - 1]! + 1, offsets[k]);
+            if (/[\n\r]/.test(gap)) {
+              end = k;
+              break;
+            }
+          }
+        }
+      }
+      out += redactEvidenceUrl(scan.slice(start, end));
       cursor = end;
+      origCursor = origEnd(end);
+      continue;
+    }
+    if (/^(?:blob|view-source|filesystem|javascript|vbscript|mailto|tel|urn):/i.test(match[0])) {
+      const opener = start > 0 ? scan.charAt(start - 1) : "";
+      const end = Math.max(start + match[0].length, scanEvidenceOpaquePayloadEnd(scan, start, opener));
+      out += redactEvidenceUrl(scan.slice(start, end));
+      cursor = end;
+      origCursor = origEnd(end);
       continue;
     }
     let end = start + match[0].length;
-    while (end < text.length && !/[\s"'<>`]/.test(text.charAt(end))) end++;
+    while (end < scan.length && !/[\s"'<>`]/.test(scan.charAt(end))) end++;
     let trimmed = end;
-    while (trimmed > start && /[),.;:\]}]$/.test(text.charAt(trimmed - 1))) trimmed--;
+    while (trimmed > start && /[),.;:\]}]$/.test(scan.charAt(trimmed - 1))) trimmed--;
     if (trimmed <= start) {
-      out += text.slice(start, end);
+      out += scan.slice(start, end);
     } else {
-      out += redactEvidenceUrl(text.slice(start, trimmed)) + text.slice(trimmed, end);
+      out += redactEvidenceUrl(scan.slice(start, trimmed)) + scan.slice(trimmed, end);
     }
     cursor = end;
+    origCursor = origEnd(end);
   }
+  out += text.slice(origCursor);
   return out;
+}
+
+function redactEvidenceText(value: unknown): string {
+  return redactEvidenceSecrets(redactEvidenceUrlsInText(String(value ?? "")));
 }
 
 const sanitizeEvidenceReason = (value: unknown, maxChars = 500): string =>
@@ -745,8 +1000,8 @@ function normalizeFidelityDelta(raw: unknown): FidelityResult["deltas"][number] 
     textSimilarity: nullableNumber(rec.textSimilarity),
     overlap: nullableNumber(rec.overlap),
     colorDelta: nullableNumber(rec.colorDelta),
-    changedStyles: [...(rec.changedStyles as string[])],
-    issues: [...(rec.issues as string[])],
+    changedStyles: (rec.changedStyles as string[]).map((item) => redactEvidenceText(item)),
+    issues: (rec.issues as string[]).map((item) => redactEvidenceText(item)),
     severity: rec.severity,
   };
 }
@@ -832,7 +1087,9 @@ function normalizeFidelityResult(raw: unknown): FidelityResult {
     ) {
       return malformedFidelityResult();
     }
-    const limitations = [...(rec.limitations as string[])];
+    const limitations = (rec.limitations as string[]).map((item) =>
+      sanitizeEvidenceReason(item, 500),
+    );
     const error = typeof rec.error === "string" ? redactEvidenceText(rec.error) : undefined;
     return {
       status,
@@ -849,12 +1106,21 @@ function normalizeFidelityResult(raw: unknown): FidelityResult {
 }
 
 function sceneGuardUnavailableReport(
-  args: { buildUrl: string; referenceUrl: string; fidelity?: boolean },
+  args: {
+    buildUrl: string;
+    referenceUrl: string;
+    fidelity?: boolean;
+    motionFidelity?: boolean;
+  },
   reason: string,
 ): VerifyReport {
   const unavailable = (what: string): string => `${what}: not acquired (${reason})`;
   const fidelity = args.fidelity ? fidelityErrorResult(reason) : undefined;
   const fidelityLine = fidelity ? fidelityEvidenceLine(fidelity) : null;
+  const motionFidelity = args.motionFidelity ? motionFidelityErrorResult(reason) : undefined;
+  const motionFidelityLine = motionFidelity
+    ? motionFidelityEvidenceLine(motionFidelity)
+    : null;
   return {
     buildUrl: args.buildUrl,
     referenceUrl: args.referenceUrl,
@@ -870,9 +1136,11 @@ function sceneGuardUnavailableReport(
       unavailable("perf"),
       unavailable("anti-patterns"),
       ...(fidelityLine ? [fidelityLine] : []),
+      ...(motionFidelityLine ? [motionFidelityLine] : []),
     ],
     scene3d: sceneErrorResult(reason),
     ...(fidelity ? { fidelity } : {}),
+    ...(motionFidelity ? { motionFidelity } : {}),
   };
 }
 
@@ -992,6 +1260,307 @@ export function fidelityEvidenceLine(f: FidelityResult): string {
   }
 }
 
+// Motion fidelity failure degrades to a well-formed inconclusive result without
+// touching legacy score/verdict. Kept local so this module keeps zero runtime
+// imports (motion-fidelity.ts is lazy-imported).
+function motionFidelityErrorResult(reason: string): MotionFidelityResult {
+  const safe = sanitizeEvidenceReason(reason, 500) || "motion fidelity comparison failed";
+  return {
+    status: "inconclusive",
+    metrics: {
+      triggerRange: { meanPx: null, maxPx: null, score: null },
+      trajectory: { rms: null, max: null, velocityCorrelation: null, score: null },
+      timing: { durationMs: null, easingRms: null, score: null },
+      placement: {
+        precision: null,
+        recall: null,
+        missing: 0,
+        extra: 0,
+        pinMatches: null,
+        snapMatches: null,
+      },
+      interactions: { stateScore: null, reverseRecall: null },
+      visual: null,
+      visualTracks: null,
+      textAnimations: null,
+      scenes: null,
+    },
+    deltas: [],
+    aligned: { scrollSamples: 0, timeSamples: 0, interactionSteps: 0, viewport: "unknown" },
+    limitations: [safe],
+    error: safe,
+  };
+}
+
+const MOTION_FIDELITY_DELTA_KINDS = new Set([
+  "missing-track",
+  "extra-track",
+  "trigger-range",
+  "trajectory",
+  "duration",
+  "easing",
+  "keyframe",
+  "stagger",
+  "pin",
+  "snap",
+  "interaction-state",
+  "visual-frame",
+  "visual-track",
+  "text-animation",
+  "scene",
+]);
+
+/** Validate/coerce an injected motion-fidelity result; malformed shapes degrade to inconclusive. */
+function normalizeMotionFidelityResult(raw: unknown): MotionFidelityResult {
+  const bad = (): MotionFidelityResult =>
+    motionFidelityErrorResult("motion fidelity comparison returned a malformed result");
+  try {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bad();
+    const rec = raw as Record<string, unknown>;
+    const status = rec.status;
+    if (status !== "comparable" && status !== "inconclusive") return bad();
+    const nullableNumber = (value: unknown): number | null => {
+      if (value === null) return null;
+      if (typeof value !== "number" || !Number.isFinite(value)) throw new Error("bad number");
+      return value;
+    };
+    const objectOf = (value: unknown): Record<string, unknown> => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("bad object");
+      return value as Record<string, unknown>;
+    };
+    const metricsRaw = objectOf(rec.metrics);
+
+    const triggerRaw = objectOf(metricsRaw.triggerRange);
+    const trajectoryRaw = objectOf(metricsRaw.trajectory);
+    const timingRaw = objectOf(metricsRaw.timing);
+    const placementRaw = objectOf(metricsRaw.placement);
+    const interactionsRaw = objectOf(metricsRaw.interactions);
+    const nonNegativeInt = (value: unknown): number => {
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new Error("bad count");
+      }
+      return Math.trunc(value);
+    };
+    const nullableBool = (value: unknown): boolean | null => {
+      if (value === null || typeof value === "boolean") return value;
+      throw new Error("bad boolean");
+    };
+    let visual: MotionFidelityResult["metrics"]["visual"] = null;
+    if (metricsRaw.visual !== null) {
+      const visualRaw = objectOf(metricsRaw.visual);
+      visual = {
+        frameSimilarity: nullableNumber(visualRaw.frameSimilarity),
+        changedPixelFraction: nullableNumber(visualRaw.changedPixelFraction),
+        componentDeltaPx: nullableNumber(visualRaw.componentDeltaPx),
+      };
+    }
+    const metrics: MotionFidelityResult["metrics"] = {
+      triggerRange: {
+        meanPx: nullableNumber(triggerRaw.meanPx),
+        maxPx: nullableNumber(triggerRaw.maxPx),
+        score: nullableNumber(triggerRaw.score),
+      },
+      trajectory: {
+        rms: nullableNumber(trajectoryRaw.rms),
+        max: nullableNumber(trajectoryRaw.max),
+        velocityCorrelation: nullableNumber(trajectoryRaw.velocityCorrelation),
+        score: nullableNumber(trajectoryRaw.score),
+      },
+      timing: {
+        durationMs: nullableNumber(timingRaw.durationMs),
+        easingRms: nullableNumber(timingRaw.easingRms),
+        score: nullableNumber(timingRaw.score),
+      },
+      placement: {
+        precision: nullableNumber(placementRaw.precision),
+        recall: nullableNumber(placementRaw.recall),
+        missing: nonNegativeInt(placementRaw.missing),
+        extra: nonNegativeInt(placementRaw.extra),
+        pinMatches: nullableBool(placementRaw.pinMatches),
+        snapMatches: nullableBool(placementRaw.snapMatches),
+      },
+      interactions: {
+        stateScore: nullableNumber(interactionsRaw.stateScore),
+        reverseRecall: nullableNumber(interactionsRaw.reverseRecall),
+      },
+      visual,
+    };
+    if (Object.prototype.hasOwnProperty.call(metricsRaw, "visualTracks")) {
+      if (metricsRaw.visualTracks === null) {
+        metrics.visualTracks = null;
+      } else {
+        const vtRaw = objectOf(metricsRaw.visualTracks);
+        metrics.visualTracks = {
+          matched: nonNegativeInt(vtRaw.matched),
+          missing: nonNegativeInt(vtRaw.missing),
+          extra: nonNegativeInt(vtRaw.extra),
+          rendererMatches: nullableNumber(vtRaw.rendererMatches),
+          frameSimilarity: nullableNumber(vtRaw.frameSimilarity),
+          maxFrameDelta: nullableNumber(vtRaw.maxFrameDelta),
+        };
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(metricsRaw, "textAnimations")) {
+      if (metricsRaw.textAnimations === null) {
+        metrics.textAnimations = null;
+      } else {
+        const textRaw = objectOf(metricsRaw.textAnimations);
+        metrics.textAnimations = {
+          matched: nonNegativeInt(textRaw.matched),
+          missing: nonNegativeInt(textRaw.missing),
+          extra: nonNegativeInt(textRaw.extra),
+          kindMatches: nullableNumber(textRaw.kindMatches),
+          finalMatches: nullableNumber(textRaw.finalMatches),
+          sequenceSimilarity: nullableNumber(textRaw.sequenceSimilarity),
+        };
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(metricsRaw, "scenes")) {
+      if (metricsRaw.scenes === null) {
+        metrics.scenes = null;
+      } else {
+        const scenesRaw = objectOf(metricsRaw.scenes);
+        metrics.scenes = {
+          matched: nonNegativeInt(scenesRaw.matched),
+          missing: nonNegativeInt(scenesRaw.missing),
+          extra: nonNegativeInt(scenesRaw.extra),
+          labelMatches: nullableNumber(scenesRaw.labelMatches),
+          timingDeltaMs: nullableNumber(scenesRaw.timingDeltaMs),
+          timingDeltaPx: nullableNumber(scenesRaw.timingDeltaPx),
+        };
+      }
+    }
+
+    if (!Array.isArray(rec.deltas)) return bad();
+    const deltas: MotionFidelityResult["deltas"] = [];
+    for (const rawDelta of rec.deltas.slice(0, 25)) {
+      const delta = objectOf(rawDelta);
+      if (typeof delta.kind !== "string" || !MOTION_FIDELITY_DELTA_KINDS.has(delta.kind)) {
+        throw new Error("bad delta kind");
+      }
+      if (delta.selector !== null && typeof delta.selector !== "string") {
+        throw new Error("bad delta selector");
+      }
+      if (typeof delta.severity !== "number" || !Number.isFinite(delta.severity)) {
+        throw new Error("bad delta severity");
+      }
+      const valueOf = (value: unknown): string | number | null => {
+        if (value === null) return null;
+        if (typeof value === "number" && Number.isFinite(value)) return value;
+        if (typeof value === "string") return redactEvidenceText(value).slice(0, 160);
+        throw new Error("bad delta value");
+      };
+      if (typeof delta.detail !== "string") throw new Error("bad delta detail");
+      const selectorText =
+        typeof delta.selector === "string"
+          ? redactEvidenceText(delta.selector).slice(0, 200) || null
+          : null;
+      deltas.push({
+        kind: delta.kind as MotionFidelityResult["deltas"][number]["kind"],
+        selector: selectorText,
+        severity: Math.min(1, Math.max(0, delta.severity)),
+        reference: valueOf(delta.reference),
+        build: valueOf(delta.build),
+        detail: redactEvidenceText(delta.detail).slice(0, 300),
+      });
+    }
+
+    const alignedRaw = objectOf(rec.aligned);
+    if (typeof alignedRaw.viewport !== "string") return bad();
+    let alignedCounts: { scrollSamples: number; timeSamples: number; interactionSteps: number };
+    try {
+      alignedCounts = {
+        scrollSamples: nonNegativeInt(alignedRaw.scrollSamples),
+        timeSamples: nonNegativeInt(alignedRaw.timeSamples),
+        interactionSteps: nonNegativeInt(alignedRaw.interactionSteps),
+      };
+    } catch {
+      return bad();
+    }
+    const viewport = sanitizeEvidenceReason(alignedRaw.viewport, 120) || "unknown";
+    if (
+      !Array.isArray(rec.limitations) ||
+      rec.limitations.some((item: unknown) => typeof item !== "string")
+    ) {
+      return bad();
+    }
+    const limitations = (rec.limitations as string[])
+      .map((item) => sanitizeEvidenceReason(item, 300))
+      .filter(Boolean)
+      .slice(0, 30);
+    let error: string | undefined;
+    if (rec.error !== undefined) {
+      if (typeof rec.error !== "string") return bad();
+      const clean = sanitizeEvidenceReason(rec.error, 500);
+      if (clean) error = clean;
+    }
+    return {
+      status,
+      metrics,
+      deltas,
+      aligned: {
+        ...alignedCounts,
+        viewport,
+      },
+      limitations,
+      ...(error ? { error } : {}),
+    };
+  } catch {
+    return bad();
+  }
+}
+
+// One evidence line for the opt-in motionFidelity block; null metrics print as
+// n/a (never a fabricated 1). Reason text is redacted before capping and
+// malformed result shapes fail closed instead of throwing.
+export function motionFidelityEvidenceLine(m: MotionFidelityResult): string {
+  try {
+    if (!m || typeof m !== "object") {
+      return "motion fidelity: inconclusive (malformed motion fidelity result)";
+    }
+    const clean = (value: unknown): string => sanitizeEvidenceReason(value, 240);
+    if (m.status !== "comparable") {
+      const firstLimitation =
+        Array.isArray(m.limitations) && typeof m.limitations[0] === "string"
+          ? m.limitations[0]
+          : "";
+      const reason =
+        (typeof m.error === "string" && m.error) ||
+        firstLimitation ||
+        "no comparable motion evidence";
+      return `motion fidelity: inconclusive (${clean(reason)})`;
+    }
+    const metric = (value: unknown): string =>
+      typeof value === "number" && Number.isFinite(value) ? value.toFixed(2) : "n/a";
+    const numeric = (value: unknown): number =>
+      typeof value === "number" && Number.isFinite(value) ? value : 0;
+    const bool = (value: unknown): string =>
+      typeof value === "boolean" ? String(value) : "n/a";
+    const metrics = m.metrics && typeof m.metrics === "object" ? (m.metrics as any) : {};
+    const triggerRange = metrics.triggerRange ?? {};
+    const trajectory = metrics.trajectory ?? {};
+    const timing = metrics.timing ?? {};
+    const placement = metrics.placement ?? {};
+    const interactions = metrics.interactions ?? {};
+    const visual =
+      metrics.visual && typeof metrics.visual === "object" ? metrics.visual : null;
+    const visualText = visual
+      ? `; visual frame=${metric(visual.frameSimilarity)} changed=${metric(visual.changedPixelFraction)} rect=${metric(visual.componentDeltaPx)}px`
+      : "";
+    return (
+      `motion fidelity: comparable (missing=${numeric(placement.missing)} extra=${numeric(placement.extra)}; ` +
+      `triggerRange mean=${metric(triggerRange.meanPx)}px max=${metric(triggerRange.maxPx)}px score=${metric(triggerRange.score)}; ` +
+      `trajectory rms=${metric(trajectory.rms)} max=${metric(trajectory.max)} velocity=${metric(trajectory.velocityCorrelation)} score=${metric(trajectory.score)}; ` +
+      `timing durationMs=${metric(timing.durationMs)} easingRms=${metric(timing.easingRms)} score=${metric(timing.score)}; ` +
+      `placement precision=${metric(placement.precision)} recall=${metric(placement.recall)} pin=${bool(placement.pinMatches)} snap=${bool(placement.snapMatches)}; ` +
+      `interactions state=${metric(interactions.stateScore)} reverse=${metric(interactions.reverseRecall)}; ` +
+      `deltas=${Array.isArray(m.deltas) ? m.deltas.length : 0}${visualText})`
+    );
+  } catch {
+    return "motion fidelity: inconclusive (motion fidelity evidence could not be formatted)";
+  }
+}
+
 export async function verifyBuild(
   args: {
     buildUrl: string;
@@ -1002,6 +1571,8 @@ export async function verifyBuild(
     domDiff?: boolean;
     // Opt-in DOM+visual fidelity gate (evidence-only, like perf/rules).
     fidelity?: boolean;
+    // Opt-in aligned motion fidelity gate (evidence-only, like perf/rules).
+    motionFidelity?: boolean;
     // Opt-in 3D pixel gate: replays the reference pack's checkpoints on the build.
     scene3d?: Scene3dVerifyOptions;
     // <cache>/scene-captures, injected by the handler when scene3d is requested.
@@ -1010,6 +1581,7 @@ export async function verifyBuild(
     structureFn?: VerifyStructureFn;
     sceneFn?: VerifySceneFn;
     fidelityFn?: VerifyFidelityFn;
+    motionFidelityFn?: VerifyMotionFidelityFn;
     scrollFn?: VerifyScrollFn;
     hoverFn?: VerifyHoverFn;
     componentFn?: VerifyComponentFn;
@@ -1298,6 +1870,53 @@ export async function verifyBuild(
       }
     }
 
+    // Opt-in aligned motion fidelity gate: runs after the legacy score/verdict
+    // are final, touches neither, and degrades to an inconclusive block.
+    let motionFidelity: MotionFidelityResult | undefined;
+    let motionFidelityLine: string | null = null;
+    if (args.motionFidelity) {
+      const motionFidelityFn: VerifyMotionFidelityFn =
+        args.motionFidelityFn ??
+        ((mfArgs) =>
+          import("./motion-fidelity.js").then((m) =>
+            m.verifyMotionFidelity({
+              ...mfArgs,
+              ...(args.loader ? { loader: args.loader } : {}),
+            }),
+          ));
+      try {
+        if (args.signal?.aborted) {
+          motionFidelity = motionFidelityErrorResult("Verification cancelled by the client.");
+        } else {
+          const result = await motionFidelityFn({
+            referenceUrl: args.referenceUrl,
+            buildUrl: args.buildUrl,
+            ...(args.viewport ? { viewport: args.viewport } : {}),
+            ...(args.waitStrategy ? { waitStrategy: args.waitStrategy } : {}),
+            ...(proxyServer ? { proxyServer } : {}),
+            ...(args.signal ? { signal: args.signal } : {}),
+          });
+          motionFidelity = normalizeMotionFidelityResult(result);
+        }
+      } catch (err) {
+        const reason = sanitizeEvidenceReason(
+          err instanceof Error ? err.message : String(err),
+          500,
+        );
+        motionFidelity = motionFidelityErrorResult(
+          reason || "motion fidelity comparison failed",
+        );
+      }
+      try {
+        motionFidelityLine = motionFidelityEvidenceLine(motionFidelity);
+      } catch {
+        motionFidelity = motionFidelityErrorResult(
+          "motion fidelity evidence could not be formatted",
+        );
+        motionFidelityLine = motionFidelityEvidenceLine(motionFidelity);
+      }
+    }
+
     return {
       buildUrl: args.buildUrl,
       referenceUrl: args.referenceUrl,
@@ -1323,11 +1942,13 @@ export async function verifyBuild(
         ...(domLine ? [domLine] : []),
         ...(captureLine ? [captureLine] : []),
         ...(fidelityLine ? [fidelityLine] : []),
+        ...(motionFidelityLine ? [motionFidelityLine] : []),
       ],
-      // Key absent when domDiff/fidelity are off — pinned by keys-absence tests.
+      // Key absent when domDiff/fidelity/motionFidelity are off — pinned by keys-absence tests.
       ...(domDiff ? { domDiff } : {}),
       ...(scene3d ? { scene3d } : {}),
       ...(fidelity ? { fidelity } : {}),
+      ...(motionFidelity ? { motionFidelity } : {}),
     };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };

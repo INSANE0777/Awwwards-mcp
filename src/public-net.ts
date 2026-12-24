@@ -48,7 +48,7 @@ function trimUrlInput(value: unknown): string {
 
 function redactBareUrl(value: string): string {
   let out = value.replace(/[?#][\s\S]*$/, "");
-  out = out.replace(/\/\/[^/\s?#]*@/g, "//");
+  out = out.replace(/((?:[a-z][a-z0-9+.-]+:)[\\/]{0,2}|[\\/]{2})[^/\\\s?#]*@/gi, "$1");
   return out;
 }
 
@@ -58,11 +58,13 @@ function redactOpaqueUrl(scheme: string, rest: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(body) && !/^[a-z][a-z0-9+.-]*:[^/?#]*@/i.test(body)) {
     return `${scheme}:${redactUrl(body)}`;
   }
-  const httpIndex = body.search(/https?:\/\//i);
+  const httpIndex = body.search(
+    /(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))/i,
+  );
   if (httpIndex !== -1) {
     return `${scheme}:${redactUrl(body.slice(httpIndex))}`;
   }
-  const cleaned = redactBareUrl(body).replace(/^[^/@\s]+@/, "");
+  const cleaned = redactBareUrl(body.replace(/^[^/@\s]+@/, ""));
   return `${scheme}:${cleaned}`;
 }
 
@@ -102,7 +104,8 @@ export function redactUrl(value: string): string {
   }
 }
 
-const URL_START_RE = /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|\/\/)/i;
+const URL_START_RE =
+  /(?:(?:https?|wss?|ftp|file):(?:\/\/|[\\/]{1,2}|(?=[^\s"'<>`]*[@?#/\\]))|[a-z][a-z0-9+-]+:(?:\/\/|[\\/]{1,2})|(?:blob|view-source|filesystem):|data:|javascript:|vbscript:|mailto:|tel:|urn:|[\\/]{2})/i;
 
 function findDataUrlEnd(text: string, start: number): number {
   const len = text.length;
@@ -301,7 +304,7 @@ export function redactCssUrls(value: string): string {
       if (!trimmed || trimmed.charAt(0) === "#") return match;
       const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
       let redacted = trimmed;
-      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
+      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || /^[\\/]{2}/.test(trimmed)) {
         redacted = redactUrl(trimmed);
       } else if (/[?#]/.test(trimmed)) {
         redacted = redactBareUrl(trimmed);
@@ -342,7 +345,7 @@ function redactHtmlAttributeValue(kind: string, raw: string): string {
   const trimmed = raw.trim().replace(/[\t\n\r]/g, "");
   if (!trimmed || trimmed.charAt(0) === "#") return raw;
   let redacted = trimmed;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.slice(0, 2) === "//") {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || /^[\\/]{2}/.test(trimmed)) {
     redacted = redactUrl(trimmed);
   } else if (trimmed.charAt(0) === "&") {
     const unwrapped = trimmed
@@ -363,7 +366,7 @@ function redactUnknownHtmlAttributeValue(raw: string): string {
   if (!trimmed || trimmed.charAt(0) === "#") return text;
   const urlLike =
     /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ||
-    trimmed.slice(0, 2) === "//" ||
+    /^[\\/]{2}/.test(trimmed) ||
     (!/\s/.test(trimmed) && /[?#]\S/.test(trimmed));
   return urlLike ? redactHtmlAttributeValue("", text) : text;
 }

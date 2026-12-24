@@ -100,18 +100,22 @@ jobs:
           - os: ubuntu-22.04
             node: "22"
             browser: true
+            benchmark: true
             label: "22"
           - os: ubuntu-24.04
             node: "24"
             browser: true
+            benchmark: false
             label: "24"
           - os: windows-latest
             node: "24"
             browser: true
+            benchmark: false
             label: "windows-24"
           - os: macos-15
             node: "24"
             browser: true
+            benchmark: false
             label: "macos-24"
     steps:
       - uses: actions/checkout@v5
@@ -195,6 +199,11 @@ jobs:
       - name: Real-Chromium fixture smoke
         if: needs.changes.outputs.code != 'false' && matrix.browser
         run: npm run test:browser
+      # Full 18-fixture benchmark gate runs on one representative Linux row;
+      # other rows still run the browser smoke and Chromium test suites above.
+      - name: Motion learning benchmark gate
+        if: needs.changes.outputs.code != 'false' && matrix.browser && matrix.benchmark
+        run: npm run motion:bench -- --check
       - run: npm run registry:gate
         if: needs.changes.outputs.code != 'false'
       - run: npm run protocol:smoke

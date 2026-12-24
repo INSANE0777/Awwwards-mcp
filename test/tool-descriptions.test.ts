@@ -186,6 +186,27 @@ describe("audit metadata", () => {
     expect(schemaFor("build_project").properties.motion?.description ?? "").toContain("census");
     expect(schemaFor("build_project").properties.authored?.description ?? "").toContain("skeletons");
   });
+
+  it("warns that verify_build motionFidelity performs real input and is not read-only when enabled", () => {
+    const description = descriptionFor("verify_build");
+    expect(description).toContain("not read-only when motionFidelity is enabled");
+    expect(description).toContain("real Playwright hover/focus/click input");
+    expect(description).toContain("can mutate DOM state");
+    expect(description).toContain("can mutate DOM state, fire handlers, submit forms or navigate");
+    expect(description).toContain("authorized to inspect");
+    expect(description).toContain("verify_build has no publicOnly option");
+    expect(description).toContain("active only when scene3d is also requested");
+    expect(description).toContain("clicks remain real input regardless");
+    expect(description).not.toContain("Proxy/publicOnly request guards remain active");
+    expect(description).toContain("readOnlyHint: false conservatively");
+    const motion: string = schemaFor("verify_build").properties.motionFidelity?.description ?? "";
+    expect(motion).toContain("WARNING: performs real Playwright hover/focus/click input");
+    expect(motion).toContain("mutate DOM state");
+    expect(motion).toContain("authorized to inspect");
+    expect(motion).toContain("verify_build has no publicOnly option");
+    expect(motion).toContain("active only when scene3d is also requested");
+    expect(motion).not.toContain("Proxy/publicOnly request guards remain active");
+  });
 });
 
 describe("capture metadata", () => {

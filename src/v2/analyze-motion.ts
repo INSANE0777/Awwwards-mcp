@@ -39,11 +39,17 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
         .boolean()
         .optional()
         .describe("opt-in generic scroll-motion sweep: samples computed styles across bounded scroll steps for any mechanism (GSAP/WAAPI/CSS timelines/IntersectionObserver/custom JS/Lenis/inner scrollers) and returns observed tracks/keyframes/groups; adds seconds"),
+      motionEvidence: z
+        .boolean()
+        .optional()
+        .describe(
+          "opt-in measured motion evidence graph: runs the adaptive scroll evidence sweep plus runtime WAAPI/GSAP/CDP recorder and returns an additive evidence graph (scenes, triggers, tracks/channels, timelines, interactions, text animations, visual tracks, variants, gaps, limitations) with provenance/confidence; adds seconds. compact=true drops motion evidence with evidenceNote - use compact=false for manifest v1 evidence",
+        ),
       compact: z
         .boolean()
         .optional()
         .describe(
-          "token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; it cannot feed build_motion (anims[] is omitted) - use compact=false for that handoff. observed motion (when requested) is also dropped and observedNote is added",
+          "token-diet summary: keyframes/props/durations and scrubCurves replaced by counts; it cannot feed build_motion (anims[] is omitted) - use compact=false for that handoff. observed motion (when requested) is also dropped with observedNote and motion evidence (when requested) is dropped with evidenceNote",
         ),
     })
     .strict(),
@@ -64,7 +70,19 @@ export const analyzeMotionRequestSchema = z.discriminatedUnion("kind", [
       compact: z
         .boolean()
         .optional()
-        .describe("token-diet summary: sample style bodies become a selector list + count"),
+        .describe("token-diet summary: sample style bodies become a selector list + count; interactions are dropped with an interactionNote"),
+      interactions: z
+        .boolean()
+        .optional()
+        .describe(
+          "opt-in micro-interaction capture with real Playwright input (no force): adds interactions (trigger/target selectors, action, reverse flag, states with attrs/styles, channels, timing, mechanism, provenance/confidence/gaps) plus interactionGaps, interactionTruncated and interactionLimitations; adds seconds. Warning: performs real hover/focus/click/toggle input and can mutate DOM state, trigger handlers, submit forms or navigate (it is not read-only when enabled); compact=true drops interactions with an interactionNote",
+        ),
+      actions: z
+        .array(z.enum(["hover", "focus-visible", "active", "press", "click", "toggle", "pointer-path"]))
+        .optional()
+        .describe(
+          "when interactions=true, restrict probing to these actions in deterministic order: hover, focus-visible, active, press, click, toggle, pointer-path (optional; default all discovered actions). press is the pointer-down label for active; when both active and press are requested, active wins and press is not duplicated. Note click/toggle/active/press perform real pointer input with side effects",
+        ),
     })
     .strict(),
 ]);
@@ -97,6 +115,7 @@ export async function runAnalyzeMotion(
         reducedMotion: request.reducedMotion,
         ...(request.scrubProbe !== undefined ? { scrubProbe: request.scrubProbe } : {}),
         ...(request.observedMotion !== undefined ? { observedMotion: request.observedMotion } : {}),
+        ...(request.motionEvidence !== undefined ? { motionEvidence: request.motionEvidence } : {}),
         ...(request.compact !== undefined ? { compact: request.compact } : {}),
       });
     case "hover":
@@ -106,6 +125,8 @@ export async function runAnalyzeMotion(
         viewport: request.viewport,
         reducedMotion: request.reducedMotion,
         ...(request.compact !== undefined ? { compact: request.compact } : {}),
+        ...(request.interactions !== undefined ? { interactions: request.interactions } : {}),
+        ...(request.actions !== undefined ? { actions: request.actions } : {}),
       });
     default: {
       const exhaustive: never = request;
@@ -117,9 +138,9 @@ export async function runAnalyzeMotion(
 export function registerAnalyzeMotion(ctx: ToolContext): void {
   ctx.tool(
     "analyze_motion",
-    "Runtime motion analysis of a live page in one place. Choose exactly one request.kind: dna (motion fingerprint: animation stack, scroll/pin/scrub counts, easing vocabulary and duration distribution; serves the cached corpus first and live-captures unseen URLs or when recapture=true), scroll (per-element scroll-animation census with triggers and optional scrub probes or generic observedMotion sweep), or hover (:hover interaction census). dna reads the cached corpus before any live capture; scroll and hover always capture live.",
+    "Runtime motion analysis of a live page in one place. Choose exactly one request.kind: dna (motion fingerprint: animation stack, scroll/pin/scrub counts, easing vocabulary and duration distribution; serves the cached corpus first and live-captures unseen URLs or when recapture=true), scroll (per-element scroll-animation census with triggers and optional scrub probes, generic observedMotion sweep, or motionEvidence=true returning an additive measured evidence graph: scenes/triggers/tracks/channels/timelines/visual tracks with provenance, confidence, gaps and limitations; compact=true drops it with an evidenceNote, so use compact=false for manifest v1 evidence), or hover (:hover interaction census with optional interactions and actions; compact=true drops interactions with an interactionNote). dna and scroll stay read-only; hover is read-only by default, but opt-in interactions=true performs real Playwright hover/focus/click/toggle pointer input without force and can mutate DOM state, fire page handlers, submit forms or navigate (it is not read-only when enabled). dna reads the cached corpus before any live capture; scroll and hover always capture live.",
     analyzeMotionInputSchema,
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     (args: { request: AnalyzeMotionRequest }) =>
       asMcpResult(runAnalyzeMotion(ctx.handlers, args.request)),
   );

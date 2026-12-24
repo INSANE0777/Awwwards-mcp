@@ -1544,6 +1544,94 @@ describe("observed-motion page snippets", () => {
     expect(JSON.stringify(droppedRoot)).not.toContain(":nth-of-type(");
     expect(JSON.stringify(droppedRoot)).not.toContain(longTag);
   });
+
+  it("drops 65+ deep short-tag chains instead of emitting a partial selector", () => {
+    const root = fakeElement("body");
+    let parent = root;
+    for (let i = 0; i < 65; i++) {
+      const child = fakeElement("a");
+      child.parentElement = parent;
+      parent.children = [child];
+      parent = child;
+    }
+    const target = parent;
+    root.querySelectorAll = (sel: string) => (sel === "*" ? [target] : []);
+    const doc = {
+      documentElement: root,
+      body: root,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    const getComputedStyle = () => ({ getPropertyValue: () => "" });
+    withEnv({ document: doc, getComputedStyle, CSS: undefined }, () => {
+      const init = OBSERVED_MOTION_INIT_SNIPPET({
+        key: "",
+        maxCandidates: 10,
+        props: OBSERVED_PROPS.slice(),
+        mode: "document",
+      });
+      expect(init.candidates).toEqual([]);
+      expect(init.truncated).toBe(true);
+      expect(init.selectorCapped).toBe(true);
+    });
+
+    // Root scroller helper follows the same rule (65-deep short-tag chain).
+    const de = fakeElement("html");
+    de.scrollHeight = 1000;
+    de.clientHeight = 1000;
+    const body = fakeElement("body");
+    body.parentElement = de;
+    de.children = [body];
+    body.scrollHeight = 1000;
+    body.clientHeight = 1000;
+    let cursor = body;
+    for (let i = 0; i < 63; i++) {
+      const child = fakeElement("a");
+      child.parentElement = cursor;
+      cursor.children = [child];
+      cursor = child;
+    }
+    const scroller = fakeElement("div");
+    scroller.parentElement = cursor;
+    cursor.children = [scroller];
+    scroller.scrollHeight = 3000;
+    scroller.clientHeight = 500;
+    scroller.overflowY = "auto";
+    scroller.getBoundingClientRect = () => ({ width: 800, height: 500, left: 0, top: 0 });
+    const rootDoc = {
+      documentElement: de,
+      body,
+      querySelectorAll(sel: string) {
+        if (sel === "[data-__probe_scrollroot]") {
+          return [de, body, scroller].filter((el: any) =>
+            el.getAttribute("data-__probe_scrollroot"),
+          );
+        }
+        return [body, scroller];
+      },
+      querySelector: () => null,
+    };
+    withEnv(
+      {
+        document: rootDoc,
+        innerHeight: 1000,
+        innerWidth: 1000,
+        getComputedStyle: (el: any) => ({
+          overflowY: el.overflowY ?? "visible",
+          display: "block",
+          visibility: "visible",
+        }),
+      },
+      () => {
+        const rootResult = OBSERVED_MOTION_ROOT_SNIPPET();
+        expect(rootResult.mode).toBe("element");
+        expect(rootResult.scrollRoot).toBeUndefined();
+        expect(rootResult.truncated).toBe(true);
+        expect(rootResult.selectorCapped).toBe(true);
+        OBSERVED_MOTION_CLEANUP_SNIPPET({ key: "" });
+      },
+    );
+  });
 });
 
 describe("captureObservedMotion", () => {

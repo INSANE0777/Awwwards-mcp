@@ -156,4 +156,45 @@ describe("tool annotations", () => {
     expect(v2).toContain("readOnlyHint: false");
     expect(v2).toContain("recording branch can click interactive elements and submit their forms");
   });
+
+  it("registers v2 analyze_motion as non-read-only because hover interactions performs real input", () => {
+    const v2 = readFileSync(join(__dirname, "../src/v2/analyze-motion.ts"), "utf8");
+    expect(v2).toContain("readOnlyHint: false");
+    expect(v2).toContain("not read-only when enabled");
+    expect(v2).toContain("mutate DOM state");
+    expect(v2).toContain("motionEvidence");
+    expect(v2).toContain("interactions");
+  });
+
+  it("registers verify_build conservatively non-read-only on v1 and v2 with a motionFidelity warning", () => {
+    const legacy = registrationBlock("tool", "verify_build");
+    expect(legacy).toContain("readOnlyHint: false");
+    expect(legacy).toContain("destructiveHint: false");
+    expect(legacy).toContain("idempotentHint: false");
+    expect(legacy).toContain("openWorldHint: true");
+    expect(legacy).toContain("not read-only when motionFidelity is enabled");
+    expect(legacy).toContain("real Playwright hover/focus/click input on reference and build pages");
+    expect(legacy).toContain("can mutate DOM state, fire handlers, submit forms or navigate");
+    expect(legacy).toContain("authorized to inspect");
+    expect(legacy).toContain("verify_build has no publicOnly option");
+    expect(legacy).toContain("active only when scene3d is also requested");
+    expect(legacy).toContain("clicks remain real input regardless");
+    expect(legacy).not.toContain("Proxy/publicOnly request guards remain active");
+    expect(legacy).not.toContain("readOnlyHint: true");
+    const v2 = readFileSync(join(__dirname, "../src/v2/retained.ts"), "utf8");
+    const start = v2.search(/ctx\.tool\(\s*"verify_build"/);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const next = v2.indexOf("ctx.tool(", start + 10);
+    const block = next > 0 ? v2.slice(start, next) : v2.slice(start);
+    expect(block).toContain("readOnlyHint: false");
+    expect(block).toContain("not read-only when motionFidelity is enabled");
+    expect(block).toContain("real Playwright hover/focus/click input on reference and build pages");
+    expect(block).toContain("can mutate DOM state");
+    expect(block).toContain("authorized to inspect");
+    expect(block).toContain("verify_build has no publicOnly option");
+    expect(block).toContain("active only when scene3d is also requested");
+    expect(block).toContain("clicks remain real input regardless");
+    expect(block).not.toContain("Proxy/publicOnly request guards remain active");
+    expect(block).not.toContain("readOnlyHint: true");
+  });
 });

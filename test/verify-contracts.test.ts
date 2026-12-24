@@ -9,6 +9,7 @@ import { compactVerifyReport } from "../src/server/types.js";
 import { verifyBuildOutputSchema } from "../src/verify-contracts.js";
 import type { BandDiagnostic, VerifyReport } from "../src/verify-build.js";
 import type { FidelityResult } from "../src/fidelity.js";
+import type { MotionFidelityResult } from "../src/motion-fidelity.js";
 
 const dirs: string[] = [];
 const tmpDir = () => {
@@ -190,6 +191,63 @@ describe("verify_build output contract", () => {
     expect(
       verifyBuildOutputSchema.safeParse({ ...compactVerifyReport(report), fidelity }).success,
     ).toBe(true);
+  });
+
+  it("validates an optional motionFidelity block on both schema branches", async () => {
+    const motionFidelity: MotionFidelityResult = {
+      status: "comparable",
+      metrics: {
+        triggerRange: { meanPx: 1, maxPx: 2, score: 0.95 },
+        trajectory: { rms: 0.1, max: 0.2, velocityCorrelation: 0.9, score: 0.9 },
+        timing: { durationMs: 10, easingRms: 0.01, score: 0.9 },
+        placement: {
+          precision: 1,
+          recall: 0.95,
+          missing: 1,
+          extra: 0,
+          pinMatches: true,
+          snapMatches: true,
+        },
+        interactions: { stateScore: 1, reverseRecall: 1 },
+        visual: { frameSimilarity: 0.99, changedPixelFraction: 0.01, componentDeltaPx: 0 },
+      },
+      deltas: [
+        {
+          kind: "missing-track",
+          selector: "#hero",
+          severity: 1,
+          reference: "#hero",
+          build: null,
+          detail: "track missing from build",
+        },
+      ],
+      aligned: { scrollSamples: 12, timeSamples: 4, interactionSteps: 1, viewport: "desktop 1440x900" },
+      limitations: ["Motion fidelity evidence only"],
+    };
+    const report: VerifyReport = { ...fullReport(), motionFidelity };
+    const h = handlersFor(report);
+
+    const full = await h.verify_build({
+      buildUrl: report.buildUrl,
+      referenceUrl: report.referenceUrl,
+    });
+    expect((full.structuredContent as any).motionFidelity).toEqual(motionFidelity);
+    expect(verifyBuildOutputSchema.safeParse(full.structuredContent).success).toBe(true);
+    await expect(validate(serverFor(h), full)).resolves.toBeUndefined();
+
+    const compact = await h.verify_build({
+      buildUrl: report.buildUrl,
+      referenceUrl: report.referenceUrl,
+      compact: true,
+    });
+    expect((compact.structuredContent as any).motionFidelity).toEqual({
+      status: "comparable",
+      trajectoryRms: 0.1,
+      missing: 1,
+      extra: 0,
+    });
+    expect(verifyBuildOutputSchema.safeParse(compact.structuredContent).success).toBe(true);
+    await expect(validate(serverFor(h), compact)).resolves.toBeUndefined();
   });
 
   it("keeps errors as isError with no structured success payload", async () => {

@@ -345,6 +345,14 @@ describe("v2-routing.md", () => {
     expect(ROUTING_DOC).toContain("compact:false");
     expect(ROUTING_DOC).toContain("cannot feed `build_motion`");
   });
+
+  it("documents the v2 motion parity options and hover warning", () => {
+    expect(ROUTING_DOC).toContain("motionEvidence?");
+    expect(ROUTING_DOC).toContain("interactions?, actions?");
+    expect(ROUTING_DOC).toContain("evidence?");
+    expect(ROUTING_DOC).toContain("readOnlyHint:false");
+    expect(ROUTING_DOC).toContain("interactions:true");
+  });
 });
 
 describe("skills install docs", () => {

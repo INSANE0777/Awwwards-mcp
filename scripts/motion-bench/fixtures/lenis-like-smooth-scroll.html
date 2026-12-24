@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>lenis-like-smooth-scroll</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow-x: hidden; }
+  body { position: relative; height: 3000px; background: rgb(248, 250, 252); font-family: monospace; }
+  #smooth-panel {
+    position: absolute; top: 1000px; left: 120px; width: 260px; height: 160px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgb(30, 41, 59); color: rgb(248, 250, 252);
+    border-radius: 16px; font-size: 24px;
+    transform: translateX(-100px) scale(0.8) rotate(0deg);
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="smooth-panel">SMOOTH</div>
+</main>
+<script>
+(function () {
+  var panel = document.getElementById("smooth-panel");
+  var nativeScrollTo = window.scrollTo.bind(window);
+  var targetY = window.scrollY || 0;
+  var currentY = targetY;
+  var raf = 0;
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+  function applyAt(y) {
+    var p = clamp01((y - 500) / 700);
+    var angle = Math.sin(p * Math.PI * 6) * 8;
+    panel.style.transform =
+      "translateX(" + (-100 + 300 * p).toFixed(2) + "px) scale(" +
+      (0.8 + 0.4 * p).toFixed(4) + ") rotate(" + angle.toFixed(3) + "deg)";
+  }
+  function tick() {
+    currentY += (targetY - currentY) * 0.15;
+    if (Math.abs(targetY - currentY) < 0.4) {
+      currentY = targetY;
+      nativeScrollTo(0, currentY);
+      applyAt(currentY);
+      raf = 0;
+      return;
+    }
+    nativeScrollTo(0, currentY);
+    applyAt(currentY);
+    raf = requestAnimationFrame(tick);
+  }
+  window.scrollTo = function (a, b) {
+    var y = 0;
+    if (a && typeof a === "object") y = Number(a.top) || 0;
+    else y = Number(b) || 0;
+    var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    targetY = Math.max(0, Math.min(max, y));
+    if (!raf) raf = requestAnimationFrame(tick);
+  };
+  window.addEventListener("scroll", function () {
+    if (!raf) applyAt(window.scrollY || 0);
+  }, { passive: true });
+  applyAt(currentY);
+})();
+</script>
+</body>
+</html>

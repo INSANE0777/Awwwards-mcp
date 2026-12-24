@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>view-transition</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body { background: rgb(226, 232, 240); font-family: monospace; }
+  main { padding: 80px; }
+  #vt-card {
+    display: block; width: 520px; padding: 24px; box-sizing: border-box;
+    border-radius: 18px; text-decoration: none; cursor: pointer;
+    background-color: rgb(30, 41, 59); color: rgb(248, 250, 252);
+    clip-path: inset(0 0 0 0);
+    view-transition-name: vt-card;
+  }
+  #vt-card.alt {
+    background-color: rgb(249, 115, 22); color: rgb(17, 17, 24);
+    clip-path: inset(0 0 0 20%);
+  }
+  #vt-card.alt #vt-image {
+    background: linear-gradient(90deg, rgb(249, 115, 22), rgb(234, 88, 12));
+  }
+  #vt-image {
+    width: 100%; height: 160px; color: rgb(248, 250, 252);
+    background: linear-gradient(90deg, rgb(51, 65, 85), rgb(100, 116, 139));
+    border-radius: 10px;
+    view-transition-name: vt-image;
+  }
+  #vt-title {
+    margin: 16px 0 0; font-size: 28px; color: rgb(248, 250, 252);
+    view-transition-name: vt-title;
+  }
+  ::view-transition-old(vt-image) { animation: vtSlideOut 320ms ease-out both; }
+  ::view-transition-new(vt-image) { animation: vtSlideIn 320ms ease-out both; }
+  ::view-transition-old(vt-card), ::view-transition-new(vt-card) {
+    animation-duration: 320ms; animation-timing-function: ease-out;
+  }
+  @keyframes vtSlideOut {
+    from { transform: translateX(0px); opacity: 1; }
+    to { transform: translateX(-80px); opacity: 0; }
+  }
+  @keyframes vtSlideIn {
+    from { transform: translateX(80px); opacity: 0; }
+    to { transform: translateX(0px); opacity: 1; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <a id="vt-card" href="#route-beta" aria-label="Switch route" aria-expanded="false">
+    <div id="vt-image"></div>
+    <h2 id="vt-title">Route Alpha</h2>
+  </a>
+</main>
+<script>
+(function () {
+  var card = document.getElementById("vt-card");
+  var title = document.getElementById("vt-title");
+  var route = 0;
+  function apply() {
+    var alt = route === 1;
+    card.classList.toggle("alt", alt);
+    title.textContent = alt ? "Route Beta" : "Route Alpha";
+    card.setAttribute("aria-expanded", alt ? "true" : "false");
+  }
+  function transitionTo(next) {
+    var update = function () {
+      route = next;
+      apply();
+    };
+    if (typeof document.startViewTransition === "function") {
+      document.startViewTransition(update);
+    } else {
+      update();
+    }
+  }
+  card.addEventListener("click", function (event) {
+    event.preventDefault();
+    transitionTo(route === 1 ? 0 : 1);
+  });
+  window.setTimeout(function () {
+    transitionTo(1);
+  }, 300);
+})();
+</script>
+</body>
+</html>

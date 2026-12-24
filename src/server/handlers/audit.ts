@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import type { VerifyFidelityFn } from "../../fidelity.js";
+import type { VerifyMotionFidelityFn } from "../../motion-fidelity.js";
 import type { Scene3dVerifyOptions, VerifySceneFn } from "../../scene-verify.js";
 import type { WaitStrategy } from "../../structure.js";
 import type { VerifyFlowArgs } from "../../verify-flow.js";
@@ -138,6 +139,7 @@ export async function verify_build(ctx: HandlerContext, args: {
   domDiff?: boolean;
   scene3d?: Scene3dVerifyOptions;
   fidelity?: boolean;
+  motionFidelity?: boolean;
   compact?: boolean;
   signal?: AbortSignal;
 }): Promise<ToolResponse> {
@@ -156,6 +158,8 @@ export async function verify_build(ctx: HandlerContext, args: {
         sceneFn?: VerifySceneFn;
         fidelity?: boolean;
         fidelityFn?: VerifyFidelityFn;
+        motionFidelity?: boolean;
+        motionFidelityFn?: VerifyMotionFidelityFn;
         signal?: AbortSignal;
       }) => import("../../verify-build.js").then((m) => m.verifyBuild(verifyArgs)));
     // scene3d reaches the orchestrator only when requested, so the default
@@ -178,6 +182,14 @@ export async function verify_build(ctx: HandlerContext, args: {
         ? {
             fidelity: true,
             ...(ctx.deps.verifyFidelityFn ? { fidelityFn: ctx.deps.verifyFidelityFn } : {}),
+          }
+        : {}),
+      ...(args.motionFidelity
+        ? {
+            motionFidelity: true,
+            ...(ctx.deps.verifyMotionFidelityFn
+              ? { motionFidelityFn: ctx.deps.verifyMotionFidelityFn }
+              : {}),
           }
         : {}),
       ...(args.signal ? { signal: args.signal } : {}),

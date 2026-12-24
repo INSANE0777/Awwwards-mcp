@@ -35,7 +35,7 @@ import {
 } from "./build-project.js";
 import type { BodyScript, EmitResult, LoaderScript, RebuildSection, RehostSplit, ScaffoldFile, Split } from "./build-project.js";
 import { buildMotionManifest, motionManifestJson, type MotionEmitOptions } from "./motion-manifest.js";
-import { motionHasTriggers, nextMotionSkeletons } from "./motion-skeletons.js";
+import { motionNeedsGsap, nextMotionSkeletons } from "./motion-skeletons.js";
 import {
   attrOf,
   hasAttr,
@@ -1665,7 +1665,7 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
         next: "^15",
         react: "^19",
         "react-dom": "^19",
-        ...(hasCdns || motionHasTriggers(manifest) ? { gsap: "^3" } : {}),
+        ...(hasCdns || motionNeedsGsap(manifest) ? { gsap: "^3" } : {}),
       },
       devDependencies: { typescript: "^5", "@types/react": "^19", "@types/node": "^22" },
     }),

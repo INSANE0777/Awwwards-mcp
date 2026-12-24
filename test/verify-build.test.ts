@@ -12,9 +12,11 @@ import {
   compactScrollCensus,
   compactHoverCensus,
   fidelityEvidenceLine,
+  motionFidelityEvidenceLine,
 } from "../src/verify-build.js";
 import type { BandRow, MotionCensusInput, DomDiffResult } from "../src/verify-build.js";
 import type { FidelityResult } from "../src/fidelity.js";
+import type { MotionFidelityResult } from "../src/motion-fidelity.js";
 import type { PageStructure } from "../src/structure.js";
 import type { CensusAcquisition, ScrollCensus } from "../src/census.js";
 import type { HoverCensus } from "../src/hover-census.js";
@@ -1211,6 +1213,62 @@ describe("verifyBuild orchestrator", () => {
       }
     });
 
+    it("redacts long secrets and headers before clipping in fidelity errors, limitations and lines", async () => {
+      const longToken = "A".repeat(120) + "TOKEN_TAIL_SECRET";
+      const secretLine =
+        "x".repeat(430) +
+        ` Authorization: Bearer ${longToken}` +
+        ` private_key=${"P".repeat(90)}PRIVATE_TAIL accessKey=${"K".repeat(90)}ACCESS_TAIL encryptionKey=ENC_SECRET_BODY {"token":"${"J".repeat(80)}JSON_TAIL"} Basic ${"Q".repeat(60)}`;
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(secretLine);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of [
+        "TOKEN_TAIL_SECRET",
+        "AAAAAAAAAAAAAAAA",
+        "PRIVATE_TAIL",
+        "ACCESS_TAIL",
+        "ENC_SECRET_BODY",
+        "JSON_TAIL",
+        "JJJJJJJJJJ",
+        "QQQQQQQQQQ",
+      ]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.error!.length).toBeLessThanOrEqual(500);
+      expect(report.evidence.at(-1)).not.toContain("TOKEN_TAIL_SECRET");
+
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error:
+          "y".repeat(160) +
+          ` Authorization: Bearer ${longToken}` +
+          ` private_key=${"P".repeat(90)}PRIVATE_TAIL` +
+          ` Bearer short7 Basic YQ==` +
+          ` https://user:${"u".repeat(160)}:${"p".repeat(160)}@host.test/a?token=URLSECRET`,
+        limitations: [`Bearer ${longToken}`],
+      });
+      for (const secret of [
+        "AAAAAAAAAAAAAAAA",
+        "TOKEN_TAIL_SECRET",
+        "PRIVATE_TAIL",
+        "short7",
+        "YQ==",
+        "URLSECRET",
+        "pppppppppp",
+      ]) {
+        expect(line, secret).not.toContain(secret);
+      }
+    });
+
     it("redacts long credential URLs before the 500-char cap and in fidelityEvidenceLine", async () => {
       const error =
         "p".repeat(450) +
@@ -1261,6 +1319,235 @@ describe("verifyBuild orchestrator", () => {
       expect(dataLine).not.toContain("base64");
       expect(dataLine).not.toContain("user:pass");
       expect(dataLine).not.toContain("token");
+    });
+
+    it("redacts headers, bearer/basic tokens and secret key-value pairs before clipping", async () => {
+      const longToken = "Bearer " + "T".repeat(180) + "TOKEN_TAIL";
+      const header = "Authorization: Bearer " + "H".repeat(140) + "AUTH_TAIL";
+      const json = '{"accessKey":"' + "K".repeat(120) + 'KEY_TAIL"}';
+      const error = "e".repeat(430) + " " + longToken + " " + header + " " + json;
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(error);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of [
+        "TTTTTTTTTTTTTTTTTTTT",
+        "TOKEN_TAIL",
+        "HHHHHHHHHHHHHHHHHHHH",
+        "AUTH_TAIL",
+        "KKKKKKKKKKKKKKKKKKKK",
+        "KEY_TAIL",
+      ]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.error!.length).toBeLessThanOrEqual(500);
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error: "x".repeat(180) + " " + longToken + " " + header + " " + json,
+        limitations: [],
+      });
+      for (const secret of [
+        "TTTTTTTTTTTTTTTTTTTT",
+        "TOKEN_TAIL",
+        "HHHHHHHHHHHHHHHHHHHH",
+        "AUTH_TAIL",
+        "KKKKKKKKKKKKKKKKKKKK",
+        "KEY_TAIL",
+      ]) {
+        expect(line, secret).not.toContain(secret);
+      }
+    });
+
+    it("redacts protocol-relative, backslash and opaque-scheme payloads across fidelity fields", async () => {
+      const raw = {
+        ...fakeFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            status: "matched",
+            kind: "text",
+            label: "//user:pass@host/x?token=SECRET",
+            referenceIndex: 0,
+            buildIndex: 0,
+            referenceRect: { x: 0, y: 0, width: 10, height: 10 },
+            buildRect: { x: 0, y: 0, width: 10, height: 10 },
+            rectDelta: { x: 0, y: 0, width: 0, height: 0 },
+            textSimilarity: 1,
+            overlap: 1,
+            colorDelta: 0,
+            changedStyles: ["javascript:alert(1)", "\\\\user:pass@host/x?token=SECRET"],
+            issues: ["mailto:a@b.test?subject=SECRET", "vbscript:msgbox(SECRET)"],
+            severity: 0.5,
+          },
+        ],
+        limitations: [
+          "lim //user:pass@host/l?token=SECRET javascript:alert(1)",
+          "lim2 \\\\user:pass@host/l2?token=SECRET",
+        ],
+        error: "err //user:pass@host/e?token=SECRET mailto:a@b.test?subject=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => raw as unknown as FidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)", "msgbox("]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.deltas[0]!.label).toBe("//host/x");
+      expect(report.fidelity!.deltas[0]!.changedStyles[0]).toBe("javascript:");
+      expect(report.fidelity!.deltas[0]!.issues[0]).toBe("mailto:");
+      expect(report.fidelity!.deltas[0]!.changedStyles[1]).toContain("host/x");
+      expect(report.fidelity!.error).toContain("//host/e");
+
+      const thrown = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => {
+          throw new Error(
+            "boom //user:pass@host/x?token=SECRET mailto:a@b.test?subject=SECRET javascript:alert(1) \\\\user:pass@host/y?token=SECRET",
+          );
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in thrown).toBe(false);
+      if ("error" in thrown) return;
+      const thrownText = JSON.stringify(thrown);
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(thrownText, secret).not.toContain(secret);
+      }
+      const line = fidelityEvidenceLine({
+        ...raw as unknown as FidelityResult,
+        status: "inconclusive",
+        error:
+          "failed javascript:alert(1) //user:pass@host/x?token=SECRET mailto:a@b.test?subject=SECRET \\\\user:pass@host/y?token=SECRET",
+      });
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(line, secret).not.toContain(secret);
+      }
+      expect(line).toContain("javascript:");
+      expect(line).toContain("mailto:");
+    });
+
+    it("redacts mixed-slash, slashless-scheme and nested-container secrets in fidelity paths", async () => {
+      const long = "Z".repeat(100) + "NEST_TAIL";
+      const raw = {
+        ...fakeFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            status: "matched",
+            kind: "text",
+            label: "\\/user:pass@host/x?token=SECRET",
+            referenceIndex: 0,
+            buildIndex: 0,
+            referenceRect: { x: 0, y: 0, width: 10, height: 10 },
+            buildRect: { x: 0, y: 0, width: 10, height: 10 },
+            rectDelta: { x: 0, y: 0, width: 0, height: 0 },
+            textSimilarity: 1,
+            overlap: 1,
+            colorDelta: 0,
+            changedStyles: [
+              "http:user:pass@host/y?token=SECRET",
+              `{"password":{"value":"${long}"}}`,
+            ],
+            issues: ["/\\user:pass@host/z?token=SECRET"],
+            severity: 0.5,
+          },
+        ],
+        limitations: [`lim {"token":["${long}"]}`],
+        error: "err wss:user:pass@host/w?token=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        fidelity: true,
+        fidelityFn: async () => raw as unknown as FidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "NEST_TAIL", "ZZZZZZZZZZ", "token="]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      expect(report.fidelity!.deltas[0]!.label).toContain("host/x");
+      expect(report.fidelity!.deltas[0]!.changedStyles[0]).toContain("host/y");
+      expect(report.fidelity!.deltas[0]!.changedStyles[1]).toContain("[redacted]");
+      expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|NEST_TAIL|token=/);
+
+      const line = fidelityEvidenceLine({
+        ...raw as unknown as FidelityResult,
+        status: "inconclusive",
+        error:
+          `failed \\/user:pass@host/x?token=SECRET http:user:pass@host/y?token=SECRET /\\user:pass@host/z?token=SECRET {"password":{"value":"${long}"}}`,
+      });
+      expect(line).not.toMatch(/user:pass|SECRET|NEST_TAIL|ZZZZZZZZZZ|token=/);
+    });
+
+    it("redacts deep nested containers, quoted delimiters and unbalanced input across evidence lines", async () => {
+      const payloads: string[] = [];
+      for (const depth of [5, 6, 10]) {
+        payloads.push(
+          `{"password":${"[".repeat(depth)}"DEEP_ARR_${depth}"${"]".repeat(depth)}}`,
+          `{"token":${"{".repeat(depth)}"DEEP_OBJ_${depth}"${"}".repeat(depth)}}`,
+        );
+      }
+      payloads.push(`{"password":[{"a":"}]MIXED_ONE","b":['[}MIXED_TWO']}]}`);
+      payloads.push(`{"password":${"[".repeat(4000)}"UNBALANCED_DEEP"`);
+      const error = `failed ${payloads.join(" ")}`;
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error,
+      });
+      expect(line).not.toMatch(/DEEP_ARR_|DEEP_OBJ_|MIXED_|UNBALANCED_DEEP/);
+
+      const raw = {
+        ...fakeFidelity(),
+        status: "comparable",
+        limitations: [payloads.join(" ")],
+        error,
+      };
+      const run = () =>
+        verifyBuild({
+          ...common,
+          fidelity: true,
+          fidelityFn: async () => raw as unknown as FidelityResult,
+          ...offlineEvidence,
+        });
+      const first = await run();
+      const second = await run();
+      expect("error" in first).toBe(false);
+      if ("error" in first) return;
+      expect(JSON.stringify(first)).not.toMatch(/DEEP_ARR_|DEEP_OBJ_|MIXED_|UNBALANCED_DEEP/);
+      expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    });
+
+    it("preserves CSS declaration prefixes while redacting style URLs in evidence lines", () => {
+      const line = fidelityEvidenceLine({
+        ...fakeFidelity(),
+        status: "inconclusive",
+        error:
+          "failed background-image:url(https://user:pass@cdn.example/bg.png?token=bg#f) " +
+          "background:url(\\/user:pass@cdn.example/bg2.png?token=bg2#f) " +
+          "custom://user:pass@host.test/x?token=SECRET",
+      });
+      expect(line).toContain("background-image:url(https://cdn.example/bg.png)");
+      expect(line).toContain("background:url(\\/cdn.example/bg2.png)");
+      expect(line).not.toMatch(/background-image:\)|background:\)|user:pass|token=bg|token=SECRET/);
+      expect(line).toContain("custom:");
     });
 
     it("forwards the client signal to fidelityFn and marks a post-scan abort inconclusive", async () => {
@@ -1399,6 +1686,619 @@ describe("verifyBuild orchestrator", () => {
       });
       expect(report.scene3d?.status).toBe("comparable");
       expect(report.fidelity?.status).toBe("comparable");
+    });
+  });
+
+  describe("motionFidelity (opt-in)", () => {
+    const fakeMotionFidelity = (): MotionFidelityResult => ({
+      status: "comparable",
+      metrics: {
+        triggerRange: { meanPx: 0, maxPx: 0, score: 1 },
+        trajectory: { rms: 0, max: 0, velocityCorrelation: 1, score: 1 },
+        timing: { durationMs: null, easingRms: null, score: null },
+        placement: {
+          precision: 1,
+          recall: 1,
+          missing: 0,
+          extra: 0,
+          pinMatches: true,
+          snapMatches: true,
+        },
+        interactions: { stateScore: null, reverseRecall: null },
+        visual: { frameSimilarity: 0.99, changedPixelFraction: 0.01, componentDeltaPx: 0 },
+      },
+      deltas: [],
+      aligned: { scrollSamples: 12, timeSamples: 4, interactionSteps: 0, viewport: "desktop 1440x900" },
+      limitations: ["Motion fidelity evidence only"],
+    });
+    const common = {
+      buildUrl: "https://build.test",
+      referenceUrl: "https://ref.test",
+      structureFn: async () => refStruct(),
+      scrollFn: async () => scrollCensus(),
+      hoverFn: async () => hoverCensus(),
+    };
+
+    it("motionFidelity is additive and never changes legacy score/verdict", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+
+      let motionFidelityCalls = 0;
+      const seen: Array<Record<string, unknown>> = [];
+      const fake = fakeMotionFidelity();
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async (args) => {
+          motionFidelityCalls++;
+          seen.push({ ...args });
+          return fake;
+        },
+        viewport: "mobile",
+        waitStrategy: "networkidle",
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(motionFidelityCalls).toBe(1);
+      expect(seen).toEqual([
+        {
+          referenceUrl: "https://ref.test",
+          buildUrl: "https://build.test",
+          viewport: "mobile",
+          waitStrategy: "networkidle",
+        },
+      ]);
+      expect(report.motionFidelity).toEqual(fake);
+      expect(report.evidence).toHaveLength(control.evidence.length + 1);
+      expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+      expect(report.evidence.at(-1)).toMatch(/^motion fidelity: comparable/);
+      expect(report.overall).toBe(control.overall);
+      expect(report.verdict).toBe(control.verdict);
+      expect(report.motion).toEqual(control.motion);
+      expect(report.bands).toEqual(control.bands);
+    });
+
+    it("a failing motionFidelity check degrades to inconclusive and keeps legacy verdict", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => {
+          throw new Error("boom at https://secret.test/path?token=abc123#frag");
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(report.overall).toBe(control.overall);
+      expect(report.verdict).toBe(control.verdict);
+      expect(report.bands).toEqual(control.bands);
+      expect(report.motion).toEqual(control.motion);
+      expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+      expect(report.evidence.at(-1)).toMatch(/^motion fidelity: inconclusive \(/);
+      expect(report.motionFidelity).toBeDefined();
+      const mf = report.motionFidelity!;
+      expect(mf.status).toBe("inconclusive");
+      expect(mf.deltas).toEqual([]);
+      expect(mf.metrics.triggerRange).toEqual({ meanPx: null, maxPx: null, score: null });
+      expect(mf.metrics.trajectory).toEqual({
+        rms: null,
+        max: null,
+        velocityCorrelation: null,
+        score: null,
+      });
+      expect(mf.metrics.placement).toMatchObject({ missing: 0, extra: 0 });
+      expect(mf.metrics.visual).toBeNull();
+      expect(mf.error).toContain("boom at https://secret.test/path");
+      expect(mf.error).not.toContain("abc123");
+      expect(mf.error).not.toContain("frag");
+      expect(report.evidence.at(-1)).not.toContain("abc123");
+    });
+
+    it("preserves visual-track, text-animation and scene metrics/deltas through normalization", async () => {
+      const raw: MotionFidelityResult = {
+        ...fakeMotionFidelity(),
+        metrics: {
+          ...fakeMotionFidelity().metrics,
+          visualTracks: {
+            matched: 1,
+            missing: 1,
+            extra: 0,
+            rendererMatches: 1,
+            frameSimilarity: 0.75,
+            maxFrameDelta: 0.1,
+          },
+          textAnimations: {
+            matched: 1,
+            missing: 0,
+            extra: 1,
+            kindMatches: 1,
+            finalMatches: 0,
+            sequenceSimilarity: 0.5,
+          },
+          scenes: {
+            matched: 1,
+            missing: 1,
+            extra: 0,
+            labelMatches: 1,
+            timingDeltaMs: 40,
+            timingDeltaPx: 0,
+          },
+        },
+        deltas: [
+          { kind: "visual-track", selector: "#fx", severity: 0.9, reference: 1, build: 0, detail: "visual track missing from build" },
+          { kind: "text-animation", selector: "#counter", severity: 0.5, reference: "counter", build: "scramble", detail: "text animation kind differs" },
+          { kind: "scene", selector: null, severity: 0.4, reference: "load", build: "route-transition", detail: "scene label differs" },
+        ],
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const mf = report.motionFidelity!;
+      expect(mf.metrics.visualTracks).toEqual(raw.metrics.visualTracks);
+      expect(mf.metrics.textAnimations).toEqual(raw.metrics.textAnimations);
+      expect(mf.metrics.scenes).toEqual(raw.metrics.scenes);
+      expect(mf.deltas.map((d) => d.kind)).toEqual(["visual-track", "text-animation", "scene"]);
+      expect(report.overall).toBe((await verifyBuild({ ...common, ...offlineEvidence }) as any).overall);
+    });
+
+    it("malformed injected motionFidelity results degrade to a well-formed inconclusive block", async () => {
+      const control = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in control).toBe(false);
+      if ("error" in control) return;
+      const malformed: unknown[] = [
+        null,
+        { status: "great" },
+        { ...fakeMotionFidelity(), metrics: null },
+        { ...fakeMotionFidelity(), deltas: "nope" },
+        { ...fakeMotionFidelity(), aligned: { scrollSamples: 1 } },
+        { ...fakeMotionFidelity(), limitations: "nope" },
+      ];
+      for (const bad of malformed) {
+        const report = await verifyBuild({
+          ...common,
+          motionFidelity: true,
+          motionFidelityFn: async () => bad as MotionFidelityResult,
+          ...offlineEvidence,
+        });
+        expect("error" in report).toBe(false);
+        if ("error" in report) return;
+        expect(report.overall).toBe(control.overall);
+        expect(report.verdict).toBe(control.verdict);
+        expect(report.evidence.slice(0, control.evidence.length)).toEqual(control.evidence);
+        expect(report.evidence.at(-1)).toMatch(/^motion fidelity: inconclusive \(/);
+        const mf = report.motionFidelity!;
+        expect(mf.status).toBe("inconclusive");
+        expect(mf.deltas).toEqual([]);
+        expect(mf.limitations.length).toBeGreaterThan(0);
+        expect(mf.aligned).toEqual({
+          scrollSamples: 0,
+          timeSamples: 0,
+          interactionSteps: 0,
+          viewport: "unknown",
+        });
+      }
+    });
+
+    it("bounds injected motionFidelity fields, clamps severity and truncates counts", async () => {
+      const longCredential = (path: string) =>
+        `https://user:s3cr3t@host.test/${path}?token=abc123#frag${"x".repeat(400)}`;
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: longCredential("selector"),
+            severity: 9,
+            reference: longCredential("reference"),
+            build: longCredential("build"),
+            detail: `detail ${longCredential("detail")} ${"d".repeat(400)}`,
+          },
+          {
+            kind: "trigger-range",
+            selector: "#short",
+            severity: -3,
+            reference: "0..1",
+            build: "0..2",
+            detail: "short detail",
+          },
+        ],
+        aligned: {
+          scrollSamples: 3.7,
+          timeSamples: 2.2,
+          interactionSteps: 1.9,
+          viewport: longCredential("viewport"),
+        },
+        limitations: Array.from({ length: 40 }, (_, i) =>
+          i % 2 === 0 ? `limitation ${i} ${longCredential("lim")}` : "",
+        ),
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const mf = report.motionFidelity!;
+      expect(mf.deltas).toHaveLength(2);
+      expect(mf.deltas.map((d) => d.severity)).toEqual([1, 0]);
+      for (const delta of mf.deltas) {
+        if (delta.selector !== null) expect(delta.selector.length).toBeLessThanOrEqual(200);
+        if (typeof delta.reference === "string") {
+          expect(delta.reference.length).toBeLessThanOrEqual(160);
+        }
+        if (typeof delta.build === "string") {
+          expect(delta.build.length).toBeLessThanOrEqual(160);
+        }
+        expect(delta.detail.length).toBeLessThanOrEqual(300);
+      }
+      expect(mf.aligned).toMatchObject({
+        scrollSamples: 3,
+        timeSamples: 2,
+        interactionSteps: 1,
+      });
+      expect(Number.isInteger(mf.aligned.scrollSamples)).toBe(true);
+      expect(Number.isInteger(mf.aligned.timeSamples)).toBe(true);
+      expect(Number.isInteger(mf.aligned.interactionSteps)).toBe(true);
+      expect(mf.aligned.viewport.length).toBeLessThanOrEqual(120);
+      expect(mf.limitations.length).toBeLessThanOrEqual(30);
+      expect(mf.limitations.length).toBeGreaterThan(0);
+      for (const limitation of mf.limitations) {
+        expect(limitation.length).toBeGreaterThan(0);
+        expect(limitation.length).toBeLessThanOrEqual(300);
+      }
+      const serialized = JSON.stringify(report);
+      for (const secret of ["s3cr3t", "abc123", "frag", "user:"]) {
+        expect(serialized).not.toContain(secret);
+      }
+    });
+
+    it("redacts long secrets in motionFidelity deltas and limitations before clipping", async () => {
+      const secret = (tag: string) => "Authorization: Bearer " + tag.repeat(60) + tag + "_TAIL";
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "inconclusive",
+        error: "f".repeat(430) + " Basic " + "B".repeat(120) + "BASIC_TAIL",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "#ok",
+            severity: 2,
+            reference: secret("R"),
+            build: secret("U"),
+            detail: "d".repeat(250) + " " + secret("D") + " private_key=" + "K".repeat(100) + "PRIVATE_TAIL",
+          },
+        ],
+        limitations: Array.from({ length: 6 }, (_, i) => `lim ${i} ${secret(String.fromCharCode(65 + i))}`),
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const mf = report.motionFidelity!;
+      const serialized = JSON.stringify(mf);
+      for (const secretFragment of [
+        "BBBBBBBBBBBBBBBBBBBB",
+        "BASIC_TAIL",
+        "RRRRRRRRRRRRRRRRRRRR",
+        "R_TAIL",
+        "UUUUUUUUUUUUUUUUUUUU",
+        "U_TAIL",
+        "DDDDDDDDDDDDDDDDDDDD",
+        "D_TAIL",
+        "KKKKKKKKKKKKKKKKKKKK",
+        "PRIVATE_TAIL",
+        "AAAAAAA_TAIL",
+        "FFFFFF_TAIL",
+      ]) {
+        expect(serialized, secretFragment).not.toContain(secretFragment);
+      }
+      expect(mf.error!.length).toBeLessThanOrEqual(500);
+      for (const limitation of mf.limitations) expect(limitation.length).toBeLessThanOrEqual(300);
+      for (const delta of mf.deltas) {
+        if (typeof delta.reference === "string") expect(delta.reference.length).toBeLessThanOrEqual(160);
+        if (typeof delta.build === "string") expect(delta.build.length).toBeLessThanOrEqual(160);
+        expect(delta.detail.length).toBeLessThanOrEqual(300);
+      }
+    });
+
+    it("redacts long secrets, headers and JSON pairs in motionFidelity errors, deltas and limitations before clipping", async () => {
+      const longToken = "B".repeat(140) + "MOTION_TOKEN_TAIL";
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "#short",
+            severity: 2,
+            reference: `z`.repeat(120) + ` Authorization: Bearer ${longToken}`,
+            build: `encryptionKey=${"E".repeat(120)}ENC_TAIL`,
+            detail:
+              "d".repeat(230) +
+              ` private_key=${"P".repeat(100)}PRIVATE_TAIL {"token":"${"J".repeat(90)}JSON_TAIL"} Bearer short8 Basic YQ==`,
+          },
+        ],
+        limitations: [
+          `l`.repeat(240) + ` Authorization: Bearer ${longToken} accessKey=${"K".repeat(120)}ACCESS_TAIL`,
+        ],
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of [
+        "MOTION_TOKEN_TAIL",
+        "BBBBBBBBBBBBBBBBBBBB",
+        "ENC_TAIL",
+        "PRIVATE_TAIL",
+        "JSON_TAIL",
+        "JJJJJJJJJJ",
+        "short8",
+        "YQ==",
+        "ACCESS_TAIL",
+        "KKKKKKKKKKKK",
+      ]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      const errorReport = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => {
+          throw new Error("f".repeat(450) + ` Authorization: Bearer ${longToken}`);
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in errorReport).toBe(false);
+      if ("error" in errorReport) return;
+      expect(errorReport.motionFidelity!.status).toBe("inconclusive");
+      expect(errorReport.motionFidelity!.error!.length).toBeLessThanOrEqual(500);
+      expect(JSON.stringify(errorReport)).not.toContain("MOTION_TOKEN_TAIL");
+      expect(JSON.stringify(errorReport)).not.toContain("BBBBBBBBBB");
+    });
+
+    it("redacts protocol-relative, backslash and opaque-scheme payloads across motionFidelity fields and evidence", async () => {
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "//user:pass@host/x?token=SECRET",
+            severity: 1,
+            reference: "javascript:alert(1)",
+            build: "mailto:a@b.test?subject=SECRET",
+            detail:
+              "detail //user:pass@host/y?token=SECRET mailto:a@b.test?subject=SECRET javascript:alert(1) \\\\user:pass@host/y2?token=SECRET",
+          },
+        ],
+        aligned: {
+          scrollSamples: 1,
+          timeSamples: 1,
+          interactionSteps: 0,
+          viewport: "//user:pass@host/v?token=SECRET",
+        },
+        limitations: [
+          "lim //user:pass@host/l?token=SECRET javascript:alert(1) mailto:a@b.test?subject=SECRET",
+          "lim2 \\\\user:pass@host/l2?token=SECRET",
+        ],
+        error: "err //user:pass@host/e?token=SECRET mailto:a@b.test?subject=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      const mf = report.motionFidelity!;
+      expect(mf.deltas[0]!.selector).toBe("//host/x");
+      expect(mf.deltas[0]!.reference).toBe("javascript:");
+      expect(mf.deltas[0]!.build).toBe("mailto:");
+      expect(mf.deltas[0]!.detail).toContain("//host/y");
+      expect(mf.deltas[0]!.detail).toContain("mailto:");
+      expect(mf.deltas[0]!.detail).toContain("javascript:");
+      expect(mf.aligned.viewport).toBe("//host/v");
+      expect(mf.error).toContain("//host/e");
+      expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|alert\(1\)|subject=/);
+
+      const thrown = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => {
+          throw new Error(
+            "boom //user:pass@host/x?token=SECRET mailto:a@b.test?subject=SECRET javascript:alert(1) \\\\user:pass@host/y?token=SECRET",
+          );
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in thrown).toBe(false);
+      if ("error" in thrown) return;
+      for (const secret of ["user:pass", "SECRET", "subject=", "alert(1)"]) {
+        expect(JSON.stringify(thrown), secret).not.toContain(secret);
+      }
+      expect(thrown.evidence.at(-1)).not.toMatch(/user:pass|SECRET|alert\(1\)|subject=/);
+    });
+
+    it("redacts mixed-slash, slashless-scheme and nested-container secrets in motionFidelity paths", async () => {
+      const long = "Q".repeat(100) + "MF_NEST_TAIL";
+      const raw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        deltas: [
+          {
+            kind: "trajectory",
+            selector: "\\/user:pass@host/x?token=SECRET",
+            severity: 1,
+            reference: "http:user:pass@host/y?token=SECRET",
+            build: "ftp:user:pass@host/z?token=SECRET",
+            detail: `detail /\\user:pass@host/d?token=SECRET {"token":["${long}"]}`,
+          },
+        ],
+        aligned: {
+          scrollSamples: 1,
+          timeSamples: 1,
+          interactionSteps: 0,
+          viewport: "https:user:pass@host/v?token=SECRET",
+        },
+        limitations: [`lim {"password":{"value":"${long}"}}`],
+        error: "err wss:user:pass@host/e?token=SECRET",
+      };
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        motionFidelityFn: async () => raw as unknown as MotionFidelityResult,
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      const serialized = JSON.stringify(report);
+      for (const secret of ["user:pass", "SECRET", "MF_NEST_TAIL", "QQQQQQQQQQ", "token="]) {
+        expect(serialized, secret).not.toContain(secret);
+      }
+      const mf = report.motionFidelity!;
+      expect(mf.deltas[0]!.selector).toContain("host/x");
+      expect(mf.deltas[0]!.reference).toBe("http://host/y");
+      expect(mf.deltas[0]!.build).toContain("host/z");
+      expect(mf.deltas[0]!.detail).toContain("[redacted]");
+      expect(mf.limitations[0]).toContain("[redacted]");
+      expect(report.evidence.at(-1)).not.toMatch(/user:pass|SECRET|MF_NEST_TAIL|token=/);
+
+      const payloads: string[] = [];
+      for (const depth of [5, 6, 10]) {
+        payloads.push(
+          `{"password":${"[".repeat(depth)}"MF_DEEP_ARR_${depth}"${"]".repeat(depth)}}`,
+          `{"token":${"{".repeat(depth)}"MF_DEEP_OBJ_${depth}"${"}".repeat(depth)}}`,
+        );
+      }
+      payloads.push(`{"password":[{"a":"}]MF_MIXED_ONE","b":['[}MF_MIXED_TWO']}]}`);
+      payloads.push(`{"password":${"[".repeat(4000)}"MF_UNBALANCED_DEEP"`);
+      const deepError = `failed ${payloads.join(" ")}`;
+      const mfLine = motionFidelityEvidenceLine({
+        ...fakeMotionFidelity(),
+        status: "inconclusive",
+        error: deepError,
+      });
+      expect(mfLine).not.toMatch(/MF_DEEP_|MF_MIXED_|MF_UNBALANCED_DEEP/);
+      const mfRaw = {
+        ...fakeMotionFidelity(),
+        status: "comparable",
+        limitations: [payloads.join(" ")],
+        error: deepError,
+      };
+      const mfRun = () =>
+        verifyBuild({
+          ...common,
+          motionFidelity: true,
+          motionFidelityFn: async () => mfRaw as unknown as MotionFidelityResult,
+          ...offlineEvidence,
+        });
+      const mfFirst = await mfRun();
+      const mfSecond = await mfRun();
+      expect("error" in mfFirst).toBe(false);
+      if ("error" in mfFirst) return;
+      expect(JSON.stringify(mfFirst)).not.toMatch(/MF_DEEP_|MF_MIXED_|MF_UNBALANCED_DEEP/);
+      expect(JSON.stringify(mfFirst)).toBe(JSON.stringify(mfSecond));
+    });
+
+    it("omitting motionFidelity keeps the report byte-identical and never calls motionFidelityFn", async () => {
+      const base = await verifyBuild({ ...common, ...offlineEvidence });
+      expect("error" in base).toBe(false);
+      if ("error" in base) return;
+      let motionFidelityCalls = 0;
+      const report = await verifyBuild({
+        ...common,
+        motionFidelityFn: async () => {
+          motionFidelityCalls++;
+          return fakeMotionFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(motionFidelityCalls).toBe(0);
+      expect("motionFidelity" in report).toBe(false);
+      expect(JSON.stringify(report)).toBe(JSON.stringify(base));
+      expect(Object.keys(report)).toEqual([
+        "buildUrl",
+        "referenceUrl",
+        "bands",
+        "motion",
+        "overall",
+        "verdict",
+        "evidence",
+      ]);
+      expect(report.evidence.some((line) => line.startsWith("motion fidelity:"))).toBe(false);
+    });
+
+    it("forwards the client signal and marks a post-scan abort inconclusive", async () => {
+      const controller = new AbortController();
+      let seen: AbortSignal | undefined;
+      const report = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        signal: controller.signal,
+        motionFidelityFn: async (args) => {
+          seen = args.signal;
+          return fakeMotionFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in report).toBe(false);
+      if ("error" in report) return;
+      expect(seen).toBe(controller.signal);
+      expect(report.motionFidelity!.status).toBe("comparable");
+
+      const aborted = new AbortController();
+      let calls = 0;
+      const cancelled = await verifyBuild({
+        ...common,
+        motionFidelity: true,
+        signal: aborted.signal,
+        scrollFn: async () => {
+          aborted.abort();
+          return scrollCensus();
+        },
+        motionFidelityFn: async () => {
+          calls++;
+          return fakeMotionFidelity();
+        },
+        ...offlineEvidence,
+      });
+      expect("error" in cancelled).toBe(false);
+      if ("error" in cancelled) return;
+      expect(calls).toBe(0);
+      expect(cancelled.motionFidelity!.status).toBe("inconclusive");
+      expect(cancelled.motionFidelity!.error).toContain("cancelled by the client");
+      expect(cancelled.verdict).toMatch(/pass|warn|fail/);
+      expect(cancelled.evidence.at(-1)).toMatch(/^motion fidelity: inconclusive \(/);
     });
   });
 });

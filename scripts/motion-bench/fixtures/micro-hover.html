@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>micro-hover</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body { background: rgb(245, 245, 245); font-family: monospace; }
+  main { padding: 120px; }
+  #hover-card {
+    position: relative; display: inline-flex; align-items: center; gap: 12px;
+    width: 280px; height: 120px; padding: 24px; box-sizing: border-box;
+    border: 0; border-radius: 16px; overflow: hidden; cursor: pointer;
+    font: inherit; font-size: 24px; text-align: left;
+    background-color: rgb(24, 32, 48); color: rgb(240, 240, 240);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+    transform: translateY(0px) scale(1);
+    transition: transform 240ms ease-out, background-color 240ms ease-out,
+      color 240ms ease-out, box-shadow 240ms ease-out;
+  }
+  #hover-card:hover {
+    transform: translateY(-8px) scale(1.06);
+    background-color: rgb(255, 102, 0);
+    color: rgb(17, 17, 17);
+    box-shadow: 0 12px 24px rgba(0, 0, 0, 0.28);
+  }
+  #hover-card::before {
+    content: " "; position: absolute; inset: 0; z-index: 0;
+    background: rgb(255, 255, 255); pointer-events: none;
+    clip-path: inset(0 100% 0 0);
+    transition: clip-path 260ms ease-out;
+  }
+  #hover-card:hover::before { clip-path: inset(0 0 0 0); }
+  #hover-card::after {
+    content: "\2192"; position: absolute; right: 22px; top: 46px; z-index: 2;
+    color: rgb(240, 240, 240); pointer-events: none;
+    transform: translateX(0px) rotate(0deg);
+    transition: transform 240ms ease-out, color 240ms ease-out;
+  }
+  #hover-card:hover::after {
+    transform: translateX(8px) rotate(90deg);
+    color: rgb(17, 17, 17);
+  }
+  #hover-label {
+    position: relative; z-index: 1; display: inline-block;
+    color: rgb(240, 240, 240); transform: translateX(0px);
+    transition: transform 240ms ease-out, color 240ms ease-out;
+  }
+  #hover-card:hover #hover-label {
+    color: rgb(17, 17, 17); transform: translateX(10px);
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="hover-card">
+    <span id="hover-label">Explore</span>
+  </div>
+</main>
+</body>
+</html>

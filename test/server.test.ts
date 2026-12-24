@@ -3896,4 +3896,69 @@ describe("audit_url and verify_build compact payloads", () => {
     expect(seen[1].fidelityFn).toBe(fn);
     expect(JSON.parse((on.content[0] as any).text).fidelity).toEqual(block);
   });
+
+  it("forwards motionFidelity and its injected fn only when requested; compact summarizes it", async () => {
+    const seen: Array<{ motionFidelity?: boolean; motionFidelityFn?: unknown }> = [];
+    const block = {
+      status: "comparable" as const,
+      metrics: {
+        triggerRange: { meanPx: 0, maxPx: 0, score: 1 },
+        trajectory: { rms: 0.1, max: 0.2, velocityCorrelation: 1, score: 0.9 },
+        timing: { durationMs: null, easingRms: null, score: null },
+        placement: {
+          precision: 1,
+          recall: 1,
+          missing: 1,
+          extra: 0,
+          pinMatches: true,
+          snapMatches: true,
+        },
+        interactions: { stateScore: null, reverseRecall: null },
+        visual: null,
+      },
+      deltas: [],
+      aligned: { scrollSamples: 12, timeSamples: 4, interactionSteps: 0, viewport: "desktop 1440x900" },
+      limitations: ["Motion fidelity evidence only"],
+    };
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const fn = async () => block;
+    const h = createHandlers({
+      client,
+      cache,
+      verifyBuildFn: async (a: any) => {
+        seen.push(a);
+        return { ...verifyReport(), ...(a.motionFidelity ? { motionFidelity: block } : {}) };
+      },
+      verifyMotionFidelityFn: fn,
+    });
+    const off = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+    });
+    expect(JSON.parse((off.content[0] as any).text).motionFidelity).toBeUndefined();
+    expect("motionFidelity" in seen[0]).toBe(false);
+    expect("motionFidelityFn" in seen[0]).toBe(false);
+
+    const on = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+      motionFidelity: true,
+      compact: true,
+    });
+    expect(seen[1].motionFidelity).toBe(true);
+    expect(seen[1].motionFidelityFn).toBe(fn);
+    const parsed = JSON.parse((on.content[0] as any).text);
+    expect(parsed.motionFidelity).toEqual({
+      status: "comparable",
+      trajectoryRms: 0.1,
+      missing: 1,
+      extra: 0,
+    });
+    expect(parsed.verdict).toBe("warn");
+    expect(parsed.overall).toBe(75);
+    expect(parsed.bands).toEqual({ score: 82, matched: 2, refOnly: 1, buildOnly: 0 });
+    expect(parsed.motion).toEqual({ score: 64 });
+    expect("evidence" in parsed).toBe(false);
+  });
 });

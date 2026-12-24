@@ -150,6 +150,7 @@ export async function build_scene_stub(ctx: HandlerContext, args: {
 export async function build_motion_manifest(ctx: HandlerContext, args: {
   bands: unknown;
   scrollCensus: unknown;
+  evidence?: unknown;
   sections?: { label: string; selector?: string }[];
 }): Promise<ToolResponse> {
   try {

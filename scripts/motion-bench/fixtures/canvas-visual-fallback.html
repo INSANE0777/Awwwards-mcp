@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>canvas-visual-fallback</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { height: 900px; background: rgb(15, 23, 42); font-family: monospace; }
+  #fx-canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    background: rgb(15, 23, 42);
+  }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="fx-canvas" width="1440" height="900"></canvas>
+</main>
+<script>
+(function () {
+  var canvas = document.getElementById("fx-canvas");
+  var ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  var W = canvas.width;
+  var H = canvas.height;
+  var DURATION = 500;
+  var start = performance.now() + 200;
+  function draw(now) {
+    var elapsed = Math.min(DURATION, Math.max(0, now - start));
+    var phase = (elapsed / 1200) * Math.PI * 2;
+    var progress = elapsed / DURATION;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "rgb(" + Math.round(15 + 30 * progress) + ", " +
+      Math.round(23 + 80 * progress) + ", " + Math.round(42 + 140 * progress) + ")";
+    ctx.fillRect(0, 0, W, H);
+    for (var i = 0; i < 28; i++) {
+      var x = 20 + ((i * 97) % (W - 40));
+      var y = 20 + ((i * 53) % (H - 40));
+      var twinkle = 0.35 + 0.65 * Math.abs(Math.sin(phase + i * 0.7));
+      ctx.fillStyle = "rgba(255, 214, 102, " + twinkle.toFixed(3) + ")";
+      ctx.beginPath();
+      ctx.arc(x, y, 2 + (i % 3), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.save();
+    var sweep = (W * 0.55) * (0.5 - 0.5 * Math.cos(phase));
+    ctx.beginPath();
+    ctx.rect(40, 40, Math.max(40, W - 80 - sweep), H - 80);
+    ctx.clip();
+    ctx.fillStyle = "rgba(56, 189, 248, 0.35)";
+    ctx.fillRect(40, 40, W - 80, H - 80);
+    ctx.restore();
+    ctx.save();
+    ctx.globalAlpha = 0.4 + 0.6 * Math.abs(Math.sin(phase));
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 96px monospace";
+    ctx.fillText("MOTION", 540, 480);
+    ctx.restore();
+    if (now < start || elapsed < DURATION) requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>

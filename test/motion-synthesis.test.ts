@@ -96,8 +96,69 @@ describe("stylesToGsapVars", () => {
       }),
     ).toEqual({ x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, css: { "--gap": "4px" } });
     expect(stylesToGsapVars({ transform: "matrix(nope)" })).toEqual({});
-    expect(stylesToGsapVars({ transform: "translateY(20px)" })).toEqual({ transform: "translateY(20px)" });
+    expect(stylesToGsapVars({ transform: "translateY(20px)" })).toEqual({
+      x: 0,
+      y: 20,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "perspective(500px)" })).toEqual({
+      transform: "perspective(500px)",
+    });
     expect(stylesToGsapVars(null)).toEqual({});
+  });
+
+  it("parses common 2D transform function lists into numeric x/y/scale/rotation", () => {
+    expect(stylesToGsapVars({ transform: "translateX(-80px) scale(1.2)" })).toEqual({
+      x: -80,
+      y: 0,
+      scaleX: 1.2,
+      scaleY: 1.2,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "translateX(10px)" })).toEqual({
+      x: 10,
+      y: 0,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "translate(12px, -8px)" })).toEqual({
+      x: 12,
+      y: -8,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "scale(2)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 2,
+      scaleY: 2,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "scaleX(2) scaleY(0.5)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 2,
+      scaleY: 0.5,
+      rotation: 0,
+    });
+    expect(stylesToGsapVars({ transform: "rotate(45deg)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 45,
+    });
+    expect(stylesToGsapVars({ transform: "translateX(0px) scale(0.9) rotate(90deg)" })).toEqual({
+      x: 0,
+      y: 0,
+      scaleX: 0.9,
+      scaleY: 0.9,
+      rotation: 90,
+    });
   });
 
   it("decomposes negative scale, flips and skew from matrix() and matrix3d()", () => {
@@ -422,7 +483,7 @@ describe("synthesizeTimelineCode", () => {
     });
     expect(noneToTranslate).toBeTruthy();
     expect(noneToTranslate).toContain('x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0');
-    expect(noneToTranslate).toContain('transform: "translateY(20px)"');
+    expect(noneToTranslate).toContain('x: 0, y: 20, scaleX: 1, scaleY: 1, rotation: 0');
   });
 
   it("emits a guarded ScrollTrigger scroller lookup only for element mode with a bounded safe scrollRoot", () => {

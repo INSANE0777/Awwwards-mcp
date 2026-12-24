@@ -16,6 +16,9 @@ capture-build.mjs
 .qualification/
 .release-artifact/
 
+# motion benchmark local artifacts (latest.json/summary.md; baseline.json is committed)
+.motion-bench/
+
 # controller scratch (plans, specs, drift-snapshot captures) — local-only
 docs/
 

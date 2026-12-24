@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>gsap-pin-snap-stagger</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { height: 4200px; background: rgb(11, 18, 32); color: rgb(241, 245, 249); font-family: monospace; }
+  #pin-spacer { height: 700px; }
+  #pin-stage {
+    position: relative; height: 480px; width: 1200px; margin: 0 auto;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 32px;
+    box-sizing: border-box; background: rgb(30, 41, 59); border-radius: 18px;
+    opacity: 0.35; perspective: 900px; transform-style: preserve-3d;
+  }
+  #pin-title { margin: 0; font-size: 44px; transform: translateX(-160px); }
+  #tiles { display: grid; grid-template-columns: repeat(2, 120px); gap: 16px; perspective: 700px; }
+  .tile {
+    width: 120px; height: 120px; display: flex; align-items: center; justify-content: center;
+    background: rgb(15, 118, 110); border-radius: 12px; font-size: 24px;
+    opacity: 0.25; transform: translateY(60px) translateZ(-160px) rotateY(0deg);
+    backface-visibility: visible;
+  }
+</style>
+</head>
+<body>
+<div id="pin-spacer"></div>
+<section id="pin-stage" aria-label="Pinned stage">
+  <h1 id="pin-title">Pinned / Snapped</h1>
+  <div id="tiles">
+    <div id="tile-1" class="tile">01</div>
+    <div id="tile-2" class="tile">02</div>
+  </div>
+</section>
+<div id="pin-tail" style="height: 2000px"></div>
+<script>
+(function () {
+  var gsap = window.gsap;
+  var ScrollTrigger = window.ScrollTrigger;
+  if (!gsap || !ScrollTrigger) {
+    document.documentElement.setAttribute("data-gsap-missing", "true");
+    return;
+  }
+  gsap.registerPlugin(ScrollTrigger);
+  var tl = gsap.timeline({
+    defaults: { ease: "none" },
+    scrollTrigger: {
+      trigger: "#pin-stage",
+      start: "top top",
+      end: "+=900",
+      pin: true,
+      scrub: true,
+      // Real GSAP snap config with an actual snap-point array. The long delay
+      // keeps programmatic scroll samples deterministic by deferring the snap
+      // tween beyond the capture window (GSAP clamps duration/delay 0 to 0.1s,
+      // which otherwise tweens scrollY mid-sample).
+      snap: {
+        snapTo: [0, 0.25, 0.5, 0.75, 1],
+        duration: 0,
+        delay: 100,
+        ease: "none",
+        inertia: false
+      },
+      invalidateOnRefresh: true
+    }
+  });
+  tl.fromTo(
+    "#pin-stage",
+    { opacity: 0.35, clipPath: "inset(0% 100% 0% 0%)", filter: "blur(12px)" },
+    { opacity: 1, clipPath: "inset(0% 0% 0% 0%)", filter: "blur(0px)", duration: 1 },
+    0
+  );
+  tl.fromTo("#pin-title", { x: -160 }, { x: 160, duration: 1 }, 0);
+  tl.fromTo(
+    ".tile",
+    { y: 60, z: -160, rotateY: 0, opacity: 0.25 },
+    { y: 0, z: 0, rotateY: 180, opacity: 1, duration: 0.4, stagger: 0.1 },
+    0.2
+  );
+})();
+</script>
+</body>
+</html>

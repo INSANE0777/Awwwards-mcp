@@ -60,6 +60,7 @@
     "doctor": "node scripts/doctor.mjs",
     "perf:bench": "node scripts/perf-bench.mjs",
     "atlas:search:bench": "tsx scripts/atlas-search-bench.ts",
+    "motion:bench": "tsx scripts/motion-bench.ts",
     "bench:history": "node scripts/bench-history.mjs",
     "prepublishOnly": "npm run build"
   },
