@@ -18,12 +18,13 @@ jobs:
   # keep those check names stable.
   changes:
     runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
       # Only a pull request needs history; push and manual runs set code=true
       # without reading the diff.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
@@ -85,9 +86,10 @@ jobs:
     if: needs.changes.outputs.code == 'false'
     name: docs
     runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: npm
@@ -111,6 +113,7 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     name: linux-shard (${{ matrix.node }}, ${{ matrix.shard }})
     runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 30
     env:
       AWWWARDS_CHROMIUM_SMOKE: "1"
       AWWARDS_CHROMIUM_SMOKE: "1"
@@ -120,8 +123,8 @@ jobs:
         node: ["22", "24"]
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -177,12 +180,13 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     name: linux-checks
     runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 30
     env:
       AWWWARDS_CHROMIUM_SMOKE: "1"
       AWWARDS_CHROMIUM_SMOKE: "1"
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: npm
@@ -245,6 +249,7 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     name: test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       AWWWARDS_CHROMIUM_SMOKE: "1"
       AWWARDS_CHROMIUM_SMOKE: "1"
@@ -259,8 +264,8 @@ jobs:
             node: "24"
             label: "macos-24"
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -316,6 +321,7 @@ jobs:
     if: always()
     name: test (22)
     runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 5
     steps:
       - name: Verify required Linux gates
         shell: bash
@@ -347,6 +353,7 @@ jobs:
     if: always()
     name: test (24)
     runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 5
     steps:
       - name: Verify required Linux gates
         shell: bash

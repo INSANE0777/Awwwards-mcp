@@ -551,7 +551,7 @@ describe("release workflow ordering", () => {
     expect(artifactsJob.slice(gate, upload)).toContain('--integrity "$REGISTRY_INTEGRITY"');
     expect(artifactsJob).toContain("filename: ${{ steps.artifact.outputs.filename }}");
     expect(publishJob).toContain("needs.artifacts.outputs.filename");
-    expect(publishJob).toContain("actions/download-artifact@v4");
+    expect(publishJob).toMatch(/actions\/download-artifact@[0-9a-f]{40}/);
     expect(publishJob).toContain("npm publish");
   });
 

@@ -29,8 +29,8 @@ jobs:
   probe:
     runs-on: namespace-profile-awwwards-mcp
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: npm
@@ -47,7 +47,7 @@ jobs:
           exit 0 # later steps read exit_code; this step must not hide the verdict
       - name: Upload probe status (always)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: parser-drift-status
           path: .drift/status.json

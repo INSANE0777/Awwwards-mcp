@@ -47,9 +47,26 @@ describe("CI workflow routing and cost controls", () => {
     expect(ci).toContain("os: windows-latest");
     expect(ci).toContain("os: macos-15");
     expect(parserDrift).toContain("runs-on: namespace-profile-awwwards-mcp");
-    expect(release).toContain("runs-on: namespace-profile-awwwards-mcp");
+    const testsJob = release.slice(release.indexOf("\n  tests:\n"), release.indexOf("\n  artifacts:\n"));
+    const artifactsJob = release.slice(release.indexOf("\n  artifacts:\n"), release.indexOf("\n  publish:\n"));
     const publish = release.slice(release.indexOf("\n  publish:\n"));
+    expect(testsJob).toContain("runs-on: namespace-profile-awwwards-mcp");
+    // Artifact exchange and OIDC provenance stay on GitHub-hosted runners.
+    expect(artifactsJob).toContain("runs-on: ubuntu-latest");
     expect(publish).toContain("runs-on: ubuntu-latest");
     expect(publish).toContain("--provenance");
+    expect(release).toContain("permissions:\n  contents: read");
+    expect(publish).toContain("id-token: write");
+    expect(publish).toContain("contents: write");
+  });
+
+  it("pins GitHub Actions to commit SHAs", () => {
+    const uses = [ci, release, parserDrift]
+      .flatMap((workflow) => workflow.split("\n"))
+      .filter((line) => line.trim().startsWith("uses:"));
+    expect(uses.length).toBeGreaterThan(0);
+    for (const line of uses) {
+      expect(line).toMatch(/uses: [^@]+@[0-9a-f]{40}\b/);
+    }
   });
 });
