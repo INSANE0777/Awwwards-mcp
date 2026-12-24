@@ -242,10 +242,18 @@ let cachedSlug = null;
 let cachedSlug2 = null;
 let elementId = null;
 const stats = { sites: 0, elements: 0, motion: 0, categories: false, annualCategories: false };
+const SITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // matches src/server/types.ts
 if (hasSourceCache) {
   const db = new DatabaseSync(join(caches.v2, "cache.db"), { readOnly: true });
   try {
-    const detailKeys = db.prepare("select key from meta where key like 'detail:%' order by key limit 2").all();
+    const freshCutoff = Date.now() - SITE_TTL_MS;
+    // Cache.getMeta rejects rows with fetchedAt <= now - SITE_TTL_MS, so only
+    // pick detail rows that loadDetail will serve from cache without a fetch.
+    const detailKeys = db
+      .prepare(
+        "select key from meta where key like 'detail:%' and fetchedAt is not null and fetchedAt > ? order by key limit 2",
+      )
+      .all(freshCutoff);
     const slugs = detailKeys.map((row) => row.key.slice("detail:".length));
     cachedSlug = slugs[0] ?? null;
     cachedSlug2 = slugs[1] ?? null;
