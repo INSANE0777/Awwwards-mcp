@@ -2023,8 +2023,8 @@ describe("stateFromRaw", () => {
     text: "x",
   });
 
-  it("hashes 401-800 body nodes fully with skeletonTruncated false", () => {
-    for (const nodes of [401, 800]) {
+  it("hashes up to 4000 body nodes fully with skeletonTruncated false", () => {
+    for (const nodes of [401, 1226, MAX_SKELETON_ELEMENTS]) {
       const result = stateFromRaw(rawState(nodes));
       expect(result.skeletonTruncated).toBe(false);
       expect(result.elementCount).toBe(nodes);
@@ -2032,7 +2032,7 @@ describe("stateFromRaw", () => {
     }
   });
 
-  it("truncates and flags skeletons past the 800-node cap", () => {
+  it("truncates and flags skeletons past the 4000-node cap", () => {
     const over = MAX_SKELETON_ELEMENTS + 1;
     const result = stateFromRaw(rawState(over));
     expect(result.skeletonTruncated).toBe(true);
@@ -2092,7 +2092,7 @@ describe("stateFromRaw", () => {
 });
 
 describe("readPageState", () => {
-  it("passes the 800-node cap into the page and scopes the scan to document.body", async () => {
+  it("passes the 4000-node cap into the page and scopes the scan to document.body", async () => {
     const bodyNodes = [
       { id: "main", classList: ["hero"], tagName: "MAIN" },
       { id: "", classList: ["copy"], tagName: "P" },

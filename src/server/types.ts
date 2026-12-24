@@ -370,14 +370,17 @@ export function compactVerifyReport(r: VerifyReport): {
   motion: { score: number; captureStable?: boolean | null };
   /** Opt-in 3D gate survives compaction whole: it is a separate verdict. */
   scene3d?: VerifyReport["scene3d"];
-  /** Opt-in fidelity gate survives compaction whole: evidence, not a verdict. */
-  fidelity?: VerifyReport["fidelity"];
-  /** Opt-in motion fidelity gate is summarized to status + headline metrics. */
+  /** Opt-in fidelity gate is summarized: metrics/counts/pixel stay, deltas collapse to a count. */
+  fidelity?: Omit<NonNullable<VerifyReport["fidelity"]>, "deltas"> & { deltaCount: number };
+  /** Opt-in motion fidelity gate is summarized: metrics stay, deltas collapse to a count. */
   motionFidelity?: {
     status: "comparable" | "inconclusive";
     trajectoryRms: number | null;
     missing: number;
     extra: number;
+    metrics: NonNullable<VerifyReport["motionFidelity"]>["metrics"];
+    deltaCount: number;
+    error?: string;
   };
 } {
   const acq = r.motion.acquisition;
@@ -392,37 +395,29 @@ export function compactVerifyReport(r: VerifyReport): {
     },
     motion: {
       score: r.motion.score,
-      // Context survives the diet. true requires both captures to be stable
-      // AND comparable (same rendered height and animation count); false means
-      // at least one capture moved or the two captured different states;
-      // null means we could not verify. Key absent for reports whose censuses
-      // lack acquisition state.
+      // Context survives the diet. This reports per-capture stability only:
+      // true when both captures were stable during sampling, false when either
+      // moved, null when stability could not be verified. Different heights or
+      // animation counts are rebuild differences, not capture instability.
+      // Key absent for reports whose censuses lack acquisition state.
       ...(acq
-        ? (() => {
-            const ref = acq.reference;
-            const build = acq.build;
-            const comparable =
-              ref.documentHeight != null &&
-              build.documentHeight != null &&
-              ref.animationCount != null &&
-              build.animationCount != null;
-            const differ =
-              comparable &&
-              (ref.documentHeight !== build.documentHeight ||
-                ref.animationCount !== build.animationCount);
-            return {
-              captureStable:
-                ref.stable === false || build.stable === false || differ
-                  ? false
-                  : ref.stable === true && build.stable === true && comparable
-                    ? true
-                    : null,
-            };
-          })()
+        ? {
+            captureStable:
+              acq.reference.stable === false || acq.build.stable === false
+                ? false
+                : acq.reference.stable === true && acq.build.stable === true
+                  ? true
+                  : null,
+          }
         : {}),
     },
     ...(r.scene3d ? { scene3d: r.scene3d } : {}),
-    ...(r.fidelity ? { fidelity: r.fidelity } : {}),
+    ...(r.fidelity
+      ? (() => {
+          const { deltas, ...summary } = r.fidelity;
+          return { fidelity: { ...summary, deltaCount: deltas.length } };
+        })()
+      : {}),
     ...(r.motionFidelity
       ? {
           motionFidelity: {
@@ -430,6 +425,9 @@ export function compactVerifyReport(r: VerifyReport): {
             trajectoryRms: r.motionFidelity.metrics?.trajectory?.rms ?? null,
             missing: r.motionFidelity.metrics?.placement?.missing ?? 0,
             extra: r.motionFidelity.metrics?.placement?.extra ?? 0,
+            metrics: r.motionFidelity.metrics,
+            deltaCount: r.motionFidelity.deltas.length,
+            ...(r.motionFidelity.error ? { error: r.motionFidelity.error } : {}),
           },
         }
       : {}),

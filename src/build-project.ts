@@ -1287,11 +1287,12 @@ const cssImageSetStrings = (css: string): CssImageSetString[] => {
 // image-set() strings) in document order. Remote URLs, root-absolute paths and
 // refs containing ".." never enter the list, so copies can never climb out.
 const ASSET_TAG_NAMES = new Set(["link", "script", "img", "image", "source", "video", "audio", "track", "a"]);
-const ASSET_TAG_RE = /<(?:link|script|img|image|source|video|audio|track|a|meta)\b/gi;
+const ASSET_TAG_RE = /<([a-zA-Z][^\s/>]*)\b/g;
 const META_IMAGE_KEY = /^(?:og:image(?::url)?|twitter:image(?::src)?)$/i;
+const ASSET_DATA_SRC_ATTRS = new Set(["src", "data-src", "data-original", "data-lazy-src", "data-image"]);
 
 const ASSET_EXT =
-  /\.(?:css|js|mjs|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|m4a|jpg|jpeg|png|webp|avif|gif|svg|pdf|json)$/i;
+  /\.(?:css|js|mjs|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|m4a|jpg|jpeg|png|webp|avif|gif|svg|pdf|json|wasm|riv)$/i;
 const TEXT_ASSET = /\.(?:css|js|mjs)$/i;
 const JS_TEXT_ASSET = /\.(?:js|mjs)$/i;
 // Vendor bundles are compiled libraries: scanning their string table yields
@@ -1342,10 +1343,11 @@ const collectAssetRefs = (html: string): string[] => {
       continue;
     }
     for (const [name, value] of attrs) {
-      if ((name === "src" || name === "href") && ASSET_TAG_NAMES.has(tag)) add(at, value);
-      else if (name === "srcset" && (tag === "img" || tag === "source")) {
+      if (ASSET_DATA_SRC_ATTRS.has(name)) add(at, value);
+      else if (name === "href" && ASSET_TAG_NAMES.has(tag)) add(at, value);
+      else if ((name === "srcset" && (tag === "img" || tag === "source")) || name === "data-srcset") {
         for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
-      } else if (name === "poster" && tag === "video") add(at, value);
+      } else if ((name === "poster" && tag === "video") || name === "data-poster") add(at, value);
       else if (name === "imagesrcset" && tag === "link") {
         for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
       }

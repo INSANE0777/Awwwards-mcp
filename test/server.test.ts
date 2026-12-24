@@ -3834,7 +3834,7 @@ describe("audit_url and verify_build compact payloads", () => {
         acquisition: { reference: acq, build: { ...acq, documentHeight: 5600 } },
       },
     } as unknown as VerifyReport);
-    expect(differentHeight.motion).toEqual({ score: 64, captureStable: false });
+    expect(differentHeight.motion).toEqual({ score: 64, captureStable: true });
     const differentAnims = compactVerifyReport({
       ...base,
       motion: {
@@ -3842,7 +3842,7 @@ describe("audit_url and verify_build compact payloads", () => {
         acquisition: { reference: acq, build: { ...acq, animationCount: 4 } },
       },
     } as unknown as VerifyReport);
-    expect(differentAnims.motion).toEqual({ score: 64, captureStable: false });
+    expect(differentAnims.motion).toEqual({ score: 64, captureStable: true });
   });
 
   it("verify_build full payload is unchanged", async () => {
@@ -3853,7 +3853,7 @@ describe("audit_url and verify_build compact payloads", () => {
     expect(JSON.parse((res.content[0] as any).text)).toEqual(verifyReport());
   });
 
-  it("forwards fidelity and the injected fidelity fn only when requested; compact keeps the block", async () => {
+  it("forwards fidelity and the injected fidelity fn only when requested; compact summarizes the block", async () => {
     const seen: Array<{ fidelity?: boolean; fidelityFn?: unknown }> = [];
     const block = {
       status: "inconclusive" as const,
@@ -3862,7 +3862,24 @@ describe("audit_url and verify_build compact payloads", () => {
         size: null, color: null, style: null,
       },
       counts: { referenceBlocks: 0, buildBlocks: 0, matched: 0, refOnly: 0, buildOnly: 0, truncated: false },
-      deltas: [],
+      deltas: [
+        {
+          status: "reference-only" as const,
+          kind: "text" as const,
+          label: "old heading",
+          referenceIndex: 0,
+          buildIndex: null,
+          referenceRect: { x: 0, y: 0, width: 10, height: 10 },
+          buildRect: null,
+          rectDelta: null,
+          textSimilarity: null,
+          overlap: null,
+          colorDelta: null,
+          changedStyles: [],
+          issues: [],
+          severity: 1,
+        },
+      ],
       pixel: null,
       limitations: ["no blocks"],
       error: "no blocks",
@@ -3894,7 +3911,10 @@ describe("audit_url and verify_build compact payloads", () => {
     });
     expect(seen[1].fidelity).toBe(true);
     expect(seen[1].fidelityFn).toBe(fn);
-    expect(JSON.parse((on.content[0] as any).text).fidelity).toEqual(block);
+    const { deltas: _deltas, ...fidelitySummary } = block;
+    const parsedFidelity = JSON.parse((on.content[0] as any).text).fidelity;
+    expect(parsedFidelity).toEqual({ ...fidelitySummary, deltaCount: 1 });
+    expect(parsedFidelity.deltas).toBeUndefined();
   });
 
   it("forwards motionFidelity and its injected fn only when requested; compact summarizes it", async () => {
@@ -3954,6 +3974,8 @@ describe("audit_url and verify_build compact payloads", () => {
       trajectoryRms: 0.1,
       missing: 1,
       extra: 0,
+      metrics: block.metrics,
+      deltaCount: 0,
     });
     expect(parsed.verdict).toBe("warn");
     expect(parsed.overall).toBe(75);

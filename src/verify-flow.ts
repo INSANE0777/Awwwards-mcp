@@ -11,7 +11,7 @@ import type { WaitStrategy } from "./structure.js";
 import { resolveViewport } from "./viewport.js";
 
 export const MAX_STEPS = 6;
-export const MAX_SKELETON_ELEMENTS = 800;
+export const MAX_SKELETON_ELEMENTS = 4000;
 export const MAX_TEXT_CHARS = 50_000;
 export const MAX_SELECTOR_CHARS = 300;
 export const MAX_TYPE_CHARS = 1000;
