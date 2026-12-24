@@ -98,7 +98,7 @@ describe("install documentation", () => {
     expect(text).toContain("default 40, smallest bands merged");
     expect(text).toContain("landmark splitting can then add sub-bands up to its own limit of 60");
     expect(text).toContain("Capture timing can move the score");
-    expect(text).toContain("`v2` is opt-in, not the default and not a 2.0 release");
+    expect(text).toContain("`v2` is the default surface: 15 tools (16 with `AWWWARDS_MCP_ATLAS=1`)");
     expect(text).toContain("manual post-release admin step");
   });
 
@@ -387,9 +387,10 @@ describe("install documentation", () => {
 
   it("README.dev and CONTRIBUTING pin the current surface counts", () => {
     const dev = flatten(DEV);
-    expect(dev).toContain("`core` registers only the 14 build-loop tools");
-    expect(dev).toContain("`full` keeps all 45 (49 with `AWWWARDS_MCP_ATLAS=1`)");
-    expect(dev).toContain("the 15-tool consolidated surface (16 with Atlas)");
+    expect(dev).toContain("`AWWWARDS_MCP_PROFILE=v2|full|legacy|core` (default `v2`)");
+    expect(dev).toContain("`v2` is the default and registers the 15-tool consolidated surface (16 with Atlas)");
+    expect(dev).toContain("`full` (alias `legacy`) restores the complete 45-tool 1.x surface (49 with `AWWWARDS_MCP_ATLAS=1`");
+    expect(dev).toContain("`core` registers only the 14 legacy build-loop tools");
     expect(dev).toContain(
       "`build` (project/stubs/manifest/stack), `shortlist` (discovery/evidence/dossier), `atlas` (ingest/collector/search/components/states/evidence packs), `probe` (declarative page probe, computed dump, WebGL program capture)",
     );
@@ -412,8 +413,8 @@ describe("install documentation", () => {
       "45 base MCP tool registrations (49 with AWWWARDS_MCP_ATLAS=1)",
     );
     expect(contributing).not.toContain("AWWARDS_MCP_ATLAS");
-    expect(contributing).toContain("**49 full / 14 core / 16 v2**");
-    expect(contributing).toContain("**45 full / 14 core / 15 v2**");
+    expect(contributing).toContain("**16 v2 (default) / 49 full (legacy) / 14 core**");
+    expect(contributing).toContain("**15 v2 / 45 full / 14 core**");
     expect(contributing).toContain("shortlist, atlas, probe");
   });
 

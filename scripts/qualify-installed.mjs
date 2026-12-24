@@ -5,8 +5,9 @@
 // offline (Node egress guard plus a loopback-only fixture) and records every
 // assertion as PASS/FAIL/SKIP in a machine-readable report.
 //
-// The expected surfaces are Phase 6 exit criteria: 45/14/15 flag off and
-// 49/14/16 flag on. On a base where Phase 6A/6B are not integrated the
+// The expected surfaces are Phase 6 exit criteria: v2 is the default 15-tool
+// surface, full/legacy is 45 and core is 14 (flag off), 16/49/14 with flag on.
+// On a base where Phase 6A/6B are not integrated the
 // flag-on and CLI checks fail or skip explicitly; they are never green.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -436,7 +437,7 @@ async function runSurface(flagOn, profile) {
     const cacheDir = join(tempRoot, "caches", `surface-${profile}-${state}`);
     await seedCache(cacheDir);
     const { value, audit } = await runClient(
-      { label: `surface ${profile} ${state}`, cacheDir, flagOn, profile: profile === "full" ? undefined : profile },
+      { label: `surface ${profile} ${state}`, cacheDir, flagOn, profile: profile === "v2" ? undefined : profile },
       async (client) => {
         const init = await initializeLegacy(client);
         assert(
@@ -482,7 +483,7 @@ async function runProtocol(flagOn, era) {
     );
     assertCleanAudit(audit);
     const names = value.list.map((tool) => tool.name);
-    const surface = analyzeSurface({ flagOn, profile: "full", names });
+    const surface = analyzeSurface({ flagOn, profile: "v2", names });
     assert(surface.ok, surface.problems.join("; "));
     let version;
     if (era === "legacy") {
@@ -612,7 +613,7 @@ async function runAtlasToolProbes() {
     await seedCache(cacheDir, { siteUrl: fixture.url });
     const probes = [];
     const { audit } = await runClient(
-      { label: "atlas tool probes", cacheDir, flagOn: true, profile: undefined },
+      { label: "atlas tool probes", cacheDir, flagOn: true, profile: "full" },
       async (client) => {
         await initializeLegacy(client);
         for (const name of present) {
@@ -1033,7 +1034,7 @@ async function runBrowser() {
       const cacheDir = join(tempRoot, "caches", "browser");
       await seedCache(cacheDir, { siteUrl: fixture.url });
       const { value, audit } = await runClient(
-        { label: "browser fixture", cacheDir, flagOn: false, profile: undefined },
+        { label: "browser fixture", cacheDir, flagOn: false, profile: "full" },
         async (client) => {
           const init = await initializeLegacy(client);
           assert(
@@ -1043,7 +1044,7 @@ async function runBrowser() {
           const list = await listTools(client);
           assert(
             list.length === EXPECTED_COUNTS.off.full,
-            `expected ${EXPECTED_COUNTS.off.full} tools in the default profile, got ${list.length}`,
+            `expected ${EXPECTED_COUNTS.off.full} tools in the full profile, got ${list.length}`,
           );
           const structure = await toolJson(client, "analyze_page_structure", { url: fixture.url });
           assert(
@@ -1089,7 +1090,7 @@ async function runBrowser() {
     await seedCache(cacheDir, { siteUrl: fixture.url });
     const before = fixture.requests.length;
     const { value, audit } = await runClient(
-      { label: "atlas policy", cacheDir, flagOn: true, profile: undefined },
+      { label: "atlas policy", cacheDir, flagOn: true, profile: "full" },
       async (client) => {
         await initializeLegacy(client);
         return client.callTool("capture_atlas", {
@@ -1131,7 +1132,7 @@ async function runBrowser() {
     const cacheDir = join(tempRoot, "caches", "browser-atlas-capture");
     await seedCache(cacheDir, { siteUrl: options.fixtureUrl });
     const { value, audit } = await runClient(
-      { label: "atlas capture", cacheDir, flagOn: true, profile: undefined, guard: false },
+      { label: "atlas capture", cacheDir, flagOn: true, profile: "full", guard: false },
       async (client) => {
         await initializeLegacy(client);
         const envelope = await toolJson(client, "capture_atlas", {
