@@ -17,7 +17,7 @@ jobs:
   # the required `test (22)` / `test (24)` contexts keep reporting; a docs-only
   # change just runs the doc/gate suites instead of the full matrix work.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-awwwards-mcp
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
@@ -88,8 +88,10 @@ jobs:
     # early 22.x builds, so pinning 22.13.0 would test the fallback path only
     # while most FTS assertions expect the real index.
     # Every row runs the required browser suites (both env spellings), so
-    # ubuntu-22.04 installs Chromium too: protocol:smoke drives verify_build
+    # Linux rows install Chromium too: protocol:smoke drives verify_build
     # through a real browser, and a missing browser must fail, never skip.
+    # The Ubuntu Node rows run on Namespace's Linux amd64 runner; Windows and
+    # macOS stay on GitHub-hosted runners.
     env:
       AWWWARDS_CHROMIUM_SMOKE: ${{ matrix.browser && '1' || '' }}
       AWWARDS_CHROMIUM_SMOKE: ${{ matrix.browser && '1' || '' }}
@@ -97,12 +99,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: namespace-profile-awwwards-mcp
             node: "22"
             browser: true
             benchmark: true
             label: "22"
-          - os: ubuntu-24.04
+          - os: namespace-profile-awwwards-mcp
             node: "24"
             browser: true
             benchmark: false

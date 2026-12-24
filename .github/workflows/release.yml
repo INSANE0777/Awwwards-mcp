@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-awwwards-mcp
     # Required browser suites fail instead of skipping when Chromium is
     # missing. Suites use both historical spellings.
     env:

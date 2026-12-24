@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-awwwards-mcp
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
