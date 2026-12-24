@@ -937,6 +937,17 @@ export async function captureScrollCensus(
         !evidencePageUnresponsive
       ) {
         try {
+          if (evidenceRecorder) {
+            try {
+              await withCensusTimeout(
+                Promise.resolve(evidenceRecorder.reset()),
+                setupTimeoutMs,
+                "motion recorder reset",
+              );
+            } catch {
+              extraEvidenceLimitations.push("motion recorder reset after observed sweep timed out");
+            }
+          }
           await withCensusTimeout(
             Promise.resolve(
               page.goto(url, {
@@ -947,15 +958,16 @@ export async function captureScrollCensus(
             gotoTimeoutMs + 1000,
             "fresh page for motion evidence",
           );
-          if (evidenceRecorder) {
+          const settleWaitMs = Math.max(0, Math.min(3000, remainingEvidenceMs()));
+          if (settleWaitMs > 0) {
             try {
               await withCensusTimeout(
-                Promise.resolve(evidenceRecorder.reset()),
-                setupTimeoutMs,
-                "motion recorder reset",
+                Promise.resolve(page.waitForTimeout(settleWaitMs)),
+                settleWaitMs + 1000,
+                "fresh page settle",
               );
             } catch {
-              extraEvidenceLimitations.push("motion recorder reset after observed sweep timed out");
+              extraEvidenceLimitations.push("fresh page settle for motion evidence timed out");
             }
           }
         } catch (err) {

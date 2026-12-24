@@ -112,7 +112,9 @@ describe("captureScrollCensus observed + evidence isolation", () => {
         gotoCalls.push(url);
         state.events.push(`goto:${state.pageLoads}`);
       },
-      waitForTimeout: async () => {},
+      waitForTimeout: async (ms: number) => {
+        state.events.push(`wait:${ms}`);
+      },
       evaluate: async (fn: unknown, arg: any) => {
         const src = String(fn);
         if (fn === SCROLL_CENSUS_SNIPPET) return scan;
@@ -156,9 +158,15 @@ describe("captureScrollCensus observed + evidence isolation", () => {
     expect(result.observed).toBeDefined();
     expect(result.evidence).toBeDefined();
     expect(gotoCalls).toEqual(["https://example.com/page", "https://example.com/page"]);
-    const evidenceIndex = state.events.indexOf("evidence-load:2");
     const resetIndex = state.events.indexOf("recorder-reset");
+    const reloadIndex = state.events.indexOf("goto:2");
+    const evidenceIndex = state.events.indexOf("evidence-load:2");
     expect(resetIndex).toBeGreaterThanOrEqual(0);
-    expect(evidenceIndex).toBeGreaterThan(resetIndex);
+    expect(reloadIndex).toBeGreaterThan(resetIndex);
+    const settleAfterReload = state.events.findIndex(
+      (event, index) => index > reloadIndex && index < evidenceIndex && event.startsWith("wait:"),
+    );
+    expect(settleAfterReload).toBeGreaterThan(reloadIndex);
+    expect(evidenceIndex).toBeGreaterThan(settleAfterReload);
   });
 });
