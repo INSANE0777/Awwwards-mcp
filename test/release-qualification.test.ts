@@ -513,30 +513,60 @@ describe("release qualification gate CLI", () => {
 
 describe("release workflow ordering", () => {
   const workflow = readFileSync(join(repo, ".github", "workflows", "release.yml"), "utf8");
+  const job = (name: string): string => {
+    const start = workflow.indexOf(`\n  ${name}:\n`);
+    if (start < 0) return "";
+    const rest = workflow.slice(start + 1);
+    const next = rest.search(/\n  [a-zA-Z0-9_-]+:\n/);
+    return next < 0 ? rest : rest.slice(0, next);
+  };
+  const testsJob = job("tests");
+  const artifactsJob = job("artifacts");
+  const publishJob = job("publish");
+
+  it("runs tests and artifact qualification in parallel and publishes only from both", () => {
+    expect(testsJob).not.toBe("");
+    expect(artifactsJob).not.toBe("");
+    expect(publishJob).not.toBe("");
+    expect(publishJob).toContain("needs: [tests, artifacts]");
+    expect(testsJob).toContain("- run: npm test");
+    expect(artifactsJob).toContain("name: Qualify the exact packed artifact");
+    expect(artifactsJob).not.toContain("- run: npm test");
+    expect(testsJob).not.toContain("npm pack --json");
+  });
 
   it("packs once, qualifies that path, gates it, uploads evidence, then publishes it", () => {
     expect((workflow.match(/npm pack --json/g) ?? []).length).toBe(1);
-    const qualify = workflow.indexOf("name: Qualify the exact packed artifact");
-    const gate = workflow.indexOf("name: Gate - qualification evidence matches the release artifact");
-    const upload = workflow.indexOf("name: Upload qualification evidence");
-    const publish = workflow.indexOf("name: Publish (beta tag when prerelease)");
-    expect(qualify).toBeGreaterThan(-1);
+    const pack = artifactsJob.indexOf("name: Pack release artifact");
+    const qualify = artifactsJob.indexOf("name: Qualify the exact packed artifact");
+    const gate = artifactsJob.indexOf("name: Gate - qualification evidence matches the release artifact");
+    const upload = artifactsJob.indexOf("name: Upload packed release artifact");
+    expect(pack).toBeGreaterThan(-1);
+    expect(qualify).toBeGreaterThan(pack);
     expect(gate).toBeGreaterThan(qualify);
     expect(upload).toBeGreaterThan(gate);
-    expect(publish).toBeGreaterThan(upload);
-    expect(workflow.slice(qualify, gate)).toContain(
+    expect(artifactsJob.slice(qualify, gate)).toContain(
       '--tarball ".release-artifact/${{ steps.artifact.outputs.filename }}"',
     );
-    expect(workflow.slice(gate, upload)).toContain('--integrity "$REGISTRY_INTEGRITY"');
-    expect(workflow.slice(publish)).toContain("steps.artifact.outputs.filename");
+    expect(artifactsJob.slice(gate, upload)).toContain('--integrity "$REGISTRY_INTEGRITY"');
+    expect(artifactsJob).toContain("filename: ${{ steps.artifact.outputs.filename }}");
+    expect(publishJob).toContain("needs.artifacts.outputs.filename");
+    expect(publishJob).toMatch(/actions\/download-artifact@[0-9a-f]{40}/);
+    expect(publishJob).toContain("npm publish");
+    // Failed-job reruns recheck npm and verify the artifact instead of trusting
+    // the stale artifacts job output.
+    expect(publishJob).toContain("npm-published-gate.mjs");
+    expect(publishJob).toContain("verify-published-artifact.mjs");
+    expect(publishJob).toContain("if: steps.npmcheck.outputs.published != 'true'");
+    expect(publishJob).not.toContain("needs.artifacts.outputs.published");
   });
 
   it("keeps the evidence upload unconditional and failing when empty", () => {
-    const upload = workflow.indexOf("name: Upload qualification evidence");
-    const publish = workflow.indexOf("name: Publish (beta tag when prerelease)");
+    const upload = artifactsJob.indexOf("name: Upload qualification evidence");
+    const packedUpload = artifactsJob.indexOf("name: Upload packed release artifact");
     expect(upload).toBeGreaterThan(-1);
-    expect(publish).toBeGreaterThan(upload);
-    const step = workflow.slice(upload, publish);
+    expect(packedUpload).toBeGreaterThan(upload);
+    const step = artifactsJob.slice(upload, packedUpload);
     expect(step).toContain("if: always()");
     expect(step).toContain("if-no-files-found: error");
   });
@@ -559,41 +589,45 @@ describe("release workflow ordering", () => {
   it("requires Chromium under both environment spellings before any suite", () => {
     expect(workflow).toContain("AWWWARDS_CHROMIUM_SMOKE: \"1\"");
     expect(workflow).toContain("AWWARDS_CHROMIUM_SMOKE: \"1\"");
-    const install = workflow.indexOf("name: Install Chromium for required browser suites");
-    const preflight = workflow.indexOf("name: Assert Chromium launches");
-    const unit = workflow.indexOf("- run: npm test");
+    const install = testsJob.indexOf("name: Install Chromium for required browser suites");
+    const preflight = testsJob.indexOf("name: Assert Chromium launches");
+    const unit = testsJob.indexOf("- run: npm test");
     expect(install).toBeGreaterThan(-1);
     expect(preflight).toBeGreaterThan(install);
     expect(unit).toBeGreaterThan(preflight);
-    expect(workflow.slice(install, preflight)).toContain("npx playwright install chromium");
-    expect(workflow.slice(preflight, unit)).toContain("chromium.launch");
+    expect(testsJob.slice(install, preflight)).toContain("npx playwright install chromium");
+    expect(testsJob.slice(preflight, unit)).toContain("chromium.launch");
   });
 
-  it("builds once before tests and runs both browser suites", () => {
-    const install = workflow.indexOf("name: Install Chromium for required browser suites");
-    const build = workflow.indexOf("- run: npm run build");
-    const unit = workflow.indexOf("- run: npm test");
-    const browser = workflow.indexOf("name: Real-Chromium fixture smoke");
-    expect(workflow.split("- run: npm run build").length - 1).toBe(1);
+  it("builds once per job before tests/pack and runs both browser suites", () => {
+    expect(workflow.split("- run: npm run build").length - 1).toBe(2);
+    const install = testsJob.indexOf("name: Install Chromium for required browser suites");
+    const build = testsJob.indexOf("- run: npm run build");
+    const unit = testsJob.indexOf("- run: npm test");
+    const browser = testsJob.indexOf("name: Real-Chromium fixture smoke");
     expect(build).toBeGreaterThan(install);
     expect(unit).toBeGreaterThan(build);
     expect(browser).toBeGreaterThan(unit);
-    expect(workflow.slice(browser, workflow.indexOf("name: Protocol smoke (Atlas off)"))).toContain(
+    expect(testsJob.slice(browser, testsJob.indexOf("name: Protocol smoke (Atlas off)"))).toContain(
       "npm run test:browser",
     );
+    const packBuild = artifactsJob.indexOf("- run: npm run build");
+    const pack = artifactsJob.indexOf("name: Pack release artifact");
+    expect(packBuild).toBeGreaterThan(-1);
+    expect(pack).toBeGreaterThan(packBuild);
   });
 
   it("runs the protocol smoke with Atlas off and on after the build", () => {
-    const build = workflow.indexOf("- run: npm run build");
-    const off = workflow.indexOf("name: Protocol smoke (Atlas off)");
-    const on = workflow.indexOf("name: Protocol smoke (Atlas on)");
+    const build = testsJob.indexOf("- run: npm run build");
+    const off = testsJob.indexOf("name: Protocol smoke (Atlas off)");
+    const on = testsJob.indexOf("name: Protocol smoke (Atlas on)");
     expect(build).toBeGreaterThan(-1);
     expect(off).toBeGreaterThan(build);
     expect(on).toBeGreaterThan(off);
-    const onStep = workflow.slice(on, workflow.indexOf("name: Pack release artifact"));
+    const onStep = testsJob.slice(on);
     expect(onStep).toContain('AWWWARDS_MCP_ATLAS: "1"');
     expect(onStep).toContain("npm run protocol:smoke");
-    expect(workflow.slice(off, on)).toContain("npm run protocol:smoke");
+    expect(testsJob.slice(off, on)).toContain("npm run protocol:smoke");
   });
 });
 

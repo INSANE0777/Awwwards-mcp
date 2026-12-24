@@ -4,28 +4,28 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  # The long test job runs on Namespace in parallel with packaging/qualification.
+  tests:
+    runs-on: namespace-profile-awwwards-mcp
+    timeout-minutes: 30
     # Required browser suites fail instead of skipping when Chromium is
     # missing. Suites use both historical spellings.
     env:
       AWWWARDS_CHROMIUM_SMOKE: "1"
       AWWARDS_CHROMIUM_SMOKE: "1"
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: npm
-          registry-url: https://registry.npmjs.org/
 
       - name: Gate - tag matches package.json, package-lock.json and server.json
         run: node scripts/release-version-gate.mjs "$GITHUB_REF_NAME"
@@ -34,12 +34,6 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           node scripts/changelog-gate.mjs "$VERSION" --check
-
-      - name: Gate - version already on npm?
-        id: npmcheck
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          node scripts/npm-published-gate.mjs "$VERSION"
 
       - run: npm ci
       - run: npm run typecheck
@@ -83,6 +77,61 @@ jobs:
         env:
           AWWWARDS_MCP_ATLAS: "1"
         run: npm run protocol:smoke
+
+  # Packaging/qualification stays GitHub-hosted: it uploads the tarball artifact
+  # consumed by the GitHub-hosted publish job and runs in parallel with tests.
+  artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      filename: ${{ steps.artifact.outputs.filename }}
+    env:
+      AWWWARDS_CHROMIUM_SMOKE: "1"
+      AWWARDS_CHROMIUM_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Gate - tag matches package.json, package-lock.json and server.json
+        run: node scripts/release-version-gate.mjs "$GITHUB_REF_NAME"
+
+      - name: Gate - tag matches CHANGELOG section
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/changelog-gate.mjs "$VERSION" --check
+
+      - name: Gate - version already on npm?
+        id: npmcheck
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/npm-published-gate.mjs "$VERSION"
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Install Chromium for qualification
+        run: npx playwright install chromium
+
+      - name: Assert Chromium launches
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { chromium } from 'playwright';
+          const browser = await chromium.launch({ headless: true, timeout: 30_000 });
+          try {
+            const page = await browser.newPage();
+            await page.setContent('<h1>ready</h1>');
+            if (await page.locator('h1').innerText() !== 'ready') {
+              throw new Error('Chromium page verification failed');
+            }
+            console.log(`Chromium ${browser.version()} launched successfully`);
+          } finally {
+            await browser.close();
+          }
+          NODE
 
       - name: Pack release artifact
         id: artifact
@@ -128,23 +177,72 @@ jobs:
 
       - name: Upload qualification evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qualification-${{ github.ref_name }}
           path: |
             .release-artifact/qualification-report.json
             .release-artifact/qualification-gate.json
           if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+
+      - name: Upload packed release artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-artifacts
+          path: .release-artifact/
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+
+  # Provenance publication must stay on GitHub-hosted: npm --provenance needs
+  # GitHub OIDC, which Namespace self-hosted runners do not provide.
+  publish:
+    needs: [tests, artifacts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+
+      # Recheck npm in this job: a failed-job rerun must see a version published
+      # by an earlier run of publish instead of reusing a stale artifacts output.
+      - name: Gate - version already on npm? (recheck on publish)
+        id: npmcheck
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/npm-published-gate.mjs "$VERSION"
+
+      - name: Download packed release artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-artifacts
+          path: .release-artifact
+
+      - name: Verify downloaded artifact matches the registry
+        if: steps.npmcheck.outputs.published == 'true'
+        env:
+          REGISTRY_INTEGRITY: ${{ steps.npmcheck.outputs.integrity }}
+        run: node scripts/verify-published-artifact.mjs .release-artifact/pack.json "$REGISTRY_INTEGRITY"
 
       # The gate hashes the tarball path once. Publication re-reads the same
-      # path, so it must not be swapped between the gate and npm publish.
+      # path from the gated artifact, so it must not be swapped between the
+      # qualification gate and npm publish.
       - name: Publish (beta tag when prerelease)
         if: steps.npmcheck.outputs.published != 'true'
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            npm publish ".release-artifact/${{ steps.artifact.outputs.filename }}" --tag beta --provenance
+            npm publish ".release-artifact/${{ needs.artifacts.outputs.filename }}" --tag beta --provenance
           else
-            npm publish ".release-artifact/${{ steps.artifact.outputs.filename }}" --tag latest --provenance
+            npm publish ".release-artifact/${{ needs.artifacts.outputs.filename }}" --tag latest --provenance
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

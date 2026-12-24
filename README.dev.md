@@ -259,7 +259,7 @@ payloads/verdicts stay unchanged):
    observed-motion/hover path; `--live [urls]` (or `AWWWARDS_MOTION_LIVE_URLS`)
    adds unthresholded, redacted live-page evidence and is never part of CI. CI
    runs the full `motion:bench -- --check` gate on one representative Linux row
-   (ubuntu-22.04, Node 22); the other matrix rows keep browser smoke and
+   (Namespace runner, Node 22); the other matrix rows keep browser smoke and
    Chromium suites without the full benchmark.
 
 ## Search semantics (read before touching `src/server/handlers/awards.ts`)
@@ -436,7 +436,7 @@ one-release fallback; the canonical `AWWWARDS_MCP_*` value wins.
 | `scripts/enrich-styles.mjs` | Phase-1 style-classification experiment via a self-hosted simple-jev classifier (spec: `docs/superpowers/specs/2026-09-20-jev-style-enrichment-design.md`). |
 | `scripts/make-demo.mjs` | Builds the README demo assets. |
 | `scripts/record-scrollthrough.mjs` | The validated recording script `motion.ts` was ported from. |
-| `scripts/motion-bench.ts` + `scripts/motion-bench/*` | `npm run motion:bench -- [--legacy] [--check] [--fixture <id>] [--live [urls]] [--json <path>] [--write-baseline]` — 18 deterministic Chromium fixtures at 1440×900, metrics/thresholds (`metrics.ts`), per-trigger tolerance/scroll-mode/root/snap/smooth-scroll/reduced-motion ground-truth enforcement, per-fixture runtime/long-task ceilings, true raw long-task p95 with serialized sample counts, separate tool-path observations (real handlers, `workload: "tool"`), measured legacy baseline (`baseline.json` with `corpusHash`; `--write-baseline` refuses dirty worktrees), ignored `.motion-bench/` reports; CI runs `--check` on the ubuntu-22.04 Node 22 row only. |
+| `scripts/motion-bench.ts` + `scripts/motion-bench/*` | `npm run motion:bench -- [--legacy] [--check] [--fixture <id>] [--live [urls]] [--json <path>] [--write-baseline]` — 18 deterministic Chromium fixtures at 1440×900, metrics/thresholds (`metrics.ts`), per-trigger tolerance/scroll-mode/root/snap/smooth-scroll/reduced-motion ground-truth enforcement, per-fixture runtime/long-task ceilings, true raw long-task p95 with serialized sample counts, separate tool-path observations (real handlers, `workload: "tool"`), measured legacy baseline (`baseline.json` with `corpusHash`; `--write-baseline` refuses dirty worktrees), ignored `.motion-bench/` reports; CI runs `--check` on the Namespace Linux Node 22 row only. |
 | `scripts/pack-smoke.mjs` | `npm run pack:smoke` — packs, installs into a temp global prefix, runs all four bins and the side-by-side browser layout (CI, after build). |
 
 ## Skills & showcase
