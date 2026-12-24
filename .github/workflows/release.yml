@@ -12,7 +12,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Tests and package qualification run in parallel on the Namespace runner;
+  # the small publish job waits for both before touching npm or GitHub Releases.
+  tests:
     runs-on: namespace-profile-awwwards-mcp
     # Required browser suites fail instead of skipping when Chromium is
     # missing. Suites use both historical spellings.
@@ -25,7 +27,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          registry-url: https://registry.npmjs.org/
 
       - name: Gate - tag matches package.json, package-lock.json and server.json
         run: node scripts/release-version-gate.mjs "$GITHUB_REF_NAME"
@@ -34,12 +35,6 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           node scripts/changelog-gate.mjs "$VERSION" --check
-
-      - name: Gate - version already on npm?
-        id: npmcheck
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          node scripts/npm-published-gate.mjs "$VERSION"
 
       - run: npm ci
       - run: npm run typecheck
@@ -83,6 +78,60 @@ jobs:
         env:
           AWWWARDS_MCP_ATLAS: "1"
         run: npm run protocol:smoke
+
+  artifacts:
+    runs-on: namespace-profile-awwwards-mcp
+    outputs:
+      published: ${{ steps.npmcheck.outputs.published }}
+      integrity: ${{ steps.npmcheck.outputs.integrity }}
+      filename: ${{ steps.artifact.outputs.filename }}
+    env:
+      AWWWARDS_CHROMIUM_SMOKE: "1"
+      AWWARDS_CHROMIUM_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Gate - tag matches package.json, package-lock.json and server.json
+        run: node scripts/release-version-gate.mjs "$GITHUB_REF_NAME"
+
+      - name: Gate - tag matches CHANGELOG section
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/changelog-gate.mjs "$VERSION" --check
+
+      - name: Gate - version already on npm?
+        id: npmcheck
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/npm-published-gate.mjs "$VERSION"
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Install Chromium for qualification
+        run: npx playwright install chromium
+
+      - name: Assert Chromium launches
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { chromium } from 'playwright';
+          const browser = await chromium.launch({ headless: true, timeout: 30_000 });
+          try {
+            const page = await browser.newPage();
+            await page.setContent('<h1>ready</h1>');
+            if (await page.locator('h1').innerText() !== 'ready') {
+              throw new Error('Chromium page verification failed');
+            }
+            console.log(`Chromium ${browser.version()} launched successfully`);
+          } finally {
+            await browser.close();
+          }
+          NODE
 
       - name: Pack release artifact
         id: artifact
@@ -136,15 +185,40 @@ jobs:
             .release-artifact/qualification-gate.json
           if-no-files-found: error
 
+      - name: Upload packed release artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: .release-artifact/
+          if-no-files-found: error
+
+  publish:
+    needs: [tests, artifacts]
+    runs-on: namespace-profile-awwwards-mcp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+
+      - name: Download packed release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: .release-artifact
+
       # The gate hashes the tarball path once. Publication re-reads the same
-      # path, so it must not be swapped between the gate and npm publish.
+      # path from the gated artifact, so it must not be swapped between the
+      # qualification gate and npm publish.
       - name: Publish (beta tag when prerelease)
-        if: steps.npmcheck.outputs.published != 'true'
+        if: needs.artifacts.outputs.published != 'true'
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            npm publish ".release-artifact/${{ steps.artifact.outputs.filename }}" --tag beta --provenance
+            npm publish ".release-artifact/${{ needs.artifacts.outputs.filename }}" --tag beta --provenance
           else
-            npm publish ".release-artifact/${{ steps.artifact.outputs.filename }}" --tag latest --provenance
+            npm publish ".release-artifact/${{ needs.artifacts.outputs.filename }}" --tag latest --provenance
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
