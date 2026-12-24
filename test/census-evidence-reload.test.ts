@@ -94,7 +94,7 @@ vi.mock("../src/motion-reduced.js", () => ({
 
 describe("captureScrollCensus observed + evidence isolation", () => {
   it("caps the fresh-page settle so capture keeps its reserve", () => {
-    expect(FRESH_PAGE_CAPTURE_RESERVE_MS).toBeGreaterThan(0);
+    expect(FRESH_PAGE_CAPTURE_RESERVE_MS).toBeGreaterThanOrEqual(3600);
     expect(freshPageSettleMs(35_000)).toBe(3000);
     expect(freshPageSettleMs(FRESH_PAGE_CAPTURE_RESERVE_MS + 1500)).toBe(1500);
     expect(freshPageSettleMs(FRESH_PAGE_CAPTURE_RESERVE_MS)).toBe(0);

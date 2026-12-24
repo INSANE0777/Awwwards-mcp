@@ -1538,7 +1538,14 @@ const SCROLL_SHIM_SNIPPET = function motionScrollEnsureNameShim(): void {
 
 export async function captureScrollEvidence(
   page: any,
-  opts?: { recorder?: MotionRecorderSession | null; settleMs?: number; denseMs?: number; maxPositions?: number },
+  opts?: {
+    recorder?: MotionRecorderSession | null;
+    settleMs?: number;
+    denseMs?: number;
+    maxPositions?: number;
+    /** Optional absolute epoch-ms deadline; the sweep stops early and keeps partial evidence. */
+    deadlineAt?: number;
+  },
 ): Promise<ScrollEvidenceRaw> {
   const settleMs = clampInt(opts?.settleMs, 60, 300, SCROLL_EVIDENCE_LIMITS.settleMs);
   const denseMs = clampInt(opts?.denseMs, 0, 180, SCROLL_EVIDENCE_LIMITS.denseMs);
@@ -1547,6 +1554,7 @@ export async function captureScrollEvidence(
   const maxProbes = SCROLL_EVIDENCE_LIMITS.maxProbes;
   const maxTracks = SCROLL_EVIDENCE_LIMITS.maxTracks;
   const maxChannels = SCROLL_EVIDENCE_LIMITS.maxChannelsPerTrack;
+  const deadlineAt = finiteNumber(opts?.deadlineAt);
 
   const key = makeScrollSessionKey();
   let mode: "document" | "element" = "document";
@@ -1601,6 +1609,13 @@ export async function captureScrollEvidence(
     addLimitation(message);
   };
 
+  const deadlineExpired = (): boolean => deadlineAt !== null && Date.now() >= deadlineAt;
+  const markDeadline = (): void => {
+    truncated = true;
+    stopSweep = true;
+    addLimitation("scroll evidence deadline exceeded; sweep cut short");
+  };
+
   const sortedForwardSamples = (): StoredSample[] =>
     Array.from(forwardSamples.values()).sort((a, b) => a.y - b.y);
 
@@ -1608,6 +1623,10 @@ export async function captureScrollEvidence(
     Array.from(reverseSamples.values()).sort((a, b) => a.y - b.y);
 
   const runSample = async (y: number, activeOnly: boolean): Promise<StoredSample | null> => {
+    if (deadlineExpired()) {
+      markDeadline();
+      return null;
+    }
     if (typeof page?.evaluate !== "function") {
       addLimitation("scroll sampling unavailable: page.evaluate missing");
       truncated = true;
@@ -1626,7 +1645,14 @@ export async function captureScrollEvidence(
       stopSweep = true;
       return null;
     }
-    await sleep(page, settleMs);
+    await sleep(
+      page,
+      deadlineAt === null ? settleMs : Math.max(0, Math.min(settleMs, deadlineAt - Date.now())),
+    );
+    if (deadlineExpired()) {
+      markDeadline();
+      return null;
+    }
     let raw: any = null;
     try {
       raw = await withTimeout(
@@ -2238,6 +2264,10 @@ export async function captureScrollEvidence(
       truncated = true;
       return done(finalize());
     }
+    if (deadlineExpired()) {
+      markDeadline();
+      return done(finalize());
+    }
 
     try {
       await withTimeout(
@@ -2364,6 +2394,10 @@ export async function captureScrollEvidence(
       return done(finalize());
     }
 
+    if (deadlineExpired()) {
+      markDeadline();
+      return done(finalize());
+    }
     const coarseCount = Math.max(1, Math.min(SCROLL_EVIDENCE_LIMITS.coarseSteps, maxPositions));
     const coarsePositions: number[] = [];
     for (let i = 0; i < coarseCount; i++) {

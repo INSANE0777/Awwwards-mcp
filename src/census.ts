@@ -706,8 +706,11 @@ export function motionEvidenceBudgetMs(timeoutMs?: number): number {
   return Math.min(45_000, Math.max(evalTimeoutMs, 8000, timeoutMs));
 }
 
-// Headroom kept after a fresh-page settle for the scroll sweep and recorder read.
-export const FRESH_PAGE_CAPTURE_RESERVE_MS = 2000;
+// Keep enough time after a fresh-page settle for a minimum scroll sweep
+// (12 coarse + 12 reverse waits of 150 ms = 3600 ms) plus recorder read overhead.
+export const FRESH_PAGE_CAPTURE_RESERVE_MS = 4500;
+// Return before the host census deadline so partial evidence can be assembled.
+export const SCROLL_EVIDENCE_FINALIZE_MARGIN_MS = 500;
 
 export function freshPageSettleMs(remainingMs: number): number {
   if (!Number.isFinite(remainingMs)) return 3000;
@@ -998,6 +1001,7 @@ export async function captureScrollCensus(
             Promise.resolve(
               evidenceModules.scroll.captureScrollEvidence(page, {
                 recorder: evidenceRecorder,
+                deadlineAt: evidenceDeadlineAt - SCROLL_EVIDENCE_FINALIZE_MARGIN_MS,
               }),
             ),
             Math.max(100, scrollLeftMs),

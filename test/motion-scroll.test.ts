@@ -165,6 +165,26 @@ function fakeSample(
 }
 
 describe("captureScrollEvidence bounded guards", () => {
+  it("stops before sampling when deadlineAt has expired", async () => {
+    let samples = 0;
+    const page = makeFakePage({
+      root: () => ({ mode: "document", scrollHeight: 3200, clientHeight: 600, maxScroll: 2600 }),
+      init: () => ({ candidates: [{ selector: "html>body>div", tag: "div" }], truncated: false }),
+      sample: (y) => {
+        samples++;
+        return fakeSample(y);
+      },
+    });
+    const raw = await captureScrollEvidence(page, {
+      settleMs: 60,
+      denseMs: 0,
+      deadlineAt: Date.now() - 1,
+    });
+    expect(raw.truncated).toBe(true);
+    expect(raw.limitations.some((l) => /deadline exceeded/i.test(l))).toBe(true);
+    expect(samples).toBe(0);
+  });
+
   it("flags pre-slice candidate lists above 800 as capped", async () => {
     const candidates = Array.from({ length: 801 }, (_, i) => ({
       selector: `html>body>div:nth-of-type(${i + 1})`,
