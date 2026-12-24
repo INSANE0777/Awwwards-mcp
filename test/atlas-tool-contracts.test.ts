@@ -339,7 +339,7 @@ describe("Atlas tool output contracts", () => {
     const saved = process.env.AWWWARDS_MCP_ATLAS;
     const savedProfile = process.env.AWWWARDS_MCP_PROFILE;
     process.env.AWWWARDS_MCP_ATLAS = "1";
-    delete process.env.AWWWARDS_MCP_PROFILE;
+    process.env.AWWWARDS_MCP_PROFILE = "full";
     try {
       const server = createServer({ handlers, version: "0.0.0-test" }) as any;
       const results: Array<[string, any]> = [

@@ -1,17 +1,18 @@
 # v2 routing — 1.x tool names → `AWWWARDS_MCP_PROFILE=v2`
 
-Use this page when the server runs with `AWWWARDS_MCP_PROFILE=v2`. That profile
+Use this page for the default server surface (`AWWWARDS_MCP_PROFILE` unset or
+explicitly `AWWWARDS_MCP_PROFILE=v2`). That profile
 registers **15** tools and **none** of the 1.x names mapped below, so every 1.x
 call in a skill is a dead tool. Set the variable in the server `env` and
 **restart the MCP server** — the profile is read once at startup.
 
 | `AWWWARDS_MCP_PROFILE` | Tools | Surface |
 |---|---|---|
-| `full` (default) | 45 | Every 1.x tool, unchanged |
+| `v2` (default) | 15 | 10 consolidated tools + 5 retained flat tools |
+| `full` (alias `legacy`) | 45 | Every 1.x tool, unchanged (41 historical + shortlist_references + 3 probes) |
 | `core` | 14 | Brief -> capture -> analyze -> build -> verify subset (discovery included); includes `get_annual_categories` |
-| `v2` | 15 | 10 consolidated tools + 5 retained flat tools |
 
-<!-- Skills release: mirror this 45/14 table and the "Not available in v2"
+<!-- Skills release: mirror this 15/45/14 table and the "Not available in v2"
 section to awwwards-skills. -->
 
 The ten consolidated tools are `search_references`, `get_reference`,
@@ -337,12 +338,12 @@ Atlas envelope instead of the old branch shapes; all old branches are unchanged.
 
 ## Not available in v2
 
-- **`shortlist_references` is v1-only.** It has no v2 branch, and
-  `AWWWARDS_MCP_PROFILE=v2` keeps its 15-tool surface (16 with Atlas) without
-  registering it. Use the v1 `full` or `core` profile for the brief-to-shortlist
+- **`shortlist_references` is v1-only.** It has no v2 branch, and the default
+  v2 profile keeps its 15-tool surface (16 with Atlas) without registering it.
+  Use the legacy `full`/`legacy` profile or `core` for the brief-to-shortlist
   workflow.
 - **`probe_page`, `dump_computed` and `capture_webgl_program` are full-profile
-  v1-only.** They have no v2 branches, are not part of `core`, and
-  `AWWWARDS_MCP_PROFILE=v2` keeps its 15-tool surface (16 with Atlas) without
-  registering them. Use the v1 `full` profile for declarative rebuild probes
+  v1-only.** They have no v2 branches, are not part of `core`, and the default
+  v2 profile keeps its 15-tool surface (16 with Atlas) without registering
+  them. Use the legacy `full`/`legacy` profile for declarative rebuild probes
   and main-thread WebGL1/2 program capture.

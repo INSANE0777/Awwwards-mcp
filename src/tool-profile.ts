@@ -4,7 +4,7 @@
 
 // The 14 tool core an agent needs for the brief -> capture -> analyze -> build
 // -> verify loop, discovery included. AWWWARDS_MCP_PROFILE=core registers only
-// these; default full has all 45.
+// these legacy tools; the default surface is v2 (15 tools, 16 with Atlas).
 export const CORE_TOOL_NAMES: readonly string[] = [
   "search_sites",
   "get_site_details",
@@ -28,6 +28,19 @@ export const DEFAULT_MAX_RESPONSE_BYTES = 32_000_000;
 // from v1.14.0. The new value wins even when set to an empty string.
 export function envValue(env: NodeJS.ProcessEnv, suffix: string): string | undefined {
   return env[`AWWWARDS_MCP_${suffix}`] ?? env[`AWARDS_MCP_${suffix}`];
+}
+
+export type ToolProfile = "v2" | "full" | "core";
+
+/**
+ * v2 is the default surface. `full` and its `legacy` alias restore the complete
+ * 1.x surface (45 tools, 49 with Atlas); `core` keeps the legacy 14-tool loop.
+ */
+export function resolveToolProfile(env: NodeJS.ProcessEnv = process.env): ToolProfile {
+  const value = envValue(env, "PROFILE");
+  if (value === "core") return "core";
+  if (value === "full" || value === "legacy") return "full";
+  return "v2";
 }
 
 export function isCoreTool(name: string, env: NodeJS.ProcessEnv = process.env): boolean {

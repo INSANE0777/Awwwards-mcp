@@ -3,6 +3,14 @@
 > **Versioning note:** every release through v1.6.0 was an **alpha**;
 > `v1.0.0-beta.1` was the beta. `v1.0.0` is the first **stable** release.
 
+## Unreleased
+
+### v2 is now the default surface
+
+- With `AWWWARDS_MCP_PROFILE` unset (or `v2`), the server registers the 15-tool consolidated v2 surface (16 with `AWWWARDS_MCP_ATLAS=1`) instead of every 1.x tool. The smaller default is deliberate: too many tool names slow coding agents before they act.
+- The legacy 1.x full surface remains available as an opt-in rollback: `AWWWARDS_MCP_PROFILE=full` (alias `legacy`) restores all 45 tools (49 with Atlas; 41 historical + `shortlist_references` + the three rebuild probes), and `core` keeps the 14-tool legacy loop. Profiles remain exclusive and are read at startup.
+- `v2` and `core`/`full` surfaces are unchanged individually; only the default selection and the profile documentation/qualification expectations changed.
+
 ## v1.25.0 - 2026-12-24
 
 ### Animation learning and rebuilding

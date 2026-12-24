@@ -335,9 +335,9 @@ describe("v2-routing.md", () => {
   it("documents every v2 tool and the exact profile counts", () => {
     for (const name of V2_TOOL_NAMES) expect(ROUTING_DOC, name).toContain(`\`${name}\``);
     expect(ROUTING_DOC).toContain("AWWWARDS_MCP_PROFILE=v2");
-    expect(ROUTING_DOC).toContain(`| \`full\` (default) | ${FULL_TOOL_NAMES.length} |`);
+    expect(ROUTING_DOC).toContain(`| \`v2\` (default) | ${V2_TOOL_NAMES.length} |`);
+    expect(ROUTING_DOC).toContain(`| \`full\` (alias \`legacy\`) | ${FULL_TOOL_NAMES.length} |`);
     expect(ROUTING_DOC).toContain(`| \`core\` | ${CORE_TOOL_NAMES.length} |`);
-    expect(ROUTING_DOC).toContain(`| \`v2\` | ${V2_TOOL_NAMES.length} |`);
   });
 
   it("keeps the build_project and compact-census hand-off caveats", () => {

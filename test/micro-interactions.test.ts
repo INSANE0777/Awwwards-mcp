@@ -424,7 +424,7 @@ describe("analyze_hover_census interactions wiring", () => {
 
   it("advertises the interactions option and action enum in the tool schema", () => {
     const savedProfile = process.env.AWWWARDS_MCP_PROFILE;
-    delete process.env.AWWWARDS_MCP_PROFILE;
+    process.env.AWWWARDS_MCP_PROFILE = "full";
     let server: ReturnType<typeof createServer>;
     try {
       server = createServer({ handlers: {} as any, version: "0.0.0-test" });

@@ -294,7 +294,7 @@ describe("create_design_brief output contract", () => {
       renderDesignBrief(result.structuredContent as unknown as DesignBrief),
     );
 
-    const full = withProfile(undefined, () =>
+    const full = withProfile("full", () =>
       createServer({ handlers: h, version: "0.0.0-test" }),
     ) as any;
     await expect(

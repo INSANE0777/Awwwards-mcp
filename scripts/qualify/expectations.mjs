@@ -1,7 +1,7 @@
 // Surface expectations and probe classifiers for Atlas release qualification.
-// The counts are the current Phase 6 surfaces: the flag-off surface is
-// 45 full / 14 core / 15 v2 and the flag-on surface is 49 full / 14 core /
-// 16 v2.
+// v2 is the default surface; full/legacy and core are legacy profiles. The
+// flag-off surface is 15 v2 (default) / 45 full / 14 core and the flag-on
+// surface is 16 / 49 / 14.
 
 export const ATLAS_FULL_TOOLS = Object.freeze([
   "search_atlas",

@@ -166,9 +166,11 @@ Hard constraints the codebase enforces (keep them in new code):
 - **playwright stays optional**: every browser-backed tool must fail with an
   install hint when playwright or Chromium is absent, never crash the server.
 - **Atlas is opt-in**: `AWWWARDS_MCP_ATLAS=1` adds four tools and changes the
-  surface to **49 full / 14 core / 16 v2**. Keep the default **45 full /
-  14 core / 15 v2**, keep Atlas off by default, and do not present candidate
-  labels or the F9 component gate as settled.
+  surface to **16 v2 (default) / 49 full (legacy) / 14 core**. Keep the default
+  **15 v2 / 45 full / 14 core**, keep Atlas off by default, and do not present
+  candidate labels or the F9 component gate as settled. `v2` is the default
+  profile; `full`/`legacy` is the opt-in 1.x rollback (41 historical tools +
+  shortlist + probe).
 
 ## How to create a PR
 
