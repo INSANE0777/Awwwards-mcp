@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conditioned root parity rebuild</title>
+<style>
+:root { --ink: rgb(1, 2, 3); --layer: rgb(1, 2, 3); }
+@media (min-width: 700px) { :root { --ink: rgb(9, 8, 7); } }
+@supports (display: grid) { :root { --sup: rgb(7, 8, 9); } }
+@layer base { :root { --layer: rgb(5, 6, 7); --layer-only: rgb(4, 5, 6); } }
+.c-0 p { color: var(--ink); }
+</style>
+</head>
+<body>
+<section class="c-0"><p class="lead">Conditioned</p></section>
+</body>
+</html>

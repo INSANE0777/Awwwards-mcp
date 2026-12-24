@@ -812,7 +812,7 @@ function normalizeCaps(opts?: WebglProgramOptions): {
 }
 
 function redactUrlField(value: unknown, max = 1000): string {
-  return redactUrl(String(value ?? "").slice(0, 8000)).slice(0, max);
+  return redactUrl(String(value ?? "")).slice(0, max);
 }
 
 function redactError(err: unknown): string {
@@ -822,7 +822,7 @@ function redactError(err: unknown): string {
   } catch {
     msg = "Unknown error";
   }
-  msg = redactUrlsInText(String(msg || "Unknown error").slice(0, 10_000)).slice(0, 500);
+  msg = redactUrlsInText(String(msg || "Unknown error")).slice(0, 500);
   return msg || "Unknown error";
 }
 

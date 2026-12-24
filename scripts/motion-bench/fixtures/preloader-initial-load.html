@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>preloader-initial-load</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { height: 1200px; background: rgb(248, 250, 252); color: rgb(15, 23, 42); font-family: monospace; }
+  #page-content { padding: 120px; }
+  #preloader {
+    position: fixed; inset: 0; z-index: 10; overflow: hidden;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px;
+    background-color: rgb(15, 23, 42); opacity: 1;
+  }
+  #preloader.run { animation: preBg 900ms ease-out both; }
+  @keyframes preBg {
+    0% { background-color: rgb(15, 23, 42); opacity: 1; }
+    25% { background-color: rgb(15, 23, 42); opacity: 1; }
+    78% { background-color: rgb(30, 41, 59); opacity: 0.02; }
+    100% { background-color: rgb(30, 41, 59); opacity: 0.02; }
+  }
+  #pre-stripes {
+    position: absolute; inset: 0; display: flex; pointer-events: none;
+    transform: translateY(0%); transition: transform 700ms linear;
+  }
+  #pre-stripes span { flex: 1; background: rgb(255, 255, 255); }
+  #pre-stripes span:nth-child(2n) { background: rgb(243, 245, 247); }
+  #preloader.run #pre-stripes { transform: translateY(-100%); }
+  #pre-title {
+    position: relative; z-index: 1; margin: 0;
+    font-size: 64px; letter-spacing: 4px; color: rgb(248, 250, 252);
+    opacity: 0; transform: translateY(32px);
+    transition: opacity 350ms ease-out, transform 350ms ease-out;
+  }
+  #preloader.run #pre-title { opacity: 1; transform: translateY(0px); }
+  #pre-mask {
+    position: relative; z-index: 1; width: 260px; height: 18px;
+    overflow: hidden; border-radius: 9px; background: rgb(255, 255, 255);
+  }
+  #pre-mask-line {
+    display: block; width: 100%; height: 100%; background: rgb(249, 115, 22);
+    transform: translateX(-100%);
+    transition: transform 500ms ease-out 120ms;
+  }
+  #preloader.run #pre-mask-line { transform: translateX(0%); }
+  #pre-image-stack {
+    position: absolute; right: 80px; bottom: 80px; width: 220px; height: 150px;
+    opacity: 0; transform: translateY(40px) scale(0.92);
+    transition: opacity 400ms ease-out, transform 400ms ease-out;
+  }
+  #preloader.run #pre-image-stack { opacity: 1; transform: translateY(0px) scale(1); }
+  .pre-card { position: absolute; inset: 0; border-radius: 14px; }
+  .pre-card-1 { background: rgb(51, 65, 85); transform: translate(18px, 18px); }
+  .pre-card-2 { background: rgb(71, 85, 105); transform: translate(9px, 9px); }
+  .pre-card-3 { background: rgb(100, 116, 139); }
+</style>
+</head>
+<body>
+<div id="preloader" aria-hidden="true">
+  <div id="pre-stripes">
+    <span></span><span></span><span></span><span></span><span></span>
+  </div>
+  <h1 id="pre-title" aria-label="MOTION">MOT</h1>
+  <div id="pre-mask"><span id="pre-mask-line"></span></div>
+  <div id="pre-image-stack">
+    <div class="pre-card pre-card-1"></div>
+    <div class="pre-card pre-card-2"></div>
+    <div class="pre-card pre-card-3"></div>
+  </div>
+</div>
+<main id="page-content">
+  <h2>Loaded page</h2>
+  <p>The preloader curtain has cleared.</p>
+</main>
+<script>
+(function () {
+  var preloader = document.getElementById("preloader");
+  var title = document.getElementById("pre-title");
+  var fragments = ["ION", "MOTION", "IN MOTION"];
+  function setFragment(phase) {
+    title.textContent = fragments[phase];
+  }
+  window.setTimeout(function () {
+    preloader.classList.add("run");
+  }, 300);
+  window.setTimeout(function () {
+    setFragment(1);
+  }, 900);
+  window.setTimeout(function () {
+    setFragment(2);
+  }, 1400);
+  window.setTimeout(function () {
+    preloader.style.opacity = "0";
+    preloader.style.visibility = "hidden";
+    preloader.style.pointerEvents = "none";
+  }, 1650);
+})();
+</script>
+</body>
+</html>

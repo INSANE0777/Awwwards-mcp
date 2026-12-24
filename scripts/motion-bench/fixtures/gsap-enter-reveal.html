@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>gsap-enter-reveal</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { height: 2200px; background: rgb(248, 250, 252); color: rgb(15, 23, 42); font-family: monospace; }
+  #reveal-spacer { height: 1080px; }
+  #reveal-stage {
+    width: 900px; height: 320px; margin: 0 auto; padding: 28px;
+    box-sizing: border-box; display: grid; grid-template-columns: 1fr 1fr; gap: 20px;
+    background: rgb(226, 232, 240); border-radius: 18px;
+    opacity: 0;
+  }
+  #reveal-mask {
+    grid-column: 1 / 2; grid-row: 1 / 2; background: rgb(37, 99, 235);
+    clip-path: inset(0% 100% 0% 0%); transform: scale(0.85);
+    display: flex; align-items: center; justify-content: center;
+    color: rgb(255, 255, 255); font-size: 30px;
+  }
+  #reveal-tiles { grid-column: 2 / 3; grid-row: 1 / 2; display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .reveal-tile {
+    background: rgb(249, 115, 22); border-radius: 10px;
+    display: flex; align-items: center; justify-content: center; color: rgb(17, 17, 17);
+    opacity: 0; transform: translateY(40px);
+  }
+</style>
+</head>
+<body>
+<div id="reveal-spacer"></div>
+<section id="reveal-stage" aria-label="Enter reveal stage">
+  <div id="reveal-mask">REVEAL</div>
+  <div id="reveal-tiles">
+    <div id="reveal-tile-1" class="reveal-tile">A</div>
+    <div id="reveal-tile-2" class="reveal-tile">B</div>
+    <div id="reveal-tile-3" class="reveal-tile">C</div>
+    <div id="reveal-tile-4" class="reveal-tile">D</div>
+  </div>
+</section>
+<div style="height: 800px"></div>
+<script>
+(function () {
+  var gsap = window.gsap;
+  var ScrollTrigger = window.ScrollTrigger;
+  if (!gsap || !ScrollTrigger) {
+    document.documentElement.setAttribute("data-gsap-missing", "true");
+    return;
+  }
+  gsap.registerPlugin(ScrollTrigger);
+  var tl = gsap.timeline({
+    scrollTrigger: {
+      trigger: "#reveal-stage",
+      start: "top 80%",
+      end: "top 20%",
+      toggleActions: "play none none none"
+    },
+    defaults: { duration: 0.6, ease: "power2.out" }
+  });
+  tl.fromTo("#reveal-stage", { opacity: 0 }, { opacity: 1 }, 0);
+  tl.fromTo("#reveal-mask", { clipPath: "inset(0% 100% 0% 0%)", scale: 0.85 }, { clipPath: "inset(0% 0% 0% 0%)", scale: 1, duration: 0.5 }, 0.05);
+  tl.fromTo(".reveal-tile", { y: 40, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, stagger: 0.08 }, 0.1);
+})();
+</script>
+</body>
+</html>

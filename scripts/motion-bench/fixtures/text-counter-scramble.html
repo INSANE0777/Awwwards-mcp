@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>text-counter-scramble</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { height: 900px; background: rgb(15, 23, 42); color: rgb(248, 250, 252); font-family: monospace; }
+  main { padding: 80px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; }
+  .text-box {
+    min-height: 96px; padding: 20px; box-sizing: border-box;
+    background: rgb(30, 41, 59); border-radius: 14px; font-size: 28px;
+    display: flex; align-items: center;
+  }
+  #counter { color: rgb(56, 189, 248); }
+</style>
+</head>
+<body>
+<main>
+  <div id="counter" class="text-box">0</div>
+  <div id="scramble" class="text-box">SCRAMBLE</div>
+  <div id="typewriter" class="text-box"></div>
+  <div id="substitution" class="text-box">LOADING</div>
+  <div id="fragmentation" class="text-box" aria-label="FRAGMENT">FRAG</div>
+</main>
+<script>
+(function () {
+  var counter = document.getElementById("counter");
+  var scramble = document.getElementById("scramble");
+  var typewriter = document.getElementById("typewriter");
+  var substitution = document.getElementById("substitution");
+  var fragmentation = document.getElementById("fragmentation");
+  var start = performance.now() + 300;
+  var scrambleFinal = "MOTION BENCH";
+  var scrambleChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#%";
+  var typeFinal = "DETERMINISTIC MOTION";
+  var substitutionSeq = ["LOADING", "CAPTURING", "MEASURING", "VERIFIED"];
+  var fragFragments = ["FRAG", "MENT", "FRAGMENT"];
+  var lastStep = -1;
+  var finished = false;
+  var lastTexts = {};
+
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+
+  function setText(el, key, value) {
+    if (lastTexts[key] === value) return;
+    lastTexts[key] = value;
+    el.textContent = value;
+  }
+
+  function applyStep(step) {
+    var elapsed = step * 100;
+    var pc = clamp01(elapsed / 1200);
+    setText(counter, "counter", String(Math.round(1000 * pc)));
+
+    var ps = clamp01(elapsed / 1000);
+    var scrambled = "";
+    for (var i = 0; i < scrambleFinal.length; i++) {
+      var ch = scrambleFinal[i];
+      if (ch === " ") {
+        scrambled += " ";
+        continue;
+      }
+      var revealAt = ((i + 1) / scrambleFinal.length) * 0.7;
+      if (ps >= revealAt) {
+        scrambled += ch;
+      } else {
+        var pool = scrambleChars.split(ch).join("");
+        scrambled += pool[(i * 7 + step * 13) % pool.length];
+      }
+    }
+    setText(scramble, "scramble", scrambled);
+
+    var pt = clamp01(elapsed / 1200);
+    setText(typewriter, "typewriter", typeFinal.slice(0, Math.floor(typeFinal.length * pt)));
+
+    var idx = Math.min(substitutionSeq.length - 1, Math.floor(elapsed / 300));
+    setText(substitution, "substitution", substitutionSeq[idx]);
+
+    var phase = elapsed < 450 ? 0 : elapsed < 900 ? 1 : 2;
+    setText(fragmentation, "fragmentation", fragFragments[phase]);
+  }
+
+  function frame(now) {
+    // 300ms initial hold + 100ms quantized steps keep DOM mutations bounded
+    // (text samples stay under the per-selector macro cap).
+    var elapsed = Math.max(0, now - start);
+    if (elapsed >= 1450) {
+      if (!finished) {
+        finished = true;
+        setText(counter, "counter", "1000");
+        setText(scramble, "scramble", scrambleFinal);
+        setText(typewriter, "typewriter", typeFinal);
+        setText(substitution, "substitution", "VERIFIED");
+        setText(fragmentation, "fragmentation", "FRAGMENT");
+      }
+      return;
+    }
+    var step = Math.min(14, Math.floor(elapsed / 100));
+    if (step !== lastStep) {
+      lastStep = step;
+      applyStep(step);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

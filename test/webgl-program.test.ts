@@ -1099,6 +1099,25 @@ describe("captureWebglProgram", () => {
       expect(r3.error).not.toContain("user:pass");
       expect(r3.error).not.toContain("token=secret");
     }
+
+    const hugeUser = "https://" + "u:".repeat(5000) + "TOPSECRET@example.com/x?token=secret";
+    const hugeFail = makeCaptureHarness({ launchThrows: new Error(`boom ${hugeUser}`) });
+    const r4 = await captureWebglProgram("https://example.com", { loader: hugeFail.loader });
+    expect("error" in r4).toBe(true);
+    if ("error" in r4) {
+      expect(r4.error.length).toBeLessThanOrEqual(500);
+      expect(r4.error).not.toContain("TOPSECRET");
+      expect(r4.error).not.toContain("token=secret");
+      expect(r4.error).toContain("https://example.com/x");
+    }
+    const hugeFinal = makeCaptureHarness({ finalUrl: hugeUser });
+    const r5 = await captureWebglProgram("https://example.com", { loader: hugeFinal.loader });
+    expect("error" in r5).toBe(false);
+    if (!("error" in r5)) {
+      expect(r5.finalUrl).not.toContain("TOPSECRET");
+      expect(r5.finalUrl).not.toContain("token=secret");
+      expect(r5.finalUrl).toContain("https://example.com/x");
+    }
   });
 
   it("returns { error } and closes on loader, launch, goto, and evaluate failures", async () => {

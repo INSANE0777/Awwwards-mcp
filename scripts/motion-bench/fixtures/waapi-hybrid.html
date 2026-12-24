@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>waapi-hybrid</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { background: rgb(15, 23, 42); color: rgb(248, 250, 252); font-family: monospace; }
+  main { padding: 120px; display: flex; gap: 48px; align-items: flex-start; }
+  #waapi-card {
+    width: 280px; height: 180px; padding: 24px; box-sizing: border-box;
+    display: flex; align-items: center; justify-content: center;
+    background: rgb(37, 99, 235); border-radius: 18px; font-size: 32px;
+    opacity: 0; font-weight: 400;
+    transform: translateX(-80px) scale(1.2);
+  }
+  #spring-chip {
+    width: 200px; height: 72px; display: flex; align-items: center; justify-content: center;
+    background: rgb(249, 115, 22); color: rgb(17, 17, 17); border-radius: 36px;
+    font-size: 20px; font-weight: 700;
+    opacity: 0; transform: translateY(40px) scale(0.8);
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="waapi-card">WAAPI</div>
+  <div id="spring-chip">SPRING</div>
+</main>
+<script>
+(function () {
+  var HOLD_MS = 300;
+  window.setTimeout(function () {
+    var easing = "linear(0, 0.35 30%, 0.78 70%, 1)";
+    var card = document.getElementById("waapi-card");
+    if (card && typeof card.animate === "function") {
+      card.animate(
+        [
+          { transform: "translateX(-80px) scale(1.2)", opacity: 0, fontWeight: 400 },
+          { transform: "translateX(0px) scale(0.9)", opacity: 1, fontWeight: 700 }
+        ],
+        { duration: 600, easing: easing, fill: "both" }
+      );
+    }
+    var chip = document.getElementById("spring-chip");
+    if (chip) {
+      var start = performance.now();
+      var step = function (now) {
+        var u = Math.min(1, (now - start) / 800);
+        var spring = 1 - Math.exp(-6 * u) * Math.cos(9 * u);
+        chip.style.transform =
+          "translateY(" + (40 * (1 - spring)).toFixed(2) + "px) scale(" +
+          (0.8 + 0.2 * spring).toFixed(4) + ")";
+        chip.style.opacity = String(Math.min(1, Math.max(0, spring)));
+        if (u < 1) {
+          requestAnimationFrame(step);
+        } else {
+          chip.style.transform = "translateY(0px) scale(1)";
+          chip.style.opacity = "1";
+        }
+      };
+      requestAnimationFrame(step);
+    }
+  }, HOLD_MS);
+})();
+</script>
+</body>
+</html>

@@ -53,8 +53,8 @@ strict, so do not send fields from another branch.
 | `export_design_tokens` | `inspect_page {request:{kind:"tokens", url, selector?, viewport?, maxNodes?, include?}}` |
 | `analyze_stack` | `inspect_page {request:{kind:"stack", url, timeoutMs?}}` |
 | `get_motion_dna` | `analyze_motion {request:{kind:"dna", url, recapture?}}` |
-| `analyze_scroll_map` | `analyze_motion {request:{kind:"scroll", url, waitStrategy?, viewport?, reducedMotion?, scrubProbe?, compact?}}` |
-| `analyze_hover_census` | `analyze_motion {request:{kind:"hover", url, waitStrategy?, viewport?, reducedMotion?, compact?}}` |
+| `analyze_scroll_map` | `analyze_motion {request:{kind:"scroll", url, waitStrategy?, viewport?, reducedMotion?, scrubProbe?, observedMotion?, motionEvidence?, compact?}}` |
+| `analyze_hover_census` | `analyze_motion {request:{kind:"hover", url, waitStrategy?, viewport?, reducedMotion?, compact?, interactions?, actions?}}` |
 | `capture_live_site` | `capture_page {request:{kind:"screenshot", url, waitStrategy?, viewport?, inline?, maxInlineBytes?, waitForOverlay?, scrollCapture?}}` |
 | `capture_component` | `capture_page {request:{kind:"component", url, selector?, maxNodes?, viewport?, compact?}}` |
 | `capture_pose_3d` | `capture_page {request:{kind:"pose", url, steps?, viewport?}}` |
@@ -66,7 +66,7 @@ strict, so do not send fields from another branch.
 | `analyze_bundle` | `audit_page {request:{kind:"bundle", url, keywords?, maxChunks?, walkChunks?, edges?, bundleIntel?}}` |
 | `build_pose_stub` | `build_motion {request:{kind:"pose_stub", poseGrid, scrollCensus?}}` |
 | `build_gsap_stub` | `build_motion {request:{kind:"gsap_stub", scrollCensus, poseGrid?}}` |
-| `build_motion_manifest` | `build_motion {request:{kind:"manifest", bands, scrollCensus, sections?}}` |
+| `build_motion_manifest` | `build_motion {request:{kind:"manifest", bands, scrollCensus, evidence?, sections?}}` |
 | `build_scene_stub` | `build_motion {request:{kind:"scene_stub", evidencePath, assetBindings?, title?}}` |
 | `new_winners` | `monitor_awards {request:{action:"poll_winners", award?}}` |
 | `watch_site` | `monitor_awards {request:{action:"add_watch", kind, pattern, award?, note?}}` for add; `monitor_awards {request:{action:"list_watches"}}` for list; `monitor_awards {request:{action:"remove_watch", kind, pattern}}` for remove |
@@ -149,8 +149,8 @@ abridged: take the pose grid, census and bands verbatim from `capture_page`,
 
 ```json
 { "tool": "analyze_motion", "arguments": { "request": { "kind": "dna", "url": "https://example.com" } } }
-{ "tool": "analyze_motion", "arguments": { "request": { "kind": "scroll", "url": "https://example.com", "compact": false } } }
-{ "tool": "analyze_motion", "arguments": { "request": { "kind": "hover", "url": "https://example.com" } } }
+{ "tool": "analyze_motion", "arguments": { "request": { "kind": "scroll", "url": "https://example.com", "compact": false, "motionEvidence": true } } }
+{ "tool": "analyze_motion", "arguments": { "request": { "kind": "hover", "url": "https://example.com", "interactions": true, "actions": ["hover", "focus-visible"] } } }
 ```
 
 ### `capture_page` (6 branches)
@@ -178,7 +178,7 @@ abridged: take the pose grid, census and bands verbatim from `capture_page`,
 ```json
 { "tool": "build_motion", "arguments": { "request": { "kind": "pose_stub", "poseGrid": { "id": "pose-grid-v1", "url": "https://example.com", "capturedAt": 0, "steps": 1, "canvasSelector": "canvas", "canvasW": 1, "canvasH": 1, "snapshots": [{ "step": 0, "scrollY": 0, "scrollRatio": 0, "frames": [{ "label": "canvas", "dataUrlPng": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }] }], "viewport": { "width": 1440, "height": 900 } } } } }
 { "tool": "build_motion", "arguments": { "request": { "kind": "gsap_stub", "scrollCensus": { "anims": [], "gsapTriggers": [] } } } }
-{ "tool": "build_motion", "arguments": { "request": { "kind": "manifest", "bands": { "bands": [{ "label": "#hero", "tag": "section" }] }, "scrollCensus": { "anims": [], "gsapTriggers": [] } } } }
+{ "tool": "build_motion", "arguments": { "request": { "kind": "manifest", "bands": { "bands": [{ "label": "#hero", "tag": "section" }] }, "scrollCensus": { "anims": [], "gsapTriggers": [] }, "evidence": { "version": 1, "triggers": [], "tracks": [] } } } }
 { "tool": "build_motion", "arguments": { "request": { "kind": "scene_stub", "evidencePath": "/path/to/scene-captures/scene-abc/evidence.json", "assetBindings": [] } } }
 ```
 
@@ -221,6 +221,20 @@ Atlas envelope instead of the old branch shapes; all old branches are unchanged.
   keyframes/props/durations/`scrubCurves` into counts, so `build_motion`
   `gsap_stub`/`manifest` reject it. Capture the census with `compact:false`
   (the default) for that handoff.
+- **`analyze_motion` option parity.** `kind:"scroll"` accepts `motionEvidence:true`
+  for an additive measured evidence graph (scenes/triggers/tracks/channels/
+  timelines/visual tracks with provenance/confidence/gaps/limitations);
+  `compact:true` drops it with `evidenceNote`, so use `compact:false` for
+  `build_motion` manifest evidence. `kind:"hover"` accepts `interactions` and
+  `actions` (`hover`, `focus-visible`, `active`, `press`, `click`, `toggle`,
+  `pointer-path`); `interactions:true` performs real Playwright input and can
+  mutate DOM state, submit forms or navigate, so `analyze_motion` advertises
+  `readOnlyHint:false` (dna, scroll and default hover remain read-only).
+- **`build_motion` manifest evidence.** `kind:"manifest"` accepts an optional
+  top-level `evidence` graph or `scrollCensus.evidence`, normalized leniently
+  into `manifest.evidence`/`manifest.variants` plus trigger
+  channels/keyframes/snap/easeEvidence/provenance/confidence/gaps; legacy
+  output without evidence is unchanged.
 - **Branch limits worth knowing:** `inspect_page` `tokens` and `stack` require a
   live URL, while `structure` accepts `file://` and `cdpEndpoint`; `capture_page`
   `screenshot` is the only branch with `inline`/`scrollCapture`; `audit_page`

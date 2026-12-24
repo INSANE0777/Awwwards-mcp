@@ -218,12 +218,22 @@ export const ATLAS_ANNOTATION_EXPECTATIONS = Object.freeze({
 });
 
 // Mixed v2 groups keep conservative annotations covering every branch. Adding
-// the capture branch to capture_page makes that group non-read-only.
+// the capture branch to capture_page, or the opt-in interactions=true branch
+// (real Playwright input) to analyze_motion, makes those groups non-read-only.
+// verify_build is conservative on both surfaces: motionFidelity=true performs
+// real Playwright hover/focus/click input (no force) and can mutate page state.
 export const V2_ANNOTATION_EXPECTATIONS = Object.freeze({
   search_references: Object.freeze({ readOnlyHint: true }),
   get_reference: Object.freeze({ readOnlyHint: true }),
   get_index: Object.freeze({ readOnlyHint: true }),
+  analyze_motion: Object.freeze({ readOnlyHint: false }),
   capture_page: Object.freeze({ readOnlyHint: false }),
+  verify_build: Object.freeze({ readOnlyHint: false }),
+});
+
+// Full-profile v1 verify_build shares the same conservative annotation.
+export const V1_ANNOTATION_EXPECTATIONS = Object.freeze({
+  verify_build: Object.freeze({ readOnlyHint: false }),
 });
 
 function annotationProblems(tool, expected) {
@@ -259,6 +269,14 @@ export function analyzeAnnotations({ fullTools = [], v2Tools = [] }) {
     const tool = v2.get(name);
     if (!tool) {
       problems.push(`v2 tool ${name} is not advertised`);
+      continue;
+    }
+    problems.push(...annotationProblems(tool, expected));
+  }
+  for (const [name, expected] of Object.entries(V1_ANNOTATION_EXPECTATIONS)) {
+    const tool = full.get(name);
+    if (!tool) {
+      problems.push(`full tool ${name} is not advertised`);
       continue;
     }
     problems.push(...annotationProblems(tool, expected));

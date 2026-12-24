@@ -13,6 +13,68 @@ const byPath = (files: Array<{ path: string; content: string }>) =>
   Object.fromEntries(files.map((f) => [f.path, f.content]));
 const order = (text: string, needles: string[]): number[] => needles.map((n) => text.indexOf(n));
 
+describe("JSON-LD data scripts across targets (Q6)", () => {
+  const data = '{"@context":"https://schema.org","@type":"Thing","name":"A <i>B</i>","n":1}';
+  const count = (files: Record<string, string>, paths: string[]): number =>
+    paths.reduce((n, p) => n + ((files[p] ?? "").match(/application\/ld\+json/g) ?? []).length, 0);
+
+  it("keeps head + loose body JSON-LD in rebuild outputs", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><p>x</p></section><script type="application/ld+json">${data}</script></body></html>`;
+    const split = splitBuild(html);
+    expect(split.sections.detected).toBe("rebuild");
+    expect(split.headTags.map((t) => t.kind)).toEqual(["raw"]);
+    expect(split.scripts.bodyScripts.map((b) => b.kind)).toEqual(["raw"]);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    const layout = next["app/layout.tsx"] ?? "";
+    expect(count(next, ["app/layout.tsx"])).toBe(2);
+    expect(layout).toContain("dangerouslySetInnerHTML");
+    expect(layout).not.toContain("<i>B</i>");
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro"])).toBe(2);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(2);
+  });
+
+  it("keeps head + loose body + section JSON-LD in rehost outputs", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><main id="main"><section id="a"><script type="application/ld+json">${data}</script><p>A</p></section></main><script type="application/ld+json">${data}</script></body></html>`;
+    const split = splitBuild(html);
+    expect(split.rehost).not.toBeNull();
+    expect(split.rehost?.sections[0]?.text).toContain("application/ld+json");
+    const next = byPath(emitNext(split, "unused", "x").files);
+    expect(count(next, ["app/layout.tsx", "app/page.tsx", "components/Section01.tsx"])).toBe(3);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro", "src/components/Section01.astro"])).toBe(3);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(3);
+  });
+
+  it("keeps head + section + identical loose body JSON-LD in rebuild outputs", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><script type="application/ld+json">${data}</script><p>x</p></section><script type="application/ld+json">${data}</script></body></html>`;
+    const split = splitBuild(html);
+    expect(split.sections.detected).toBe("rebuild");
+    expect(split.headTags.map((t) => t.kind)).toEqual(["raw"]);
+    expect(split.scripts.bodyScripts.map((b) => b.kind)).toEqual(["raw"]);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    expect(count(next, ["app/layout.tsx", "components/Section01.tsx"])).toBe(3);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro", "src/components/Section01.astro"])).toBe(3);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(3);
+  });
+
+  it("does not re-emit a section-contained JSON-LD script as loose body markup", () => {
+    const html = `<!doctype html><html><head><title>x</title><script type="application/ld+json">${data}</script></head><body><section class="c-0"><script type="application/ld+json">${data}</script><p>x</p></section></body></html>`;
+    const split = splitBuild(html);
+    expect(split.scripts.bodyScripts).toEqual([]);
+    const next = byPath(emitNext(split, "unused", "x").files);
+    expect(count(next, ["app/layout.tsx", "components/Section01.tsx"])).toBe(2);
+    const astro = byPath(emitAstro(split, "unused", "x").files);
+    expect(count(astro, ["src/pages/index.astro", "src/components/Section01.astro"])).toBe(2);
+    const vite = byPath(emitVite(split, "unused", "x").files);
+    expect(count(vite, ["index.html"])).toBe(2);
+  });
+});
+
 describe("splitRehost: content container -> ordered sections + chrome shell", () => {
   it("finds main, turns id/section children into sections, keeps chrome in the shell", () => {
     const rehost = splitRehost(sample4());
@@ -91,7 +153,7 @@ describe("splitRehost: content container -> ordered sections + chrome shell", ()
 });
 
 describe("splitBuild: native rehost css split + warnings", () => {
-  it("three sections, tokens/site css split, warnings empty", () => {
+  it("three sections, single source-ordered site css (tokens view kept), warnings empty", () => {
     const split = splitBuild(sample4());
     expect(split.sections.detected).toBe("generic");
     expect(split.sections.sections).toHaveLength(3);
@@ -99,9 +161,12 @@ describe("splitBuild: native rehost css split + warnings", () => {
     expect(split.warnings).toEqual([]);
     expect(split.styles.tokensCss).toContain("--ink: rgb(17, 17, 17);");
     expect(split.styles.tokensCss).not.toContain(".layer");
+    expect(split.styles.siteCss).toContain(":root");
+    expect(split.styles.siteCss.indexOf(":root")).toBeLessThan(
+      split.styles.siteCss.indexOf(".layer { min-height: 100vh; }"),
+    );
     expect(split.styles.siteCss).toContain(".layer { min-height: 100vh; }");
     expect(split.styles.siteCss).toContain("#b .grid");
-    expect(split.styles.siteCss).not.toContain(":root");
   });
 });
 
@@ -405,15 +470,14 @@ declare namespace JSX {
     expect(loader).not.toContain("const added");
   });
 
-  it("tokens.css + site.css imported once from the layout; ordered css kept", () => {
-    expect(f["styles/tokens.css"]).toContain("--ink: rgb(17, 17, 17);");
+  it("single site.css imported once from the layout; ordered css kept (no separate tokens sheet)", () => {
+    expect(f["styles/tokens.css"]).toBeUndefined();
+    expect(f["styles/site.css"]).toContain("--ink: rgb(17, 17, 17);");
+    expect(f["styles/site.css"]).toContain(":root");
     expect(f["styles/site.css"]).toContain(".layer { min-height: 100vh; }");
-    expect(f["styles/site.css"]).not.toContain(":root");
     const layout = f["app/layout.tsx"] ?? "";
-    const [tokens, site] = order(layout, ['import "../styles/tokens.css";', 'import "../styles/site.css";']);
-    expect(tokens).toBeGreaterThan(-1);
-    expect(site).toBeGreaterThan(tokens);
     expect(layout.split('import "../styles/site.css";').length - 1).toBe(1);
+    expect(layout).not.toContain("tokens.css");
   });
 });
 
@@ -457,12 +521,12 @@ describe("astro: native rehost tree", () => {
     }
   });
 
-  it("tokens + site css imported once", () => {
+  it("single site.css imported once", () => {
     const page = f["src/pages/index.astro"] ?? "";
-    const [tokens, site] = order(page, ['import "../styles/tokens.css";', 'import "../styles/site.css";']);
-    expect(tokens).toBeGreaterThan(-1);
-    expect(site).toBeGreaterThan(tokens);
-    expect(f["src/styles/tokens.css"]).toContain("--ink");
+    expect(page).not.toContain("tokens.css");
+    expect(page.split('import "../styles/site.css";').length - 1).toBe(1);
+    expect(f["src/styles/tokens.css"]).toBeUndefined();
+    expect(f["src/styles/site.css"]).toContain("--ink");
     expect(f["src/styles/site.css"]).toContain(".layer");
   });
 });
@@ -497,10 +561,10 @@ describe("vite: native rehost tree", () => {
     expect(main).toBeGreaterThan(tail);
     expect(index.indexOf("prefers-reduced-motion")).toBeLessThan(index.indexOf("</head>"));
     const js = f["src/main.js"] ?? "";
-    expect(js).toContain('import "./styles/tokens.css";');
-    expect(js).toContain('import "./styles/site.css";');
+    expect(js.startsWith('import "./styles/site.css";')).toBe(true);
+    expect(js).not.toContain("tokens.css");
     expect(js).not.toContain("__order");
-    expect(f["src/styles/site.css"]).not.toContain(":root");
+    expect(f["src/styles/site.css"]).toContain(":root");
     // built copy: the captured /src/scripts URLs must resolve from dist
     expect(f["vite.config.js"]).toContain('cpSync("src/scripts", "dist/src/scripts"');
   });
@@ -586,7 +650,7 @@ describe("head scripts keep captured order in <head> (not the loader)", () => {
 });
 
 describe("buildProject: local stylesheet folding + css url rebasing", () => {
-  it("folds local links in source order, extracts :root, drops the link, rebases urls", async () => {
+  it("folds local links in source order, keeps :root in place, drops the link, rebases urls", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-cssfold-"));
     try {
       mkdirSync(join(dir, "images"));
@@ -600,9 +664,9 @@ describe("buildProject: local stylesheet folding + css url rebasing", () => {
       writeFileSync(
         join(dir, "index.html"),
         `<!doctype html><html><head>
+<link rel="stylesheet" href="https://cdn.test/remote.css">
 <link rel="stylesheet" href="a.css">
 <link rel="stylesheet" href="b.css">
-<link rel="stylesheet" href="https://cdn.test/remote.css">
 <style>.c { background: url(images/inline.png); }</style>
 </head><body><main id="main"><section id="a">A</section><section id="b">B</section></main></body></html>`,
       );
@@ -612,10 +676,11 @@ describe("buildProject: local stylesheet folding + css url rebasing", () => {
         if ("error" in res) throw new Error(res.error);
         expect(res.warnings).toEqual([]);
         const stylesRoot = target === "next" ? join(out, "styles") : join(out, "src", "styles");
-        const tokens = readFileSync(join(stylesRoot, "tokens.css"), "utf8");
+        expect(existsSync(join(stylesRoot, "tokens.css"))).toBe(false);
         const site = readFileSync(join(stylesRoot, "site.css"), "utf8");
-        expect(tokens).toContain("--a: 1px;");
+        expect(site).toContain(":root { --a: 1px; }");
         expect(site).toContain("body { margin: 0; }");
+        expect(site.indexOf(":root { --a: 1px; }")).toBeLessThan(site.indexOf("body { margin: 0; }"));
         expect(site.indexOf("body { margin: 0; }")).toBeLessThan(site.indexOf(".b { color: red; }"));
         const prefix = target === "next" ? "/" : "../../";
         expect(site).toContain(`url(${prefix}images/one.png)`);

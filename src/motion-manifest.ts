@@ -3,6 +3,26 @@
 // emitters and the CLI never interpret vendor bundle internals here.
 
 import type { RebuildSection, Split } from "./build-project.js";
+import { redactCssUrls, redactUrlsInText } from "./public-net.js";
+import { legacyKeyframesFromTrack } from "./motion-graph.js";
+import {
+  normalizeMotionEvidence,
+  type MotionEasingEvidence,
+  type MotionEvidenceGraph,
+  type MotionGapCode,
+  type MotionMechanism,
+  type MotionPropertyChannel,
+  type MotionProvenance,
+  type MotionSnap,
+  type MotionTrackEvidence,
+  type MotionTriggerEvidence,
+  type MotionVariant,
+} from "./motion-evidence.js";
+
+export interface MotionKeyframe {
+  progress: number;
+  styles: Record<string, string>;
+}
 
 export interface MotionTrigger {
   selector: string;
@@ -12,6 +32,26 @@ export interface MotionTrigger {
   pin: boolean;
   durationMs: number | null;
   ease: string | null;
+  keyframes?: MotionKeyframe[];
+  props?: string[];
+  motionKind?: "scrub" | "enter" | "census";
+  staggerGroup?: string;
+  scrollMode?: "document" | "element";
+  scrollRoot?: string;
+  /** Parent ScrollTrigger owner when the tween target selector differs (e.g. pinned parent with child tracks). */
+  scrollTriggerSelector?: string;
+  channels?: MotionPropertyChannel[];
+  mechanism?: MotionMechanism;
+  timelineId?: string;
+  timelinePositionMs?: number | null;
+  staggerIndex?: number;
+  staggerMs?: number | null;
+  snap?: MotionSnap | null;
+  pinSpacingPx?: number | null;
+  easeEvidence?: MotionEasingEvidence;
+  provenance?: MotionProvenance;
+  confidence?: number;
+  gaps?: MotionGapCode[];
 }
 
 export interface HiddenHint {
@@ -34,6 +74,8 @@ export interface MotionManifest {
   sections: SectionMotion[];
   pageTriggers: MotionTrigger[]; // measured triggers whose selector owned no section
   pageAnimatedSelectors: string[];
+  evidence?: MotionEvidenceGraph;
+  variants?: MotionVariant[];
 }
 
 export interface MotionEmitOptions {
@@ -65,10 +107,36 @@ interface CensusCurve {
   endPx: number | null;
 }
 
+export interface ObservedTrackNormalized {
+  selector: string;
+  tag: string;
+  props: string[];
+  startPx: number;
+  endPx: number;
+  scrub: boolean;
+  pin: boolean;
+  keyframes: MotionKeyframe[];
+  source: "observed";
+  staggerGroup?: string;
+  scrollMode?: "document" | "element";
+  scrollRoot?: string;
+}
+
+export interface ObservedGroupNormalized {
+  id: string;
+  startPx: number;
+  endPx: number;
+  selectors: string[];
+  kind: "stagger" | "shared-range";
+}
+
 export interface NormalizedCensus {
   anims: CensusAnim[];
   gsapTriggers: CensusTrigger[];
   scrubCurves: CensusCurve[];
+  observedTracks: ObservedTrackNormalized[];
+  observedGroups?: ObservedGroupNormalized[];
+  evidence?: MotionEvidenceGraph;
 }
 
 export interface CensusParse {
@@ -85,6 +153,14 @@ const MAX_HIDDEN = 24;
 const MAX_SELECTORS = 32;
 const MAX_ELEMENTS = 400;
 const MAX_SELECTOR_CHARS = 200;
+const MAX_OBSERVED_TRACKS = 60;
+const MAX_OBSERVED_KEYFRAMES = 6;
+const MAX_OBSERVED_GROUPS = 60;
+const MAX_OBSERVED_PROPS = 32;
+const MAX_OBSERVED_GROUP_SELECTORS = 64;
+const MAX_OBSERVED_VALUE_CHARS = 120;
+const MAX_OBSERVED_RAW_ROWS = 600;
+const SAFE_CSS_PROP_RE = /^(--[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9-]*)$/;
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -94,6 +170,92 @@ const finite = (v: unknown): number | null =>
 
 const text = (v: unknown, max = MAX_SELECTOR_CHARS): string =>
   typeof v === "string" ? v.trim().slice(0, max) : "";
+
+// Manifest selector/root labels never carry queries. Redact URLs on the full
+// input before trimming/slicing (pre-clipping can cut userinfo before '@' and
+// leak it as a host), then drop relative query tails while keeping #id selectors.
+const manifestLabel = (v: unknown, max = MAX_SELECTOR_CHARS): string => {
+  const raw =
+    typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  let cleaned = redactUrlsInText(raw).replace(/\?[\s\S]*$/, "").trim();
+  // Strip path-like relative fragment tails while preserving #id selectors.
+  let hashAt = cleaned.indexOf("#");
+  while (hashAt !== -1) {
+    const prefix = cleaned.slice(0, hashAt);
+    if (
+      hashAt > 0 &&
+      (prefix.includes("/") || cleaned.startsWith("./") || cleaned.startsWith("../"))
+    ) {
+      cleaned = prefix;
+      break;
+    }
+    hashAt = cleaned.indexOf("#", hashAt + 1);
+  }
+  // Structural > paths are positional; slicing one mid-segment yields an
+  // invalid selector (e.g. a half-written :nth-of-type(). Drop overlong paths
+  // instead (callers skip the row / root and report it via warnings).
+  if (cleaned.includes(">") && cleaned.length > max) return "";
+  return cleaned.slice(0, max);
+};
+
+const manifestStyleValue = (v: unknown): string => {
+  const raw =
+    typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  return redactCssUrls(raw).trim().slice(0, MAX_OBSERVED_VALUE_CHARS);
+};
+
+// Defense in depth for direct NormalizedCensus callers: re-sanitize raw
+// observed keyframes/props in buildMotionManifest (public JSON paths already
+// normalize, but a hand-built census must not smuggle secrets or bad keys).
+const sanitizeObservedKeyframes = (raw: unknown): MotionKeyframe[] => {
+  if (!Array.isArray(raw)) return [];
+  const frames = raw
+    .slice(0, MAX_OBSERVED_RAW_ROWS)
+    .map((frame) => {
+      const row = asRecord(frame);
+      if (!row) return null;
+      const progress = finite(row.progress);
+      if (progress === null) return null;
+      const stylesRow = asRecord(row.styles);
+      const styles: Record<string, string> = {};
+      let count = 0;
+      if (stylesRow) {
+        for (const rawKey in stylesRow) {
+          if (!Object.prototype.hasOwnProperty.call(stylesRow, rawKey)) continue;
+          if (count >= MAX_OBSERVED_PROPS) break;
+          const key = manifestLabel(rawKey, MAX_OBSERVED_VALUE_CHARS);
+          if (key === "" || !SAFE_CSS_PROP_RE.test(key)) continue;
+          const value = manifestStyleValue(stylesRow[rawKey]);
+          if (value === "") continue;
+          styles[key] = value;
+          count += 1;
+        }
+      }
+      return { progress: Math.min(1, Math.max(0, progress)), styles };
+    })
+    .filter((frame): frame is MotionKeyframe => frame !== null)
+    .sort((a, b) => a.progress - b.progress);
+  if (frames.length <= MAX_OBSERVED_KEYFRAMES) return frames;
+  const sampled: MotionKeyframe[] = [];
+  for (let i = 0; i < MAX_OBSERVED_KEYFRAMES; i++) {
+    const at = Math.round((i * (frames.length - 1)) / (MAX_OBSERVED_KEYFRAMES - 1));
+    const frame = frames[at];
+    if (frame) sampled.push(frame);
+  }
+  return sampled;
+};
+
+const sanitizeObservedProps = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const rawProp of raw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+    const prop = manifestLabel(rawProp, MAX_OBSERVED_VALUE_CHARS);
+    if (prop === "" || !SAFE_CSS_PROP_RE.test(prop) || out.includes(prop)) continue;
+    if (out.length >= MAX_OBSERVED_PROPS) break;
+    out.push(prop);
+  }
+  return out;
+};
 
 const bool = (v: unknown): boolean => v === true;
 
@@ -121,7 +283,7 @@ const normalizeRows = <T extends { selector: string }>(
   for (const raw of rows) {
     if (out.length >= max) break;
     const row = asRecord(raw);
-    const selector = text(row?.selector);
+    const selector = manifestLabel(row?.selector);
     if (!row || selector === "") {
       skipped += 1;
       continue;
@@ -178,6 +340,179 @@ export function poseCensusError(raw: unknown): string | null {
   return null;
 }
 
+export interface ObservedMotionParse {
+  tracks: ObservedTrackNormalized[];
+  groups: ObservedGroupNormalized[];
+  warnings: string[];
+}
+
+/**
+ * Lenient normalization of a raw `observed` scroll-motion block. Invalid
+ * blocks are ignored without throwing; malformed rows and caps are reported
+ * through warnings so the manifest stays bounded and honest.
+ */
+export function normalizeObservedMotion(rawObserved: unknown): ObservedMotionParse {
+  const observed = asRecord(rawObserved);
+  const warnings: string[] = [];
+  if (!observed) return { tracks: [], groups: [], warnings };
+  const tracksRaw = Array.isArray(observed.tracks) ? observed.tracks : [];
+  const groupsRaw = Array.isArray(observed.groups) ? observed.groups : [];
+  // Bound every raw input scan; redact the full input before slicing so a long
+  // URL userinfo cannot be truncated before '@' and leaked as the host.
+  const INPUT_FIELD_CAP = 64;
+  const STYLE_FIELD_CAP = 32;
+  const observedText = (v: unknown, max = MAX_SELECTOR_CHARS): string => manifestLabel(v, max);
+  const observedStyle = (v: unknown): string => {
+    const raw =
+      typeof v === "number" && Number.isFinite(v) ? String(v) : typeof v === "string" ? v : "";
+    return redactCssUrls(raw).trim().slice(0, MAX_OBSERVED_VALUE_CHARS);
+  };
+  const scrollModeOf = (v: unknown): "document" | "element" | null =>
+    v === "document" || v === "element" ? v : null;
+  const rootScrollMode = scrollModeOf(observed.scrollMode);
+  const rootScrollRoot = observedText(observed.scrollRoot);
+  let droppedRoots = 0;
+  const rawRootText = typeof observed.scrollRoot === "string" ? observed.scrollRoot.trim() : "";
+  if (rawRootText !== "" && rootScrollRoot === "") droppedRoots += 1;
+  let skippedRows = 0;
+  let skippedKeyframes = 0;
+  let cappedTracks = false;
+  let cappedKeyframes = false;
+  let cappedGroups = false;
+
+  const tracks: ObservedTrackNormalized[] = [];
+  for (const raw of tracksRaw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+    const row = asRecord(raw);
+    const selector = observedText(row?.selector);
+    if (!row || selector === "") {
+      skippedRows += 1;
+      continue;
+    }
+    if (tracks.length >= MAX_OBSERVED_TRACKS) {
+      cappedTracks = true;
+      break;
+    }
+    let keyframes: MotionKeyframe[] = [];
+    if (Array.isArray(row.keyframes)) {
+      for (const rawKf of row.keyframes.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+        const kf = asRecord(rawKf);
+        if (!kf) {
+          skippedKeyframes += 1;
+          continue;
+        }
+        const progress = finite(kf.progress);
+        if (progress === null) {
+          skippedKeyframes += 1;
+          continue;
+        }
+        const stylesRow = asRecord(kf.styles);
+        const styles: Record<string, string> = {};
+        if (stylesRow) {
+          let styleCount = 0;
+          for (const rawKey in stylesRow) {
+            if (!Object.prototype.hasOwnProperty.call(stylesRow, rawKey)) continue;
+            if (styleCount >= STYLE_FIELD_CAP) {
+              cappedKeyframes = true;
+              break;
+            }
+            const key = observedText(rawKey, MAX_OBSERVED_VALUE_CHARS);
+            if (key === "" || !SAFE_CSS_PROP_RE.test(key)) continue;
+            const value = observedStyle(stylesRow[rawKey]);
+            if (value === "") continue;
+            styles[key] = value;
+            styleCount += 1;
+          }
+        }
+        keyframes.push({ progress: Math.min(1, Math.max(0, progress)), styles });
+      }
+      keyframes.sort((a, b) => a.progress - b.progress);
+      if (keyframes.length > MAX_OBSERVED_KEYFRAMES) {
+        cappedKeyframes = true;
+        // Keep both endpoints (first/last frame) and evenly sample the middle.
+        const sampled: MotionKeyframe[] = [];
+        for (let i = 0; i < MAX_OBSERVED_KEYFRAMES; i++) {
+          const at = Math.round((i * (keyframes.length - 1)) / (MAX_OBSERVED_KEYFRAMES - 1));
+          const frame = keyframes[at];
+          if (frame) sampled.push(frame);
+        }
+        keyframes = sampled;
+      }
+    }
+    if (Array.isArray(row.keyframes) && row.keyframes.length > MAX_OBSERVED_RAW_ROWS) cappedKeyframes = true;
+    const props: string[] = [];
+    if (Array.isArray(row.props)) {
+      for (const rawProp of row.props.slice(0, INPUT_FIELD_CAP)) {
+        const prop = observedText(rawProp, MAX_OBSERVED_VALUE_CHARS);
+        if (prop === "" || !SAFE_CSS_PROP_RE.test(prop) || props.includes(prop)) continue;
+        if (props.length >= MAX_OBSERVED_PROPS) break;
+        props.push(prop);
+      }
+    }
+    const staggerGroup = observedText(row.staggerGroup, MAX_OBSERVED_VALUE_CHARS);
+    const scrollMode = scrollModeOf(row.scrollMode) ?? rootScrollMode;
+    const rowRootText = typeof row.scrollRoot === "string" ? row.scrollRoot.trim() : "";
+    const rowRoot = scrollMode === "element" ? observedText(row.scrollRoot) : "";
+    if (scrollMode === "element" && rowRootText !== "" && rowRoot === "" && !rootScrollRoot) {
+      droppedRoots += 1;
+    }
+    const scrollRoot = scrollMode === "element" ? rowRoot || rootScrollRoot : "";
+    tracks.push({
+      selector,
+      tag: observedText(row.tag, 40),
+      props,
+      startPx: finite(row.startPx) ?? 0,
+      endPx: finite(row.endPx) ?? 0,
+      scrub: bool(row.scrub),
+      pin: bool(row.pin),
+      keyframes,
+      source: "observed",
+      ...(staggerGroup ? { staggerGroup } : {}),
+      ...(scrollMode ? { scrollMode } : {}),
+      ...(scrollRoot ? { scrollRoot } : {}),
+    });
+  }
+  if (tracksRaw.length > MAX_OBSERVED_RAW_ROWS) cappedTracks = true;
+
+  const groups: ObservedGroupNormalized[] = [];
+  for (const raw of groupsRaw.slice(0, MAX_OBSERVED_RAW_ROWS)) {
+    const row = asRecord(raw);
+    const id = observedText(row?.id, MAX_OBSERVED_VALUE_CHARS);
+    if (!row || id === "") {
+      skippedRows += 1;
+      continue;
+    }
+    if (groups.length >= MAX_OBSERVED_GROUPS) {
+      cappedGroups = true;
+      break;
+    }
+    const selectors: string[] = [];
+    if (Array.isArray(row.selectors)) {
+      for (const rawSel of row.selectors.slice(0, INPUT_FIELD_CAP)) {
+        const selector = observedText(rawSel);
+        if (selector === "" || selectors.includes(selector)) continue;
+        if (selectors.length >= MAX_OBSERVED_GROUP_SELECTORS) break;
+        selectors.push(selector);
+      }
+    }
+    groups.push({
+      id,
+      startPx: finite(row.startPx) ?? 0,
+      endPx: finite(row.endPx) ?? 0,
+      selectors,
+      kind: row.kind === "stagger" ? "stagger" : "shared-range",
+    });
+  }
+  if (groupsRaw.length > MAX_OBSERVED_RAW_ROWS) cappedGroups = true;
+
+  if (droppedRoots > 0) warnings.push(`motion census: dropped ${droppedRoots} overlong/invalid observed scroll root(s)`);
+  if (skippedRows > 0) warnings.push(`motion census: skipped ${skippedRows} malformed observed row(s)`);
+  if (skippedKeyframes > 0) warnings.push(`motion census: skipped ${skippedKeyframes} malformed observed keyframe(s)`);
+  if (cappedTracks) warnings.push(`motion census: observed tracks capped at ${MAX_OBSERVED_TRACKS}`);
+  if (cappedKeyframes) warnings.push(`motion census: observed keyframes capped at ${MAX_OBSERVED_KEYFRAMES}`);
+  if (cappedGroups) warnings.push(`motion census: observed groups capped at ${MAX_OBSERVED_GROUPS}`);
+  return { tracks, groups, warnings };
+}
+
 /**
  * Validates and normalizes an analyze_scroll_map payload. Missing required
  * arrays are errors; malformed rows are skipped with a warning. A verify_build
@@ -192,6 +527,14 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
   const animsRaw = source.anims as unknown[];
   const triggersRaw = source.gsapTriggers as unknown[];
   const curvesRaw = Array.isArray(source.scrubCurves) ? source.scrubCurves : [];
+  const observed = normalizeObservedMotion(source.observed);
+  let evidence: MotionEvidenceGraph | undefined;
+  let evidenceWarnings: string[] = [];
+  if (source.evidence !== undefined && source.evidence !== null) {
+    const parsedEvidence = normalizeMotionEvidence(source.evidence);
+    evidence = parsedEvidence.graph;
+    evidenceWarnings = parsedEvidence.warnings;
+  }
 
   const anims = normalizeRows(animsRaw, MAX_ANIMS, (row, selector) => ({
     selector,
@@ -221,11 +564,27 @@ export function normalizeScrollCensus(raw: unknown): CensusParse | { error: stri
   const skipped = anims.skipped + triggers.skipped + curves.skipped;
   const warnings: string[] = [];
   if (skipped > 0) warnings.push(`motion census: skipped ${skipped} malformed row(s)`);
-  if (anims.rows.length === 0 && triggers.rows.length === 0) {
+  warnings.push(...observed.warnings);
+  warnings.push(...evidenceWarnings);
+  const evidenceHasContent =
+    evidence !== undefined &&
+    (evidence.triggers.length > 0 ||
+      evidence.tracks.length > 0 ||
+      evidence.visualTracks.length > 0 ||
+      evidence.interactions.length > 0 ||
+      evidence.textAnimations.length > 0);
+  if (anims.rows.length === 0 && triggers.rows.length === 0 && observed.tracks.length === 0 && !evidenceHasContent) {
     warnings.push("motion census: no anims or gsapTriggers — manifest has no measured triggers");
   }
   return {
-    census: { anims: anims.rows, gsapTriggers: triggers.rows, scrubCurves: curves.rows },
+    census: {
+      anims: anims.rows,
+      gsapTriggers: triggers.rows,
+      scrubCurves: curves.rows,
+      observedTracks: observed.tracks,
+      observedGroups: observed.groups,
+      ...(evidence !== undefined ? { evidence } : {}),
+    },
     warnings,
   };
 }
@@ -343,8 +702,16 @@ const structuralOwner = (selector: string, sectionCount: number): number => {
 const sectionId = (section: RebuildSection, i: number): string =>
   section.id || section.className || `section-${i + 1}`;
 
-const pushTrigger = (list: MotionTrigger[], trigger: MotionTrigger): void => {
+const pushTrigger = (
+  list: MotionTrigger[],
+  trigger: MotionTrigger,
+  allowSameRange = false,
+): void => {
   if (list.length >= MAX_SECTION_TRIGGERS) return;
+  if (allowSameRange) {
+    list.push(trigger);
+    return;
+  }
   const key = `${trigger.selector}|${trigger.start}|${trigger.end}`;
   const found = list.find((t) => `${t.selector}|${t.start}|${t.end}` === key);
   if (!found) {
@@ -405,9 +772,9 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     animatedSeen.add(`${section.id}::${selector}`);
     section.animatedSelectors.push(selector);
   };
-  const add = (index: number, trigger: MotionTrigger) => {
+  const add = (index: number, trigger: MotionTrigger, allowSameRange = false) => {
     if (index === -1) {
-      pushTrigger(pageTriggers, trigger);
+      pushTrigger(pageTriggers, trigger, allowSameRange);
       if (pageAnimatedSelectors.length < MAX_SELECTORS && !pageAnimatedSeen.has(trigger.selector)) {
         pageAnimatedSeen.add(trigger.selector);
         pageAnimatedSelectors.push(trigger.selector);
@@ -416,7 +783,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     }
     const section = result[index];
     if (!section) return;
-    pushTrigger(section.triggers, trigger);
+    pushTrigger(section.triggers, trigger, allowSameRange);
     addAnimated(section, trigger.selector);
   };
 
@@ -473,13 +840,620 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
     });
   });
 
-  return {
+  const easeFromEvidence = (easing: MotionEasingEvidence | null | undefined): string | null => {
+    if (!easing || typeof easing !== "object") return null;
+    if (easing.source === "exact" || easing.source === "fitted" || easing.source === "none") {
+      if (typeof easing.normalized === "string" && easing.normalized.trim()) {
+        return manifestLabel(easing.normalized, 80) || null;
+      }
+      if (typeof easing.raw === "string" && easing.raw.trim()) {
+        return manifestLabel(easing.raw, 80) || null;
+      }
+    }
+    return null;
+  };
+  const legacyPropsFromChannels = (channels: MotionPropertyChannel[]): string[] => {
+    const out: string[] = [];
+    for (const channel of channels) {
+      if (!channel || typeof channel.property !== "string") continue;
+      const prop = channel.property.startsWith("transform.") ? "transform" : channel.property;
+      if (!SAFE_CSS_PROP_RE.test(prop) || out.includes(prop)) continue;
+      if (out.length >= MAX_OBSERVED_PROPS) break;
+      out.push(prop);
+    }
+    return out;
+  };
+  const mergeGapLists = (...lists: unknown[]): MotionGapCode[] => {
+    const out: MotionGapCode[] = [];
+    const seen = new Set<string>();
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const gap of list) {
+        if (typeof gap !== "string" || seen.has(gap)) continue;
+        seen.add(gap);
+        out.push(gap as MotionGapCode);
+      }
+    }
+    return out;
+  };
+
+  // Observed motion is measured directly, so it wins over census guesses for
+  // the same selector: merge keyframes + range into the existing trigger when
+  // present (keeping census duration/ease), otherwise add a new trigger.
+  const markAnimated = (index: number, selector: string) => {
+    if (index === -1) {
+      if (pageAnimatedSelectors.length < MAX_SELECTORS && !pageAnimatedSeen.has(selector)) {
+        pageAnimatedSeen.add(selector);
+        pageAnimatedSelectors.push(selector);
+      }
+      return;
+    }
+    const section = result[index];
+    if (section) addAnimated(section, selector);
+  };
+  const observedTracks = Array.isArray(census.observedTracks) ? census.observedTracks : [];
+  for (const track of observedTracks) {
+    if (!track || typeof track.selector !== "string" || track.selector === "") continue;
+    const trackSelector = manifestLabel(track.selector);
+    if (trackSelector === "") continue;
+    const index = owner(trackSelector);
+    const list = index === -1 ? pageTriggers : result[index]?.triggers;
+    if (!list) continue;
+    const keyframes = sanitizeObservedKeyframes(track.keyframes);
+    const props = sanitizeObservedProps(track.props);
+    const scrollMode: MotionTrigger["scrollMode"] =
+      track.scrollMode === "element" ? "element" : track.scrollMode === "document" ? "document" : undefined;
+    const rawScrollRoot = scrollMode === "element" ? manifestLabel(track.scrollRoot) : "";
+    const staggerGroup = track.staggerGroup
+      ? manifestLabel(track.staggerGroup, MAX_OBSERVED_VALUE_CHARS)
+      : "";
+    const matches = list.filter((t) => t.selector === trackSelector);
+    const existing = matches[0];
+    if (existing) {
+      existing.durationMs ??= matches.find((t) => t.durationMs !== null)?.durationMs ?? null;
+      existing.ease ??= matches.find((t) => t.ease !== null)?.ease ?? null;
+      // Observed one-sample captures report scrub:false/pin:false; never erase
+      // pin/scrub the census actually measured on the same trigger. A collapsed
+      // observed range (start === end) must not overwrite measured scrub bounds
+      // with a zero-length range that synthesis would replace with "bottom top".
+      const effectiveScrub = existing.scrub || matches.some((t) => t.scrub) || track.scrub;
+      const collapsedObserved = track.endPx <= track.startPx;
+      if (!(effectiveScrub && collapsedObserved)) {
+        existing.start = track.startPx;
+        existing.end = track.endPx;
+      }
+      existing.scrub = effectiveScrub;
+      existing.pin = existing.pin || matches.some((t) => t.pin) || track.pin;
+      existing.keyframes = keyframes;
+      existing.props = props;
+      existing.motionKind = existing.scrub ? "scrub" : "enter";
+      if (scrollMode === "element") {
+        existing.scrollMode = "element";
+        if (rawScrollRoot) existing.scrollRoot = rawScrollRoot;
+      } else if (scrollMode === "document") {
+        existing.scrollMode = "document";
+        delete existing.scrollRoot;
+      }
+      if (staggerGroup) existing.staggerGroup = staggerGroup;
+      else delete existing.staggerGroup;
+      for (const duplicate of matches.slice(1)) {
+        const at = list.indexOf(duplicate);
+        if (at !== -1) list.splice(at, 1);
+      }
+      markAnimated(index, trackSelector);
+      continue;
+    }
+    add(index, {
+      selector: trackSelector,
+      start: track.startPx,
+      end: track.endPx,
+      scrub: track.scrub,
+      pin: track.pin,
+      durationMs: null,
+      ease: null,
+      keyframes,
+      props,
+      motionKind: track.scrub ? "scrub" : "enter",
+      ...(staggerGroup ? { staggerGroup } : {}),
+      ...(scrollMode ? { scrollMode } : {}),
+      ...(rawScrollRoot ? { scrollRoot: rawScrollRoot } : {}),
+    });
+  }
+
+  let manifestEvidence: MotionEvidenceGraph | undefined;
+  if (census.evidence !== undefined && census.evidence !== null) {
+    try {
+      const evidence = normalizeMotionEvidence(census.evidence).graph;
+      manifestEvidence = evidence;
+      const evidenceTriggersRaw = Array.isArray(evidence.triggers) ? evidence.triggers : [];
+      const evidenceTracksRaw = Array.isArray(evidence.tracks) ? evidence.tracks : [];
+      const validTracks: MotionTrackEvidence[] = [];
+      const trackById = new Map<string, MotionTrackEvidence>();
+      for (const rawTrack of evidenceTracksRaw) {
+        if (!rawTrack || typeof rawTrack !== "object") continue;
+        if (typeof rawTrack.selector !== "string" || rawTrack.selector === "") continue;
+        validTracks.push(rawTrack);
+        if (typeof rawTrack.id === "string" && rawTrack.id) trackById.set(rawTrack.id, rawTrack);
+      }
+      const validTriggers: MotionTriggerEvidence[] = [];
+      for (const rawTrigger of evidenceTriggersRaw) {
+        if (!rawTrigger || typeof rawTrigger !== "object") continue;
+        if (typeof rawTrigger.selector !== "string" || rawTrigger.selector === "") continue;
+        validTriggers.push(rawTrigger);
+      }
+      const triggerById = new Map<string, MotionTriggerEvidence>();
+      for (const trigger of validTriggers) {
+        if (typeof trigger.id === "string" && trigger.id) triggerById.set(trigger.id, trigger);
+      }
+      const timelineGroups = Array.isArray(evidence.timelines) ? evidence.timelines : [];
+      const primaryTimelineTriggerIds = new Set<string>();
+      for (const rawTimeline of timelineGroups) {
+        if (!rawTimeline || typeof rawTimeline !== "object") continue;
+        const triggerIds = Array.isArray(rawTimeline.triggerIds) ? rawTimeline.triggerIds : [];
+        const primaryTriggerId = triggerIds.find(
+          (id): id is string => typeof id === "string" && id.trim() !== "",
+        );
+        if (primaryTriggerId) primaryTimelineTriggerIds.add(primaryTriggerId);
+      }
+      const minStaggerIndexForTrigger = (trigger: MotionTriggerEvidence): number => {
+        const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
+        let min = Number.POSITIVE_INFINITY;
+        for (const id of trackIds) {
+          const track = typeof id === "string" ? trackById.get(id) : undefined;
+          if (typeof track?.staggerIndex === "number" && Number.isFinite(track.staggerIndex)) {
+            min = Math.min(min, track.staggerIndex);
+          }
+        }
+        return min;
+      };
+      const triggerParentRank = (trigger: MotionTriggerEvidence): number => {
+        let score = 0;
+        const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
+        if (trackIds.length > 1) score += 4;
+        if (
+          trackIds.some((id) => {
+            const track = typeof id === "string" ? trackById.get(id) : undefined;
+            return track !== undefined && track.selector !== trigger.selector;
+          })
+        ) {
+          score += 10;
+        }
+        // A pinned stagger that begins on the ScrollTrigger element owns the
+        // group; its track carries staggerIndex 0 when siblings tie on metadata.
+        if (minStaggerIndexForTrigger(trigger) === 0) score += 1;
+        if (trigger.mechanism === "gsap-scrolltrigger") score += 2;
+        if (trigger.range?.snap) score += 6;
+        if (trigger.range?.pin) score += 5;
+        if (
+          typeof trigger.range?.pinSpacingPx === "number" &&
+          Number.isFinite(trigger.range.pinSpacingPx)
+        ) {
+          score += 3;
+        }
+        if (typeof trigger.timelineId === "string" && trigger.timelineId.trim()) score += 2;
+        return score;
+      };
+      // A GSAP parent ScrollTrigger targeting child tracks must claim shared
+      // tracks before child/scroll triggers so parent range/snap stay attached.
+      const triggerScore = new Map<MotionTriggerEvidence, number>();
+      const timelineGroupMaxScore = new Map<string, number>();
+      for (const trigger of validTriggers) {
+        const score = triggerParentRank(trigger);
+        triggerScore.set(trigger, score);
+        const timelineId = typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
+        if (timelineId) {
+          timelineGroupMaxScore.set(
+            timelineId,
+            Math.max(timelineGroupMaxScore.get(timelineId) ?? Number.NEGATIVE_INFINITY, score),
+          );
+        }
+      }
+      // Transitive sort key: the primary timeline trigger inherits its group's
+      // peak precedence (so siblings in the same timeline cannot win ties by
+      // score), while groups still compete by their real parent precedence.
+      const orderedTriggers = validTriggers
+        .map((trigger, index) => {
+          const baseScore = triggerScore.get(trigger) ?? 0;
+          const timelineId = typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
+          const primary =
+            typeof trigger.id === "string" && primaryTimelineTriggerIds.has(trigger.id);
+          const score =
+            primary && timelineId
+              ? Math.max(baseScore, timelineGroupMaxScore.get(timelineId) ?? baseScore)
+              : baseScore;
+          return { trigger, index, score, primary };
+        })
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            Number(b.primary) - Number(a.primary) ||
+            a.index - b.index,
+        )
+        .map((entry) => entry.trigger);
+      const timelineParentSelector = new Map<string, string>();
+      // evidence.timelines[].triggerIds names the primary owner trigger first
+      // even when stagger siblings tie on rank and appear earlier in triggers.
+      for (const rawTimeline of timelineGroups) {
+        if (!rawTimeline || typeof rawTimeline !== "object") continue;
+        const timelineId = typeof rawTimeline.id === "string" ? rawTimeline.id.trim() : "";
+        if (!timelineId || timelineParentSelector.has(timelineId)) continue;
+        const triggerIds = Array.isArray(rawTimeline.triggerIds) ? rawTimeline.triggerIds : [];
+        for (const triggerId of triggerIds) {
+          const owner = typeof triggerId === "string" ? triggerById.get(triggerId) : undefined;
+          if (!owner) continue;
+          const ownerSelector = manifestLabel(owner.selector);
+          if (ownerSelector) {
+            timelineParentSelector.set(timelineId, ownerSelector);
+            break;
+          }
+        }
+      }
+      for (const trigger of orderedTriggers) {
+        const timelineId =
+          typeof trigger.timelineId === "string" ? trigger.timelineId.trim() : "";
+        if (!timelineId || timelineParentSelector.has(timelineId)) continue;
+        const trackIds = Array.isArray(trigger.trackIds) ? trigger.trackIds : [];
+        const parentOfTrack = trackIds.some((id) => {
+          const track = typeof id === "string" ? trackById.get(id) : undefined;
+          return track !== undefined && track.selector !== trigger.selector;
+        });
+        const hasParentMetadata =
+          (trigger.range?.snap !== null && trigger.range?.snap !== undefined) ||
+          trigger.range?.pin === true ||
+          (typeof trigger.range?.pinSpacingPx === "number" &&
+            Number.isFinite(trigger.range.pinSpacingPx));
+        if (!parentOfTrack && !hasParentMetadata) continue;
+        if (!timelineParentSelector.has(timelineId)) {
+          const ownerSelector = manifestLabel(trigger.selector);
+          if (ownerSelector) timelineParentSelector.set(timelineId, ownerSelector);
+        }
+      }
+      const usedTracks = new Set<MotionTrackEvidence>();
+      const candidates: { trigger: MotionTriggerEvidence | null; track: MotionTrackEvidence | null }[] = [];
+      for (const trigger of orderedTriggers) {
+        const attached: MotionTrackEvidence[] = [];
+        if (Array.isArray(trigger.trackIds)) {
+          for (const id of trigger.trackIds) {
+            const track = typeof id === "string" ? trackById.get(id) : undefined;
+            if (!track || usedTracks.has(track)) continue;
+            attached.push(track);
+            usedTracks.add(track);
+          }
+        }
+        if (attached.length === 0) {
+          for (const track of validTracks) {
+            if (usedTracks.has(track) || track.selector !== trigger.selector) continue;
+            attached.push(track);
+            usedTracks.add(track);
+          }
+        }
+        if (attached.length === 0) candidates.push({ trigger, track: null });
+        else for (const track of attached) candidates.push({ trigger, track });
+      }
+      for (const track of validTracks) {
+        if (usedTracks.has(track)) continue;
+        usedTracks.add(track);
+        candidates.push({ trigger: null, track });
+      }
+
+      const evidenceOwners = new WeakMap<MotionTrigger, string>();
+      const trackOwnerByTrackId = new Map<string, MotionTrigger>();
+      const triggerOwnerByTriggerId = new Map<string, MotionTrigger>();
+      for (const candidate of candidates) {
+        try {
+          const trigger = candidate.trigger;
+          const track = candidate.track;
+          if (!track && !trigger) continue;
+          const rawSelector = track?.selector ?? trigger?.selector;
+          const selector = manifestLabel(rawSelector);
+          if (!selector) continue;
+          const triggerSelector = trigger?.selector ? manifestLabel(trigger.selector) : "";
+          const timelineIdForOwner =
+            (typeof trigger?.timelineId === "string" && trigger.timelineId.trim()) ||
+            (typeof track?.timelineId === "string" && track.timelineId.trim()) ||
+            "";
+          const timelineOwnerSelector = timelineIdForOwner
+            ? timelineParentSelector.get(timelineIdForOwner)
+            : undefined;
+          const scrollTriggerSelector =
+            triggerSelector && triggerSelector !== selector
+              ? triggerSelector
+              : timelineOwnerSelector && timelineOwnerSelector !== selector
+                ? timelineOwnerSelector
+                : "";
+          const range = trigger?.range ?? null;
+          const channels =
+            track && Array.isArray(track.channels)
+              ? track.channels.filter((c): c is MotionPropertyChannel => Boolean(c && typeof c === "object"))
+              : [];
+          const keyframes = track && Array.isArray(track.channels)
+            ? legacyKeyframesFromTrack(track, 6)
+            : [];
+          const props = legacyPropsFromChannels(channels);
+          const timing =
+            (track && track.timing && typeof track.timing === "object" ? track.timing : null) ??
+            (trigger && trigger.timing && typeof trigger.timing === "object" ? trigger.timing : null);
+          const easing = timing?.easing ?? null;
+          const candScrub = Boolean(range?.scrub) || trigger?.kind === "scroll-scrub";
+          const candPin = Boolean(range?.pin);
+          const candDuration =
+            timing && typeof timing.durationMs === "number" && Number.isFinite(timing.durationMs)
+              ? Math.max(0, timing.durationMs)
+              : null;
+          const candEase = easeFromEvidence(easing);
+          const candSnap = range?.snap ?? null;
+          const candPinSpacing =
+            range && typeof range.pinSpacingPx === "number" && Number.isFinite(range.pinSpacingPx)
+              ? Math.max(0, range.pinSpacingPx)
+              : null;
+          const candScrollMode: MotionTrigger["scrollMode"] | undefined =
+            range?.scrollMode === "element" || range?.scrollMode === "document"
+              ? range.scrollMode
+              : undefined;
+          const candScrollRoot =
+            candScrollMode === "element" && typeof range?.scrollRoot === "string"
+              ? manifestLabel(range.scrollRoot)
+              : "";
+          const rawStaggerGroup =
+            typeof track?.staggerGroup === "string" && track.staggerGroup
+              ? track.staggerGroup
+              : typeof trigger?.staggerGroup === "string" && trigger.staggerGroup
+                ? trigger.staggerGroup
+                : "";
+          const candStaggerGroup = rawStaggerGroup
+            ? manifestLabel(rawStaggerGroup, MAX_OBSERVED_VALUE_CHARS)
+            : "";
+          const candTimelineId =
+            (typeof track?.timelineId === "string" && track.timelineId) ||
+            (typeof trigger?.timelineId === "string" && trigger.timelineId) ||
+            "";
+          const candTimelinePos =
+            track?.timelinePositionMs ?? trigger?.timelinePositionMs ?? null;
+          const candStaggerIndex =
+            typeof track?.staggerIndex === "number" && Number.isFinite(track.staggerIndex)
+              ? track.staggerIndex
+              : undefined;
+          const candStaggerMs =
+            track?.timing !== undefined
+              ? track.timing.staggerMs ?? null
+              : trigger?.timing?.staggerMs ?? null;
+          const candMechanism = trigger?.mechanism;
+          const candProvenance = trigger?.provenance ?? track?.provenance;
+          const candConfidence =
+            typeof trigger?.confidence === "number" && Number.isFinite(trigger.confidence)
+              ? Math.min(1, Math.max(0, trigger.confidence))
+              : typeof track?.confidence === "number" && Number.isFinite(track.confidence)
+                ? Math.min(1, Math.max(0, track.confidence))
+                : undefined;
+          const candGaps = mergeGapLists(
+            trigger?.gaps,
+            track?.gaps,
+            ...channels.map((channel) => channel.gaps),
+          );
+
+          const index = owner(selector);
+          const list = index === -1 ? pageTriggers : result[index]?.triggers;
+          if (!list) continue;
+          const matches = list.filter((t) => t.selector === selector);
+          const evidenceIdentity =
+            track && typeof track.id === "string" && track.id
+              ? `track:${track.id}`
+              : trigger && typeof trigger.id === "string" && trigger.id
+                ? `trigger:${trigger.id}`
+                : `candidate:${candidates.indexOf(candidate)}`;
+          // A metadata-only child trigger can reference a track already claimed
+          // by a parent trigger; merge into that owner only when it also matches
+          // the owner's selector/trigger identity, not by shared trackId alone.
+          const triggerIdentity =
+            trigger && typeof trigger.id === "string" && trigger.id ? trigger.id : "";
+          const triggerOwnedOwner = triggerIdentity
+            ? triggerOwnerByTriggerId.get(triggerIdentity)
+            : undefined;
+          const referencedOwner =
+            !track && trigger
+              ? triggerOwnedOwner ??
+                (Array.isArray(trigger.trackIds)
+                  ? trigger.trackIds
+                      .map((id) => (typeof id === "string" ? trackOwnerByTrackId.get(id) : undefined))
+                      .find(
+                        (owner): owner is MotionTrigger =>
+                          owner !== undefined &&
+                          (owner.selector === selector ||
+                            (owner.scrollTriggerSelector ?? "") === triggerSelector),
+                      )
+                  : undefined)
+              : undefined;
+          const base =
+            referencedOwner ??
+            matches.find((m) => evidenceOwners.get(m) === evidenceIdentity) ??
+            matches.find((m) => !evidenceOwners.has(m));
+          if (!base) {
+            const next: MotionTrigger = {
+              selector,
+              start: range?.startPx ?? null,
+              end: range?.endPx ?? null,
+              scrub: candScrub,
+              pin: candPin,
+              durationMs: candDuration,
+              ease: candEase,
+              ...(track || keyframes.length > 0 ? { keyframes } : {}),
+              ...(track || props.length > 0 ? { props } : {}),
+              motionKind: candScrub ? "scrub" : "enter",
+              ...(candStaggerGroup ? { staggerGroup: candStaggerGroup } : {}),
+              ...(candScrollMode ? { scrollMode: candScrollMode } : {}),
+              ...(candScrollMode === "element" && candScrollRoot ? { scrollRoot: candScrollRoot } : {}),
+              ...(scrollTriggerSelector ? { scrollTriggerSelector } : {}),
+              ...(track ? { channels } : {}),
+              ...(candMechanism ? { mechanism: candMechanism } : {}),
+              ...(candTimelineId ? { timelineId: manifestLabel(candTimelineId, MAX_OBSERVED_VALUE_CHARS) } : {}),
+              timelinePositionMs: candTimelinePos,
+              ...(candStaggerIndex !== undefined ? { staggerIndex: candStaggerIndex } : {}),
+              staggerMs: candStaggerMs,
+              snap: candSnap,
+              pinSpacingPx: candPinSpacing,
+              ...(easing ? { easeEvidence: easing } : {}),
+              ...(candProvenance ? { provenance: candProvenance } : {}),
+              ...(candConfidence !== undefined ? { confidence: candConfidence } : {}),
+              gaps: candGaps,
+            };
+            add(index, next, true);
+            evidenceOwners.set(next, evidenceIdentity);
+            if (track && typeof track.id === "string" && track.id) {
+              trackOwnerByTrackId.set(track.id, next);
+            }
+            if (triggerIdentity) triggerOwnerByTriggerId.set(triggerIdentity, next);
+            continue;
+          }
+          if (!evidenceOwners.has(base)) evidenceOwners.set(base, evidenceIdentity);
+          if (track && typeof track.id === "string" && track.id) {
+            trackOwnerByTrackId.set(track.id, base);
+          }
+          if (triggerIdentity && !triggerOwnerByTriggerId.has(triggerIdentity)) {
+            triggerOwnerByTriggerId.set(triggerIdentity, base);
+          }
+          // Merge legacy duplicates for this selector, but keep other distinct
+          // evidence tracks on the same element as separate MotionTriggers.
+          const relatedMatches = [
+            base,
+            ...matches.filter(
+              (m) =>
+                m !== base &&
+                (!evidenceOwners.has(m) || evidenceOwners.get(m) === evidenceIdentity),
+            ),
+          ];
+          const existingRanges = relatedMatches.filter(
+            (m) => typeof m.start === "number" && typeof m.end === "number",
+          );
+          const existingNonZeroMatch = existingRanges.find(
+            (m) => (m.end as number) > (m.start as number),
+          );
+          const existingMeasuredRange = existingNonZeroMatch ?? existingRanges[0] ?? null;
+          const existingStart =
+            existingMeasuredRange?.start ?? relatedMatches.find((m) => m.start !== null)?.start ?? null;
+          const existingEnd =
+            existingMeasuredRange?.end ?? relatedMatches.find((m) => m.end !== null)?.end ?? null;
+          const existingNonZero =
+            typeof existingStart === "number" &&
+            typeof existingEnd === "number" &&
+            existingEnd > existingStart;
+          const candStart = range?.startPx ?? null;
+          const candEnd = range?.endPx ?? null;
+          const candHasRange = candStart !== null || candEnd !== null;
+          const candCollapsed =
+            typeof candStart === "number" && typeof candEnd === "number" && candEnd <= candStart;
+          // Metadata-only child triggers merge into the parent-owned trigger;
+          // keep the parent's ScrollTrigger range/snap/spacing/owner intact.
+          const preserveParentScrollConfig =
+            referencedOwner !== undefined &&
+            (Boolean(referencedOwner.scrollTriggerSelector) ||
+              referencedOwner.pin === true ||
+              (referencedOwner.snap !== null && referencedOwner.snap !== undefined) ||
+              (typeof referencedOwner.pinSpacingPx === "number" &&
+                Number.isFinite(referencedOwner.pinSpacingPx)));
+          const parentScrollMode = base.scrollMode === "element" ? "element" : "document";
+          const candEffectiveScrollMode =
+            candScrollMode === "element" ? "element" : "document";
+          const sameScroller =
+            parentScrollMode === candEffectiveScrollMode &&
+            (parentScrollMode !== "element" ||
+              (base.scrollRoot ?? "") === (candScrollRoot ?? ""));
+          let finalStart = existingStart;
+          let finalEnd = existingEnd;
+          if (preserveParentScrollConfig) {
+            // Keep measured parent bounds, but fill null parent bounds from the
+            // metadata-only child trigger only when both use the same scroller.
+            const fallbackStart = sameScroller ? candStart : null;
+            const fallbackEnd = sameScroller ? candEnd : null;
+            finalStart = existingStart ?? fallbackStart ?? null;
+            finalEnd = existingEnd ?? fallbackEnd ?? null;
+          } else if (candHasRange && !(candCollapsed && existingNonZero)) {
+            finalStart = candStart ?? existingStart;
+            finalEnd = candEnd ?? existingEnd;
+          }
+          const finalScrub = base.scrub || relatedMatches.some((m) => m.scrub) || candScrub;
+          const finalPin = base.pin || relatedMatches.some((m) => m.pin) || candPin;
+          const existingDuration = relatedMatches.find((m) => m.durationMs !== null)?.durationMs ?? null;
+          const finalDuration = candDuration !== null ? candDuration : existingDuration;
+          const existingEase = relatedMatches.find((m) => m.ease !== null)?.ease ?? null;
+          const finalEase = candEase ?? existingEase;
+          const existingKeyframes = relatedMatches.find((m) => Array.isArray(m.keyframes))?.keyframes;
+          const finalKeyframes = keyframes.length > 0 ? keyframes : existingKeyframes;
+          const existingProps = relatedMatches.find((m) => Array.isArray(m.props))?.props;
+          const finalProps = props.length > 0 ? props : existingProps;
+
+          base.start = finalStart;
+          base.end = finalEnd;
+          base.scrub = finalScrub;
+          base.pin = finalPin;
+          base.durationMs = finalDuration;
+          base.ease = finalEase;
+          if (finalKeyframes !== undefined) base.keyframes = finalKeyframes;
+          if (finalProps !== undefined) base.props = finalProps;
+          base.motionKind = finalScrub ? "scrub" : "enter";
+          if (candStaggerGroup) base.staggerGroup = candStaggerGroup;
+          if (!preserveParentScrollConfig) {
+            if (candScrollMode === "element") {
+              base.scrollMode = "element";
+              if (candScrollRoot) base.scrollRoot = candScrollRoot;
+            } else if (candScrollMode === "document") {
+              base.scrollMode = "document";
+              delete base.scrollRoot;
+            }
+            if (scrollTriggerSelector) base.scrollTriggerSelector = scrollTriggerSelector;
+          }
+          if (
+            track &&
+            (channels.length > 0 ||
+              !Array.isArray(base.channels) ||
+              base.channels.length === 0)
+          ) {
+            base.channels = channels;
+          }
+          if (candMechanism) base.mechanism = candMechanism;
+          if (candTimelineId) base.timelineId = manifestLabel(candTimelineId, MAX_OBSERVED_VALUE_CHARS);
+          if (candTimelinePos !== null) base.timelinePositionMs = candTimelinePos;
+          else if (base.timelinePositionMs === undefined) base.timelinePositionMs = null;
+          if (candStaggerIndex !== undefined) base.staggerIndex = candStaggerIndex;
+          if (candStaggerMs !== null) base.staggerMs = candStaggerMs;
+          else if (base.staggerMs === undefined) base.staggerMs = null;
+          if (!preserveParentScrollConfig) {
+            if (candSnap !== null || base.snap === undefined) base.snap = candSnap;
+            if (candPinSpacing !== null || base.pinSpacingPx === undefined) {
+              base.pinSpacingPx = candPinSpacing;
+            }
+          }
+          if (easing) base.easeEvidence = easing;
+          if (candProvenance) base.provenance = candProvenance;
+          if (candConfidence !== undefined) base.confidence = candConfidence;
+          base.gaps = mergeGapLists(base.gaps, candGaps);
+
+          for (const duplicate of relatedMatches) {
+            if (duplicate === base) continue;
+            const at = list.indexOf(duplicate);
+            if (at !== -1) list.splice(at, 1);
+          }
+          markAnimated(index, selector);
+        } catch {
+          // Malformed evidence rows are skipped; the manifest build never throws.
+        }
+      }
+    } catch {
+      // Malformed evidence blocks are ignored; the manifest build never throws.
+    }
+  }
+
+  const manifest: MotionManifest = {
     version: 1,
     measured: true,
     sections: result,
     pageTriggers,
     pageAnimatedSelectors,
   };
+  if (manifestEvidence) {
+    manifest.evidence = manifestEvidence;
+    manifest.variants = Array.isArray(manifestEvidence.variants) ? manifestEvidence.variants : [];
+  }
+  return manifest;
 }
 
 export const motionManifestJson = (manifest: MotionManifest): string =>
@@ -558,7 +1532,18 @@ export function scaffoldMotionManifest(input: unknown): MotionManifestScaffold |
     }
     if (sections.length === 0) return { error: "bands: no bands to scaffold from" };
 
-    const parsed = normalizeScrollCensus(root?.scrollCensus);
+    let censusRaw = root?.scrollCensus;
+    const censusRecord = asRecord(censusRaw);
+    if (root && root.evidence !== undefined && root.evidence !== null) {
+      if (censusRecord) {
+        if (censusRecord.evidence === undefined) {
+          censusRaw = { ...censusRecord, evidence: root.evidence };
+        }
+      } else {
+        censusRaw = { anims: [], gsapTriggers: [], evidence: root.evidence };
+      }
+    }
+    const parsed = normalizeScrollCensus(censusRaw);
     if ("error" in parsed) return { error: parsed.error };
 
     const split: Split = {
@@ -588,10 +1573,13 @@ export function scaffoldMotionManifest(input: unknown): MotionManifestScaffold |
       rehost: null,
     };
     const censusAnims = parsed.census.anims.length;
+    const evidence = parsed.census.evidence;
     const hasMeasurement =
       censusAnims > 0 ||
       parsed.census.gsapTriggers.length > 0 ||
-      parsed.census.scrubCurves.length > 0;
+      parsed.census.scrubCurves.length > 0 ||
+      parsed.census.observedTracks.length > 0 ||
+      (evidence !== undefined && (evidence.triggers.length > 0 || evidence.tracks.length > 0));
     const warnings = [...parsed.warnings];
     if (!hasMeasurement) warnings.push("census has no anims or gsapTriggers: manifest.measured stays false");
     const manifest = buildMotionManifest(split, parsed.census);

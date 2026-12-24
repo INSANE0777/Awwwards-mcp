@@ -374,6 +374,47 @@ describe("new probe tool handlers", () => {
     expect(longMessage.length).toBe(500);
     expect(longMessage).not.toContain("user:pass");
     expect(longMessage).not.toContain("token=secret");
+
+    // Long userinfo past the old pre-redaction slice caps must not leak as a host.
+    const hugeUser = "https://" + "u:".repeat(5000) + "TOPSECRET@example.com/x?token=secret";
+    const hugeError = await probe_page(
+      ctxWith({ probePageFn: async () => ({ error: `navigate failed ${hugeUser}` }) }),
+      { url: "https://example.com/" },
+    );
+    expect(hugeError.isError).toBe(true);
+    const hugeMessage = hugeError.content[0].text as string;
+    expect(hugeMessage).not.toContain("TOPSECRET");
+    expect(hugeMessage).not.toContain("token=secret");
+    expect(hugeMessage).toContain("https://example.com/x");
+    expect(hugeMessage.length).toBeLessThanOrEqual(500);
+
+    const hugeHtml = await dump_computed(
+      ctxWith({
+        dumpComputedFn: async () => ({
+          url: "https://example.com/",
+          selector: ".x",
+          count: 1,
+          truncated: false,
+          overlaysDismissed: [],
+          nodes: [
+            {
+              path: "html>body>div",
+              tag: "div",
+              classes: [],
+              rect: { x: 0, y: 0, width: 10, height: 10 },
+              styles: {},
+              html: `<img src="${hugeUser}">`,
+            },
+          ],
+        }),
+      }),
+      { url: "https://example.com/", selector: ".x", includeHtml: true },
+    );
+    expect((hugeHtml as any).isError).toBeUndefined();
+    const hugeNode = payload(hugeHtml).nodes[0];
+    expect(hugeNode.html).not.toContain("TOPSECRET");
+    expect(hugeNode.html).not.toContain("token=secret");
+    expect(hugeNode.html).toContain("https://example.com/x");
   });
 
   it("redacts result URLs, media URLs and provenance finalUrl from injected results", async () => {

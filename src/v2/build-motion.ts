@@ -39,12 +39,22 @@ export const buildMotionRequestSchema = z.discriminatedUnion("kind", [
     .strict(),
   z
     .object({
-      kind: z.literal("manifest"),
+      kind: z
+        .literal("manifest")
+        .describe(
+          "motion.manifest.json scaffold from page bands + scroll census, optional section overrides, and optional measured evidence graph (top-level evidence or scrollCensus.evidence) normalized and mapped to manifest.evidence/variants plus trigger channels/keyframes/snap/easeEvidence/provenance/confidence/gaps; legacy output unchanged without evidence",
+        ),
       bands: z.any().describe("inspect_page (kind=structure) result (must carry bands[])"),
       scrollCensus: z
         .any()
         .describe(
-          "Full analyze_motion (kind=scroll, compact=false) result: anims[] + gsapTriggers[] required; compact census output is rejected",
+          "Full analyze_motion (kind=scroll, compact=false) result: anims[] + gsapTriggers[] required (may include the optional scrollCensus.evidence graph); compact census output is rejected",
+        ),
+      evidence: z
+        .any()
+        .optional()
+        .describe(
+          "Optional MotionEvidenceGraph from analyze_motion (kind=scroll, motionEvidence=true; also accepted inside scrollCensus.evidence); normalized leniently and mapped to manifest.evidence/manifest.variants plus trigger channels/keyframes/snap/easeEvidence/provenance/confidence/gaps",
         ),
       sections: z
         .array(z.object({ label: z.string().min(1), selector: z.string().optional() }))
@@ -98,6 +108,7 @@ export async function runBuildMotion(
       return handlers.build_motion_manifest({
         bands: request.bands,
         scrollCensus: request.scrollCensus,
+        ...(request.evidence !== undefined ? { evidence: request.evidence } : {}),
         ...(request.sections ? { sections: request.sections } : {}),
       });
     case "scene_stub":
@@ -116,7 +127,7 @@ export async function runBuildMotion(
 export function registerBuildMotion(ctx: ToolContext): void {
   ctx.tool(
     "build_motion",
-    "Generate motion scaffolding from captured evidence. Choose exactly one request.kind: pose_stub (standalone three.js scroll stub from a PoseGrid with synthesized camera guidance, optional scroll census), gsap_stub (GSAP+ScrollTrigger timeline stub from a scroll census, optional PoseGrid), manifest (motion.manifest.json scaffold from page bands + scroll census, optional section overrides), or scene_stub (offline Vite + Three.js scaffold from a scene-evidence-v1 pack: mode reconstructed-subset when a glb/gltf model is bound or the experimental three adapter recorded at least one supported mesh, otherwise placeholder; primitive meshes and a static perspective camera from its exact captured matrix are recreated only from evidence.three; captured controls are never recreated, unsupported types stay unresolved, and it never executes captured code). Pure and offline: no page fetches, no install and no project files written by the tool — write the returned files yourself. Use build_project to convert a local HTML rebuild into a framework project.",
+    "Generate motion scaffolding from captured evidence. Choose exactly one request.kind: pose_stub (standalone three.js scroll stub from a PoseGrid with synthesized camera guidance, optional scroll census), gsap_stub (GSAP+ScrollTrigger timeline stub from a scroll census, optional PoseGrid; observed tracks with keyframes append real fromTo timelines, map inner-scroller captures to window scroll (no scroller/querySelector is emitted), supersede overlapping census timelines and inherit their pin/scrub flags), manifest (motion.manifest.json scaffold from page bands + scroll census, optional section overrides, and optional measured evidence graph as a top-level evidence object or scrollCensus.evidence; observedMotion tracks normalize and merge with keyframes/motionKind/staggerGroup, while an evidence graph is normalized leniently and mapped to manifest.evidence/manifest.variants plus trigger channels/keyframes/snap/easeEvidence/provenance/confidence/gaps and legacy output without evidence is unchanged), or scene_stub (offline Vite + Three.js scaffold from a scene-evidence-v1 pack: mode reconstructed-subset when a glb/gltf model is bound or the experimental three adapter recorded at least one supported mesh, otherwise placeholder; primitive meshes and a static perspective camera from its exact captured matrix are recreated only from evidence.three; captured controls are never recreated, unsupported types stay unresolved, and it never executes captured code). Pure and offline: no page fetches, no install and no project files written by the tool — write the returned files yourself. Use build_project to convert a local HTML rebuild into a framework project.",
     buildMotionInputSchema,
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     (args: { request: BuildMotionRequest }) =>

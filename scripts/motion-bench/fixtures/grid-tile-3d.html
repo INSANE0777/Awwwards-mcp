@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>grid-tile-3d</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow-x: hidden; }
+  body { position: relative; height: 2800px; background: rgb(15, 23, 42); color: rgb(248, 250, 252); font-family: monospace; }
+  #tile-stage {
+    position: absolute; top: 1100px; left: 100px; width: 760px; height: 520px;
+    perspective: 900px; transform-style: preserve-3d;
+  }
+  #tile-grid {
+    display: grid; grid-template-columns: repeat(2, 160px); gap: 16px;
+    transform-style: preserve-3d;
+    transform: translateY(80px) scale(0.9);
+  }
+  #tile-1, #tile-2, #tile-3, #tile-4 {
+    width: 160px; height: 160px; display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, rgb(37, 99, 235), rgb(14, 165, 233));
+    border-radius: 16px; font-size: 28px; font-weight: 700;
+    box-shadow: 0 12px 24px rgba(2, 6, 23, 0.45);
+    opacity: 0.35; transform: translateZ(-180px) translateY(40px) rotateX(30deg) rotateY(0deg);
+    transform-style: preserve-3d; backface-visibility: visible;
+  }
+  #image-stack {
+    position: absolute; top: 0; right: 0; width: 220px; height: 280px;
+    perspective: 700px;
+    opacity: 0.2; transform: translateY(60px) scale(0.9);
+  }
+  .stack-card {
+    position: absolute; inset: 0; border-radius: 16px;
+    display: flex; align-items: center; justify-content: center; font-size: 40px;
+  }
+  .stack-card:nth-child(1) { background: rgb(51, 65, 85); transform: translate(18px, 18px); }
+  .stack-card:nth-child(2) { background: rgb(71, 85, 105); transform: translate(9px, 9px); }
+  .stack-card:nth-child(3) { background: rgb(100, 116, 139); }
+  #twinkle-layer {
+    position: absolute; left: 0; top: 360px; width: 640px; height: 140px;
+    background:
+      radial-gradient(circle at 12% 40%, rgb(253, 224, 71) 0 6px, transparent 7px),
+      radial-gradient(circle at 42% 70%, rgb(253, 224, 71) 0 4px, transparent 5px),
+      radial-gradient(circle at 74% 30%, rgb(253, 224, 71) 0 7px, transparent 8px),
+      radial-gradient(circle at 92% 64%, rgb(253, 224, 71) 0 5px, transparent 6px);
+    opacity: 0.2; transform: scale(0.9); transform-origin: 50% 50%;
+  }
+</style>
+</head>
+<body>
+<main>
+  <section id="tile-stage">
+    <div id="tile-grid">
+      <div id="tile-1" class="tile">01</div>
+      <div id="tile-2" class="tile">02</div>
+      <div id="tile-3" class="tile">03</div>
+      <div id="tile-4" class="tile">04</div>
+    </div>
+    <div id="image-stack">
+      <div class="stack-card">A</div>
+      <div class="stack-card">B</div>
+      <div class="stack-card">C</div>
+    </div>
+    <div id="twinkle-layer" aria-hidden="true"></div>
+  </section>
+</main>
+<script>
+(function () {
+  var grid = document.getElementById("tile-grid");
+  var tiles = [
+    document.getElementById("tile-1"),
+    document.getElementById("tile-2"),
+    document.getElementById("tile-3"),
+    document.getElementById("tile-4")
+  ];
+  var stack = document.getElementById("image-stack");
+  var twinkle = document.getElementById("twinkle-layer");
+  var queued = false;
+  // 0.01 progress per tile = 9px within the 12px refinement tolerance, so the
+  // staggered reveal stays visually distinct without fragmenting capture ranges.
+  var STAGGER = 0.01;
+
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+  function apply() {
+    queued = false;
+    var p = clamp01((window.scrollY - 500) / 600);
+    grid.style.transform =
+      "translateY(" + (80 - 80 * p).toFixed(2) + "px) scale(" + (0.9 + 0.1 * p).toFixed(4) + ")";
+    for (var i = 0; i < tiles.length; i++) {
+      var local = clamp01((p - i * STAGGER) / (1 - (tiles.length - 1) * STAGGER));
+      var eased = 1 - Math.pow(1 - local, 2);
+      tiles[i].style.transform =
+        "translateZ(" + (-180 + 180 * eased).toFixed(2) + "px) translateY(" +
+        ((1 - eased) * 40).toFixed(2) + "px) rotateX(" + (30 * (1 - eased)).toFixed(2) +
+        "deg) rotateY(" + (180 * eased).toFixed(2) + "deg)";
+      tiles[i].style.opacity = String(0.35 + 0.65 * local);
+    }
+    stack.style.transform =
+      "translateY(" + ((1 - p) * 60).toFixed(2) + "px) scale(" + (0.9 + 0.1 * p).toFixed(4) + ")";
+    stack.style.opacity = String(0.2 + 0.8 * p);
+    var twinkleWave = 0.55 + 0.45 * Math.abs(Math.sin(p * Math.PI * 4));
+    twinkle.style.opacity = String(0.2 + 0.8 * p * twinkleWave);
+    twinkle.style.transform = "scale(" + (0.9 + 0.1 * p).toFixed(4) + ")";
+  }
+  window.addEventListener("scroll", function () {
+    if (!queued) {
+      queued = true;
+      requestAnimationFrame(apply);
+    }
+  }, { passive: true });
+  apply();
+})();
+</script>
+</body>
+</html>

@@ -15,12 +15,51 @@
 import { copyFile, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { decodeHTMLAttribute } from "entities/decode";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  attrOf,
+  hasAttr,
+  HTML_NAMESPACE,
+  JS_SCRIPT_TYPES,
+  removeHtmlRanges,
+  scanDocumentTags,
+  scanHeadElements,
+  scanHtmlElements,
+  spliceHtmlRanges,
+  type HtmlElementInfo,
+} from "./html-parse.js";
 // Call-time-only cycle (house precedent: capture.ts/structure.ts) — the
 // vite/next emit dispatch below and emit-next's cssTo/nn/attributeBlocks both
 // resolve at invocation, never at module eval.
 import { emitNext } from "./emit-next.js";
 import { buildMotionManifest, motionManifestJson, normalizeScrollCensus, type MotionEmitOptions, type NormalizedCensus } from "./motion-manifest.js";
-import { motionHasTriggers, webMotionSkeletons } from "./motion-skeletons.js";
+import { motionNeedsGsap, webMotionSkeletons } from "./motion-skeletons.js";
+import { redactUrl } from "./public-net.js";
+
+// Build/emit warnings are user-visible: URLs are redacted (credentials, query
+// and hash stripped) before length-capping so a token can never survive in a
+// truncated warning tail either. Bare relative refs with query/hash tails
+// (asset paths in warnings) strip from the first ?/# so delimiters inside a
+// secret (quotes, backticks, angle brackets, parens) cannot end the scrub
+// early, and opaque data:/blob: payloads collapse to their scheme/mime prefix.
+export const MAX_WARNING_LENGTH = 500;
+const WARNING_URL_RE = /(?:[a-z][a-z0-9+-]*:\/\/|(?:blob|view-source|filesystem|data|javascript|vbscript|mailto|tel|urn):|\/\/)/i;
+const scrubWarningToken = (token: string): string => {
+  const urlMatch = WARNING_URL_RE.exec(token);
+  const queryAt = token.search(/[?#]/);
+  if (!urlMatch && queryAt === -1) return token;
+  if (urlMatch && (queryAt === -1 || urlMatch.index <= queryAt)) {
+    return token.slice(0, urlMatch.index) + redactUrl(token.slice(urlMatch.index));
+  }
+  return token.slice(0, queryAt);
+};
+export const sanitizeWarning = (message: string): string => {
+  // Warnings are single-line; strip WHATWG URL-ignored tab/newline bytes up
+  // front so obfuscated schemes (java\tscript:) are still recognized/scanned.
+  const redacted = String(message ?? "")
+    .replace(/[\t\n\r]/g, "")
+    .replace(/\S+/g, scrubWarningToken);
+  return redacted.length > MAX_WARNING_LENGTH ? `${redacted.slice(0, MAX_WARNING_LENGTH - 3)}...` : redacted;
+};
 
 export interface RebuildSection {
   tag: string;
@@ -38,12 +77,13 @@ export interface ParsedSections {
 }
 
 export interface SplitStyles {
-  tokensCss: string; // verbatim :root block(s), "" when none
+  tokensCss: string; // extracted :root view (source order, enclosing wrappers preserved; not emitted separately)
   headLinks: string[]; // verbatim <link rel=stylesheet> tags (font services ship; content urls never)
-  perSection: Map<string, string>; // className -> rules whose selectors mention it (class-safe match)
-  sharedCss: string; // all other top-level rules, incl. shared @media guards
-  siteCss: string; // every non-:root rule in original source order (rehost cascade-safe home)
+  perSection: Map<string, string>; // className -> rules mentioning it (organizational; not emitted: bucket order can invert cascade)
+  sharedCss: string; // rules not attributed to a section (organizational; not emitted for rebuild targets)
+  siteCss: string; // every rule (including :root and @layer statements) in original source order except head styles pinned before a kept link
   hoistedImports: string[]; // @import rules that appeared after a rule and were moved to the top
+  warnings?: string[]; // split-local warnings (e.g. uncombinable media on a remote @import)
 }
 
 export type LoaderScript =
@@ -78,7 +118,8 @@ export interface ExternalScript {
 
 export type BodyScript =
   | { kind: "external"; tag: string; src: string; local: boolean }
-  | { kind: "inline"; js: string };
+  | { kind: "inline"; js: string }
+  | { kind: "raw"; tag: string; open: string; body: string };
 
 export interface ExtractedScripts {
   cdns: string[]; // verbatim gsap/ScrollTrigger <script src> tags (dependency law)
@@ -102,9 +143,11 @@ export interface EmitResult {
 }
 
 export type HeadTag =
-  | { kind: "external"; tag: string }
+  | { kind: "external"; tag: string; src?: string }
   | { kind: "inline"; js: string }
-  | { kind: "style"; tag: string };
+  | { kind: "style"; tag: string }
+  | { kind: "styleBlock"; tag: string } // inline <style> pinned before a kept stylesheet link
+  | { kind: "raw"; tag: string; open: string; body: string }; // non-JS data script (JSON-LD/importmap)
 
 export interface Split {
   html: string;
@@ -115,6 +158,8 @@ export interface Split {
   warnings: string[];
   assetRefs: string[]; // unique local refs in document order
   rehost: RehostSplit | null; // native generic split when a content container was proven
+  fullBodyFallback?: boolean; // synthetic <div> wraps body content when no section roots fit
+  keptLinksAreBarriers?: boolean; // after inlineLocalStyles, every remaining head stylesheet link is kept
 }
 
 // Generic rehost pages (e.g. a Webflow export) carry nav/loader/utility as
@@ -122,15 +167,6 @@ export interface Split {
 const GENERIC_CONTAINERS = new Set(["section", "header", "footer", "main", "nav", "aside", "article", "div", "form"]);
 const REBUILD_ROOT_CLASS = /^c-\d+$/;
 const CDN_SRC = /(gsap|scrolltrigger)/i;
-const SCRIPT_RE = /(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi;
-const JS_TYPES = new Set([
-  "",
-  "module",
-  "text/javascript",
-  "application/javascript",
-  "text/ecmascript",
-  "application/ecmascript",
-]);
 const VOID_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
   "link", "meta", "param", "source", "track", "wbr",
@@ -176,11 +212,13 @@ const findClose = (html: string, from: number, tag: string): number => {
       if (j === -1) return -1;
       re.lastIndex = j + 3;
     } else if (t.startsWith("<script")) {
-      const sc = /<\/script\s*>/gi;
+      const sc = /<\/script(?=[\t\n\f\r />])/gi;
       sc.lastIndex = m.index;
       const end = sc.exec(html);
       if (!end) return -1;
-      re.lastIndex = end.index + end[0].length;
+      const gt = tagEnd(html, end.index);
+      if (gt === -1) return -1;
+      re.lastIndex = gt + 1;
     } else if (t.startsWith("</")) {
       depth -= 1;
       if (depth === 0) return m.index;
@@ -316,7 +354,224 @@ const parseRules = (css: string): string[] => {
 
 // @import must precede every rule; a captured file may have one after a rule
 // (invalid CSS) or an inline chunk may bring one in after earlier page rules.
-const CSS_IMPORT_AT = /@import\s+(?:url\(\s*(["']?)[^)"']+\1\s*\)|"[^"]*"|'[^']*')\s*[^;]*;/gi;
+// Detection is quote/comment-aware and only top-level: `content: "@import …"`
+// or an import-like string inside a block is data, never an import.
+interface CssImport {
+  raw: string;
+  start: number;
+  end: number;
+  ref: string;
+  condition: string;
+}
+// @import forms: string and url(), with an optional trailing condition.
+const CSS_IMPORT_ONE = /@import\s+(?:url\(\s*(["']?)([^)"']+)\1\s*\)|(["'])([^"']+)\3)\s*([^;]*);/gi;
+const CSS_IMPORT_STICKY = new RegExp(CSS_IMPORT_ONE.source, "iy");
+const findCssImports = (css: string): CssImport[] => {
+  const found: CssImport[] = [];
+  let quote = "";
+  let depth = 0;
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i] ?? "";
+    if (quote !== "") {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end === -1 ? css.length : end + 2;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (depth > 0) depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth === 0 && ch === "@") {
+      CSS_IMPORT_STICKY.lastIndex = i;
+      const m = CSS_IMPORT_STICKY.exec(css);
+      if (m && m.index === i) {
+        const raw = m[0];
+        found.push({
+          raw,
+          start: i,
+          end: i + raw.length,
+          ref: m[2] ?? m[4] ?? "",
+          condition: m[5] ?? "",
+        });
+        i += raw.length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return found;
+};
+
+const removeCssSpans = (css: string, imports: CssImport[]): string => {
+  if (imports.length === 0) return css;
+  let out = "";
+  let last = 0;
+  for (const imp of imports) {
+    out += css.slice(last, imp.start);
+    last = imp.end;
+  }
+  return out + css.slice(last);
+};
+
+const firstBraceOutsideStrings = (css: string): number => {
+  let quote = "";
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i] ?? "";
+    if (quote !== "") {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end === -1 ? css.length : end + 1;
+      continue;
+    }
+    if (ch === "{") return i;
+  }
+  return -1;
+};
+
+// @layer anywhere in a token wrapper (e.g. @media { @layer base { :root … } })
+// means extracted :root rules participate in layer ordering.
+const containsLayerAtRule = (css: string): boolean => {
+  let quote = "";
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i] ?? "";
+    if (quote !== "") {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end === -1 ? css.length : end + 1;
+      continue;
+    }
+    if (ch === "@" && /^@layer\b/i.test(css.slice(i, i + 7))) return true;
+  }
+  return false;
+};
+
+// Reads `name(...)` with balanced parens so nested conditions
+// (`supports(not (display: grid))`) survive intact.
+const readCssFunction = (input: string, name: string): { inner: string; rest: string } | null => {
+  const start = new RegExp(`^${name}\\s*\\(`, "i").exec(input);
+  if (!start) return null;
+  let depth = 1;
+  let i = start[0].length;
+  for (; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+  }
+  if (depth !== 0) return null;
+  return { inner: input.slice(start[0].length, i), rest: input.slice(i + 1) };
+};
+
+// Parses an @import trailing condition per CSS grammar: optional layer/layer()
+// and supports() prefix, then the media query list. Returns null for malformed
+// supports() syntax so callers can keep the original import and warn.
+interface ImportCondition {
+  layer: string; // "" or "layer" / "layer(name)"
+  supports: string | null; // inner supports() condition text
+  media: string;
+}
+const parseImportCondition = (condition: string): ImportCondition | null => {
+  let rest = condition.trim();
+  let layer = "";
+  const layerMatch = /^layer(?:\s*\([^)]*\))?(?=\s|$)/i.exec(rest);
+  if (layerMatch) {
+    layer = layerMatch[0].trim();
+    rest = rest.slice(layerMatch[0].length).trimStart();
+  }
+  let supports: string | null = null;
+  if (/^supports\b/i.test(rest)) {
+    const fn = readCssFunction(rest, "supports");
+    if (!fn) return null;
+    supports = fn.inner.trim();
+    rest = fn.rest.trimStart();
+  }
+  return { layer, supports, media: rest.trim() };
+};
+const formatImportCondition = (c: ImportCondition): string =>
+  [c.layer, c.supports !== null ? `supports(${c.supports})` : "", c.media].filter(Boolean).join(" ");
+// Combines a child import's own condition with its enclosing imported sheet's
+// condition. Returns null when the pair is not representable in @import grammar
+// (two different layer prefixes, conflicting media types, malformed supports).
+const combineImportConditions = (inner: ImportCondition, outer: ImportCondition): ImportCondition | null => {
+  if (inner.layer !== "" && outer.layer !== "" && inner.layer.toLowerCase() !== outer.layer.toLowerCase()) return null;
+  const layer = inner.layer || outer.layer;
+  let supports = inner.supports;
+  if (outer.supports !== null) {
+    if (supports === null) supports = outer.supports;
+    else if (supports !== outer.supports) supports = `(${supports}) and (${outer.supports})`;
+  }
+  let media = inner.media;
+  if (outer.media !== "") {
+    if (media === "") media = outer.media;
+    else {
+      const combined = combineMediaQueries(media, outer.media);
+      if (combined === null) return null;
+      media = combined;
+    }
+  }
+  return { layer, supports, media };
+};
+const mergeImportCondition = (raw: string, outerCondition: string): string | null => {
+  const m = new RegExp(CSS_IMPORT_ONE.source, "i").exec(raw);
+  if (!m) return null;
+  const existingRaw = m[5] ?? "";
+  const existing = parseImportCondition(existingRaw);
+  const outer = parseImportCondition(outerCondition);
+  if (!existing || !outer) return null;
+  const merged = combineImportConditions(existing, outer);
+  if (!merged) return null;
+  const urlPart = raw.slice(0, raw.length - 1 - existingRaw.length).trimEnd();
+  const cond = formatImportCondition(merged);
+  return `${urlPart}${cond ? ` ${cond}` : ""};`;
+};
 // Quote-aware: `content: "/* x */"` is data, not a comment. Backslash escapes
 // inside strings are preserved so an escaped quote cannot end the string early.
 // Title text is text, not markup: a captured title may contain ">", "<" or a
@@ -388,13 +643,6 @@ const mediaQueryBalanced = (value: string): boolean => {
   }
   return depth === 0 && quote === "";
 };
-const styleMediaCondition = (openTag: string): string => {
-  const media = scanTagAttrs(openTag).find(([name]) => name === "media")?.[1] ?? "";
-  const raw = decodeHTMLAttribute(media).trim();
-  if (raw === "" || raw.toLowerCase() === "all") return "";
-  return STYLE_MEDIA_ATTR.test(raw) && mediaQueryBalanced(raw) ? raw : "";
-};
-
 // Splits a single media query into its optional type prefix and feature
 // condition so two constraints can be combined as `<type> and <a> and <b>`.
 const splitMediaQuery = (query: string): { type: string; cond: string } | null => {
@@ -451,21 +699,58 @@ const combineMediaQueries = (a: string, b: string): string | null => {
   return [type, cond].filter(Boolean).join(" and ");
 };
 
-const appendImportMedia = (raw: string, media: string): string => {
+const mediaTypePredicate = (query: string): { negated: boolean; type: string } | null => {
+  const parsed = splitMediaQuery(query);
+  if (!parsed || parsed.type === "") return null;
+  const m = /^(not|only)?\s*([A-Za-z][\w-]*)$/i.exec(parsed.type);
+  if (!m) return null;
+  const type = (m[2] ?? "").toLowerCase();
+  if (type === "all") return null;
+  return { negated: (m[1] ?? "").toLowerCase() === "not", type };
+};
+
+// True when two media queries match disjoint device classes (e.g. screen vs
+// print): their intersection is empty, so an import carrying both can be
+// dropped rather than reverting to the inner condition alone.
+const mediaQueriesDisjoint = (a: string, b: string): boolean => {
+  const pa = mediaTypePredicate(a);
+  const pb = mediaTypePredicate(b);
+  if (!pa || !pb || (pa.negated && pb.negated)) return false;
+  return pa.negated !== pb.negated ? pa.type === pb.type : pa.type !== pb.type;
+};
+
+// Places the style element's media condition in the media slot of the @import
+// grammar (after layer()/supports()). An @import is only valid at the top
+// level: when the two media conditions cannot be combined, the import is
+// dropped with a warning instead of emitting it with its original condition
+// (which would lose the enclosing media or nest it in an invalid block).
+const appendImportMedia = (raw: string, media: string): { css: string; warning: string } => {
   const m = new RegExp(CSS_IMPORT_ONE.source, "i").exec(raw);
-  if (!m) return raw;
+  if (!m) return { css: raw, warning: "" };
   const rawCondition = m[5] ?? "";
-  const existing = rawCondition.trim();
-  const combined =
-    existing === ""
-      ? media
-      : /\b(?:layer|supports)\b/i.test(existing) || existing.includes(",")
-        ? null
-        : combineMediaQueries(existing, media);
-  if (combined === null || combined === "") return raw;
-  const withoutSemicolon = raw.replace(/;\s*$/, "");
-  const base = (existing === "" ? withoutSemicolon : withoutSemicolon.slice(0, withoutSemicolon.length - rawCondition.length)).trimEnd();
-  return `${base} ${combined};`;
+  const parsed = parseImportCondition(rawCondition);
+  if (!parsed) {
+    return {
+      css: "",
+      warning: `CSS @import media condition uncombined (import dropped): ${raw.trim()}`,
+    };
+  }
+  const existing = parsed.media;
+  if (existing === "") {
+    const urlPart = raw.slice(0, raw.length - 1 - rawCondition.length).trimEnd();
+    return { css: `${urlPart} ${formatImportCondition({ ...parsed, media })};`, warning: "" };
+  }
+  const combined = combineMediaQueries(existing, media);
+  if (combined === null) {
+    const reason = mediaQueriesDisjoint(existing, media) ? "empty intersection, " : "";
+    return {
+      css: "",
+      warning: `CSS @import media condition uncombined (${reason}import dropped): ${raw.trim()}`,
+    };
+  }
+  if (combined === "") return { css: raw, warning: "" };
+  const urlPart = raw.slice(0, raw.length - 1 - rawCondition.length).trimEnd();
+  return { css: `${urlPart} ${formatImportCondition({ ...parsed, media: combined })};`, warning: "" };
 };
 
 const ruleSelector = (leaf: string): string => {
@@ -473,17 +758,152 @@ const ruleSelector = (leaf: string): string => {
   return brace === -1 ? leaf : leaf.slice(0, brace);
 };
 
-export function splitStyles(html: string, classNames: string[] = autoSectionClasses(html)): SplitStyles {
-  const rootRe = /:root\s*\{[^{}]*\}/g;
+// Extracts every :root rule — top-level or nested inside conditional group
+// at-rules — into tokensCss, wrapped with its full enclosing condition chain
+// (innermost preserved) in source order. Conditioned tokens therefore keep
+// their @media/@supports/@layer semantics and cascade order instead of being
+// hoisted out of their condition. Blocks left empty by extraction are dropped;
+// blocks that did not contain :root are returned byte-identical.
+const GROUP_AT_RULE = /^(@(?:media|supports|layer|container|scope|document)\b[^{]*)\{/i;
+const extractRootRules = (
+  css: string,
+  wrappers: string[],
+  tokens: string[],
+): { css: string; changed: boolean } => {
+  const kept: string[] = [];
+  let changed = false;
+  for (const rule of parseRules(css)) {
+    const trimmed = rule.trim();
+    const brace = trimmed.indexOf("{");
+    if (brace !== -1 && trimmed.endsWith("}")) {
+      const selector = trimmed.slice(0, brace).trim();
+      if (selector === ":root") {
+        let wrapped = trimmed;
+        for (let i = wrappers.length - 1; i >= 0; i--) wrapped = `${wrappers[i]} { ${wrapped} }`;
+        tokens.push(wrapped);
+        changed = true;
+        continue;
+      }
+      const at = GROUP_AT_RULE.exec(trimmed);
+      if (at) {
+        const prelude = (at[1] ?? "").trim();
+        const close = trimmed.lastIndexOf("}");
+        const inner = trimmed.slice(at[0].length, close);
+        const sub = extractRootRules(inner, [...wrappers, prelude], tokens);
+        if (sub.changed) {
+          changed = true;
+          if (sub.css.trim() !== "") kept.push(`${prelude} { ${sub.css.trim()} }`);
+          continue;
+        }
+      }
+    }
+    kept.push(rule);
+  }
+  return { css: kept.join("\n"), changed };
+};
+
+// Collects brace-less @layer order statements before the first layer block,
+// preserving any enclosing conditional wrapper so nested statements keep their
+// condition instead of being hoisted unconditionally.
+const scanLayerOrder = (
+  css: string,
+  wrappers: string[],
+  statements: string[],
+  state: { blocksSeen: boolean },
+): void => {
+  if (state.blocksSeen) return;
+  for (const rule of parseRules(css)) {
+    if (state.blocksSeen) return;
+    const t = rule.trim();
+    if (t === "") continue;
+    if (/^@layer\b/i.test(t)) {
+      if (t.includes("{")) {
+        state.blocksSeen = true;
+        return;
+      }
+      const wrapped = wrappers.reduceRight((acc, prelude) => `${prelude} { ${acc} }`, t);
+      if (!statements.includes(wrapped)) statements.push(wrapped);
+      continue;
+    }
+    const at = GROUP_AT_RULE.exec(t);
+    if (at && t.endsWith("}")) {
+      const prelude = (at[1] ?? "").trim();
+      const close = t.lastIndexOf("}");
+      scanLayerOrder(t.slice(at[0].length, close), [...wrappers, prelude], statements, state);
+    }
+  }
+};
+
+const isStylesheetLink = (el: HtmlElementInfo): boolean => {
+  if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "link") return false;
+  const rel = (attrOf(el, "rel") ?? "").toLowerCase().trim();
+  return rel.split(/\s+/).includes("stylesheet");
+};
+
+const isStyleElement = (el: HtmlElementInfo): boolean => el.lowerName === "style";
+
+export interface PinnedHeadStyle {
+  start: number; // offset within the scanned head markup
+  tag: string;
+}
+
+// A stylesheet link that stays in emitted head (remote/absolute, media-
+// constrained, or disabled) rather than folding into the aggregate stylesheet.
+// After inlineLocalStyles has run, every remaining <link rel=stylesheet> in
+// head is a kept link (folded local links became <style data-folded>), so
+// keptLinksAreBarriers makes even plain local links barriers.
+const isCascadeBarrierLink = (el: HtmlElementInfo): boolean => {
+  if (!isLocalRef(attrOf(el, "href") ?? "")) return true;
+  const media = (attrOf(el, "media") ?? "").trim();
+  return (media !== "" && media.toLowerCase() !== "all") || hasAttr(el, "disabled");
+};
+
+// Inline <style> blocks that sit before a later cascade-barrier stylesheet
+// <link> must stay in the document head: moving their rules to site.css (which
+// loads after every kept link) would invert the cascade.
+export const pinnedHeadStyles = (headHtml: string, keptLinksAreBarriers = false): PinnedHeadStyle[] => {
+  const elements = scanHeadElements(headHtml);
+  const links = elements.filter(
+    (el) => isStylesheetLink(el) && (keptLinksAreBarriers || isCascadeBarrierLink(el)),
+  );
+  if (links.length === 0) return [];
+  const lastLink = Math.max(...links.map((el) => el.start));
+  const pinned: PinnedHeadStyle[] = [];
+  for (const el of elements) {
+    if (el.namespace !== HTML_NAMESPACE || !isStyleElement(el)) continue;
+    if (el.start >= lastLink) break;
+    pinned.push({ start: el.start, tag: el.tag });
+  }
+  return pinned;
+};
+
+export function splitStyles(
+  html: string,
+  classNames: string[] = autoSectionClasses(html),
+  keptLinksAreBarriers = false,
+): SplitStyles {
   const tokens: string[] = [];
   const imports: string[] = [];
   const hoisted: string[] = [];
   const shared: string[] = [];
   const buckets = new Map<string, string[]>();
   const siteRules: string[] = [];
+  const layerStatements: string[] = [];
+  const styleWarnings: string[] = [];
+  let layerBlocksSeen = false;
+  let priorRulesEmitted = false;
+  const elements = scanHtmlElements(html, { mode: "document" });
+  const headLinkStarts = elements
+    .filter((el) => el.inHead && isStylesheetLink(el) && (keptLinksAreBarriers || isCascadeBarrierLink(el)))
+    .map((el) => el.start);
+  const lastHeadLink = headLinkStarts.length ? Math.max(...headLinkStarts) : -1;
+  const pinnedHeadStyleStarts = new Set(
+    elements
+      .filter((el) => el.inHead && el.namespace === HTML_NAMESPACE && isStyleElement(el) && lastHeadLink !== -1 && el.start < lastHeadLink)
+      .map((el) => el.start),
+  );
 
   const addRule = (wrapped: string, selector: string) => {
-    siteRules.push(wrapped);
     const owner = classNames.find((cls) => cls !== "" && mentions(selector, cls));
     if (owner) {
       const bucket = buckets.get(owner) ?? [];
@@ -494,48 +914,77 @@ export function splitStyles(html: string, classNames: string[] = autoSectionClas
     }
   };
 
-  for (const m of html.matchAll(/<style\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/style\s*>/gi)) {
-    const open = `<style${m[1] ?? ""}>`;
-    const media = styleMediaCondition(open);
-    let css = stripCssComments(m[2] ?? "");
-    // All :root rules move to tokens.css in source order; a media-tagged one
-    // keeps its @media wrapper so it cannot override a later unconditional
-    // :root rule by loading out of order.
-    const roots = [...css.matchAll(rootRe)].map((root) => root[0].trim());
-    if (roots.length > 0) {
-      tokens.push(...roots.map((root) => (media !== "" ? `@media ${media} { ${root} }` : root)));
-      css = css.replace(rootRe, "");
+  const styleElements = elements.filter(
+    (el) =>
+      isStyleElement(el) &&
+      (el.namespace === HTML_NAMESPACE || el.node.childNodes.every((child) => !("tagName" in child))),
+  );
+  for (const el of styleElements) {
+    // Pinned head styles are emitted in place (preserving cascade against a
+    // later kept <link>), so they do not enter the aggregate stylesheet.
+    if (pinnedHeadStyleStarts.has(el.start)) continue;
+    const rawMedia = (attrOf(el, "media") ?? "").trim();
+    const media =
+      rawMedia === "" || rawMedia.toLowerCase() === "all"
+        ? ""
+        : STYLE_MEDIA_ATTR.test(rawMedia) && mediaQueryBalanced(rawMedia)
+          ? rawMedia
+          : "";
+    let css = stripCssComments(el.body);
+    // Layer order statements that precede every layer block establish the
+    // cascade order for the extracted tokensCss API view too.
+    const layerState: { blocksSeen: boolean } = { blocksSeen: layerBlocksSeen };
+    scanLayerOrder(css, [], layerStatements, layerState);
+    layerBlocksSeen = layerState.blocksSeen;
+    const firstBrace = firstBraceOutsideStrings(css);
+    const foundImports = findCssImports(css);
+    for (const imp of foundImports) {
+      // site.css puts every @import before every rule, so an import in a block
+      // that follows earlier rules is hoisted across them too.
+      if ((firstBrace !== -1 && imp.start > firstBrace) || priorRulesEmitted) hoisted.push(imp.raw);
+      if (media !== "") {
+        const appended = appendImportMedia(imp.raw, media);
+        imports.push(appended.css);
+        if (appended.warning !== "") styleWarnings.push(sanitizeWarning(appended.warning));
+      } else {
+        imports.push(imp.raw);
+      }
     }
-    const firstBrace = css.indexOf("{");
-    css = css.replace(CSS_IMPORT_AT, (raw: string, offset: number) => {
-      if (firstBrace !== -1 && offset > firstBrace) hoisted.push(raw);
-      imports.push(media !== "" ? appendImportMedia(raw, media) : raw);
-      return "";
-    });
-    for (const rule of parseRules(css)) {
+    const sourceOrder = removeCssSpans(css, foundImports);
+    const sourceRules = parseRules(sourceOrder);
+    if (sourceRules.length > 0) priorRulesEmitted = true;
+    // Extracted :root rules remain an API view (tokensCss) only; emitted CSS
+    // keeps every rule in original source order in one stylesheet so equal-
+    // specificity selectors, @layer order statements and anonymous @layer
+    // blocks cannot be split or reordered across separate stylesheets.
+    const extraction = extractRootRules(sourceOrder, media !== "" ? [`@media ${media}`] : [], tokens);
+    const wrapMedia = (rule: string) => {
       const trimmed = rule.trim();
-      // Pre-existing conditional at-rules (and anonymous @layer) stay one
-      // unit in shared CSS, preserving the legacy bucket/order contract.
-      const wrapped = media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
-      addRule(wrapped, ruleSelector(trimmed));
+      return media === "" ? trimmed : `@media ${media} { ${trimmed} }`;
+    };
+    for (const rule of sourceRules) siteRules.push(wrapMedia(rule));
+    for (const rule of parseRules(extraction.css)) {
+      const trimmed = rule.trim();
+      addRule(wrapMedia(rule), ruleSelector(trimmed));
     }
   }
 
   const headLinks: string[] = [];
-  const { start: hStart, end: hEnd } = headBounds(html);
-  const headHtml = hEnd > hStart ? html.slice(hStart, hEnd) : "";
-  for (const m of headHtml.matchAll(/<link\s[^>]*rel\s*=\s*["']?stylesheet["']?[^>]*>/gi)) {
-    if (!headLinks.includes(m[0])) headLinks.push(m[0]);
+  for (const el of elements) {
+    if (el.inHead && isStylesheetLink(el) && !headLinks.includes(el.tag)) headLinks.push(el.tag);
   }
   const perSection = new Map<string, string>();
   for (const [cls, bucket] of buckets) perSection.set(cls, bucket.join("\n"));
+  const tokenParts =
+    tokens.some(containsLayerAtRule) && layerStatements.length > 0 ? [...layerStatements, ...tokens] : tokens;
   return {
-    tokensCss: tokens.join("\n"),
+    tokensCss: tokenParts.join("\n"),
     headLinks,
     perSection,
     sharedCss: [...imports, shared.join("\n")].filter(Boolean).join("\n"),
     siteCss: [...imports, ...siteRules].filter(Boolean).join("\n").trim(),
     hoistedImports: hoisted,
+    warnings: styleWarnings,
   };
 }
 
@@ -601,16 +1050,18 @@ export const isLocalRef = (ref: string): boolean =>
 // scripts after the body opener are never misclassified as head scripts; with
 // neither marker nothing is confidently head.
 export const headBounds = (html: string): { start: number; end: number } => {
-  // Same parser as the document tags: a `<head>`/`</head>` inside a script,
-  // template or raw-text body is text, not document structure.
-  const open = documentTagSpan(html, "head");
-  const start = open ? open.end : 0;
-  const close = closeTagAt(html, "head", start);
-  if (close !== -1) return { start, end: close };
-  // No </head>: the head ends where the real body starts (document walk, so an
-  // attribute carrying "<body>" does not end it early).
-  const body = documentTagSpan(html, "body");
-  return { start, end: body ? body.start : start };
+  // parse5's tokenizer sees the real document head/body tokens, so a
+  // `<head>`/`</head>` inside a script/style/template raw body is never structure.
+  const tags = scanDocumentTags(html);
+  const headStart = tags.headStart;
+  const headEnd = tags.headEnd;
+  const bodyStart = tags.bodyStart;
+  if (!headStart) {
+    return { start: 0, end: headEnd ? headEnd.start : bodyStart ? bodyStart.start : 0 };
+  }
+  if (headEnd) return { start: headStart.end, end: headEnd.start };
+  // No </head>: the head ends where the real body starts.
+  return { start: headStart.end, end: bodyStart ? bodyStart.start : headStart.end };
 };
 
 export function extractScripts(html: string): ExtractedScripts {
@@ -619,12 +1070,11 @@ export function extractScripts(html: string): ExtractedScripts {
   const inline: string[] = [];
   const inlineBlocks: Array<{ js: string; head: boolean }> = [];
   const bodyScripts: BodyScript[] = [];
-  const { start: hStart, end: hEnd } = headBounds(html);
-  for (const m of html.matchAll(SCRIPT_RE)) {
-    const tag = (m[1] ?? "") + (m[2] ?? "") + (m[3] ?? "");
-    const at = m.index ?? 0;
-    const head = at >= hStart && at < hEnd;
-    const src = attr(m[1] ?? "", "src");
+  for (const el of scanHtmlElements(html, { mode: "document" })) {
+    if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
+    const tag = el.tag;
+    const head = el.inHead;
+    const src = attrOf(el, "src") ?? "";
     if (src !== "") {
       const local = isLocalRef(src);
       externals.push({ tag, src, local, head });
@@ -632,9 +1082,13 @@ export function extractScripts(html: string): ExtractedScripts {
       if (CDN_SRC.test(src)) cdns.push(tag);
       continue;
     }
+    const type = attrOf(el, "type") ?? "";
     // importmap/ld+json modules are data, not page JS
-    if (!JS_TYPES.has(attr(m[1] ?? "", "type").toLowerCase().trim())) continue;
-    const js = (m[2] ?? "").trim();
+    if (!JS_SCRIPT_TYPES.has(type.toLowerCase().trim())) {
+      if (!head) bodyScripts.push({ kind: "raw", tag, open: el.open, body: el.body });
+      continue;
+    }
+    const js = el.body.trim();
     inline.push(js);
     inlineBlocks.push({ js, head });
     if (!head) bodyScripts.push({ kind: "inline", js });
@@ -655,38 +1109,186 @@ export function extractScripts(html: string): ExtractedScripts {
 // Head scripts and stylesheet links in source order. Emitters used to regroup
 // externals/styles/inline, which reordered a bootstrap inline script that ran
 // before an external dependency in the source.
-export const collectHeadTags = (html: string): HeadTag[] => {
-  const { start, end } = headBounds(html);
-  if (end <= start) return [];
-  const head = html.slice(start, end);
+export const collectHeadTags = (html: string, keptLinksAreBarriers = false): HeadTag[] => {
+  const elements = scanHtmlElements(html, { mode: "document" }).filter(
+    (el) => el.inHead && el.namespace === HTML_NAMESPACE,
+  );
+  const linkStarts = elements
+    .filter((el) => isStylesheetLink(el) && (keptLinksAreBarriers || isCascadeBarrierLink(el)))
+    .map((el) => el.start);
+  const lastLink = linkStarts.length ? Math.max(...linkStarts) : -1;
+  const pinned = new Set(
+    elements.filter((el) => isStyleElement(el) && lastLink !== -1 && el.start < lastLink).map((el) => el.start),
+  );
   const tags: HeadTag[] = [];
-  for (const m of head.matchAll(/<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>/gi)) {
-    const tag = m[0];
-    if (/^<link/i.test(tag)) {
-      if (/rel\s*=\s*["']?stylesheet/i.test(tag)) tags.push({ kind: "style", tag });
+  for (const el of elements) {
+    const tag = el.tag;
+    if (isStyleElement(el)) {
+      if (pinned.has(el.start)) tags.push({ kind: "styleBlock", tag });
       continue;
     }
-    const open = /^<script\b[^>]*>/i.exec(tag)?.[0] ?? "";
-    if (attr(open, "src") !== "") {
-      tags.push({ kind: "external", tag });
+    if (isStylesheetLink(el)) {
+      tags.push({ kind: "style", tag });
       continue;
     }
-    if (!JS_TYPES.has(attr(open, "type").toLowerCase().trim())) continue;
-    const js = /^<script\b[^>]*>([\s\S]*?)<\/script\s*>$/i.exec(tag)?.[1]?.trim() ?? "";
-    tags.push({ kind: "inline", js });
+    if (el.lowerName !== "script") continue;
+    if ((attrOf(el, "src") ?? "") !== "") {
+      tags.push({ kind: "external", tag, src: attrOf(el, "src") ?? "" });
+      continue;
+    }
+    const type = attrOf(el, "type") ?? "";
+    if (!JS_SCRIPT_TYPES.has(type.toLowerCase().trim())) {
+      tags.push({ kind: "raw", tag, open: el.open, body: el.body });
+      continue;
+    }
+    tags.push({ kind: "inline", js: el.body.trim() });
   }
   return tags;
 };
 
-// Local refs in markup (asset-ish tags + url()) in document order. Remote
-// URLs, root-absolute paths and refs containing ".." never enter the list, so
-// copies can never climb out of the output dir.
-const ASSET_REF_RE =
-  /<(?:link|script|img|image|source|video|audio|track|a)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>|url\(\s*["']?([^)"'\s]+)["']?\s*\)/gi;
+// Source-set attribute candidate URLs (`srcset`/`imagesrcset`), with positions
+// so a rewrite can keep descriptors and separators byte-identical. A data URL
+// may contain commas; ordinary URLs end at whitespace or a comma.
+export interface SrcsetUrlRef {
+  url: string;
+  start: number;
+  end: number;
+}
 
-// Social cards are the only meta values that are assets; keys are allowlisted.
-const META_IMAGE_RE =
-  /<meta\b[^>]*\b(?:property|name)\s*=\s*["'](?:og:image(?::url)?|twitter:image(?::src)?)["'][^>]*>/gi;
+const parseSrcsetUrls = (value: string): SrcsetUrlRef[] => {
+  const urls: SrcsetUrlRef[] = [];
+  const n = value.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && /[\s,]/.test(value[i] ?? "")) i += 1;
+    if (i >= n) break;
+    const start = i;
+    const isData = /^data:/i.test(value.slice(i, i + 5));
+    while (i < n && !/\s/.test(value[i] ?? "") && (isData || value[i] !== ",")) i += 1;
+    if (i === start) {
+      i += 1;
+      continue;
+    }
+    const url = value.slice(start, i);
+    urls.push({ url, start, end: i });
+    // Skip the descriptor (resolution/type/etc.) up to the next top-level comma.
+    let depth = 0;
+    let quote = "";
+    while (i < n) {
+      const ch = value[i] ?? "";
+      if (quote !== "") {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = "";
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")" && depth > 0) depth -= 1;
+      else if (ch === "," && depth === 0) {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+  }
+  return urls;
+};
+
+export const rewriteSrcsetUrls = (value: string, rewrite: (url: string) => string): string => {
+  let out = "";
+  let last = 0;
+  for (const candidate of parseSrcsetUrls(value)) {
+    const next = rewrite(candidate.url);
+    if (next === candidate.url) continue;
+    out += value.slice(last, candidate.start) + next;
+    last = candidate.end;
+  }
+  return last === 0 ? value : out + value.slice(last);
+};
+
+// Bare string candidates inside CSS image-set()/-webkit-image-set(). url()
+// candidates are handled by the existing url() scanners; only top-level quoted
+// candidates are returned (type("image/...") descriptors are never paths).
+interface CssImageSetString {
+  start: number;
+  end: number;
+  ref: string;
+}
+
+const cssImageSetStrings = (css: string): CssImageSetString[] => {
+  const out: CssImageSetString[] = [];
+  const re = /(?:-webkit-)?image-set\s*\(/gi;
+  for (let m = re.exec(css); m; m = re.exec(css)) {
+    const open = re.lastIndex;
+    let depth = 1;
+    let quote = "";
+    let i = open;
+    for (; i < css.length; i++) {
+      const ch = css[i] ?? "";
+      if (quote !== "") {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) break;
+    const close = i;
+    const segments: Array<[number, number]> = [];
+    let segStart = open;
+    let nested = 0;
+    let segQuote = "";
+    for (let k = open; k <= close; k++) {
+      const ch = k === close ? "," : (css[k] ?? "");
+      if (segQuote !== "") {
+        if (ch === "\\") k += 1;
+        else if (ch === segQuote) segQuote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") segQuote = ch;
+      else if (ch === "(") nested += 1;
+      else if (ch === ")" && nested > 0) nested -= 1;
+      else if (ch === "," && nested === 0) {
+        segments.push([segStart, k]);
+        segStart = k + 1;
+      }
+    }
+    for (const [s, e] of segments) {
+      let p = s;
+      while (p < e && /\s/.test(css[p] ?? "")) p += 1;
+      const q = css[p];
+      if (q !== '"' && q !== "'") continue;
+      let j = p + 1;
+      let ref = "";
+      while (j < e && css[j] !== q) {
+        if (css[j] === "\\" && j + 1 < e) {
+          ref += (css[j] ?? "") + (css[j + 1] ?? "");
+          j += 2;
+        } else {
+          ref += css[j] ?? "";
+          j += 1;
+        }
+      }
+      if (j >= e) continue;
+      out.push({ start: p + 1, end: j, ref });
+    }
+    re.lastIndex = close + 1;
+  }
+  return out;
+};
+
+// Local refs in markup (asset-ish tags' src/href/srcset/poster + CSS url() and
+// image-set() strings) in document order. Remote URLs, root-absolute paths and
+// refs containing ".." never enter the list, so copies can never climb out.
+const ASSET_TAG_NAMES = new Set(["link", "script", "img", "image", "source", "video", "audio", "track", "a"]);
+const ASSET_TAG_RE = /<(?:link|script|img|image|source|video|audio|track|a|meta)\b/gi;
+const META_IMAGE_KEY = /^(?:og:image(?::url)?|twitter:image(?::src)?)$/i;
 
 const ASSET_EXT =
   /\.(?:css|js|mjs|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|m4a|jpg|jpeg|png|webp|avif|gif|svg|pdf|json)$/i;
@@ -699,23 +1301,60 @@ const ASSET_ROOT = /^(?:\.{1,2}\/|(?:assets|static|public|vendor|fonts|images|im
 const CSS_URL_RE = /url\(\s*["']?([^)"'\s]+)["']?\s*\)/g;
 const JS_STRING_RE = /["'`]([^"'`\s]+)["'`]/g;
 
-const isAssetRef = (ref: string): boolean =>
-  ASSET_EXT.test(ref) || ref.replace(/^\.\//, "").startsWith("assets/");
+// Query/hash tails are runtime-only: filesystem lookup and extension checks
+// use the path portion while labels/runtime URLs keep the original ref.
+const refPathPart = (ref: string): string => ref.split(/[?#]/)[0] ?? "";
+
+const isAssetRef = (ref: string): boolean => {
+  const path = refPathPart(ref);
+  return ASSET_EXT.test(path) || path.replace(/^\.\//, "").startsWith("assets/");
+};
 
 const collectAssetRefs = (html: string): string[] => {
   const seen = new Set<string>();
   const refs: string[] = [];
   const push = (ref: string | undefined): void => {
-    if (!ref || ref.includes("..") || !isLocalRef(ref) || !isAssetRef(ref)) return;
+    if (!ref) return;
+    const path = refPathPart(ref);
+    if (!path || path.includes("..") || !isLocalRef(path) || !isAssetRef(ref)) return;
     const key = ref.replace(/^\.\//, "");
     if (seen.has(key)) return;
     seen.add(key);
     refs.push(ref);
   };
-  for (const m of html.matchAll(ASSET_REF_RE)) push(m[1] ?? m[2]);
-  // Social-card tags carry their URL in content=, not src/href. Allowlist the
-  // keys so a description mentioning "assets/x.png" is never copied.
-  for (const m of html.matchAll(META_IMAGE_RE)) push(attr(m[0], "content"));
+  const events: Array<{ at: number; order: number; ref: string }> = [];
+  let order = 0;
+  const add = (at: number, ref: string | undefined) => {
+    if (ref) events.push({ at, order: order++, ref });
+  };
+  for (const m of html.matchAll(ASSET_TAG_RE)) {
+    const at = m.index ?? 0;
+    const gt = tagEnd(html, at);
+    if (gt === -1) continue;
+    const tagText = html.slice(at, gt + 1);
+    const tag = /^<([a-zA-Z][^\s/>]*)/.exec(tagText)?.[1]?.toLowerCase() ?? "";
+    const attrs = scanTagAttrs(tagText);
+    if (tag === "meta") {
+      // Social cards are the only meta values that are assets; keys are allowlisted.
+      if (META_IMAGE_KEY.test(attrs.find(([name]) => name === "property" || name === "name")?.[1] ?? "")) {
+        add(at, attrs.find(([name]) => name === "content")?.[1]);
+      }
+      continue;
+    }
+    for (const [name, value] of attrs) {
+      if ((name === "src" || name === "href") && ASSET_TAG_NAMES.has(tag)) add(at, value);
+      else if (name === "srcset" && (tag === "img" || tag === "source")) {
+        for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
+      } else if (name === "poster" && tag === "video") add(at, value);
+      else if (name === "imagesrcset" && tag === "link") {
+        for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
+      }
+    }
+  }
+  for (const m of html.matchAll(CSS_URL_RE)) add(m.index ?? 0, m[1]);
+  for (const s of cssImageSetStrings(html)) add(s.start, s.ref);
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  for (const ev of events) push(ev.ref);
   return refs;
 };
 
@@ -723,7 +1362,7 @@ const collectAssetRefs = (html: string): string[] => {
 // a file extension are followed; `..` and extensionless path-like refs are
 // returned as rejected so the caller can surface them instead of 404ing.
 // In JS, a bare `"cover.jpg"` is usually a runtime label, so require a path
-// separator there (css url() refs stay unrestricted).
+// separator there (css url()/image-set() refs stay unrestricted).
 interface TextAssetRefs {
   refs: string[];
   rejected: string[];
@@ -732,20 +1371,44 @@ interface TextAssetRefs {
 export const collectTextAssetRefs = (text: string, js: boolean): TextAssetRefs => {
   const refs: string[] = [];
   const rejected: string[] = [];
-  for (const m of text.matchAll(js ? JS_STRING_RE : CSS_URL_RE)) {
-    const ref = m[1];
-    if (!ref || !isLocalRef(ref)) continue;
-    if (/^%23/i.test(ref)) continue; // url(%23id) nested inside a css data URI
-    if (/[<>{}()\s]/.test(ref)) continue; // markup/template fragments are not paths
-    if (js && !ref.includes("/")) continue;
-    if (ref.includes("..") || !ASSET_EXT.test(ref)) {
+  const consider = (ref: string | undefined): void => {
+    if (!ref) return;
+    const path = refPathPart(ref);
+    if (!path || !isLocalRef(path)) return;
+    if (/^%23/i.test(ref)) return; // url(%23id) nested inside a css data URI
+    if (/[<>{}()\s]/.test(ref)) return; // markup/template fragments are not paths
+    if (js && !path.includes("/")) return;
+    if (path.includes("..") || !ASSET_EXT.test(path)) {
       // css url() is always a dependency; in JS only path-like strings warn,
       // so labels like "Europe/Warsaw" stay silent.
-      if (!js || ref.includes("..") || ASSET_ROOT.test(ref)) rejected.push(ref);
-      continue;
+      if (!js || path.includes("..") || ASSET_ROOT.test(ref)) rejected.push(ref);
+      return;
     }
     refs.push(ref);
+  };
+  if (js) {
+    for (const m of text.matchAll(JS_STRING_RE)) consider(m[1]);
+    // Quoted JS strings that contain spaces may still carry a srcset list or a
+    // CSS image-set()/url() fragment; scan those for path-like asset refs.
+    for (const m of text.matchAll(/"([^"\r\n]*\s[^"\r\n]*)"|'([^'\r\n]*\s[^'\r\n]*)'|`([^`\r\n]*\s[^`\r\n]*)`/g)) {
+      const value = m[1] ?? m[2] ?? m[3] ?? "";
+      if (value.includes("image-set")) {
+        for (const s of cssImageSetStrings(value)) consider(s.ref);
+        for (const u of value.matchAll(CSS_URL_RE)) consider(u[1]);
+      } else if (value.includes("url(")) {
+        for (const u of value.matchAll(CSS_URL_RE)) consider(u[1]);
+      } else {
+        for (const c of parseSrcsetUrls(value)) consider(c.url);
+      }
+    }
+    return { refs, rejected };
   }
+  const events: Array<{ at: number; order: number; ref: string }> = [];
+  let order = 0;
+  for (const m of text.matchAll(CSS_URL_RE)) events.push({ at: m.index ?? 0, order: order++, ref: m[1] ?? "" });
+  for (const s of cssImageSetStrings(text)) events.push({ at: s.start, order: order++, ref: s.ref });
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  for (const ev of events) consider(ev.ref);
   return { refs, rejected };
 };
 
@@ -753,10 +1416,11 @@ export const collectTextAssetRefs = (text: string, js: boolean): TextAssetRefs =
 export const collectInlineScriptAssetRefs = (html: string): TextAssetRefs => {
   const refs: string[] = [];
   const rejected: string[] = [];
-  for (const m of html.matchAll(SCRIPT_RE)) {
-    if (attr(m[1] ?? "", "src") !== "") continue;
-    if (!JS_TYPES.has(attr(m[1] ?? "", "type").toLowerCase().trim())) continue;
-    const found = collectTextAssetRefs(m[2] ?? "", true);
+  for (const el of scanHtmlElements(html, { mode: "document" })) {
+    if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
+    if ((attrOf(el, "src") ?? "") !== "") continue;
+    if (!JS_SCRIPT_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim())) continue;
+    const found = collectTextAssetRefs(el.body, true);
     refs.push(...found.refs);
     rejected.push(...found.rejected);
   }
@@ -848,11 +1512,14 @@ export async function copyAssets(html: string, srcDir: string, outDir: string, o
   const inlineRefs = collectInlineScriptAssetRefs(html);
   inlineRefs.rejected.forEach(addMissing);
   const seed = [...collectAssetRefs(html), ...inlineRefs.refs];
-  const jobs = seed.map((ref) => ({
-    from: resolve(srcRoot, ref),
-    to: join(root, ref.replace(/^\.\//, "")),
-    label: ref,
-  }));
+  const jobs = seed.map((ref) => {
+    const path = refPathPart(ref);
+    return {
+      from: resolve(srcRoot, path),
+      to: join(root, path.replace(/^\.\//, "")),
+      label: ref,
+    };
+  });
   while (jobs.length > 0) {
     const job = jobs.shift()!;
     const dest = await containedOutput(outRootReal, job.to);
@@ -891,9 +1558,10 @@ export async function copyAssets(html: string, srcDir: string, outDir: string, o
       const found = collectTextAssetRefs(text, JS_TEXT_ASSET.test(from));
       found.rejected.forEach(addMissing);
       for (const ref of found.refs) {
+        const path = refPathPart(ref);
         jobs.push({
-          from: resolve(dirname(logicalFrom), ref),
-          to: join(dirname(job.to), ref.replace(/^\.\//, "")),
+          from: resolve(dirname(logicalFrom), path),
+          to: join(dirname(job.to), path.replace(/^\.\//, "")),
           label: ref,
         });
       }
@@ -912,59 +1580,127 @@ const bodyInner = (html: string): string => {
 // All JS in document order, including scripts that sat inside a section. The
 // rehost loader runs this exact sequence; inline bodies keep their slots.
 const collectScriptEntries = (html: string): Array<LoaderScript & { head: boolean }> => {
-  const { start: hStart, end: hEnd } = headBounds(html);
   const scripts: Array<LoaderScript & { head: boolean }> = [];
-  for (const m of html.matchAll(SCRIPT_RE)) {
-    const open = m[1] ?? "";
-    const at = m.index ?? 0;
-    const head = at >= hStart && at < hEnd;
-    const src = attr(open, "src");
+  for (const el of scanHtmlElements(html, { mode: "document" })) {
+    if (el.namespace !== HTML_NAMESPACE || el.lowerName !== "script") continue;
+    const head = el.inHead;
+    const src = attrOf(el, "src") ?? "";
+    const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
     if (src !== "") {
       scripts.push({
         kind: "external",
         src,
         local: isLocalRef(src),
-        tag: (m[1] ?? "") + (m[2] ?? "") + (m[3] ?? ""),
-        type: attr(open, "type").toLowerCase().trim(),
+        tag: el.tag,
+        type,
         head,
       });
       continue;
     }
-    const type = attr(open, "type").toLowerCase().trim();
-    if (!JS_TYPES.has(type)) continue;
-    const js = (m[2] ?? "").trim();
+    if (!JS_SCRIPT_TYPES.has(type)) continue;
+    const js = el.body.trim();
     if (js !== "") {
-      const attrs = open.replace(/^<script\b/i, "").replace(/>$/, "").trim();
+      const attrs = el.open.replace(/^<script\b/i, "").replace(/\/?>$/i, "").trim();
       scripts.push({ kind: "inline", js, type, attrs, head });
     }
   }
   return scripts;
 };
 
-// Section components never carry script/style tags: JS goes to the one loader,
-// CSS to tokens/site. (A data script inside a section is lost here, matching
-// the generated-page law that sections are markup only.)
+const isDataScript = (el: HtmlElementInfo): boolean =>
+  el.lowerName === "script" && (attrOf(el, "src") ?? "") === "" && !JS_SCRIPT_TYPES.has((attrOf(el, "type") ?? "").toLowerCase().trim());
+
+// Section components never carry style tags or executable scripts: JS goes to
+// the one loader, CSS to tokens/site. Inline non-JS data scripts (JSON-LD,
+// importmap) are metadata and stay in their section markup.
 const stripSectionAssets = (html: string): string =>
-  html.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "").replace(SCRIPT_RE, "");
+  removeHtmlRanges(
+    html,
+    scanHtmlElements(html)
+      .filter((el) => isStyleElement(el) || (el.lowerName === "script" && !isDataScript(el)))
+      .map((el) => ({ start: el.start, end: el.end })),
+  );
 
 // The shell keeps non-JS data scripts (ld+json/importmap) because they are
 // document metadata; executable/page scripts all move to the loader.
 const stripShellAssets = (html: string): string =>
-  html
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
-    .replace(SCRIPT_RE, (full: string, open: string) => (attr(open, "src") !== "" || JS_TYPES.has(attr(open, "type").toLowerCase().trim()) ? "" : full));
+  removeHtmlRanges(
+    html,
+    scanHtmlElements(html, { mode: "document" })
+      .filter((el) => isStyleElement(el) || (el.lowerName === "script" && !isDataScript(el)))
+      .map((el) => ({ start: el.start, end: el.end })),
+  );
 
 // `--authored` keeps the page's third-party animation libraries (known
-// basenames on local/CDN paths, plus npm-CDN package segments) and head inline
-// boot scripts; other external scripts and body inline scripts are dropped.
+// basenames on local paths or allowlisted npm CDNs, plus npm-CDN package
+// segments) and head inline boot scripts; other external scripts and body
+// inline scripts are dropped. Scheme/local validation runs first so opaque
+// data:/blob:/javascript:, protocol-relative, and arbitrary attacker-host URLs
+// can never pass by naming their file gsap.min.js.
 // Basename covers gsap.min.js / three.module.js; the package form covers CDNs
 // whose file is generic (split-type@x/umd/index.min.js).
 const MOTION_LIB_NAME = "(?:gsap|scrolltrigger|lenis|split-?type|circletype|lottie|three)";
 const MOTION_LIB_BASENAME = new RegExp(`^${MOTION_LIB_NAME}(?:[.@_-][\\w.-]*)?\\.m?js$`, "i");
 const MOTION_LIB_PACKAGE = new RegExp(`(?:^|/)${MOTION_LIB_NAME}@[^/]+(?:/|$)`, "i");
+const MOTION_LIB_PACKAGE_NAME = new RegExp(`^${MOTION_LIB_NAME}(?:[.@_-][\\w.-]*)?$`, "i");
+const MOTION_CDN_HOSTS = new Set([
+  "cdn.jsdelivr.net",
+  "fastly.jsdelivr.net",
+  "gcore.jsdelivr.net",
+  "unpkg.com",
+  "cdnjs.cloudflare.com",
+  "esm.sh",
+  "cdn.skypack.dev",
+]);
+const motionPackageName = (segment: string): string => {
+  if (segment.startsWith("@") || segment.includes("..")) return "";
+  return (segment.split("@")[0] ?? "").toLowerCase();
+};
+const isMotionCdnPath = (host: string, pathname: string): boolean => {
+  const segs = pathname.split("/").filter((seg) => seg !== "");
+  if (host.endsWith("jsdelivr.net")) {
+    return segs[0] === "npm" && segs.length >= 2 && MOTION_LIB_PACKAGE_NAME.test(motionPackageName(segs[1] ?? ""));
+  }
+  if (host === "cdnjs.cloudflare.com") {
+    return segs[0] === "ajax" && segs[1] === "libs" && segs.length >= 3 && MOTION_LIB_PACKAGE_NAME.test(motionPackageName(segs[2] ?? ""));
+  }
+  return segs.length >= 1 && MOTION_LIB_PACKAGE_NAME.test(motionPackageName(segs[0] ?? ""));
+};
 
 export const isMotionLibraryScript = (src: string): boolean => {
-  const path = (src.split(/[?#]/)[0] ?? "").replace(/\\/g, "/");
+  // The raw tag attribute can carry HTML entities or C0 controls that the
+  // browser decodes before resolving `src`; decode and apply WHATWG URL
+  // preprocessing before any scheme/allowlist decision.
+  let decoded = "";
+  try {
+    decoded = decodeHTMLAttribute(String(src ?? ""));
+  } catch {
+    decoded = String(src ?? "");
+  }
+  const normalized = decoded
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+    .replace(/[\t\n\r]/g, "");
+  if (normalized === "") return false;
+  // Remaining C0 controls / DEL are never valid in a kept library URL and
+  // some URL parsers silently strip them, so reject instead of normalizing.
+  if (/[\u0000-\u001f\u007f]/.test(normalized)) return false;
+  let path: string;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+    let url: URL;
+    try {
+      url = new URL(normalized);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (url.username !== "" || url.password !== "" || url.port !== "") return false;
+    const host = url.hostname.toLowerCase();
+    if (!MOTION_CDN_HOSTS.has(host) || !isMotionCdnPath(host, url.pathname)) return false;
+    path = url.pathname;
+  } else {
+    path = (normalized.split(/[?#]/)[0] ?? "").replace(/\\/g, "/");
+    if (path.startsWith("//")) return false;
+  }
   const base = path.slice(path.lastIndexOf("/") + 1);
   return MOTION_LIB_BASENAME.test(base) || MOTION_LIB_PACKAGE.test(path);
 };
@@ -978,18 +1714,30 @@ export const keepAuthoredBodyScript = (
 export const keepAuthoredHeadScript = (entry: LoaderScript): boolean =>
   entry.kind === "inline" || keepAuthoredExternalScript(entry.src);
 
+// Parse5-decoded attrs captured on the HeadTag are authoritative; legacy/
+// hand-built tags without the field fail closed (empty). Never regex-scan raw
+// tags (a ` src=` inside an earlier attribute value would fool it).
+const headTagSrc = (tag: Extract<HeadTag, { kind: "external" }>): string =>
+  typeof tag.src === "string" ? tag.src : "";
+
 export const keepAuthoredHeadTag = (tag: HeadTag): boolean =>
-  tag.kind !== "external" || keepAuthoredExternalScript(attr(tag.tag, "src"));
+  tag.kind !== "external" || keepAuthoredExternalScript(headTagSrc(tag));
 
 export const stripExecutableScripts = (html: string): string =>
-  html.replace(SCRIPT_RE, (full: string, open: string) => {
-    const src = attr(open, "src");
-    if (src === "") {
-      // body inline JS is site logic; data scripts (ld+json/importmap) are metadata
-      return JS_TYPES.has(attr(open, "type").toLowerCase().trim()) ? "" : full;
-    }
-    return keepAuthoredExternalScript(src) ? full : "";
-  });
+  removeHtmlRanges(
+    html,
+    scanHtmlElements(html)
+      .filter((el) => {
+        if (el.lowerName !== "script") return false;
+        const src = attrOf(el, "src") ?? "";
+        if (src === "") {
+          // body inline JS is site logic; data scripts (ld+json/importmap) are metadata
+          return !isDataScript(el);
+        }
+        return !keepAuthoredExternalScript(src);
+      })
+      .map((el) => ({ start: el.start, end: el.end })),
+  );
 
 const HEAD_LOGIC = /gsap\.|ScrollTrigger|new\s+Lenis|addEventListener\(/;
 const MAX_SAFE_HEAD_INLINE = 2048;
@@ -1001,7 +1749,7 @@ export const authoredScriptWarnings = (split: Split): string[] => {
   const externals = split.rehost
     ? [...split.rehost.headScripts, ...split.rehost.scripts].flatMap((s) => (s.kind === "external" ? [s.src] : []))
     : [
-        ...split.headTags.flatMap((t) => (t.kind === "external" ? [attr(t.tag, "src")] : [])),
+        ...split.headTags.flatMap((t) => (t.kind === "external" ? [headTagSrc(t)] : [])),
         ...split.scripts.bodyScripts.flatMap((b) => (b.kind === "external" ? [b.src] : [])),
       ];
   const seen = new Set<string>();
@@ -1016,7 +1764,7 @@ export const authoredScriptWarnings = (split: Split): string[] => {
   if (headInline.some((js) => Buffer.byteLength(js, "utf8") > MAX_SAFE_HEAD_INLINE || HEAD_LOGIC.test(js))) {
     warnings.push("kept head inline script that may be site logic — verify");
   }
-  return warnings;
+  return warnings.map(sanitizeWarning);
 };
 
 interface RehostContainer {
@@ -1117,13 +1865,17 @@ export function splitRehost(html: string): RehostSplit | null {
   };
 }
 
-// Offset-safe body inner bounds for emitters that need the body only. The
-// opening tag comes from the document walk (attribute decoys cannot shift it).
+// Offset-safe body inner bounds for emitters that need the body only; parse5
+// gives the real document body start/end (raw bodies, comments and attribute
+// decoys cannot shift it).
 export const bodyBounds = (html: string): { start: number; end: number } => {
-  const open = documentTagSpan(html, "body");
-  if (!open) return { start: 0, end: html.length };
-  const close = closeTagAt(html, "body", open.end);
-  return { start: open.end, end: close === -1 ? html.length : close };
+  const tags = scanDocumentTags(html);
+  if (!tags.bodyStart) return { start: 0, end: html.length };
+  const end =
+    tags.bodyEnd && tags.bodyEnd.start >= tags.bodyStart.end
+      ? tags.bodyEnd.start
+      : html.length;
+  return { start: tags.bodyStart.end, end };
 };
 
 // Document-level attributes that survive conversion. The allowlist is the
@@ -1185,128 +1937,12 @@ const scanTagAttrs = (openTag: string): Array<[string, string]> => {
   return out;
 };
 
-// Opening <html>/<body> tag, found by a sequential quote-aware tag walk:
-// every tag is consumed as a whole (tagEnd honours quoted attribute values), so
-// markup inside `data-x="…<body …>…"`, `<meta content="The <body> element">` or
-// any other attribute can never be mistaken for a document tag. Comments,
-// raw-text bodies (script/style/title/textarea/…) and opaque bodies
-// (noscript/template) are skipped whole. `plaintext` swallows the rest of the
-// document, so a document that starts one has no readable document tags.
-const RAW_TEXT_TAGS = new Set(["iframe", "noembed", "noframes", "plaintext", "script", "style", "textarea", "title", "xmp"]);
-const OPAQUE_BODY_TAGS = new Set(["noscript", "template"]);
-
-interface TagSpan {
-  name: string;
-  start: number; // index of "<"
-  end: number; // just past ">"
-  closing: boolean;
-}
-
-const tagSpanAt = (html: string, at: number): TagSpan | null => {
-  const gt = tagEnd(html, at);
-  if (gt === -1) return null;
-  const closing = html[at + 1] === "/";
-  const nameStart = closing ? at + 2 : at + 1;
-  const m = /^[a-zA-Z][^\s/>]*/.exec(html.slice(nameStart, nameStart + 80));
-  if (!m) return null;
-  return { name: m[0].toLowerCase(), start: at, end: gt + 1, closing };
-};
-
-// Elements whose start tag never nests: a duplicate `<body>`/`<head>` in body
-// text is ignored by browsers (the tag is dropped or treated as attributes), so
-// depth-counting it would push the body past its real end.
-const NON_NESTING_TAGS = new Set(["body", "head"]);
-
-// Index of the "<" that opens the close tag for `name`, or -1. Raw-text
-// elements end at their first close tag (their body is never parsed as tags);
-// other elements are depth-counted, skipping comments as they go.
-const closeTagAt = (html: string, name: string, from: number): number => {
-  if (RAW_TEXT_TAGS.has(name)) {
-    const re = new RegExp(`</${name}\\s*>`, "gi");
-    re.lastIndex = from;
-    const m = re.exec(html);
-    return m ? m.index : -1;
-  }
-  let depth = 0;
-  let i = from;
-  while (i < html.length) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) return -1;
-    if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      if (end === -1) return -1;
-      i = end + 3;
-      continue;
-    }
-    const span = tagSpanAt(html, lt);
-    if (!span) {
-      i = lt + 1;
-      continue;
-    }
-    if (span.name === name) {
-      if (span.closing) {
-        if (depth === 0) return span.start;
-        depth -= 1;
-      } else if (!NON_NESTING_TAGS.has(name)) {
-        depth += 1;
-      }
-    } else if (!span.closing && (RAW_TEXT_TAGS.has(span.name) || OPAQUE_BODY_TAGS.has(span.name))) {
-      // A "close" inside a script/style/template body is text, not a close tag.
-      const skip = closeTagAt(html, span.name, span.end);
-      if (skip === -1) return -1;
-      const gt = tagEnd(html, skip);
-      if (gt === -1) return -1;
-      i = gt + 1;
-      continue;
-    }
-    i = span.end;
-  }
-  return -1;
-};
-
-const documentTagSpan = (html: string, tag: string): TagSpan | null => {
-  let i = 0;
-  while (i < html.length) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) return null;
-    if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      if (end === -1) return null;
-      i = end + 3;
-      continue;
-    }
-    const lead = html[lt + 1] ?? "";
-    if (lead === "!" || lead === "?") {
-      const end = tagEnd(html, lt);
-      if (end === -1) return null;
-      i = end + 1;
-      continue;
-    }
-    const span = tagSpanAt(html, lt);
-    if (!span) {
-      i = lt + 1;
-      continue;
-    }
-    if (!span.closing) {
-      if (span.name === tag) return span;
-      if (span.name === "plaintext") return null;
-      if (RAW_TEXT_TAGS.has(span.name) || OPAQUE_BODY_TAGS.has(span.name)) {
-        const close = closeTagAt(html, span.name, span.end);
-        if (close === -1) return null;
-        const gt = tagEnd(html, close);
-        if (gt === -1) return null;
-        i = gt + 1;
-        continue;
-      }
-    }
-    i = span.end;
-  }
-  return null;
-};
-
+// Opening <html>/<body> tag source, located by parse5's document tree so
+// comments, raw-text bodies, templates and attribute decoys never fake it.
 const documentOpenSource = (html: string, tag: "html" | "body"): string => {
-  const span = documentTagSpan(html, tag);
-  return span ? html.slice(span.start, span.end) : "";
+  const tags = scanDocumentTags(html);
+  const location = tag === "html" ? tags.htmlStart : tags.bodyStart;
+  return location ? html.slice(location.start, location.end) : "";
 };
 
 export function readDocumentAttrs(html: string): DocumentAttrs {
@@ -1363,19 +1999,27 @@ const residualBodyContent = (body: string, chosen: RebuildSection[]): string => 
     const at = rest.indexOf(s.text);
     if (at !== -1) rest = rest.slice(0, at) + rest.slice(at + s.text.length);
   }
-  return rest
+  return removeHtmlRanges(
+    rest,
+    scanHtmlElements(rest)
+      .filter((el) => el.lowerName === "script" || isStyleElement(el))
+      .map((el) => ({ start: el.start, end: el.end })),
+  )
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
     .trim();
 };
 
 export const FULL_BODY_WARNING =
   "body content outside recognised section roots; emitted as a single full-body block";
 
-export function splitBuild(html: string): Split {
+export function splitBuild(
+  html: string,
+  options: { keptLinksAreBarriers?: boolean } = {},
+): Split {
+  const keptLinksAreBarriers = options.keptLinksAreBarriers === true;
   const parsed = parseRebuildSections(html);
-  const body = bodyInner(html);
+  const bodyRange = bodyBounds(html);
+  const body = html.slice(bodyRange.start, bodyRange.end);
   const parsedRoots = parsed.sections ?? [];
   // Generic pages with a proven content container split natively before the
   // residual-content check: chrome outside main (skip links, dialogs) is shell,
@@ -1391,26 +2035,53 @@ export function splitBuild(html: string): Split {
   // Scripts inside a section root stay in that markup; only loose body
   // scripts are re-emitted at page level (dedupe law: never execute twice).
   // Rehost moves every script to the one loader, so no body tags remain here.
+  // Containment is by source range, not substring: identical loose scripts
+  // must not be mistaken for a section copy.
   const roots = sections.sections ?? [];
+  const sectionRanges = rehost
+    ? []
+    : fallback
+      ? [{ start: bodyRange.start, end: bodyRange.end }]
+      : roots.map((s) => {
+          const span = s as WalkedSection;
+          return { start: bodyRange.start + span.start, end: bodyRange.start + span.end };
+        });
+  const bodyScriptElements = scanHtmlElements(html, { mode: "document" }).filter(
+    (el) => el.namespace === HTML_NAMESPACE && el.lowerName === "script" && !el.inHead,
+  );
   scripts.bodyScripts = rehost
     ? []
-    : scripts.bodyScripts.filter((b) =>
-        b.kind === "external" ? !roots.some((s) => s.text.includes(b.tag)) : !roots.some((s) => s.text.includes(b.js)),
-      );
-  const styles = splitStyles(html, fallback ? [] : parsedRoots.map((s) => s.className));
+    : scripts.bodyScripts.filter((_, index) => {
+        const el = bodyScriptElements[index];
+        return !el || !sectionRanges.some((range) => el.start >= range.start && el.end <= range.end);
+      });
+  const styles = splitStyles(
+    html,
+    fallback ? [] : parsedRoots.map((s) => s.className),
+    keptLinksAreBarriers,
+  );
   const warnings = fallback ? [FULL_BODY_WARNING] : [];
   if (styles.hoistedImports.length > 0) {
-    warnings.push(`${styles.hoistedImports.length} late CSS @import rule(s) hoisted to the top of site.css`);
+    warnings.push(
+      sanitizeWarning(
+        `${styles.hoistedImports.length} late CSS @import rule(s) hoisted to the top of site.css: ${styles.hoistedImports
+          .map((raw) => raw.trim())
+          .join(" ")}`,
+      ),
+    );
   }
+  warnings.push(...(styles.warnings ?? []).map(sanitizeWarning));
   return {
     html,
     sections,
     styles,
     scripts,
-    headTags: collectHeadTags(html),
+    headTags: collectHeadTags(html, keptLinksAreBarriers),
     warnings,
     assetRefs: collectAssetRefs(html),
     rehost,
+    ...(fallback ? { fullBodyFallback: true } : {}),
+    ...(keptLinksAreBarriers ? { keptLinksAreBarriers: true } : {}),
   };
 }
 
@@ -1474,48 +2145,65 @@ const indent = (text: string, n: number): string =>
     .map((l) => (l ? " ".repeat(n) + l : l))
     .join("\n");
 
-// Resolves a css url() reference against the file's own directory so the
-// extracted stylesheet can live in src/styles/. `..` that would escape the
-// project root is left untouched (copyAssets already warns about it).
+// Resolves a css url() / image-set() string reference against the file's own
+// directory so the extracted stylesheet can live in src/styles/. `..` that
+// would escape the project root is left untouched (copyAssets already warns).
 const CSS_URL_ALL_RE = /url\(\s*(["']?)([^)"']+)\1\s*\)/g;
 
-const rebaseCssUrls = (css: string, fromDir: string, base: string): string =>
-  css.replace(CSS_URL_ALL_RE, (full: string, quote: string, ref: string) => {
-    const clean = ref.trim();
-    if (!isLocalRef(clean) || /[\s()]/.test(clean)) return full;
-    const cut = clean.search(/[?#]/);
-    const path = cut === -1 ? clean : clean.slice(0, cut);
-    const tail = cut === -1 ? "" : clean.slice(cut);
-    if (!ASSET_EXT.test(path)) return full;
-    const parts: string[] = [];
-    for (const part of `${fromDir}/${path}`.split("/")) {
-      if (part === "" || part === ".") continue;
-      if (part === "..") {
-        if (parts.length === 0) return full;
-        parts.pop();
-      } else {
-        parts.push(part);
-      }
+const rebaseRef = (clean: string, fromDir: string, base: string): string | null => {
+  if (!isLocalRef(clean) || /[\s()]/.test(clean)) return null;
+  const cut = clean.search(/[?#]/);
+  const path = cut === -1 ? clean : clean.slice(0, cut);
+  const tail = cut === -1 ? "" : clean.slice(cut);
+  if (!ASSET_EXT.test(path)) return null;
+  const parts: string[] = [];
+  for (const part of `${fromDir}/${path}`.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else {
+      parts.push(part);
     }
-    const resolved = parts.join("/");
-    return resolved === "" ? full : `url(${quote}${base}${resolved}${tail}${quote})`;
-  });
+  }
+  const resolved = parts.join("/");
+  return resolved === "" ? null : `${base}${resolved}${tail}`;
+};
 
-// css ships into src/styles/, so relative url()s re-base to the target root
-// (vite "../../", astro/next "/"); queried and bare forms are both covered.
+const rebaseCssUrls = (css: string, fromDir: string, base: string): string => {
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const m of css.matchAll(CSS_URL_ALL_RE)) {
+    const full = m[0];
+    const quote = m[1] ?? "";
+    const ref = m[2] ?? "";
+    const resolved = rebaseRef(ref.trim(), fromDir, base);
+    if (resolved === null) continue;
+    edits.push({ start: m.index ?? 0, end: (m.index ?? 0) + full.length, text: `url(${quote}${resolved}${quote})` });
+  }
+  for (const s of cssImageSetStrings(css)) {
+    const resolved = rebaseRef(s.ref.trim(), fromDir, base);
+    if (resolved === null) continue;
+    edits.push({ start: s.start, end: s.end, text: resolved });
+  }
+  if (edits.length === 0) return css;
+  edits.sort((a, b) => b.start - a.start);
+  let out = css;
+  for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  return out;
+};
+
+// css ships into src/styles/, so relative url()/image-set() refs re-base to the
+// target root (vite "../../", astro/next "/"); queried and bare forms covered.
 export const cssTo = (css: string, base: string, fromDir = ""): string => {
   const out = rebaseCssUrls(css, fromDir, base);
   return out.endsWith("\n") ? out : out + "\n";
 };
 
-// @import forms: string and url(), with an optional media condition.
-const CSS_IMPORT_ONE = /@import\s+(?:url\(\s*(["']?)([^)"']+)\1\s*\)|(["'])([^"']+)\3)\s*([^;]*);/gi;
-
 // Resolves a local css ref against a project-relative directory. Returns null
 // when it is remote/absolute or would climb out of the project root — the same
 // policy copyAssets applies.
 const resolveProjectRef = (fromDir: string, ref: string): string | null => {
-  if (!isLocalRef(ref) || ref.includes("\\")) return null;
+  if (!isLocalRef(ref) || refPathPart(ref).includes("\\")) return null;
   const cut = ref.search(/[?#]/);
   const path = cut === -1 ? ref : ref.slice(0, cut);
   const tail = cut === -1 ? "" : ref.slice(cut);
@@ -1535,25 +2223,6 @@ const resolveProjectRef = (fromDir: string, ref: string): string | null => {
 };
 
 const escapeStyleClose = (css: string): string => css.replace(/<\/style/gi, "<\\/style");
-
-// Reads `name(...)` with balanced parens so nested conditions
-// (`supports(not (display: grid))`) survive intact.
-const readCssFunction = (input: string, name: string): { inner: string; rest: string } | null => {
-  const start = new RegExp(`^${name}\\s*\\(`, "i").exec(input);
-  if (!start) return null;
-  let depth = 1;
-  let i = start[0].length;
-  for (; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) break;
-    }
-  }
-  if (depth !== 0) return null;
-  return { inner: input.slice(start[0].length, i), rest: input.slice(i + 1) };
-};
 
 const wrapCssImport = (child: string, condition: string): string => {
   let rest = condition.trim();
@@ -1576,8 +2245,16 @@ const wrapCssImport = (child: string, condition: string): string => {
 
 // Folds local @imports depth-first (max depth 3, cycle-guarded), rebases every
 // url() to the project root, and hoists late imports. Remote imports stay at
-// the top; missing/unsafe local imports are dropped with a warning.
-const foldCssText = async (
+// the top with a warning; missing/unsafe local imports are dropped with a
+// warning. A folded child's top-level remote imports inherit the enclosing
+// import condition in their @import prelude when representable; otherwise the
+// remote import is dropped with a warning (an @import is never nested in a
+// conditional block, where browsers would ignore it).
+interface FoldedCss {
+  imports: string[]; // top-level @import rules (remote, condition-merged)
+  body: string; // rules and conditional blocks, in source order
+}
+const foldCss = async (
   source: string,
   rel: string,
   abs: string,
@@ -1585,24 +2262,28 @@ const foldCssText = async (
   seen: Set<string>,
   warnings: string[],
   root: string,
-): Promise<string> => {
+): Promise<FoldedCss> => {
   const clean = stripCssComments(source);
-  const dir = dirname(rel);
-  const firstBrace = clean.indexOf("{");
-  const head: string[] = [];
-  for (const m of clean.matchAll(CSS_IMPORT_ONE)) {
-    const raw = m[0];
-    if (firstBrace !== -1 && (m.index ?? 0) > firstBrace) {
+  const dir = dirname(refPathPart(rel));
+  const firstBrace = firstBraceOutsideStrings(clean);
+  const imports = findCssImports(clean);
+  const outImports: string[] = [];
+  const foldedBlocks: string[] = [];
+  for (const imp of imports) {
+    const raw = imp.raw;
+    if (firstBrace !== -1 && imp.start > firstBrace) {
       warnings.push(`late CSS @import hoisted: ${raw.trim()} (from ${rel})`);
     }
-    const ref = m[2] ?? m[4] ?? "";
-    const condition = m[5] ?? "";
-    if (ref.includes("\\")) {
+    const ref = imp.ref;
+    const condition = imp.condition;
+    const refPath = refPathPart(ref);
+    if (refPath.includes("\\")) {
       warnings.push(`CSS @import unsafe path dropped: ${ref} (from ${rel})`);
       continue;
     }
     if (!isLocalRef(ref)) {
-      head.push(raw);
+      warnings.push(`remote CSS @import retained: ${raw.trim()} (from ${rel})`);
+      outImports.push(raw);
       continue;
     }
     const target = resolveProjectRef(dir, ref);
@@ -1614,7 +2295,7 @@ const foldCssText = async (
       warnings.push(`CSS @import depth limit reached: ${ref} (from ${rel})`);
       continue;
     }
-    const childAbs = resolve(dirname(abs), ref.split(/[?#]/)[0] ?? "");
+    const childAbs = resolve(dirname(abs), refPath);
     if (seen.has(childAbs)) {
       warnings.push(`CSS @import cycle skipped: ${ref} (from ${rel})`);
       continue;
@@ -1625,72 +2306,160 @@ const foldCssText = async (
       continue;
     }
     seen.add(childAbs);
-    const child = await foldCssText(childSource, target, childAbs, depth + 1, seen, warnings, root);
+    const child = await foldCss(childSource, refPathPart(target), childAbs, depth + 1, seen, warnings, root);
     seen.delete(childAbs);
-    head.push(wrapCssImport(child, condition));
+    if (condition.trim() === "") {
+      outImports.push(...child.imports);
+      if (child.body.trim() !== "") foldedBlocks.push(child.body.trim());
+      continue;
+    }
+    for (const childImport of child.imports) {
+      const conditioned = mergeImportCondition(childImport, condition);
+      if (conditioned === null) {
+        warnings.push(
+          `CSS @import condition not representable (remote import dropped): ${childImport.trim()} (in ${ref}, from ${rel})`,
+        );
+        continue;
+      }
+      outImports.push(conditioned);
+    }
+    if (child.body.trim() !== "") foldedBlocks.push(wrapCssImport(child.body.trim(), condition));
   }
-  const rest = rebaseCssUrls(clean.replace(CSS_IMPORT_ONE, ""), dir, "");
-  return [...head, rest].filter(Boolean).join("\n");
+  const rest = rebaseCssUrls(removeCssSpans(clean, imports), dir, "").trim();
+  return {
+    imports: outImports,
+    body: [...foldedBlocks, rest].filter((part) => part.trim() !== "").join("\n"),
+  };
+};
+const foldCssText = async (
+  source: string,
+  rel: string,
+  abs: string,
+  depth: number,
+  seen: Set<string>,
+  warnings: string[],
+  root: string,
+): Promise<string> => {
+  const folded = await foldCss(source, rel, abs, depth, seen, warnings, root);
+  return [...folded.imports, folded.body].filter(Boolean).join("\n");
 };
 
-// Native rehost: local stylesheet links become inline <style> at their exact
-// source position, so tokens/site keep one order; the link is then dropped.
-// Remote stylesheets keep their link. CSS urls and @imports are resolved
-// before injection (the file's own directory is the original base).
+// Rebuild + native rehost: local stylesheet links become inline <style> at
+// their exact source position so tokens/site keep source order, and the link
+// is dropped. A standard non-all media attribute is preserved on the folded
+// style; an unsupported media value keeps the original link verbatim. Remote
+// stylesheets keep their link; all emitted CSS aggregates into site.css which
+// is loaded after the captured head links, so a local link followed by any
+// kept/remote stylesheet link is also kept verbatim (with a warning) instead
+// of silently moving its rules past the later link and inverting the cascade.
+// CSS urls/@imports are resolved before injection (file's directory is base);
+// @import detection is quote/comment-aware and top-level only. In a
+// media-tagged <style>, splitStyles appends the outer media in the @import
+// media slot (after layer()/supports()) or drops the import with a warning
+// when the two conditions cannot combine.
 const inlineLocalStyles = async (
   html: string,
   srcDir: string,
   root: string,
 ): Promise<{ html: string; folded: string[]; warnings: string[]; changed: boolean }> => {
+  interface LinkEntry {
+    start: number;
+    end: number;
+    tag: string;
+    href: string;
+    rel: string;
+    abs: string;
+    media: string;
+    source: string;
+    action: "fold" | "keep" | "drop";
+  }
   const folded: string[] = [];
   const warnings: string[] = [];
-  let changed = false;
-  const parts: string[] = [];
-  let last = 0;
-  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
-    const tag = m[0];
-    if (!/\brel\s*=\s*["']?stylesheet/i.test(tag)) continue;
-    if (/\bdisabled\b/i.test(tag)) continue;
-    const media = attr(tag, "media").trim();
-    if (media !== "" && media.toLowerCase() !== "all") continue;
-    const href = attr(tag, "href");
-    if (!isLocalRef(href)) continue;
-    if (href.includes("\\") || href.split(/[?#]/)[0]?.includes("..") === true) {
-      warnings.push(`stylesheet not folded (unsafe path): ${href}`);
-      parts.push(html.slice(last, m.index));
-      last = (m.index ?? 0) + tag.length;
-      changed = true;
+  const entries: LinkEntry[] = [];
+  for (const el of scanHtmlElements(html, { mode: "document" }).filter(isStylesheetLink)) {
+    const tag = el.tag;
+    const start = el.start;
+    const entry: LinkEntry = {
+      start,
+      end: el.end,
+      tag,
+      href: attrOf(el, "href") ?? "",
+      rel: "",
+      abs: "",
+      media: "",
+      source: "",
+      action: "keep",
+    };
+    entries.push(entry);
+    if (hasAttr(el, "disabled")) continue;
+    const rawMedia = (attrOf(el, "media") ?? "").trim();
+    const media =
+      rawMedia === "" || rawMedia.toLowerCase() === "all"
+        ? ""
+        : STYLE_MEDIA_ATTR.test(rawMedia) && mediaQueryBalanced(rawMedia)
+          ? rawMedia
+          : null;
+    // Unsupported media syntax keeps the link (and its condition) verbatim.
+    if (media === null) continue;
+    if (!isLocalRef(entry.href)) continue;
+    const hrefPath = refPathPart(entry.href);
+    if (hrefPath.includes("\\") || hrefPath.includes("..")) {
+      warnings.push(`stylesheet not folded (unsafe path): ${entry.href}`);
+      entry.action = "drop";
       continue;
     }
-    const rel = href.split(/[?#]/)[0] ?? "";
+    const rel = hrefPath;
     if (rel === "") continue;
     const abs = resolve(srcDir, rel);
     const source = await readContained(root, abs);
     if (source === null) continue; // copyAssets reports it missing; the link stays
-    const css = await foldCssText(source, rel, abs, 0, new Set([abs]), warnings, root);
-    parts.push(html.slice(last, m.index));
-    parts.push(`<style data-folded="${rel}">\n${escapeStyleClose(css)}\n</style>`);
-    last = (m.index ?? 0) + tag.length;
-    folded.push(href);
+    entry.rel = rel;
+    entry.abs = abs;
+    entry.media = media;
+    entry.source = source;
+    entry.action = "fold";
+  }
+  // Folding moves rules into site.css, emitted after every remaining head
+  // stylesheet link. Only local links after the last kept link can fold safely.
+  const lastBarrier = entries.reduce((max, e) => (e.action === "keep" ? Math.max(max, e.start) : max), -1);
+  for (const e of entries) {
+    if (e.action !== "fold" || e.start > lastBarrier) continue;
+    e.action = "keep";
+    warnings.push(`stylesheet not folded to preserve cascade order: ${e.href}`);
+  }
+  let changed = false;
+  const parts: string[] = [];
+  let last = 0;
+  for (const e of entries) {
+    if (e.action === "keep") continue;
+    parts.push(html.slice(last, e.start));
+    if (e.action === "fold") {
+      const css = await foldCssText(e.source, e.rel, e.abs, 0, new Set([e.abs]), warnings, root);
+      const mediaAttr = e.media === "" ? "" : ` media="${escapeDocumentAttr(e.media)}"`;
+      parts.push(`<style data-folded="${escapeDocumentAttr(e.rel)}"${mediaAttr}>\n${escapeStyleClose(css)}\n</style>`);
+      folded.push(e.href);
+    }
+    last = e.end;
     changed = true;
   }
   let out = changed ? parts.join("") + html.slice(last) : html;
 
-  // Inline <style>@import "x.css" — fold it too, otherwise the hoisted import
+  // Inline <style>@import "x.css" - fold it too, otherwise the hoisted import
   // points at a file that is never copied (404).
-  const styles = [...out.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi)];
+  const styleElements = scanHtmlElements(out, { mode: "document" }).filter(
+    (el) => el.namespace === HTML_NAMESPACE && isStyleElement(el),
+  );
   const styleParts: string[] = [];
   let styleLast = 0;
   let styleChanged = false;
-  for (const m of styles) {
-    if (/\bdata-folded=/i.test(m[1] ?? "")) continue;
-    const body = m[2] ?? "";
-    // New regex per test: the shared global would leak lastIndex between styles.
-    if (!new RegExp(CSS_IMPORT_ONE.source, "i").test(stripCssComments(body))) continue;
+  for (const el of styleElements) {
+    if (hasAttr(el, "data-folded")) continue;
+    const body = el.body;
+    if (findCssImports(stripCssComments(body)).length === 0) continue;
     const css = await foldCssText(body, "inline.css", resolve(srcDir, "inline.css"), 0, new Set(), warnings, root);
-    styleParts.push(out.slice(styleLast, m.index));
-    styleParts.push(`<style${m[1] ?? ""}>${escapeStyleClose(css)}</style>`);
-    styleLast = (m.index ?? 0) + m[0].length;
+    styleParts.push(out.slice(styleLast, el.bodyStart));
+    styleParts.push(escapeStyleClose(css));
+    styleLast = el.bodyEnd;
     styleChanged = true;
   }
   if (styleChanged) {
@@ -1744,8 +2513,16 @@ ${blocks.map((b) => indent(b, 4)).join("\n\n")}
 `;
 
 // Astro bundles every <script> in a component by default (module, deferred);
-// `is:inline` keeps captured page scripts byte-verbatim and parse-time.
-const astroInlineTags = (html: string): string => html.replace(/<script\b/gi, "<script is:inline");
+// `is:inline` keeps captured page scripts byte-verbatim and parse-time. Only
+// HTML-namespace script start tags are touched (parse5 decides raw text and
+// foreign SVG/MathML script content, so bodies are never rewritten).
+const astroInlineTags = (html: string): string =>
+  spliceHtmlRanges(
+    html,
+    scanHtmlElements(html)
+      .filter((el) => el.namespace === HTML_NAMESPACE && el.lowerName === "script" && !hasAttr(el, "is:inline"))
+      .map((el) => ({ start: el.openStart + "<script".length, end: el.openStart + "<script".length, text: " is:inline" })),
+  );
 
 export const nn = (i: number): string => `Section${String(i + 1).padStart(2, "0")}`;
 
@@ -1754,7 +2531,10 @@ export const nn = (i: number): string => `Section${String(i + 1).padStart(2, "0"
 export const scriptFile = (src: string): string => (src.split(/[?#]/)[0] ?? "").replace(/^\.\//, "");
 
 const withSrc = (tag: string, src: string): string =>
-  tag.replace(/(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)/i, (_m, prefix: string) => `${prefix}"${src}"`);
+  tag.replace(
+    /(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\t\n\f\r >]+)/i,
+    (_m, prefix: string) => `${prefix}"${src.replace(/"/g, "&quot;")}"`,
+  );
 
 const rehostScriptUrl = (entry: Extract<LoaderScript, { kind: "external" }>, dir: string): string =>
   entry.local ? `/${dir}/${scriptFile(entry.src)}` : entry.src;
@@ -1785,33 +2565,47 @@ const headScriptTag = (entry: LoaderScript, dir: string, astro: boolean): string
 // Replays every captured head tag in source order: metadata, stylesheet links,
 // data scripts, and executable scripts at their original positions. <style>
 // blocks are skipped because their CSS is emitted through tokens/site.css.
-// shortcut: only title|meta|link|script replay — base/noscript are dropped,
-// and a link inside noscript is promoted; extend the tag set when a real site
-// depends on them.
-const rehostHeadReplay = (rehost: RehostSplit, dir: string, astro: boolean, authored = false): string => {
-  const head = rehost.headHtml.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "");
+// shortcut: only title|meta|link|script replay — base/noscript are dropped;
+// extend the tag set when a real site depends on them.
+const rehostHeadReplay = (
+  rehost: RehostSplit,
+  dir: string,
+  astro: boolean,
+  authored = false,
+  keptLinksAreBarriers = false,
+): string => {
+  const head = rehost.headHtml;
+  const pinned = new Set(pinnedHeadStyles(head, keptLinksAreBarriers).map((p) => p.start));
   const lines: string[] = [];
   let scriptIndex = 0;
-  for (const m of head.matchAll(
-    /<title\b[^>]*>[\s\S]*?<\/title\s*>|<meta\b[^>]*>|<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,
-  )) {
-    const tag = m[0];
-    if (astro && /^<title/i.test(tag)) {
-      // An astro template parses `<` and `{` in text as syntax; the title is
-      // data (same guard the JSX twin applies).
-      lines.push(escapeTitleTag(tag, true));
+  for (const el of scanHeadElements(head)) {
+    if (el.namespace !== HTML_NAMESPACE) continue;
+    const tag = el.tag;
+    if (isStyleElement(el)) {
+      if (!pinned.has(el.start)) continue;
+      lines.push(astro ? tag.replace(/^<style\b/i, "<style is:inline") : tag);
       continue;
     }
-    if (/^<script/i.test(tag)) {
-      const open = /^<script\b[^>]*>/i.exec(tag)?.[0] ?? "";
-      if (JS_TYPES.has(attr(open, "type").toLowerCase())) {
+    if (el.lowerName === "title") {
+      const titleTag = el.close === "" ? `<title>${el.body}</title>` : tag;
+      lines.push(astro ? escapeTitleTag(titleTag, true) : titleTag);
+      continue;
+    }
+    if (el.lowerName === "meta" || el.lowerName === "link") {
+      lines.push(tag);
+      continue;
+    }
+    if (el.lowerName === "script") {
+      const type = (attrOf(el, "type") ?? "").toLowerCase().trim();
+      if (JS_SCRIPT_TYPES.has(type)) {
         const entry = rehost.headScripts[scriptIndex];
         scriptIndex += 1;
         if (entry && (!authored || keepAuthoredHeadScript(entry))) lines.push(headScriptTag(entry, dir, astro));
         continue;
       }
+      lines.push(tag);
+      continue;
     }
-    lines.push(tag);
   }
   return lines.join("\n");
 };
@@ -1828,8 +2622,8 @@ const withRehostHead = (doc: string, head: string): string => {
 // template body would otherwise swallow the loader.
 const withLoader = (doc: string, block: string): string => {
   if (block === "") return doc;
-  const at = closeTagAt(doc, "body", 0);
-  return at === -1 ? `${doc}\n${block}\n` : `${doc.slice(0, at)}${block}\n${doc.slice(at)}`;
+  const { end } = bodyBounds(doc);
+  return end >= doc.length ? `${doc}\n${block}\n` : `${doc.slice(0, end)}${block}\n${doc.slice(end)}`;
 };
 
 const inlineShell = (rehost: RehostSplit): string => {
@@ -1855,19 +2649,37 @@ const astroMotionScript = (i: number): string =>
 </script>
 `;
 
-const astroPageMotionScript = (): string =>
-  `<script>
-  import { initPageMotion } from "../animations/page.js";
+const astroPageMotionScript = (hasMicroJs = false): string => {
+  const microImport = hasMicroJs
+    ? '\n  import { initMicroInteractions } from "../animations/motion.interactions.js";'
+    : "";
+  const microCall = hasMicroJs ? "\n  initMicroInteractions();" : "";
+  return `<script>
+  import { initPageMotion } from "../animations/page.js";${microImport}
 
-  initPageMotion();
+  initPageMotion();${microCall}
 </script>
 `;
+};
 
 // Page motion must mount before the section components' scripts.
-const withAstroPageMotion = (shell: string, sectionCount: number): string => {
-  if (sectionCount === 0) return shell;
+const withAstroPageMotion = (
+  shell: string,
+  sectionCount: number,
+  hasMicroJs = false,
+  hasPageTriggers = false,
+): string => {
+  if (sectionCount === 0 && !hasMicroJs && !hasPageTriggers) return shell;
+  const script = astroPageMotionScript(hasMicroJs);
   const marker = `<${nn(0)} />`;
-  return shell.includes(marker) ? shell.replace(marker, () => `${astroPageMotionScript()}${marker}`) : shell;
+  if (sectionCount > 0 && shell.includes(marker)) {
+    return shell.replace(marker, () => `${script}${marker}`);
+  }
+  if (hasMicroJs || hasPageTriggers) {
+    const idx = shell.lastIndexOf("</body>");
+    if (idx !== -1) return `${shell.slice(0, idx)}${script}${shell.slice(idx)}`;
+  }
+  return shell;
 };
 
 export function emitAstro(split: Split, outDir: string, name: string, motion?: MotionEmitOptions): EmitResult {
@@ -1878,9 +2690,16 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
   const manifest = motion?.manifest ?? buildMotionManifest(split);
   const authored = motion?.authored === true;
   if (authored) warnings.push(...authoredScriptWarnings(split));
-  const hasMotionTriggers = motionHasTriggers(manifest);
+  const needsMotionGsap = motionNeedsGsap(manifest);
   add("motion.manifest.json", motionManifestJson(manifest));
-  for (const file of webMotionSkeletons(manifest)) add(file.path, file.content);
+  const motionSkeletons = webMotionSkeletons(manifest);
+  for (const file of motionSkeletons) add(file.path, file.content);
+  const hasMotionCss = motionSkeletons.some(
+    (file) => file.path === "src/animations/motion.initial.css",
+  );
+  const hasMicroJs = motionSkeletons.some(
+    (file) => file.path === "src/animations/motion.interactions.js",
+  );
   const sections = split.sections.sections ?? [];
   const attributed = attributeBlocks(split);
   const cssBase = "/"; // astro serves public/ at the site root
@@ -1893,7 +2712,7 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
       version: "0.1.0",
       type: "module",
       scripts: { dev: "astro dev", build: "astro build", preview: "astro preview" },
-      dependencies: { astro: "^5", ...(hasMotionTriggers ? { gsap: "^3" } : {}) },
+      dependencies: { astro: "^5", ...(needsMotionGsap ? { gsap: "^3" } : {}) },
     }),
   );
   add("astro.config.mjs", 'import { defineConfig } from "astro/config";\n\nexport default defineConfig({});\n');
@@ -1901,23 +2720,27 @@ export function emitAstro(split: Split, outDir: string, name: string, motion?: M
   const rehost = split.rehost;
   if (rehost) {
     const imports: string[] = [];
-    if (split.styles.tokensCss) {
-      add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-      imports.push('import "../styles/tokens.css";');
-    }
     if (split.styles.siteCss) {
       add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
       imports.push('import "../styles/site.css";');
     }
+    if (authored && hasMotionCss) imports.push('import "../animations/motion.initial.css";');
     rehost.sections.forEach((_, i) => imports.push(`import ${nn(i)} from "../components/${nn(i)}.astro";`));
     const bodyScripts = authored ? rehost.scripts.filter(keepAuthoredBodyScript) : rehost.scripts;
     const loader = bodyScripts.map(astroRehostLoaderTag).join("\n");
-    const head = rehostHeadReplay(rehost, "scripts", true, authored);
+    const head = rehostHeadReplay(rehost, "scripts", true, authored, split.keptLinksAreBarriers === true);
     // The shell is the captured document itself (a rehost transfers nothing):
     // its own on* handlers and any other authored attribute stay as authored.
     // Only reconstructed document tags (Next layout, legacy html templates) are
     // filtered by readDocumentAttrs.
-    const shell = authored ? withAstroPageMotion(rehost.shell, rehost.sections.length) : rehost.shell;
+    const shell = authored
+      ? withAstroPageMotion(
+          rehost.shell,
+          rehost.sections.length,
+          hasMicroJs,
+          manifest.pageTriggers.length > 0,
+        )
+      : rehost.shell;
     add(
       "src/pages/index.astro",
       `---
@@ -1938,20 +2761,18 @@ ${content}
 ${authored ? astroMotionScript(i) : ""}`,
       );
     });
-    return { files, warnings };
+    return { files, warnings: warnings.map(sanitizeWarning) };
   }
 
   const imports: string[] = [];
-  if (split.styles.tokensCss) add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-  if (split.styles.tokensCss) imports.push('import "../styles/tokens.css";');
-  if (split.styles.sharedCss) add("src/styles/shared.css", cssTo(split.styles.sharedCss, cssBase));
-  if (split.styles.sharedCss) imports.push('import "../styles/shared.css";');
-  sections.forEach((s, i) => {
-    const css = split.styles.perSection.get(s.className) ?? "";
-    if (css === "") return;
-    add(`src/styles/section-${i + 1}.css`, cssTo(css, cssBase));
-    imports.push(`import "../styles/section-${i + 1}.css";`);
-  });
+  // One global source-ordered stylesheet (including :root and @layer rules)
+  // for every shape: separate tokens/site or per-section files could invert
+  // the cascade; the split's other fields remain API-visible only.
+  if (split.styles.siteCss) {
+    add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
+    imports.push('import "../styles/site.css";');
+  }
+  if (authored && hasMotionCss) imports.push('import "../animations/motion.initial.css";');
   // astro resolves <SectionNN /> only via frontmatter imports; without these the
   // build fails with "Section01 is not defined" at static-route render time.
   sections.forEach((_, i) => imports.push(`import ${nn(i)} from "../components/${nn(i)}.astro";`));
@@ -1960,17 +2781,27 @@ ${authored ? astroMotionScript(i) : ""}`,
   const headTags = split.headTags
     .filter((t) => (authored ? keepAuthoredHeadTag(t) : generic || t.kind !== "inline"))
     .map((t) =>
-      t.kind === "inline" ? `<script is:inline>\n${t.js}\n</script>` : astroInlineTags(t.tag),
+      t.kind === "inline"
+        ? `<script is:inline>\n${t.js}\n</script>`
+        : t.kind === "styleBlock"
+          ? t.tag.replace(/^<style\b/i, "<style is:inline")
+          : t.kind === "raw"
+            ? t.tag
+            : astroInlineTags(t.tag),
     );
   const bodyTags = (authored
-    ? split.scripts.bodyScripts.filter(keepAuthoredBodyScript)
+    ? split.scripts.bodyScripts.filter((b) => b.kind === "raw" || keepAuthoredBodyScript(b))
     : generic
       ? split.scripts.bodyScripts
-      : split.scripts.bodyScripts.filter((b): b is Extract<BodyScript, { kind: "external" }> => b.kind === "external"))
+      : split.scripts.bodyScripts.filter(
+          (b): b is Extract<BodyScript, { kind: "external" } | { kind: "raw" }> => b.kind === "external" || b.kind === "raw",
+        ))
     .map((b) =>
       b.kind === "external"
         ? b.tag.replace(/^<script\b/i, "<script is:inline")
-        : `<script is:inline>\n${b.js}\n</script>`,
+        : b.kind === "raw"
+          ? b.tag
+          : `<script is:inline>\n${b.js}\n</script>`,
     )
     .join("\n");
   // Generic rehost bodies keep their inline scripts in place (section markup +
@@ -1993,7 +2824,7 @@ ${documentOpenTag(split.html, "html")}
 ${headTags.map((t) => indent(t, 4)).join("\n")}
   </head>
   ${documentOpenTag(split.html, "body")}
-${authored ? astroPageMotionScript() : ""}${sections.map((_, i) => `    <${nn(i)} />`).join("\n")}
+${authored ? astroPageMotionScript(hasMicroJs) : ""}${sections.map((_, i) => `    <${nn(i)} />`).join("\n")}
 ${bodyTags ? `${indent(bodyTags, 4)}\n` : ""}${pageLevelScript}  </body>
 </html>
 `,
@@ -2021,7 +2852,7 @@ ${content}
 ${blocks.length ? timelineScript(blocks) : ""}${authored ? astroMotionScript(i) : ""}`,
     );
   });
-  return { files, warnings };
+  return { files, warnings: warnings.map(sanitizeWarning) };
 }
 
 export function emitVite(split: Split, outDir: string, name: string, motion?: MotionEmitOptions): EmitResult {
@@ -2032,7 +2863,7 @@ export function emitVite(split: Split, outDir: string, name: string, motion?: Mo
   const manifest = motion?.manifest ?? buildMotionManifest(split);
   const authored = motion?.authored === true;
   if (authored) warnings.push(...authoredScriptWarnings(split));
-  const hasMotionTriggers = motionHasTriggers(manifest);
+  const needsMotionGsap = motionNeedsGsap(manifest);
   add("motion.manifest.json", motionManifestJson(manifest));
   for (const file of webMotionSkeletons(manifest)) add(file.path, file.content);
   const sections = split.sections.sections ?? [];
@@ -2047,7 +2878,7 @@ export function emitVite(split: Split, outDir: string, name: string, motion?: Mo
       version: "0.1.0",
       type: "module",
       scripts: { dev: "vite", build: "vite build", preview: "vite preview" },
-      ...(hasMotionTriggers ? { dependencies: { gsap: "^3" } } : {}),
+      ...(needsMotionGsap ? { dependencies: { gsap: "^3" } } : {}),
       devDependencies: { vite: "^7" },
     }),
   );
@@ -2088,10 +2919,6 @@ export default {
     // project folders. The module entry is css-only; every page script keeps
     // its captured order in the html.
     const imports: string[] = [];
-    if (split.styles.tokensCss) {
-      add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-      imports.push('import "./styles/tokens.css";');
-    }
     if (split.styles.siteCss) {
       add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
       imports.push('import "./styles/site.css";');
@@ -2112,11 +2939,14 @@ export default {
       // Only reconstructed document tags (Next layout, legacy html template) are
       // filtered by readDocumentAttrs.
       withLoader(
-        withRehostHead(inlineShell(rehost), rehostHeadReplay(rehost, "src/scripts", false, authored)),
+        withRehostHead(
+          inlineShell(rehost),
+          rehostHeadReplay(rehost, "src/scripts", false, authored, split.keptLinksAreBarriers === true),
+        ),
         loader,
       ),
     );
-    return { files, warnings };
+    return { files, warnings: warnings.map(sanitizeWarning) };
   }
 
   // Generic rehost shape: the body already carries its own inline scripts,
@@ -2130,9 +2960,11 @@ export default {
   const bodyTags = generic
     ? ""
     : (authored
-        ? split.scripts.bodyScripts.filter(keepAuthoredBodyScript)
-        : split.scripts.bodyScripts.filter((b): b is Extract<BodyScript, { kind: "external" }> => b.kind === "external"))
-        .map((b) => (b.kind === "external" ? b.tag : ""))
+        ? split.scripts.bodyScripts.filter((b) => b.kind === "raw" || keepAuthoredBodyScript(b))
+        : split.scripts.bodyScripts.filter(
+            (b): b is Extract<BodyScript, { kind: "external" } | { kind: "raw" }> => b.kind === "external" || b.kind === "raw",
+          ))
+        .map((b) => (b.kind === "external" || b.kind === "raw" ? b.tag : ""))
         .join("\n");
   add(
     "index.html",
@@ -2153,20 +2985,10 @@ ${bodyTags ? `${bodyTags}\n` : ""}<script type="module" src="/src/main.js"></scr
   );
 
   const imports: string[] = [];
-  if (split.styles.tokensCss) {
-    add("src/styles/tokens.css", cssTo(split.styles.tokensCss, cssBase));
-    imports.push('import "./styles/tokens.css";');
+  if (split.styles.siteCss) {
+    add("src/styles/site.css", cssTo(split.styles.siteCss, cssBase));
+    imports.push('import "./styles/site.css";');
   }
-  if (split.styles.sharedCss) {
-    add("src/styles/shared.css", cssTo(split.styles.sharedCss, cssBase));
-    imports.push('import "./styles/shared.css";');
-  }
-  sections.forEach((s, i) => {
-    const css = split.styles.perSection.get(s.className) ?? "";
-    if (css === "") return;
-    add(`src/styles/section-${i + 1}.css`, cssTo(css, cssBase));
-    imports.push(`import "./styles/section-${i + 1}.css";`);
-  });
   // Plan: no js split for vite — the rebuild inline script (register + REDUCED
   // guard + all timelines) ships whole in the module, loaded deferred so the
   // CDN classic scripts have already run. Generic bodies keep their scripts in
@@ -2176,7 +2998,7 @@ ${bodyTags ? `${bodyTags}\n` : ""}<script type="module" src="/src/main.js"></scr
   const motionMain = authored ? 'import { initAnimations } from "./animations/registry.js";\n\ninitAnimations();\n' : "";
   const js = imports.length || inline || motionMain ? `${imports.join("\n")}\n${inline}${motionMain}` : "";
   add("src/main.js", js);
-  return { files, warnings };
+  return { files, warnings: warnings.map(sanitizeWarning) };
 }
 
 export interface BuildProjectResult {
@@ -2225,19 +3047,18 @@ export async function buildProject(args: BuildProjectArgs): Promise<BuildProject
     census = parsed.census;
     censusWarnings.push(...parsed.warnings);
   }
-  // Probe first: only native rehost pages fold local stylesheets (legacy generic
-  // output keeps its link contract). Folding happens before the real split so
-  // :root extraction and site.css order see the stylesheet body in source place.
+  // Probe first: rebuild-shape and native rehost pages fold local stylesheets
+  // (legacy generic output keeps its link contract). Folding happens before the
+  // real split so :root extraction and site.css order see the stylesheet body
+  // in source place.
   let split = splitBuild(html);
   let foldedCss: string[] = [];
   let cssWarnings: string[] = [];
   let assetHtml = html;
-  if (split.rehost) {
+  if (split.rehost || split.sections.detected === "rebuild") {
     const inlined = await inlineLocalStyles(html, dirname(src), srcRoot);
-    if (inlined.changed) {
-      split = splitBuild(inlined.html);
-      assetHtml = inlined.html;
-    }
+    if (inlined.changed) assetHtml = inlined.html;
+    split = splitBuild(assetHtml, { keptLinksAreBarriers: true });
     foldedCss = inlined.folded;
     cssWarnings = inlined.warnings;
   }
@@ -2320,6 +3141,6 @@ export async function buildProject(args: BuildProjectArgs): Promise<BuildProject
       ...censusWarnings,
       ...cssWarnings,
       ...[...new Set([...missing, ...missingScripts])].map((ref) => `asset not found: ${ref}`),
-    ],
+    ].map(sanitizeWarning),
   };
 }

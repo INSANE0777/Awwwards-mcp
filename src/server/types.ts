@@ -17,6 +17,11 @@ import type { DirectoryArgs, DirectoryResult } from "../directory.js";
 import type { DesignBriefInput } from "../design-brief.js";
 import type { GsapStubFn } from "../gsap-stub.js";
 import type { HoverCensusFn } from "../hover-census.js";
+import type {
+  MicroAction,
+  MicroCaptureOptions,
+  MicroCaptureResult,
+} from "../micro-interactions.js";
 import type { RawImageScan } from "../images.js";
 import type { IndexStatsArgs, IndexStatsResult } from "../index-stats.js";
 import type { NetworkCaptureResult } from "../network-capture.js";
@@ -31,6 +36,8 @@ import type { TokenCategory } from "../tokens.js";
 import type { MotionDna, SiteDetails, SiteSummary } from "../types.js";
 import type { AuditCompact, AuditUrlResult } from "../audit-url.js";
 import type { FlowReport, VerifyFlowArgs } from "../verify-flow.js";
+import type { VerifyFidelityFn } from "../fidelity.js";
+import type { VerifyMotionFidelityFn } from "../motion-fidelity.js";
 import type { VerifyBuildFn, VerifyReport } from "../verify-build.js";
 import type { ViewportName } from "../viewport.js";
 import type {
@@ -142,6 +149,8 @@ export type ScrollMapFn = (
     viewport?: ViewportName;
     reducedMotion?: boolean;
     scrubProbe?: boolean;
+    observedMotion?: boolean;
+    motionEvidence?: boolean;
   },
 ) => Promise<ScrollCensus | { error: string }>;
 
@@ -197,7 +206,13 @@ export type { GsapStubFn };
 // Re-exported for consumers that spell deps in terms of server.ts types;
 // captureHoverCensus (hover-census.ts) owns the canonical shape.
 export type { HoverCensusFn };
+export type { MicroAction };
+export type MicroInteractionsFn = (
+  url: string,
+  opts?: MicroCaptureOptions,
+) => Promise<MicroCaptureResult>;
 export type { VerifyBuildFn };
+export type { VerifyMotionFidelityFn };
 export type { ComponentPack };
 
 export type CaptureComponentFn = (
@@ -355,6 +370,15 @@ export function compactVerifyReport(r: VerifyReport): {
   motion: { score: number; captureStable?: boolean | null };
   /** Opt-in 3D gate survives compaction whole: it is a separate verdict. */
   scene3d?: VerifyReport["scene3d"];
+  /** Opt-in fidelity gate survives compaction whole: evidence, not a verdict. */
+  fidelity?: VerifyReport["fidelity"];
+  /** Opt-in motion fidelity gate is summarized to status + headline metrics. */
+  motionFidelity?: {
+    status: "comparable" | "inconclusive";
+    trajectoryRms: number | null;
+    missing: number;
+    extra: number;
+  };
 } {
   const acq = r.motion.acquisition;
   return {
@@ -398,6 +422,17 @@ export function compactVerifyReport(r: VerifyReport): {
         : {}),
     },
     ...(r.scene3d ? { scene3d: r.scene3d } : {}),
+    ...(r.fidelity ? { fidelity: r.fidelity } : {}),
+    ...(r.motionFidelity
+      ? {
+          motionFidelity: {
+            status: r.motionFidelity.status,
+            trajectoryRms: r.motionFidelity.metrics?.trajectory?.rms ?? null,
+            missing: r.motionFidelity.metrics?.placement?.missing ?? 0,
+            extra: r.motionFidelity.metrics?.placement?.extra ?? 0,
+          },
+        }
+      : {}),
   };
 }
 
@@ -603,6 +638,8 @@ export interface Handlers {
     viewport?: ViewportName;
     reducedMotion?: boolean;
     scrubProbe?: boolean;
+    observedMotion?: boolean;
+    motionEvidence?: boolean;
     compact?: boolean;
   }): Promise<ToolResponse>;
   analyze_hover_census(args: {
@@ -611,6 +648,8 @@ export interface Handlers {
     viewport?: ViewportName;
     reducedMotion?: boolean;
     compact?: boolean;
+    interactions?: boolean;
+    actions?: MicroAction[];
   }): Promise<ToolResponse>;
   analyze_bundle(args: {
     url: string;
@@ -622,7 +661,7 @@ export interface Handlers {
   }): Promise<ToolResponse>;
   analyze_network_capture(args: { path: string; top?: number }): Promise<ToolResponse>;
   verify_flow(args: VerifyFlowArgs): Promise<ToolResponse>;
-  verify_build(args: { buildUrl: string; referenceUrl: string; waitStrategy?: WaitStrategy; viewport?: ViewportName; domDiff?: boolean; scene3d?: Scene3dVerifyOptions; compact?: boolean; signal?: AbortSignal }): Promise<ToolResponse>;
+  verify_build(args: { buildUrl: string; referenceUrl: string; waitStrategy?: WaitStrategy; viewport?: ViewportName; domDiff?: boolean; scene3d?: Scene3dVerifyOptions; fidelity?: boolean; motionFidelity?: boolean; compact?: boolean; signal?: AbortSignal }): Promise<ToolResponse>;
   capture_component(args: {
     url: string;
     selector?: string;
@@ -688,9 +727,10 @@ export interface Handlers {
   build_motion_manifest(args: {
     bands: unknown;
     scrollCensus: unknown;
+    evidence?: unknown;
     sections?: { label: string; selector?: string }[];
   }): Promise<ToolResponse>;
-  build_project(args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string }): Promise<ToolResponse>;
+  build_project(args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string; motion?: string; authored?: boolean }): Promise<ToolResponse>;
   search_motion(args: {
     lib?: string;
     scrubOnly?: boolean;
@@ -735,12 +775,17 @@ export interface CreateHandlersDeps {
   motionDnaFn?: MotionDnaFn;
   scrollMapFn?: ScrollMapFn;
   hoverCensusFn?: HoverCensusFn;
+  microInteractionsFn?: MicroInteractionsFn;
   bundleFn?: BundleFn;
   networkCaptureFn?: NetworkCaptureFn;
   verifyFlowFn?: VerifyFlowFn;
   verifyBuildFn?: VerifyBuildFn;
   // Optional 3D gate peer: verify_build forwards it only when scene3d is set.
   verifySceneFn?: VerifySceneFn;
+  // Optional fidelity gate peer: verify_build forwards it only when fidelity is set.
+  verifyFidelityFn?: VerifyFidelityFn;
+  // Optional motion fidelity gate peer: verify_build forwards it only when motionFidelity is set.
+  verifyMotionFidelityFn?: VerifyMotionFidelityFn;
   captureComponentFn?: CaptureComponentFn;
   analyzeImagesFn?: AnalyzeImagesFn;
   pose3dFn?: Pose3dFn;

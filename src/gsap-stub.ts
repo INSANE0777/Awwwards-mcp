@@ -8,68 +8,18 @@
 // Ported from the agensi-kit gsap-stub tool (MIT); CLI/fs parts dropped.
 import type { ScrollCensus } from "./census.js";
 import type { PoseGrid } from "./pose3d.js";
+import type { MotionManifest, MotionTrigger } from "./motion-manifest.js";
+import type {
+  MotionEvidenceGraph,
+  MotionGapCode,
+  MotionTriggerEvidence,
+} from "./motion-evidence.js";
+import { normalizeObservedMotion } from "./motion-manifest.js";
+import { normalizeMotionEvidence } from "./motion-evidence.js";
+import { normalizeEase, synthesizeTimelineCode, synthesizeTimelineGroupCode } from "./motion-synthesis.js";
+import { renderInitialStateCss, renderReducedMotionCss } from "./motion-emit.js";
 
-// ---------------------------------------------------------------------------
-// easing normalization (pure)
-// ---------------------------------------------------------------------------
-
-// cubic-bezier(x1,y1,x2,y2) -> nearest gsap token. Values mirror public easings
-// docs (css keywords, material curves, common pen presets). Keys are looked up
-// after 1-decimal rounding, so float noise like 0.3000000001 still hits.
-const BEZIER_TABLE: [number[], string][] = [
-  [[0.25, 0.1, 0.25, 1], "power2.out"], // css "ease"
-  [[0.42, 0, 1, 1], "power2.in"], // css "ease-in"
-  [[0, 0, 0.58, 1], "power2.out"], // css "ease-out"
-  [[0.42, 0, 0.58, 1], "power2.inOut"], // css "ease-in-out"
-  [[0, 0, 0.2, 1], "power3.out"], // material standard
-  [[0.4, 0, 0.2, 1], "power3.out"], // material standard curve
-  [[0.2, 0, 0, 1], "power3.out"], // decelerate
-  [[0.55, 0.06, 0.68, 0.19], "power2.in"], // cubic ease-in
-  [[0.55, 0, 1, 0.45], "power3.inOut"], // cubic ease-in-out
-  [[0.32, 0, 0.67, 0], "power2.in"],
-  [[0.17, 0.67, 0.12, 0.99], "expo.out"],
-  [[0.83, 0, 0.17, 1], "power4.inOut"],
-  [[0.16, 1, 0.3, 1], "power4.out"], // modern "easeOutExpo"
-  [[0.33, 0, 0.2, 1], "power3.out"],
-  [[0.33, 1, 0.68, 1], "power2.out"],
-  [[0.65, 0, 0.35, 1], "power3.inOut"],
-  [[0.11, 0, 0.5, 0], "power3.in"],
-  [[0.39, 0.58, 0.57, 1], "sine.out"],
-  [[0.95, 0.05, 0.795, 0.035], "expo.in"],
-  [[0.45, 0, 0.55, 1], "power2.inOut"], // symmetric smooth
-]; // 20 rows cap
-
-const GSAP_TOKEN_RE = /^(power|back|elastic|bounce|circ|expo|sine)([1-4])?\.(in|out|inout)(\([-\d.]+\))?$/;
-const FALLBACK_EASE = "power2.out";
-
-const keyOf = (b: number[]) => b.map((n) => Math.round(n * 10) / 10).join(",");
-const BEZIER_MAP = new Map(BEZIER_TABLE.map(([b, token]) => [keyOf(b), token]));
-
-/** Normalize any census easing string to a gsap token (never throws). */
-export function normalizeEase(raw: unknown): string {
-  const s = String(raw ?? "").replace(/\s+/g, "").toLowerCase();
-  if (!s) return FALLBACK_EASE;
-  const nums = s.match(/^cubic-bezier\(([^)]+)\)$/);
-  if (nums) {
-    const b = nums[1].split(",").map(Number);
-    if (b.length !== 4 || !b.every(Number.isFinite)) return FALLBACK_EASE;
-    const exact = BEZIER_MAP.get(keyOf(b));
-    if (exact) return exact;
-    // nearest row by squared distance across all four control values
-    let best = FALLBACK_EASE;
-    let bestD = Infinity;
-    for (const [b2, token] of BEZIER_TABLE) {
-      const d = (b[0] - b2[0]) ** 2 + (b[1] - b2[1]) ** 2 + (b[2] - b2[2]) ** 2 + (b[3] - b2[3]) ** 2;
-      if (d < bestD) {
-        bestD = d;
-        best = token;
-      }
-    }
-    return best;
-  }
-  if (GSAP_TOKEN_RE.test(s)) return s.replace(/\.inout$/, ".inOut"); // restore camelCase
-  return FALLBACK_EASE;
-}
+export { normalizeEase };
 
 // ---------------------------------------------------------------------------
 // stub construction (pure)
@@ -93,6 +43,217 @@ const noteText = (s: unknown) =>
     .replace(/>/g, "\\u003e");
 const round2 = (v: number) => Math.round(v * 100) / 100;
 const num = (v: unknown, fallback = 0) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+
+interface EvidenceStubData {
+  codeLines: string[];
+  css: string;
+  selectors: string[];
+}
+
+type EvidenceRow = MotionTrigger & { visualTracks?: MotionEvidenceGraph["visualTracks"] };
+
+const buildEvidenceStubData = (
+  rawEvidence: unknown,
+  note: (value: unknown) => string,
+): EvidenceStubData | null => {
+  if (!rawEvidence || typeof rawEvidence !== "object") return null;
+  let graph: MotionEvidenceGraph;
+  try {
+    graph = normalizeMotionEvidence(rawEvidence).graph;
+  } catch {
+    return null;
+  }
+  const triggerByTrack = new Map<string, MotionTriggerEvidence>();
+  for (const trigger of Array.isArray(graph.triggers) ? graph.triggers : []) {
+    if (!trigger || typeof trigger !== "object") continue;
+    for (const trackId of Array.isArray(trigger.trackIds) ? trigger.trackIds : []) {
+      if (typeof trackId === "string" && trackId && !triggerByTrack.has(trackId)) {
+        triggerByTrack.set(trackId, trigger);
+      }
+    }
+  }
+  const rows: EvidenceRow[] = [];
+  const seenTrackIds = new Set<string>();
+  const matchedTriggerSelectors = new Set<string>();
+  for (const track of Array.isArray(graph.tracks) ? graph.tracks : []) {
+    if (!track || typeof track.selector !== "string" || !track.selector.trim()) continue;
+    if (typeof track.id === "string" && track.id) {
+      if (seenTrackIds.has(track.id)) continue;
+      seenTrackIds.add(track.id);
+    }
+    const trigger =
+      (typeof track.id === "string" ? triggerByTrack.get(track.id) : undefined) ??
+      graph.triggers.find((candidate) => candidate && candidate.selector === track.selector) ??
+      null;
+    if (trigger && typeof trigger.selector === "string" && trigger.selector.trim()) {
+      matchedTriggerSelectors.add(trigger.selector);
+    }
+    const range = trigger?.range ?? null;
+    const trackTiming = track.timing && typeof track.timing === "object" ? track.timing : null;
+    const triggerTiming = trigger?.timing && typeof trigger.timing === "object" ? trigger.timing : null;
+    const timing = trackTiming ?? triggerTiming;
+    const easingCandidates = [trackTiming?.easing, triggerTiming?.easing].filter(
+      (easing): easing is NonNullable<typeof easing> =>
+        Boolean(easing && typeof easing === "object" && easing.source !== "default"),
+    );
+    const easing = easingCandidates[0];
+    const channels = Array.isArray(track.channels) ? track.channels : [];
+    const scrub = Boolean(range?.scrub) || trigger?.kind === "scroll-scrub";
+    const pin = Boolean(range?.pin);
+    const durationMs =
+      typeof timing?.durationMs === "number" && Number.isFinite(timing.durationMs)
+        ? Math.max(0, timing.durationMs)
+        : null;
+    const ease =
+      easing && typeof easing.normalized === "string" && easing.normalized.trim()
+        ? easing.normalized.trim()
+        : easing && typeof easing.raw === "string" && easing.raw.trim()
+          ? easing.raw.trim()
+          : null;
+    const staggerGroup =
+      (typeof track.staggerGroup === "string" && track.staggerGroup) ||
+      (typeof trigger?.staggerGroup === "string" && trigger.staggerGroup) ||
+      "";
+    const timelineId =
+      (typeof track.timelineId === "string" && track.timelineId) ||
+      (typeof trigger?.timelineId === "string" && trigger.timelineId) ||
+      "";
+    const staggerMs =
+      typeof timing?.staggerMs === "number" && Number.isFinite(timing.staggerMs)
+        ? Math.max(0, timing.staggerMs)
+        : null;
+    const mergedGaps: MotionGapCode[] = [];
+    const gapSeen = new Set<string>();
+    for (const gap of [
+      ...(trigger && Array.isArray(trigger.gaps) ? trigger.gaps : []),
+      ...(Array.isArray(track.gaps) ? track.gaps : []),
+      ...(Array.isArray(channels)
+        ? channels.flatMap((channel) =>
+            channel && Array.isArray(channel.gaps) ? channel.gaps : [],
+          )
+        : []),
+    ]) {
+      if (typeof gap !== "string" || !gap || gapSeen.has(gap)) continue;
+      if (mergedGaps.length >= 30) break;
+      gapSeen.add(gap);
+      mergedGaps.push(gap as MotionGapCode);
+    }
+    const triggerSelector =
+      trigger && typeof trigger.selector === "string" && trigger.selector.trim()
+        ? trigger.selector.trim()
+        : "";
+    const row: EvidenceRow = {
+      selector: track.selector,
+      ...(triggerSelector && triggerSelector !== track.selector.trim()
+        ? { scrollTriggerSelector: triggerSelector }
+        : {}),
+      start: range?.startPx ?? null,
+      end: range?.endPx ?? null,
+      scrub,
+      pin,
+      durationMs,
+      ease,
+      channels,
+      ...(trigger?.mechanism ? { mechanism: trigger.mechanism } : {}),
+      motionKind: scrub ? "scrub" : "enter",
+      ...(staggerGroup ? { staggerGroup } : {}),
+      ...(timelineId ? { timelineId } : {}),
+      timelinePositionMs: track.timelinePositionMs ?? trigger?.timelinePositionMs ?? null,
+      ...(typeof track.staggerIndex === "number" && Number.isFinite(track.staggerIndex)
+        ? { staggerIndex: track.staggerIndex }
+        : {}),
+      staggerMs,
+      snap: range?.snap ?? null,
+      pinSpacingPx: range?.pinSpacingPx ?? null,
+      ...(easing ? { easeEvidence: easing } : {}),
+      ...(range?.scrollMode ? { scrollMode: range.scrollMode } : {}),
+      ...(range?.scrollMode === "element" && range.scrollRoot ? { scrollRoot: range.scrollRoot } : {}),
+      ...(track.provenance ? { provenance: track.provenance } : {}),
+      ...(typeof track.confidence === "number" ? { confidence: track.confidence } : {}),
+      ...(mergedGaps.length > 0 ? { gaps: mergedGaps } : {}),
+      ...(Array.isArray(graph.visualTracks) && graph.visualTracks.length > 0
+        ? { visualTracks: graph.visualTracks }
+        : {}),
+    };
+    rows.push(row);
+  }
+
+  const visualComments: string[] = [];
+  const seenVisualComments = new Set<string>();
+  for (const track of (Array.isArray(graph.visualTracks) ? graph.visualTracks : []).slice(0, 20)) {
+    if (!track || typeof track !== "object") continue;
+    const selector = note(
+      typeof track.selector === "string" && track.selector.trim() ? track.selector : "visual",
+    );
+    const renderer = note(
+      typeof track.renderer === "string" && track.renderer.trim() ? track.renderer : "unknown",
+    );
+    const line = `  // opaque-renderer: ${selector} (${renderer}) not recreated`;
+    if (!seenVisualComments.has(line)) {
+      seenVisualComments.add(line);
+      visualComments.push(line);
+    }
+  }
+  const codeLines: string[] = [];
+  const groups = new Map<string, EvidenceRow[]>();
+  const ordered: (EvidenceRow | EvidenceRow[])[] = [];
+  for (const row of rows) {
+    const key = row.timelineId?.trim() || row.staggerGroup?.trim() || "";
+    if (!key) {
+      ordered.push(row);
+      continue;
+    }
+    let group = groups.get(key);
+    if (!group) {
+      group = [];
+      groups.set(key, group);
+      ordered.push(group);
+    }
+    group.push(row);
+  }
+  for (const entry of ordered) {
+    if (Array.isArray(entry)) {
+      const code = synthesizeTimelineGroupCode(entry, "  ");
+      if (!code) continue;
+      const key = entry[0]?.timelineId?.trim() || entry[0]?.staggerGroup?.trim() || "group";
+      codeLines.push(`  // evidence timeline: ${note(key)}\n${code}`);
+      continue;
+    }
+    const code = synthesizeTimelineCode(entry, "  ");
+    if (!code) continue;
+    codeLines.push(
+      `  // evidence motion: ${note(entry.selector)} ${note(entry.start ?? "auto")}->${note(entry.end ?? "auto")}\n${code}`,
+    );
+  }
+
+  if (
+    visualComments.length > 0 &&
+    !codeLines.some((line) => line.includes("opaque-renderer:"))
+  ) {
+    codeLines.unshift(...visualComments);
+  }
+
+  const manifestLike: MotionManifest = {
+    version: 1,
+    measured: true,
+    sections: [],
+    pageTriggers: rows,
+    pageAnimatedSelectors: rows.map((row) => row.selector),
+    evidence: graph,
+    variants: Array.isArray(graph.variants) ? graph.variants : [],
+  };
+  const initialCss = renderInitialStateCss(manifestLike);
+  const reducedCss = renderReducedMotionCss(manifestLike);
+  const css = [initialCss, reducedCss].filter(Boolean).join("\n\n");
+  const hasEvidenceOutput = codeLines.length > 0 || Boolean(css);
+  const selectors = new Set<string>();
+  if (rows.length > 0 && hasEvidenceOutput) {
+    for (const row of rows) selectors.add(row.selector);
+    for (const selector of matchedTriggerSelectors) selectors.add(selector);
+  }
+  if (codeLines.length === 0 && !css && selectors.size === 0) return null;
+  return { codeLines, css, selectors: Array.from(selectors) };
+};
 
 // Lenient lenses over the captured shapes: real inputs are PoseGrid /
 // ScrollCensus, but every field is read through an unknown-checked view so
@@ -153,6 +314,74 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
       )
       .map((a) => a.selector as string),
   );
+
+  // Observed scroll motion (optional): usable tracks are computed first so
+  // they can supersede matching census/measured timelines on the same element.
+  const scRecord = typeof scrollCensus === "object" && scrollCensus !== null ? (scrollCensus as Record<string, unknown>) : null;
+  const nestedRecord =
+    scRecord && typeof scRecord.scrollCensus === "object" && scRecord.scrollCensus !== null
+      ? (scRecord.scrollCensus as Record<string, unknown>)
+      : null;
+  const observedRoot = nestedRecord ?? scRecord;
+  const rawRecord =
+    observedRoot && typeof observedRoot.raw === "object" && observedRoot.raw !== null && !Array.isArray(observedRoot.raw)
+      ? (observedRoot.raw as Record<string, unknown>)
+      : null;
+  const observed = normalizeObservedMotion(observedRoot?.observed ?? rawRecord?.observed ?? rawRecord);
+  const rawEvidence =
+    observedRoot && typeof observedRoot === "object" && observedRoot.evidence !== undefined && observedRoot.evidence !== null
+      ? observedRoot.evidence
+      : rawRecord && typeof rawRecord === "object" && rawRecord.evidence !== undefined && rawRecord.evidence !== null
+        ? rawRecord.evidence
+        : null;
+  const evidenceData = rawEvidence ? buildEvidenceStubData(rawEvidence, noteText) : null;
+  const evidenceSels = new Set(evidenceData?.selectors ?? []);
+  // Observed tracks supersede matching census/measured timelines, so inherit
+  // their measured pin/scrub flags instead of dropping them.
+  const inheritedPin = new Set(supersededPins);
+  const inheritedScrub = new Set<string>(measured.map((m) => m.selector));
+  const inheritFlags = (rows: unknown[]) => {
+    for (const raw of rows) {
+      const row = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : null;
+      if (!row || typeof row.selector !== "string" || !row.selector.trim()) continue;
+      if (row.pin === true) inheritedPin.add(row.selector);
+      if (row.scrub === true) inheritedScrub.add(row.selector);
+    }
+  };
+  inheritFlags(anims);
+  inheritFlags(Array.isArray(observedRoot?.gsapTriggers) ? observedRoot.gsapTriggers : []);
+  const measuredBoundsBySelector = new Map(measured.map((m) => [m.selector, m]));
+  const observedEntries = observed.tracks.flatMap((track) => {
+    if (evidenceSels.has(track.selector)) return [];
+    const inherited = inheritedScrub.has(track.selector);
+    const scrub = track.scrub || inherited;
+    const pin = track.pin || inheritedPin.has(track.selector);
+    // A collapsed observed range (single change sample) superseding a measured
+    // scrub curve must keep the measured bounds instead of synthesizing a
+    // zero-range/`bottom top` scrub range.
+    const measuredBounds = inherited ? measuredBoundsBySelector.get(track.selector) : undefined;
+    const keepMeasuredBounds =
+      scrub &&
+      track.endPx <= track.startPx &&
+      measuredBounds !== undefined &&
+      measuredBounds.endPx > measuredBounds.startPx;
+    // Standalone stub has no captured DOM; scroll on window in every mode.
+    const code = synthesizeTimelineCode(
+      {
+        selector: track.selector,
+        start: keepMeasuredBounds ? measuredBounds.startPx : track.startPx,
+        end: keepMeasuredBounds ? measuredBounds.endPx : track.endPx,
+        scrub,
+        pin,
+        keyframes: track.keyframes,
+        motionKind: scrub ? "scrub" : "enter",
+      },
+      "  ",
+    );
+    if (!code) return [];
+    return [{ track, code }];
+  });
+  const observedSels = new Set(observedEntries.map((entry) => entry.track.selector));
   // Camera keys: synthesized from pose-grid scroll ratios (not raw captured
   // camera coords — PoseSnapshot has no x/y/z): a gentle dolly-in mapped over
   // scroll progress. Optional s.x/s.y/s.z snapshot overrides win when present.
@@ -177,6 +406,8 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
     // a scrub anim with measured keyframes is superseded by its curve below —
     // the guessed tween would fight the measured one on the same trigger
     .filter((a) => !(a.scrub === true && measuredSels.has(a.selector as string)))
+    .filter((a) => !observedSels.has(a.selector as string))
+    .filter((a) => !evidenceSels.has(a.selector as string))
     .map((a) => {
       const ms = num(a.durationMs, 0);
       return {
@@ -211,6 +442,8 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
   // is skipped so nothing is emitted twice.
   const emitSels = new Set(timelines.map((t) => t.selector));
   const measuredLines = measured
+    .filter((m) => !observedSels.has(m.selector))
+    .filter((m) => !evidenceSels.has(m.selector))
     .filter((m) => m.tos.length > 0 || !emitSels.has(m.selector))
     .map((m) => {
       const note = `// measured scrub curve: ${noteText(m.selector)} ${m.startPx}->${m.endPx}`;
@@ -224,6 +457,19 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
     });
   const measuredBlock = measuredLines.length ? "\n\n" + measuredLines.join("\n\n") : "";
 
+  // Observed scroll timelines are appended after census/scrub timelines so
+  // legacy output stays intact; matching census/measured timelines were
+  // suppressed above (observed supersedes).
+  const observedLines = observedEntries.map(
+    ({ track, code }) =>
+      `  // observed motion: ${noteText(track.selector)} ${track.startPx}->${track.endPx}\n${code}`,
+  );
+  const observedBlock = observedLines.length ? "\n\n" + observedLines.join("\n\n") : "";
+  const evidenceBlock = evidenceData?.codeLines.length
+    ? "\n\n" + evidenceData.codeLines.join("\n\n")
+    : "";
+  const evidenceCss = evidenceData?.css ? `\n${evidenceData.css}` : "";
+
   const nativeNote = num(sc?.nativeScrollTimelines, 0) > 0
     ? `\n// census also found ${num(sc?.nativeScrollTimelines)} native scroll timelines (not recreated by this stub)\n`
     : "";
@@ -232,7 +478,7 @@ export function buildGsapStub(poseGrid: unknown, scrollCensus: unknown): string 
 
 const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 if (!REDUCED) {
-  ${animBlock}${measuredBlock}${nativeNote}
+  ${animBlock}${measuredBlock}${observedBlock}${evidenceBlock}${nativeNote}
   ScrollTrigger.refresh();
 } else {
   // static first frame: no tweens created, content renders in its final state
@@ -303,7 +549,7 @@ ${censusHonorsReduced ? "<!-- census: source already honors reduced motion; guar
   .stub-spacer { height: 400vh; }
   @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-  }
+  }${evidenceCss}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>

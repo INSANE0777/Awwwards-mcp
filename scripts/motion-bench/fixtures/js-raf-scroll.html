@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>js-raf-scroll</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow-x: hidden; }
+  body { position: relative; height: 3000px; background: rgb(241, 245, 249); font-family: monospace; }
+  #raf-panel {
+    position: absolute; top: 1000px; left: 120px; width: 240px; height: 160px;
+    display: flex; align-items: center; justify-content: center;
+    background-color: rgb(20, 30, 60); color: rgb(248, 250, 252);
+    border-radius: 14px; font-size: 24px;
+    transform: translateX(-100px) rotate(0deg) scale(0.8);
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="raf-panel">RAF</div>
+</main>
+<script>
+(function () {
+  var panel = document.getElementById("raf-panel");
+  var queued = false;
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+  function apply() {
+    queued = false;
+    var p = clamp01((window.scrollY - 400) / 600);
+    panel.style.transform =
+      "translateX(" + (-100 + 300 * p).toFixed(2) + "px) rotate(" +
+      (45 * p).toFixed(2) + "deg) scale(" + (0.8 + 0.45 * p).toFixed(4) + ")";
+    var r = Math.round(20 + 235 * p);
+    var g = Math.round(30 + 110 * p);
+    var b = Math.round(60 - 20 * p);
+    panel.style.backgroundColor = "rgb(" + r + ", " + g + ", " + b + ")";
+  }
+  window.addEventListener("scroll", function () {
+    if (!queued) {
+      queued = true;
+      requestAnimationFrame(apply);
+    }
+  }, { passive: true });
+  apply();
+})();
+</script>
+</body>
+</html>

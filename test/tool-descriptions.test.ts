@@ -119,9 +119,9 @@ describe("audit metadata", () => {
     const branches: any[] = schemaFor("verify_flow").properties.steps.items.oneOf;
     const expected: Record<string, { action: string; field: string; words: string[] }> = {
       scroll: {
-        action: "Scroll to an absolute window Y position",
+        action: "Scroll the detected active scroller to an absolute Y position: the inner element when an inner overflow scroller is detected (the document wins when it scrolls at least as far as the best inner candidate; detection scans at most 3000 DOM nodes), otherwise window/document",
         field: "y",
-        words: ["not a relative delta"],
+        words: ["not a relative delta", "detected active scroller"],
       },
       click: {
         action: "Click the element matching a CSS selector",
@@ -132,6 +132,21 @@ describe("audit metadata", () => {
         action: "Wait for a fixed number of milliseconds",
         field: "ms",
         words: ["Wait time"],
+      },
+      hover: {
+        action: "Move the pointer over the element matching a CSS selector (Playwright actionability, never forced)",
+        field: "selector",
+        words: ["CSS selector"],
+      },
+      focus: {
+        action: "Focus the element matching a CSS selector (Playwright locator focus)",
+        field: "selector",
+        words: ["CSS selector"],
+      },
+      type: {
+        action: "Fill the editable element matching a CSS selector with text (Playwright locator.fill replaces the value; can target password fields)",
+        field: "text",
+        words: ["replaces"],
       },
     };
     for (const [kind, { action, field, words }] of Object.entries(expected)) {
@@ -163,6 +178,35 @@ describe("audit metadata", () => {
     const description: string = schemaFor("analyze_bundle").properties.url?.description ?? "";
     expect(description).toContain("script chunks");
   });
+
+  it("advertises the opt-in fidelity gate and build_project motion options", () => {
+    const fidelity: string = schemaFor("verify_build").properties.fidelity?.description ?? "";
+    expect(fidelity).toContain("evidence");
+    expect(fidelity).toContain("deltas");
+    expect(schemaFor("build_project").properties.motion?.description ?? "").toContain("census");
+    expect(schemaFor("build_project").properties.authored?.description ?? "").toContain("skeletons");
+  });
+
+  it("warns that verify_build motionFidelity performs real input and is not read-only when enabled", () => {
+    const description = descriptionFor("verify_build");
+    expect(description).toContain("not read-only when motionFidelity is enabled");
+    expect(description).toContain("real Playwright hover/focus/click input");
+    expect(description).toContain("can mutate DOM state");
+    expect(description).toContain("can mutate DOM state, fire handlers, submit forms or navigate");
+    expect(description).toContain("authorized to inspect");
+    expect(description).toContain("verify_build has no publicOnly option");
+    expect(description).toContain("active only when scene3d is also requested");
+    expect(description).toContain("clicks remain real input regardless");
+    expect(description).not.toContain("Proxy/publicOnly request guards remain active");
+    expect(description).toContain("readOnlyHint: false conservatively");
+    const motion: string = schemaFor("verify_build").properties.motionFidelity?.description ?? "";
+    expect(motion).toContain("WARNING: performs real Playwright hover/focus/click input");
+    expect(motion).toContain("mutate DOM state");
+    expect(motion).toContain("authorized to inspect");
+    expect(motion).toContain("verify_build has no publicOnly option");
+    expect(motion).toContain("active only when scene3d is also requested");
+    expect(motion).not.toContain("Proxy/publicOnly request guards remain active");
+  });
 });
 
 describe("capture metadata", () => {
@@ -184,6 +228,22 @@ describe("capture metadata", () => {
       expect(schemaFor(name).required ?? [], name).not.toContain("waitStrategy");
       expect(schemaFor(name).properties.waitStrategy?.default, name).toBeUndefined();
     }
+  });
+
+  it("advertises the analyze_scroll_map observedMotion sampler", () => {
+    const schema = schemaFor("analyze_scroll_map");
+    const prop = schema.properties.observedMotion;
+    expect(prop?.default).toBe(false);
+    expect(schema.required ?? []).not.toContain("observedMotion");
+    const propDesc: string = prop?.description ?? "";
+    for (const word of ["GSAP", "WAAPI", "IntersectionObserver", "Lenis", "limitations", "compact"]) {
+      expect(propDesc).toContain(word);
+    }
+    const toolDesc = descriptionFor("analyze_scroll_map");
+    expect(toolDesc).toContain("observedMotion");
+    expect(toolDesc).toContain("limitations");
+    expect(toolDesc).toContain("compact=false");
+    expect(schema.properties.compact?.description ?? "").toContain("observed");
   });
 });
 

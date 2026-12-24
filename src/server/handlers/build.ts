@@ -150,6 +150,7 @@ export async function build_scene_stub(ctx: HandlerContext, args: {
 export async function build_motion_manifest(ctx: HandlerContext, args: {
   bands: unknown;
   scrollCensus: unknown;
+  evidence?: unknown;
   sections?: { label: string; selector?: string }[];
 }): Promise<ToolResponse> {
   try {
@@ -165,20 +166,22 @@ export async function build_motion_manifest(ctx: HandlerContext, args: {
 
 // build_project: converts a LOCAL single-file rebuild into a runnable
 // project tree by delegating to the buildProject core (bin shares it).
-export async function build_project(ctx: HandlerContext, args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string }): Promise<ToolResponse> {
+export async function build_project(ctx: HandlerContext, args: { htmlPath: string; target: "vite" | "astro" | "next"; out: string; name?: string; motion?: string; authored?: boolean }): Promise<ToolResponse> {
   try {
     if (!existsSync(args.htmlPath)) {
       return { content: [text(`htmlPath does not exist: ${args.htmlPath}`)], isError: true };
     }
     const build =
       ctx.deps.buildProjectFn ??
-      ((a: { html: string; target: "vite" | "astro" | "next"; out: string; name?: string }) =>
+      ((a: { html: string; target: "vite" | "astro" | "next"; out: string; name?: string; motion?: string; authored?: boolean }) =>
         import("../../build-project.js").then((m) => m.buildProject(a)));
     const result = await build({
       html: args.htmlPath,
       target: args.target,
       out: args.out,
       ...(args.name ? { name: args.name } : {}),
+      ...(args.motion ? { motion: args.motion } : {}),
+      ...(args.authored ? { authored: true } : {}),
     });
     if ("error" in result) return { content: [text(result.error)], isError: true };
     return { content: [text(JSON.stringify(result, null, 1))] };

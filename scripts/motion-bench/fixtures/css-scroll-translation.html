@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>css-scroll-translation</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { position: relative; height: 3200px; overflow-x: hidden; background: rgb(244, 244, 244); font-family: monospace; }
+  #box {
+    position: absolute; top: 1400px; left: 100px; width: 200px; height: 200px;
+    display: flex; align-items: center; justify-content: center;
+    background-color: rgb(27, 31, 58); color: rgb(255, 102, 0);
+    font-size: 24px; font-weight: 700;
+    animation: boxScrub linear both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 100%;
+  }
+  @keyframes boxScrub {
+    from {
+      transform: translateX(-120px) scale(0.6) rotate(0deg);
+      opacity: 0.2;
+      color: rgb(255, 102, 0);
+      background-color: rgb(27, 31, 58);
+    }
+    to {
+      transform: translateX(120px) scale(1) rotate(90deg);
+      opacity: 1;
+      color: rgb(0, 102, 204);
+      background-color: rgb(255, 204, 0);
+    }
+  }
+  #scroll-track {
+    position: absolute; top: 2200px; left: 100px; width: 40px; height: 40px;
+    background-color: rgb(20, 50, 75);
+    animation: trackSlide linear both;
+    animation-timeline: scroll(root block);
+  }
+  @keyframes trackSlide {
+    from {
+      transform: translateX(0px);
+      width: 40px;
+      background-color: rgb(20, 50, 75);
+    }
+    to {
+      transform: translateX(300px);
+      width: 200px;
+      background-color: rgb(255, 51, 102);
+    }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="box">BOX</div>
+  <div id="scroll-track">TRACK</div>
+</main>
+</body>
+</html>

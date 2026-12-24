@@ -1,0 +1,3 @@
+[data-theme] { --bg: rgb(200, 10, 10); }
+:root { --bg: rgb(10, 20, 200); }
+.c-0 .lead { color: var(--bg); }

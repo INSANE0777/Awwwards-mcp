@@ -28,17 +28,15 @@ const GOLDEN: Record<string, Record<string, string>> = {
   vite: {
     "package.json": "29171a14baba522b7a578a37b6d866474784882548319a125bf1eb087be2b4e1",
     "vite.config.js": "b79b9f150cb9fabeb2b23c8571f47ce3039b4e3ad262f2c154821547d4b49e97",
-    "src/styles/tokens.css": "eea4a1d5879a19b9d2bdff6a5df74f0ea7a0548351094336aa1e256f9bb53da4",
-    "src/styles/site.css": "a21acdc364a22de813f948c100a46b603750340aedb66bd1221bd56e3fd375dc",
-    "src/main.js": "b9af9e19f83b01077754a2a2011238a606540e5c2ee8d64160d6b98e865fa7df",
+    "src/styles/site.css": "648915de0c2a82ea1f6a2e565e9d021e19e9bf74aaf60d5cffc49319dbf09ffd",
+    "src/main.js": "a26d4358a40c13259ff2343945cb51dcebc41c2b495ac01407db47abe6d80fff",
     "index.html": "1cc4e74f6f9335f65893e8739daa5e9bf23e99eccf900b5a17e72db063ae0532",
   },
   astro: {
     "package.json": "d685747278c98caf042b0099a62dd38ba00a00ed08abe0195942d11dd23caa45",
     "astro.config.mjs": "119b6b81d073419a4fc0a34c8843dab6f6e4607b9fbbf120b59e8dad7100a0c3",
-    "src/styles/tokens.css": "eea4a1d5879a19b9d2bdff6a5df74f0ea7a0548351094336aa1e256f9bb53da4",
-    "src/styles/site.css": "a21acdc364a22de813f948c100a46b603750340aedb66bd1221bd56e3fd375dc",
-    "src/pages/index.astro": "38892806e090ae2b02c6a2494fb5e3192ea1c9a24091f5cfb0173ae7efd604fe",
+    "src/styles/site.css": "648915de0c2a82ea1f6a2e565e9d021e19e9bf74aaf60d5cffc49319dbf09ffd",
+    "src/pages/index.astro": "7c323c59a29428584a275e6dac4a6815f4879cf499bec6e16887b33e377d15a4",
     "src/components/Section01.astro": "fa8c820628d3e2ddc976fe2bd621d068615974f448f6475eeb79dbe41ae52f3b",
     "src/components/Section02.astro": "36b5dbb3a1d04423ebbf009052dac74f9377122e9b7fb3295e3bfd3db6cdfa8e",
     "src/components/Section03.astro": "06eb573229eccea771f2d722f9c7de79de5680da89f8189e3caaf2124e7a09e9",
@@ -47,9 +45,8 @@ const GOLDEN: Record<string, Record<string, string>> = {
     "package.json": "4ffda7cc83dfd644578e802c6ef9fd67927e7a83661030f3349d1f61797bd90e",
     "next.config.mjs": "450f0af4f4c1ecc4c7180f2e364c8a59bfed69dd350fb6b47bce8641c2a37786",
     "tsconfig.json": "642202265069c4b3fce6775871c9cc2f87b23a2e7d37d9c87070c1599a8e3035",
-    "styles/tokens.css": "eea4a1d5879a19b9d2bdff6a5df74f0ea7a0548351094336aa1e256f9bb53da4",
-    "styles/site.css": "a21acdc364a22de813f948c100a46b603750340aedb66bd1221bd56e3fd375dc",
-    "app/layout.tsx": "8ad6e01ddc41c8a94319989b0c8bb0b0d8d1351d3737df97d62d0724d62d71e8",
+    "styles/site.css": "648915de0c2a82ea1f6a2e565e9d021e19e9bf74aaf60d5cffc49319dbf09ffd",
+    "app/layout.tsx": "5f1b354fcb5db204a339bec00fda26043b6b6a6c3adb0a21e248cce06a3f0ae0",
     "app/page.tsx": "90326db2415d9f05a138f7fd9d83e2eebdf71ababcf0883c2af947555502d5ed",
     "components/Section01.tsx": "966b99f2551ee4287899d5ae6807d937d92c1f351ad47cda3dd22955c654cacd",
     "components/Section02.tsx": "ac4dd3825acc8f1b8ede47695b4214234143cb54ed2a4dbfff42d02bf1ef9cb6",
@@ -445,6 +442,104 @@ describe("--authored", () => {
     }
   });
 
+  it("astro authored mode imports and loads motion.initial.css like Vite/Next", () => {
+    const split = splitBuild(sample4());
+    const selector = "html>body>section";
+    const manifest: MotionManifest = {
+      version: 1,
+      measured: true,
+      sections: [],
+      pageTriggers: [{
+        selector,
+        start: 100,
+        end: 900,
+        scrub: true,
+        pin: false,
+        durationMs: null,
+        ease: "linear",
+        motionKind: "scrub",
+        mechanism: "gsap-scrolltrigger",
+        channels: [{
+          property: "opacity",
+          provenance: "gsap-registry",
+          confidence: 1,
+          gaps: [],
+          keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+        }],
+        keyframes: [{ progress: 0, styles: { opacity: "0" } }, { progress: 1, styles: { opacity: "1" } }],
+        props: ["opacity"],
+      }],
+      pageAnimatedSelectors: [selector],
+      variants: [],
+    };
+    const astro = byPath(emitAstro(split, "", "x", { manifest, authored: true }).files);
+    const astroPage = astro["src/pages/index.astro"] ?? "";
+    const astroCss = astro["src/animations/motion.initial.css"] ?? "";
+    expect(astroCss).toContain("opacity: 0");
+    expect(astroPage).toContain('import "../animations/motion.initial.css";');
+    expect(astroPage.indexOf('import "../animations/motion.initial.css";')).toBeLessThan(
+      astroPage.indexOf("<Section01"),
+    );
+    // Parity: Vite's authored entry imports the registry (which imports CSS),
+    // and the Astro CSS file matches the web skeleton CSS exactly.
+    const vite = byPath(emitVite(split, "", "x", { manifest, authored: true }).files);
+    expect(vite["src/animations/motion.initial.css"]).toBe(astroCss);
+    expect(vite["src/animations/registry.js"]).toContain('import "./motion.initial.css";');
+    expect(vite["src/main.js"]).toContain("initAnimations();");
+    // Non-authored Astro remains inert (CSS module exists, page does not import it).
+    const inert = byPath(emitAstro(split, "", "x", { manifest, authored: false }).files);
+    expect(inert["src/pages/index.astro"]).not.toContain("motion.initial.css");
+  });
+
+  it("emits and loads page motion for a zero-section authored Astro rehost with page triggers", () => {
+    const baseSplit = splitBuild(sample4());
+    const split = {
+      ...baseSplit,
+      sections: { sections: [], detected: "generic" as const },
+      rehost: {
+        shell: "<!doctype html><html><head><title>x</title></head><body><main id=\"main\"></main></body></html>",
+        container: "main#main",
+        sections: [],
+        headHtml: "<title>x</title>",
+        headScripts: [],
+        scripts: [],
+      },
+    };
+    const manifest: MotionManifest = {
+      version: 1,
+      measured: true,
+      sections: [],
+      pageTriggers: [{
+        selector: "#box",
+        start: 100,
+        end: 900,
+        scrub: true,
+        pin: false,
+        durationMs: null,
+        ease: "linear",
+        motionKind: "scrub",
+        mechanism: "gsap-scrolltrigger",
+        channels: [{
+          property: "opacity",
+          provenance: "gsap-registry",
+          confidence: 1,
+          gaps: [],
+          keyframes: [{ offset: 0, value: 0 }, { offset: 1, value: 1 }],
+        }],
+        keyframes: [{ progress: 0, styles: { opacity: "0" } }, { progress: 1, styles: { opacity: "1" } }],
+        props: ["opacity"],
+      }],
+      pageAnimatedSelectors: ["#box"],
+      variants: [],
+    };
+    const astro = byPath(emitAstro(split, "", "x", { manifest, authored: true }).files);
+    const page = astro["src/pages/index.astro"] ?? "";
+    expect(page).toContain('import { initPageMotion } from "../animations/page.js";');
+    expect(page).toContain("initPageMotion();");
+    expect(page.indexOf("initPageMotion();")).toBeLessThan(page.indexOf("</body>"));
+    expect(astro["src/animations/page.js"]).toContain('trigger: "#box"');
+  });
+
   it("keeps vendor loaders even without measured triggers; MotionRoot stays absent", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-n2-authored-dom-"));
     try {
@@ -693,5 +788,120 @@ declare namespace JSX {
       return `${where}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`;
     });
     expect(messages).toEqual([]);
+  });
+});
+
+describe("buildProject --motion with observed keyframes", () => {
+  it("threads raw observed tracks into the manifest and real authored timelines", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-n2-observed-"));
+    try {
+      const censusPath = join(dir, "observed.json");
+      writeFileSync(
+        censusPath,
+        JSON.stringify({
+          anims: [],
+          gsapTriggers: [],
+          scrubCurves: [],
+          observed: {
+            scrollMode: "document",
+            maxScrollPx: 3000,
+            steps: 21,
+            candidateCount: 3,
+            changedCount: 3,
+            truncated: false,
+            limitations: [],
+            tracks: [
+              {
+                selector: "#a .title",
+                tag: "h1",
+                props: ["opacity", "transform"],
+                startPx: 0,
+                endPx: 900,
+                scrub: true,
+                pin: true,
+                source: "observed",
+                keyframes: [
+                  { progress: 0, styles: { opacity: "0", transform: "matrix(1, 0, 0, 1, 0, 40)" } },
+                  { progress: 0.5, styles: { opacity: "0.5", transform: "matrix(1, 0, 0, 1, 0, 20)" } },
+                  { progress: 1, styles: { opacity: "1", transform: "matrix(1, 0, 0, 1, 0, 0)" } },
+                ],
+              },
+              {
+                selector: "#b .grid",
+                tag: "div",
+                props: ["opacity"],
+                startPx: 400,
+                endPx: 1200,
+                scrub: false,
+                pin: false,
+                source: "observed",
+                keyframes: [
+                  { progress: 0, styles: { opacity: "0" } },
+                  { progress: 1, styles: { opacity: "1" } },
+                ],
+              },
+              {
+                selector: ".floating-badge",
+                tag: "div",
+                props: ["opacity"],
+                startPx: 0,
+                endPx: 500,
+                scrub: false,
+                pin: false,
+                source: "observed",
+                keyframes: [
+                  { progress: 0, styles: { opacity: "0" } },
+                  { progress: 1, styles: { opacity: "1" } },
+                ],
+              },
+            ],
+            groups: [],
+          },
+        }),
+      );
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({
+          html: join(FIXTURES, "sample4.html"),
+          target,
+          out,
+          motion: censusPath,
+          authored: true,
+        });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings.join("\n")).not.toContain("no anims or gsapTriggers");
+        const manifest = JSON.parse(readFileSync(join(out, "motion.manifest.json"), "utf8")) as MotionManifest;
+        expect(manifest.measured).toBe(true);
+        expect(manifest.sections[0]?.triggers[0]).toMatchObject({
+          selector: "#a .title",
+          start: 0,
+          end: 900,
+          scrub: true,
+          pin: true,
+          motionKind: "scrub",
+        });
+        expect(manifest.sections[0]?.triggers[0]?.keyframes).toHaveLength(3);
+        expect(manifest.pageTriggers[0]).toMatchObject({ selector: ".floating-badge", motionKind: "enter" });
+        expect(manifest.pageTriggers[0]?.keyframes).toHaveLength(2);
+      }
+      const next = readTree(join(dir, "next"));
+      expect(next["hooks/useSection01Motion.ts"]).toContain('.fromTo("#a .title"');
+      expect(next["hooks/useSection01Motion.ts"]).toContain("scrub: true");
+      expect(next["hooks/useSection01Motion.ts"]).not.toContain("TODO");
+      expect(next["hooks/useSection02Motion.ts"]).toContain('toggleActions: "play none none reverse"');
+      expect(next["hooks/usePageMotion.ts"]).toContain('.fromTo(".floating-badge"');
+      expect(next["app/layout.tsx"]).toContain("<MotionRoot />");
+
+      const vite = readTree(join(dir, "vite"));
+      expect(vite["src/animations/section01.js"]).toContain('.fromTo("#a .title"');
+      expect(vite["src/animations/section01.js"]).not.toContain("TODO");
+      expect(vite["src/main.js"]).toContain("initAnimations();");
+
+      const astro = readTree(join(dir, "astro"));
+      expect(astro["src/animations/section01.js"]).toContain('.fromTo("#a .title"');
+      expect(astro["src/components/Section01.astro"]).toContain("initSection01();");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

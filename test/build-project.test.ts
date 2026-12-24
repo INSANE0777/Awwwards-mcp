@@ -9,17 +9,25 @@ import {
   buildProject,
   bodyBounds,
   copyAssets,
+  collectHeadTags,
+  keepAuthoredHeadTag,
+  authoredScriptWarnings,
+  sanitizeWarning,
   emitAstro,
   emitVite,
   extractScripts,
   isLocalRef,
+  isMotionLibraryScript,
   parseBuildArgs,
   parseRebuildSections,
   readDocumentAttrs,
   splitBuild,
+  splitRehost,
   splitStyles,
+  stripExecutableScripts,
 } from "../src/build-project.js";
 import { emitNext } from "../src/emit-next.js";
+import { JS_SCRIPT_TYPES } from "../src/html-parse.js";
 import { buildMotionManifest } from "../src/motion-manifest.js";
 
 const FIXTURES = join(__dirname, "fixtures", "build-project");
@@ -181,6 +189,178 @@ describe("extractScripts", () => {
   });
 });
 
+describe("WHATWG JavaScript MIME type classification", () => {
+  const WHATWG_JS_TYPES = [
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+  ];
+
+  it("shared set contains the complete WHATWG JavaScript MIME list", () => {
+    for (const type of WHATWG_JS_TYPES) expect(JS_SCRIPT_TYPES.has(type), type).toBe(true);
+    expect(JS_SCRIPT_TYPES.has("")).toBe(true);
+    expect(JS_SCRIPT_TYPES.has("module")).toBe(true);
+    for (const type of ["importmap", "text/template", "application/ld+json", "text/plain", "application/json"]) {
+      expect(JS_SCRIPT_TYPES.has(type), type).toBe(false);
+    }
+  });
+
+  it("extractScripts classifies every JavaScript MIME type as page JS, not data", () => {
+    const body = WHATWG_JS_TYPES.map((type, i) => `<script type="${type}">window.__js${i} = 1;</script>`).join("");
+    const scripts = extractScripts(
+      `<html><head><script type="text/jscript">window.__headJs = 1;</script></head><body>${body}<script type="application/ld+json">{}</script></body></html>`,
+    );
+    expect(scripts.inlineJs).toContain("window.__headJs = 1;");
+    for (let i = 0; i < WHATWG_JS_TYPES.length; i += 1) {
+      expect(scripts.inlineJs).toContain(`window.__js${i} = 1;`);
+    }
+    expect(scripts.inlineJs).not.toContain("{}");
+    expect(scripts.bodyScripts.filter((b) => b.kind === "inline")).toHaveLength(WHATWG_JS_TYPES.length);
+    expect(scripts.bodyScripts.filter((b) => b.kind === "raw")).toHaveLength(1);
+  });
+
+  it("rehost moves text/jscript and variant scripts into the loader, out of the shell", () => {
+    const html = `<!doctype html><html><head><script type="text/jscript">window.__headJs = 1;</script></head><body><main id="main"><section id="a"><script type="application/x-javascript">window.__bodyJs = 1;</script>A</section><section id="b">B</section></main></body></html>`;
+    const rehost = splitRehost(html);
+    expect(rehost).not.toBeNull();
+    expect(rehost!.headScripts.map((s) => (s.kind === "inline" ? s.js : s.src))).toContain("window.__headJs = 1;");
+    expect(rehost!.scripts.map((s) => (s.kind === "inline" ? s.js : s.src))).toContain("window.__bodyJs = 1;");
+    expect(rehost!.shell).not.toContain("window.__headJs");
+    expect(rehost!.shell).not.toContain("window.__bodyJs");
+    const split = splitBuild(html);
+    expect(split.scripts.inlineJs).toContain("window.__headJs = 1;");
+    expect(split.scripts.inlineJs).toContain("window.__bodyJs = 1;");
+    const next = Object.fromEntries(emitNext(split, "unused", "x").files.map((f) => [f.path, f.content]));
+    expect(next["app/layout.tsx"]).toContain("window.__headJs = 1;");
+    expect(next["components/SiteScripts.tsx"]).toContain("window.__bodyJs = 1;");
+    expect(next["app/layout.tsx"]).not.toContain('<script type="text/jscript">window.__headJs');
+  });
+
+  it("motion-library allowlist rejects opaque, protocol-relative and attacker-host scripts", () => {
+    const rejected = [
+      "data:text/javascript,window.__hits=1//gsap.min.js",
+      "blob:https://cdn.jsdelivr.net/gsap.min.js",
+      "javascript:alert(1)//gsap.min.js",
+      "//attacker.example/gsap.min.js",
+      "\\\\attacker.example\\gsap.min.js",
+      "https://attacker.example/gsap.min.js",
+      "https://cdn.jsdelivr.net.evil.example/npm/gsap@3.12.5/dist/gsap.min.js",
+      "https://cdn.jsdelivr.net/gh/attacker/repo/gsap.min.js",
+      "https://unpkg.com/evil-pkg/gsap.min.js",
+      "https://cdn.jsdelivr.net:8443/npm/gsap@3.12.5/dist/gsap.min.js",
+      "&#104;ttps://attacker.example/gsap.min.js",
+      "\u0001https://attacker.example/gsap.min.js",
+      "&#1;https://attacker.example/gsap.min.js",
+      "\u0001//attacker.example/gsap.min.js",
+      "https://cdn.jsdelivr.net\u0001.evil.example/npm/gsap@3.12.5/dist/gsap.min.js",
+      "&#x6a;avascript:alert(1)//gsap.min.js",
+    ];
+    for (const src of rejected) expect(isMotionLibraryScript(src), src).toBe(false);
+    const accepted = [
+      "vendor/gsap.min.js",
+      "./vendor/ScrollTrigger.min.js",
+      "/vendor/lenis.min.js",
+      "https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js",
+      "https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js",
+      "https://unpkg.com/lenis@1.3.21/dist/lenis.min.js",
+      "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "https://cdn.jsdelivr.net/npm/split-type@0.3.4/dist/index.min.js",
+      "https://cdn.jsdelivr.net/npm/circletype@2.3.0/dist/circletype.min.js",
+      "https://esm.sh/three@0.160.0",
+      "&#104;ttps://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js",
+      "\u0001https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js",
+    ];
+    for (const src of accepted) expect(isMotionLibraryScript(src), src).toBe(true);
+
+    const html = [
+      `<script src="data:text/javascript,window.__hits=1//gsap.min.js"></script>`,
+      `<script src="https://attacker.example/gsap.min.js"></script>`,
+      `<script src="//attacker.example/lenis.min.js"></script>`,
+      `<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>`,
+      `<script src="vendor/lenis.min.js"></script>`,
+    ].join("");
+    const stripped = stripExecutableScripts(`<div>${html}</div>`);
+    expect(stripped).not.toContain("data:");
+    expect(stripped).not.toContain("attacker.example");
+    expect(stripped).toContain("https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js");
+    expect(stripped).toContain("vendor/lenis.min.js");
+  });
+
+  it("uses parse5-decoded head src attrs and decoded warnings, not raw regex scans", () => {
+    const html = [
+      `<html><head>`,
+      `<script data-x=' src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"' src="https://evil.example/pwn.js"></script>`,
+      `<script src="https&colon;&sol;&sol;user:SECRET@evil.example/x.js"></script>`,
+      `<script src="&#104;ttps://evil.example/entity.js"></script>`,
+      `<script src="&#1;https://evil.example/c0.js"></script>`,
+      `</head><body></body></html>`,
+    ].join("");
+    const tags = collectHeadTags(html);
+    const externals = tags.filter((t) => t.kind === "external");
+    const spoofed = externals.find((t) => t.kind === "external" && t.tag.includes("evil.example/pwn.js"));
+    expect(spoofed).toBeTruthy();
+    expect(keepAuthoredHeadTag(spoofed!)).toBe(false);
+    const warnings = authoredScriptWarnings({
+      headTags: tags,
+      scripts: { bodyScripts: [] },
+      rehost: null,
+    } as any).map(sanitizeWarning);
+    const text = warnings.join("\n");
+    expect(text).not.toContain("SECRET");
+    expect(text).not.toContain("&colon;");
+    expect(text).toContain("https://evil.example/x.js");
+    expect(text).toContain("https://evil.example/pwn.js");
+
+    // Legacy HeadTag without parse5 src fails closed instead of regex-scanning.
+    const legacy = {
+      kind: "external" as const,
+      tag: `<script data-x=' src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"' src="https://evil.example/pwn.js"></script>`,
+    };
+    expect(keepAuthoredHeadTag(legacy)).toBe(false);
+  });
+
+  it("authored mode and stripExecutableScripts drop executable legacy-MIME scripts", () => {
+    for (const type of [
+      "text/jscript",
+      "application/x-javascript",
+      "text/livescript",
+      "text/javascript1.5",
+      "text/x-javascript",
+      "application/x-ecmascript",
+    ]) {
+      expect(
+        stripExecutableScripts(`<div><script type="${type}">x</script><script type="application/ld+json">{}</script></div>`),
+      ).toBe(`<div><script type="application/ld+json">{}</script></div>`);
+      const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><p>x</p><script type="${type}">window.__pwn = 1;</script><script type="application/ld+json">{"keep":1}</script></section><script type="${type}">window.__tail = 2;</script></body></html>`;
+      const split = splitBuild(html);
+      expect(split.scripts.inlineJs).toContain("window.__pwn = 1;");
+      const motion = { manifest: buildMotionManifest(split), authored: true };
+      for (const files of [
+        emitNext(split, "", "x", motion).files,
+        emitVite(split, "", "x", motion).files,
+        emitAstro(split, "", "x", motion).files,
+      ]) {
+        const text = JSON.stringify(files);
+        expect(text, type).not.toContain("__pwn");
+        expect(text, type).not.toContain("__tail");
+      }
+    }
+  });
+});
+
 describe("copyAssets", () => {
   it("copies ./assets/* refs into <out>/<into>/assets shape, deduped, bytes equal", async () => {
     const src = mkdtempSync(join(tmpdir(), "awwwards-bp-src-"));
@@ -212,6 +392,39 @@ describe("copyAssets", () => {
       const result = await copyAssets(html, src, out, { into: "public" });
       expect(result.copied).toEqual(["./assets/og.jpg"]);
       expect(existsSync(join(out, "public", "assets", "og.jpg"))).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("strips query/hash tails when resolving source and destination paths (initial and nested jobs)", async () => {
+    const src = mkdtempSync(join(tmpdir(), "awwwards-bp-src-"));
+    const out = mkdtempSync(join(tmpdir(), "awwwards-bp-out-"));
+    try {
+      mkdirSync(join(src, "assets", "fonts"), { recursive: true });
+      mkdirSync(join(src, "images"));
+      writeFileSync(join(src, "assets", "hero.png"), Buffer.from([1, 2, 3]));
+      writeFileSync(join(src, "assets", "site.css"), '@font-face { src: url("fonts/f.woff2?v=2#x"); }\n');
+      writeFileSync(join(src, "assets", "fonts", "f.woff2"), Buffer.from([4, 5, 6]));
+      writeFileSync(join(src, "images", "plain.png"), Buffer.from([7, 8, 9]));
+      const html =
+        '<link rel="stylesheet" href="assets/site.css?v=1">' +
+        '<img src="images/plain.png?v=2#frag" srcset="./assets/hero.png?v=2 1x">';
+      const result = await copyAssets(html, src, out, { into: "public" });
+      expect(result.missing).toEqual([]);
+      expect(result.copied).toEqual(
+        expect.arrayContaining([
+          "assets/site.css?v=1",
+          "images/plain.png?v=2#frag",
+          "./assets/hero.png?v=2",
+          "fonts/f.woff2?v=2#x",
+        ]),
+      );
+      expect([...readFileSync(join(out, "public", "assets", "hero.png"))]).toEqual([1, 2, 3]);
+      expect([...readFileSync(join(out, "public", "images", "plain.png"))]).toEqual([7, 8, 9]);
+      expect([...readFileSync(join(out, "public", "assets", "fonts", "f.woff2"))]).toEqual([4, 5, 6]);
+      expect(existsSync(join(out, "public", "assets", "hero.png?v=2"))).toBe(false);
     } finally {
       rmSync(src, { recursive: true, force: true });
       rmSync(out, { recursive: true, force: true });
@@ -500,6 +713,34 @@ describe("review round: body fallback + head order + asset riders", () => {
     expect(css).toBeGreaterThan(boot);
     expect(ext).toBeGreaterThan(css);
   });
+
+  it("S5: parses head style/script raw end tags with attributes in every target", () => {
+    const html = `<!doctype html><html><head><title>x</title><style>.c-0 p { color: rgb(1, 2, 3); }</style x><link rel="stylesheet" href="https://cdn.test/remote.css"><script>window.__boot = 1;</script foo></head><body><section class="c-0"><p>x</p></section></body></html>`;
+    const split = splitBuild(html);
+    expect(split.headTags.map((t) => t.kind)).toEqual(["styleBlock", "style", "inline"]);
+    const next = byPath(emitNext(split, "unused", "x").files)["app/layout.tsx"] ?? "";
+    const astro = byPath(emitAstro(split, "unused", "x").files)["src/pages/index.astro"] ?? "";
+    const vite = byPath(emitVite(split, "unused", "x").files)["index.html"] ?? "";
+    for (const out of [next, astro, vite]) {
+      expect(out).toContain("color: rgb(1, 2, 3)");
+      expect(out).toContain("https://cdn.test/remote.css");
+      expect(out.indexOf("color: rgb(1, 2, 3)")).toBeLessThan(out.indexOf("https://cdn.test/remote.css"));
+    }
+    expect(next).toContain("window.__boot = 1;");
+    const viteMain = byPath(emitVite(split, "unused", "x").files)["src/main.js"] ?? "";
+    expect(viteMain).toContain("window.__boot = 1;");
+    expect(next).not.toContain("</style x>");
+    expect(next).not.toContain("</script foo>");
+  });
+
+  it("S5: Astro is:inline rewrite parses tags instead of rewriting script text in attrs or foreign content", () => {
+    const html = `<!doctype html><html><head><title>x</title></head><body><section class="c-0"><div data-x='<script>keep</script>'>x</div><svg><script>window.__svg = 1;</script></svg><script>window.__ok = 1;</script></section></body></html>`;
+    const astro = byPath(astroByName(html))["src/components/Section01.astro"] ?? "";
+    expect(astro).toContain(`data-x='<script>keep</script>'`);
+    expect(astro).not.toContain("data-x='<script is:inline");
+    expect(astro).toContain("<svg><script>window.__svg = 1;</script></svg>");
+    expect(astro).toContain('<script is:inline>window.__ok = 1;</script>');
+  });
 });
 
 describe("parseBuildArgs", () => {
@@ -538,11 +779,7 @@ describe("emitVite", () => {
         "package.json",
         "vite.config.js",
         "src/main.js",
-        "src/styles/tokens.css",
-        "src/styles/shared.css",
-        "src/styles/section-1.css",
-        "src/styles/section-2.css",
-        "src/styles/section-3.css",
+        "src/styles/site.css",
         "src/animations/page.js",
         "src/animations/section01.js",
         "src/animations/section02.js",
@@ -564,20 +801,20 @@ describe("emitVite", () => {
     expect(JSON.stringify(files)).not.toContain("{{slot:");
   });
 
-  it("main.js imports every css file then ships the inline script whole", () => {
+  it("main.js imports the single stylesheet then ships the inline script whole", () => {
     const main = f["src/main.js"] ?? "";
-    expect(main.startsWith('import "./styles/tokens.css";')).toBe(true);
-    expect(main).toContain('import "./styles/section-2.css";');
+    expect(main.startsWith('import "./styles/site.css";')).toBe(true);
+    expect(main).not.toContain("tokens.css");
     expect(main).toContain('.from(".c-13", { opacity: 0, y: 40 });');
     expect(main).toContain("const REDUCED");
     expect(main.endsWith("\n")).toBe(true);
   });
 
-  it("css files land bucketed with re-based url()s; package name npm-safe", () => {
-    expect(f["src/styles/section-2.css"]).toContain(".c-12 .c-13 { font-size: var(--fs-1); }");
-    expect(f["src/styles/section-3.css"]).toContain('url("../../assets/hero-b.png")');
-    expect(f["src/styles/section-3.css"]).not.toContain('url("./assets/');
-    expect(f["src/styles/tokens.css"]).toContain(":root");
+  it("css files land ordered with re-based url()s; package name npm-safe", () => {
+    expect(f["src/styles/site.css"]).toContain(".c-12 .c-13 { font-size: var(--fs-1); }");
+    expect(f["src/styles/site.css"]).toContain('url("../../assets/hero-b.png")');
+    expect(f["src/styles/site.css"]).not.toContain('url("./assets/');
+    expect(f["src/styles/site.css"]).toContain(":root");
     const pkg = JSON.parse(f["package.json"] ?? "{}") as { name: string; scripts: Record<string, string>; devDependencies: Record<string, string> };
     expect(pkg.name).toBe("neu-omni-2");
     expect(pkg.scripts.dev).toBe("vite");
@@ -603,11 +840,7 @@ describe("emitAstro", () => {
         "src/components/Section01.astro",
         "src/components/Section02.astro",
         "src/components/Section03.astro",
-        "src/styles/tokens.css",
-        "src/styles/shared.css",
-        "src/styles/section-1.css",
-        "src/styles/section-2.css",
-        "src/styles/section-3.css",
+        "src/styles/site.css",
         "src/animations/page.js",
         "src/animations/section01.js",
         "src/animations/section02.js",
@@ -618,12 +851,11 @@ describe("emitAstro", () => {
     );
   });
 
-  it("index.astro imports tokens+shared+section css and renders the three components", () => {
+  it("index.astro imports the single stylesheet and renders the three components", () => {
     const index = f["src/pages/index.astro"] ?? "";
     expect(index.startsWith("---\n// Generated by awwwards-build-project")).toBe(true);
-    expect(index).toContain('import "../styles/tokens.css";');
-    expect(index).toContain('import "../styles/shared.css";');
-    expect(index).toContain('import "../styles/section-3.css";');
+    expect(index).not.toContain("tokens.css");
+    expect(index).toContain('import "../styles/site.css";');
     for (let i = 1; i <= 3; i++) {
       const nn = `Section${String(i).padStart(2, "0")}`;
       expect(index).toContain(`import ${nn} from "../components/${nn}.astro";`);
@@ -684,7 +916,7 @@ describe("emitAstro", () => {
   });
 
   it("css re-based to /assets/ for the public dir; package.json is astro-shaped", () => {
-    expect(f["src/styles/section-3.css"]).toContain('url("/assets/hero-b.png")');
+    expect(f["src/styles/site.css"]).toContain('url("/assets/hero-b.png")');
     const pkg = JSON.parse(f["package.json"] ?? "{}") as { name: string; scripts: Record<string, string>; dependencies: Record<string, string> };
     expect(pkg.name).toBe("neu-omni-2");
     expect(pkg.dependencies.astro).toBeDefined();
@@ -702,8 +934,8 @@ describe("emitAstro", () => {
     expect(index).toContain("document.querySelectorAll");
     expect(index).toContain("<Section01 />");
     expect(f2["src/components/Section01.astro"]).toContain('<header class="hero">');
-    expect(files2.map((x) => x.path)).toContain("src/styles/section-1.css");
-    expect(f2["src/styles/section-1.css"]).toContain(".hero { color: red; }");
+    expect(files2.map((x) => x.path)).toContain("src/styles/site.css");
+    expect(f2["src/styles/site.css"]).toContain(".hero { color: red; }");
   });
 
   it("unattributable timeline blocks fall back to the page-level script, never dropped", () => {
@@ -1062,6 +1294,49 @@ describe("buildProject core (bin + MCP handler both call this)", () => {
       expect(existsSync(join(out, "index.html"))).toBe(true);
       expect(existsSync(join(out, "src", "main.js"))).toBe(true);
       expect([...readFileSync(join(out, "assets", "pic.png"))]).toEqual([1, 2, 3]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("copies and rewrites local srcset/poster assets with query/hash tails across all targets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-tails-"));
+    try {
+      mkdirSync(join(dir, "assets"));
+      mkdirSync(join(dir, "images"));
+      mkdirSync(join(dir, "media"));
+      writeFileSync(join(dir, "assets", "a.png"), Buffer.from([1, 1, 1]));
+      writeFileSync(join(dir, "images", "plain.png"), Buffer.from([2, 2, 2]));
+      writeFileSync(join(dir, "media", "p.jpg"), Buffer.from([3, 3, 3]));
+      const html =
+        '<!doctype html><html><head><title>x</title></head><body><section class="c-0">' +
+        '<img srcset="./assets/a.png?v=2 1x, images/plain.png?v=2#frag 2x" alt="">' +
+        '<video poster="media/p.jpg?x=1#t"></video>' +
+        "</section></body></html>";
+      const src = join(dir, "site.html");
+      writeFileSync(src, html);
+      for (const target of ["next", "vite", "astro"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({ html: src, target, out });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings).toEqual([]);
+        const assetRoot = target === "vite" ? out : join(out, "public");
+        expect(existsSync(join(assetRoot, "assets", "a.png"))).toBe(true);
+        expect(existsSync(join(assetRoot, "images", "plain.png"))).toBe(true);
+        expect(existsSync(join(assetRoot, "media", "p.jpg"))).toBe(true);
+        if (target === "next") {
+          const s1 = readFileSync(join(out, "components", "Section01.tsx"), "utf8");
+          expect(s1).toContain('srcSet="/assets/a.png?v=2 1x, /images/plain.png?v=2#frag 2x"');
+          expect(s1).toContain('poster="/media/p.jpg?x=1#t"');
+        } else {
+          const markup =
+            target === "vite"
+              ? readFileSync(join(out, "index.html"), "utf8")
+              : readFileSync(join(out, "src", "components", "Section01.astro"), "utf8");
+          expect(markup).toContain("./assets/a.png?v=2 1x, images/plain.png?v=2#frag 2x");
+          expect(markup).toContain('poster="media/p.jpg?x=1#t"');
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

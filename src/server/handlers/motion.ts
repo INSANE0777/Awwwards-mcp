@@ -13,6 +13,8 @@ export async function analyze_scroll_map(ctx: HandlerContext, args: {
   viewport?: ViewportName;
   reducedMotion?: boolean;
   scrubProbe?: boolean;
+  observedMotion?: boolean;
+  motionEvidence?: boolean;
   compact?: boolean;
 }): Promise<ToolResponse> {
   try {
@@ -24,6 +26,8 @@ export async function analyze_scroll_map(ctx: HandlerContext, args: {
         viewport?: ViewportName;
         reducedMotion?: boolean;
         scrubProbe?: boolean;
+        observedMotion?: boolean;
+        motionEvidence?: boolean;
       }) =>
         import("../../census.js").then((m) => m.captureScrollCensus(url, opts)));
     const result = await capture(args.url, {
@@ -31,6 +35,8 @@ export async function analyze_scroll_map(ctx: HandlerContext, args: {
       viewport: args.viewport ?? "desktop",
       reducedMotion: args.reducedMotion,
       scrubProbe: args.scrubProbe,
+      observedMotion: args.observedMotion,
+      motionEvidence: args.motionEvidence,
     });
     if ("error" in result) return { content: [text(result.error)], isError: true };
     // L4 additive key: stagger hints distilled from the census. The census
@@ -41,7 +47,23 @@ export async function analyze_scroll_map(ctx: HandlerContext, args: {
     // the handler-composed choreography block still ships (its hints are
     // top-level trigger info the diet keeps).
     const census = args.compact ? compactScrollCensus(result) : result;
-    return { content: [text(JSON.stringify({ ...census, choreography }, null, 1))] };
+    // compact=true omits observed motion and motion evidence (token diet); say
+    // so when the caller asked for them so the payload cannot look complete.
+    let payload: Record<string, unknown> = census as Record<string, unknown>;
+    if (args.compact && result.observed !== undefined) {
+      payload = {
+        ...payload,
+        observedNote:
+          "observed motion is omitted in compact mode; rerun with compact=false to feed rebuild motion synthesis",
+      };
+    }
+    if (args.compact && result.evidence !== undefined) {
+      payload = {
+        ...payload,
+        evidenceNote: "motion evidence is omitted in compact mode; rerun with compact=false",
+      };
+    }
+    return { content: [text(JSON.stringify({ ...payload, choreography }, null, 1))] };
   } catch (err) {
     return errorResponse(err);
   }

@@ -10,6 +10,8 @@ import type { WaitOpts, WaitStrategy } from "../../structure.js";
 import { exportDesignTokens } from "../../tokens.js";
 import type { TokenCategory } from "../../tokens.js";
 import { compactHoverCensus } from "../../verify-build.js";
+import type { HoverCensus } from "../../hover-census.js";
+import type { MicroAction, MicroCaptureOptions } from "../../micro-interactions.js";
 import type { ViewportName } from "../../viewport.js";
 import type { HandlerContext } from "../context.js";
 import { compactComponentPack, errorResponse, text } from "../types.js";
@@ -216,6 +218,8 @@ export async function analyze_hover_census(ctx: HandlerContext, args: {
   viewport?: ViewportName;
   reducedMotion?: boolean;
   compact?: boolean;
+  interactions?: boolean;
+  actions?: MicroAction[];
 }): Promise<ToolResponse> {
   try {
     // Lazy default: playwright is only touched when the tool actually runs.
@@ -229,8 +233,59 @@ export async function analyze_hover_census(ctx: HandlerContext, args: {
       reducedMotion: args.reducedMotion,
     });
     if ("error" in result) return { content: [text(result.error)], isError: true };
+    let payload: HoverCensus = result;
+    if (args.interactions === true) {
+      const captureMicro =
+        ctx.deps.microInteractionsFn ??
+        ((url: string, opts?: MicroCaptureOptions) =>
+          import("../../micro-interactions.js").then((m) => m.captureMicroInteractions(url, opts)));
+      try {
+        const micro = await captureMicro(args.url, {
+          waitStrategy: args.waitStrategy,
+          viewport: args.viewport ?? "desktop",
+          reducedMotion: args.reducedMotion,
+          ...(args.actions !== undefined ? { actions: args.actions } : {}),
+        });
+        payload = {
+          ...result,
+          interactions: micro.interactions,
+          interactionGaps: micro.gaps,
+          interactionTruncated: micro.truncated,
+          interactionLimitations: micro.limitations,
+        };
+      } catch {
+        payload = {
+          ...result,
+          interactions: [],
+          interactionGaps: ["interaction-unreachable"],
+          interactionTruncated: false,
+          interactionLimitations: ["micro interaction capture failed"],
+        };
+      }
+    }
     // C3: compact=true replaces sample bodies with count + selectors.
-    return { content: [text(JSON.stringify(args.compact ? compactHoverCensus(result) : result, null, 1))] };
+    if (args.compact) {
+      const compact = compactHoverCensus(payload);
+      if (payload.interactions !== undefined) {
+        return {
+          content: [
+            text(
+              JSON.stringify(
+                {
+                  ...compact,
+                  interactionNote:
+                    "micro interactions are omitted in compact mode; rerun with compact=false",
+                },
+                null,
+                1,
+              ),
+            ),
+          ],
+        };
+      }
+      return { content: [text(JSON.stringify(compact, null, 1))] };
+    }
+    return { content: [text(JSON.stringify(payload, null, 1))] };
   } catch (err) {
     return errorResponse(err);
   }

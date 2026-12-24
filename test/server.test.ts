@@ -2947,6 +2947,66 @@ describe("analyze_scroll_map handler", () => {
     expect(res.isError).toBe(true);
     expect((res.content[0] as any).text).toBe("boom");
   });
+
+  it("forwards observedMotion; full payload keeps observed, compact drops it with a note", async () => {
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const seen: any[] = [];
+    const observed = {
+      scrollMode: "document" as const,
+      maxScrollPx: 4000,
+      steps: 15,
+      candidateCount: 1,
+      changedCount: 1,
+      tracks: [
+        {
+          selector: "main>h1",
+          tag: "h1",
+          props: ["transform"],
+          startPx: 1000,
+          endPx: 3000,
+          scrub: true,
+          pin: false,
+          keyframes: [
+            { progress: 0, styles: { transform: "translateY(40px)" } },
+            { progress: 1, styles: { transform: "translateY(0px)" } },
+          ],
+          source: "observed" as const,
+        },
+      ],
+      groups: [],
+      truncated: false,
+      limitations: ["base"],
+    };
+    const h = createHandlers({
+      client,
+      cache,
+      scrollMapFn: async (_url, opts) => {
+        seen.push(opts);
+        return { ...census(), observed };
+      },
+    });
+    const full = await h.analyze_scroll_map({
+      url: "https://example.com/page",
+      observedMotion: true,
+    });
+    const body = JSON.parse((full.content[0] as any).text);
+    expect(seen[0].observedMotion).toBe(true);
+    expect(body.observed.tracks[0].selector).toBe("main>h1");
+    expect(body.observed.tracks[0].source).toBe("observed");
+    expect(body.choreography).toBeDefined();
+
+    const compact = await h.analyze_scroll_map({
+      url: "https://example.com/page",
+      observedMotion: true,
+      compact: true,
+    });
+    const compactBody = JSON.parse((compact.content[0] as any).text);
+    expect(compactBody.observed).toBeUndefined();
+    expect(compactBody.observedNote).toContain("compact=false");
+    expect(compactBody.anims).toBeUndefined();
+    expect(compactBody.choreography).toBeDefined();
+  });
 });
 
 describe("C3 compact response modes", () => {
@@ -3138,6 +3198,36 @@ describe("build_project handler (v1.12 — first local-write tool)", () => {
     expect(parsed.outDir).toBe("/abs/out");
     expect(parsed.files).toContain("app/page.tsx");
     expect(parsed.warnings).toEqual(["asset not found: ./assets/gone.png"]);
+  });
+
+  it("forwards optional motion and authored to the build fn", async () => {
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const dir = tmpDir();
+    writeFileSync(join(dir, "site.html"), "<!doctype html><html><body></body></html>");
+    const seen: Array<{ html: string; target: string; out: string; motion?: string; authored?: boolean }> = [];
+    const h = createHandlers({
+      client,
+      cache,
+      buildProjectFn: async (a) => {
+        seen.push(a);
+        return { outDir: "/abs/out", target: "vite", files: ["package.json"], warnings: [] };
+      },
+    });
+    await h.build_project({
+      htmlPath: join(dir, "site.html"),
+      target: "vite",
+      out: "out/site",
+      motion: "census.json",
+      authored: true,
+    });
+    expect(seen).toEqual([{
+      html: join(dir, "site.html"),
+      target: "vite",
+      out: "out/site",
+      motion: "census.json",
+      authored: true,
+    }]);
   });
 
   it("missing html -> isError before the build fn runs; core {error} -> isError; default core reads a real tmp file", async () => {
@@ -3761,5 +3851,114 @@ describe("audit_url and verify_build compact payloads", () => {
       referenceUrl: "https://r.test/",
     });
     expect(JSON.parse((res.content[0] as any).text)).toEqual(verifyReport());
+  });
+
+  it("forwards fidelity and the injected fidelity fn only when requested; compact keeps the block", async () => {
+    const seen: Array<{ fidelity?: boolean; fidelityFn?: unknown }> = [];
+    const block = {
+      status: "inconclusive" as const,
+      metrics: {
+        blockMatch: null, text: null, position: null, overlap: null,
+        size: null, color: null, style: null,
+      },
+      counts: { referenceBlocks: 0, buildBlocks: 0, matched: 0, refOnly: 0, buildOnly: 0, truncated: false },
+      deltas: [],
+      pixel: null,
+      limitations: ["no blocks"],
+      error: "no blocks",
+    };
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const fn = async () => block;
+    const h = createHandlers({
+      client,
+      cache,
+      verifyBuildFn: async (a: any) => {
+        seen.push(a);
+        return { ...verifyReport(), ...(a.fidelity ? { fidelity: block } : {}) };
+      },
+      verifyFidelityFn: fn,
+    });
+    const off = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+    });
+    expect(JSON.parse((off.content[0] as any).text).fidelity).toBeUndefined();
+    expect(seen[0].fidelity).toBeUndefined();
+    expect(seen[0].fidelityFn).toBeUndefined();
+    const on = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+      fidelity: true,
+      compact: true,
+    });
+    expect(seen[1].fidelity).toBe(true);
+    expect(seen[1].fidelityFn).toBe(fn);
+    expect(JSON.parse((on.content[0] as any).text).fidelity).toEqual(block);
+  });
+
+  it("forwards motionFidelity and its injected fn only when requested; compact summarizes it", async () => {
+    const seen: Array<{ motionFidelity?: boolean; motionFidelityFn?: unknown }> = [];
+    const block = {
+      status: "comparable" as const,
+      metrics: {
+        triggerRange: { meanPx: 0, maxPx: 0, score: 1 },
+        trajectory: { rms: 0.1, max: 0.2, velocityCorrelation: 1, score: 0.9 },
+        timing: { durationMs: null, easingRms: null, score: null },
+        placement: {
+          precision: 1,
+          recall: 1,
+          missing: 1,
+          extra: 0,
+          pinMatches: true,
+          snapMatches: true,
+        },
+        interactions: { stateScore: null, reverseRecall: null },
+        visual: null,
+      },
+      deltas: [],
+      aligned: { scrollSamples: 12, timeSamples: 4, interactionSteps: 0, viewport: "desktop 1440x900" },
+      limitations: ["Motion fidelity evidence only"],
+    };
+    const { client } = fakeClient();
+    const cache = new Cache(tmpDir());
+    const fn = async () => block;
+    const h = createHandlers({
+      client,
+      cache,
+      verifyBuildFn: async (a: any) => {
+        seen.push(a);
+        return { ...verifyReport(), ...(a.motionFidelity ? { motionFidelity: block } : {}) };
+      },
+      verifyMotionFidelityFn: fn,
+    });
+    const off = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+    });
+    expect(JSON.parse((off.content[0] as any).text).motionFidelity).toBeUndefined();
+    expect("motionFidelity" in seen[0]).toBe(false);
+    expect("motionFidelityFn" in seen[0]).toBe(false);
+
+    const on = await h.verify_build({
+      buildUrl: "https://b.test/",
+      referenceUrl: "https://r.test/",
+      motionFidelity: true,
+      compact: true,
+    });
+    expect(seen[1].motionFidelity).toBe(true);
+    expect(seen[1].motionFidelityFn).toBe(fn);
+    const parsed = JSON.parse((on.content[0] as any).text);
+    expect(parsed.motionFidelity).toEqual({
+      status: "comparable",
+      trajectoryRms: 0.1,
+      missing: 1,
+      extra: 0,
+    });
+    expect(parsed.verdict).toBe("warn");
+    expect(parsed.overall).toBe(75);
+    expect(parsed.bands).toEqual({ score: 82, matched: 2, refOnly: 1, buildOnly: 0 });
+    expect(parsed.motion).toEqual({ score: 64 });
+    expect("evidence" in parsed).toBe(false);
   });
 });
