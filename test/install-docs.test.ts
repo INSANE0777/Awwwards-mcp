@@ -260,6 +260,18 @@ describe("install documentation", () => {
     ]));
   });
 
+  it("README credits Neon as a sponsor with its official logo and the package ships both variants", () => {
+    expect(flatten(README_RAW)).toContain(
+      '<a href="https://neon.com">Sponsored by <picture> <source media="(prefers-color-scheme: dark)" srcset="assets/neon-logo-dark-color.svg"> <img src="assets/neon-logo-light-color.svg" alt="Neon"',
+    );
+    expect(existsSync(new URL("../assets/neon-logo-light-color.svg", import.meta.url))).toBe(true);
+    expect(existsSync(new URL("../assets/neon-logo-dark-color.svg", import.meta.url))).toBe(true);
+    expect(PKG.files).toEqual(expect.arrayContaining([
+      "assets/neon-logo-light-color.svg",
+      "assets/neon-logo-dark-color.svg",
+    ]));
+  });
+
   it("CHANGELOG 1.22.0 notes pin the reference-shortlist claims", () => {
     // A patch release (1.22.1+) need not restate the 1.22.0 feature claims.
     const section = findSection(CHANGELOG, "1.22.0") ?? "";

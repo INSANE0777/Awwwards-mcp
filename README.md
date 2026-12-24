@@ -24,6 +24,15 @@
 </p>
 
 <p align="center">
+  <a href="https://neon.com">Sponsored by
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/neon-logo-dark-color.svg">
+      <img src="assets/neon-logo-light-color.svg" alt="Neon" width="105" height="30" align="absmiddle">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/vultr-logo-on-dark.svg">
     <img src="assets/vultr-logo-on-white.svg" alt="Vultr" width="76" height="18" align="absmiddle">
