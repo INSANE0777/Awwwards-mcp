@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ACQUISITION_HEIGHT,
   captureScrollCensus,
+  freshPageSettleMs,
+  FRESH_PAGE_CAPTURE_RESERVE_MS,
   SCROLL_CENSUS_SNIPPET,
 } from "../src/census.js";
 import {
@@ -91,6 +93,15 @@ vi.mock("../src/motion-reduced.js", () => ({
 }));
 
 describe("captureScrollCensus observed + evidence isolation", () => {
+  it("caps the fresh-page settle so capture keeps its reserve", () => {
+    expect(FRESH_PAGE_CAPTURE_RESERVE_MS).toBeGreaterThan(0);
+    expect(freshPageSettleMs(35_000)).toBe(3000);
+    expect(freshPageSettleMs(FRESH_PAGE_CAPTURE_RESERVE_MS + 1500)).toBe(1500);
+    expect(freshPageSettleMs(FRESH_PAGE_CAPTURE_RESERVE_MS)).toBe(0);
+    expect(freshPageSettleMs(500)).toBe(0);
+    expect(freshPageSettleMs(-100)).toBe(0);
+  });
+
   it("reloads a fresh page and resets the recorder before the evidence sweep", async () => {
     state.events = [];
     state.pageLoads = 0;

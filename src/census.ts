@@ -706,6 +706,14 @@ export function motionEvidenceBudgetMs(timeoutMs?: number): number {
   return Math.min(45_000, Math.max(evalTimeoutMs, 8000, timeoutMs));
 }
 
+// Headroom kept after a fresh-page settle for the scroll sweep and recorder read.
+export const FRESH_PAGE_CAPTURE_RESERVE_MS = 2000;
+
+export function freshPageSettleMs(remainingMs: number): number {
+  if (!Number.isFinite(remainingMs)) return 3000;
+  return Math.max(0, Math.min(3000, remainingMs - FRESH_PAGE_CAPTURE_RESERVE_MS));
+}
+
 export async function captureScrollCensus(
   url: string,
   opts?: {
@@ -958,7 +966,7 @@ export async function captureScrollCensus(
             gotoTimeoutMs + 1000,
             "fresh page for motion evidence",
           );
-          const settleWaitMs = Math.max(0, Math.min(3000, remainingEvidenceMs()));
+          const settleWaitMs = freshPageSettleMs(remainingEvidenceMs());
           if (settleWaitMs > 0) {
             try {
               await withCensusTimeout(
