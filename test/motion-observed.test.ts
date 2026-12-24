@@ -845,6 +845,39 @@ describe("observed tracks in motion.manifest.json", () => {
     expect(rehostHooks).not.toContain("html>body>main>");
   });
 
+  it("remaps Next motion selectors through the full-body fallback div wrapper", () => {
+    const html = `<!doctype html><html><head></head><body><h1>Hi</h1><p>Copy</p></body></html>`;
+    const split = splitBuild(html);
+    expect(split.fullBodyFallback).toBe(true);
+    const selector = "html>body>h1";
+    const scrollRoot = "html>body>div:nth-of-type(1)";
+    const observed = {
+      scrollMode: "element" as const,
+      scrollRoot,
+      tracks: [
+        observedTrack({
+          selector,
+          tag: "h1",
+          props: ["opacity", "transform"],
+          scrollMode: "element" as const,
+          scrollRoot,
+          keyframes: [kf(0, { opacity: "0" }), kf(1, { opacity: "1" })],
+        }),
+      ],
+    };
+    const parsed = normalizeScrollCensus({ anims: [], gsapTriggers: [], observed });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(split, parsed.census);
+    const nextFiles = byPath(emitNext(split, "", "x", { manifest, authored: true }).files);
+    const nextHooks = Object.entries(nextFiles)
+      .filter(([path]) => path.startsWith("hooks/use") && path.endsWith("Motion.ts"))
+      .map(([, content]) => content)
+      .join("\n");
+    expect(nextHooks).toContain("html>body>main>div>h1");
+    expect(nextHooks).toContain('document.querySelector("html>body>main>div>div:nth-of-type(1)")');
+    expect(nextHooks).not.toContain("html>body>main>h1");
+  });
+
   it("keeps measured scrub bounds when the observed range is collapsed", () => {
     const split = splitBuild(sample4());
     const parsed = normalizeScrollCensus({

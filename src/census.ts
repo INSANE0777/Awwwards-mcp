@@ -926,6 +926,47 @@ export async function captureScrollCensus(
           };
         }
       }
+      // The observed sweep scrolls the whole page and consumes one-shot reveals.
+      // Reload a fresh document and clear the recorder before the measured
+      // evidence sweep so its trajectories start from the untouched page.
+      if (
+        opts?.observedMotion &&
+        opts?.motionEvidence &&
+        observedBlock &&
+        !navigationFailed &&
+        !evidencePageUnresponsive
+      ) {
+        try {
+          await withCensusTimeout(
+            Promise.resolve(
+              page.goto(url, {
+                waitUntil: opts?.waitStrategy ?? "networkidle",
+                timeout: gotoTimeoutMs,
+              }),
+            ),
+            gotoTimeoutMs + 1000,
+            "fresh page for motion evidence",
+          );
+          if (evidenceRecorder) {
+            try {
+              await withCensusTimeout(
+                Promise.resolve(evidenceRecorder.reset()),
+                setupTimeoutMs,
+                "motion recorder reset",
+              );
+            } catch {
+              extraEvidenceLimitations.push("motion recorder reset after observed sweep timed out");
+            }
+          }
+        } catch (err) {
+          evidencePageUnresponsive = true;
+          const message = err instanceof Error ? err.message : String(err);
+          extraEvidenceLimitations.push(
+            "fresh page reload for motion evidence failed: " +
+              (cleanEvidenceMessage(message, 120) || "unknown error"),
+          );
+        }
+      }
       if (opts?.motionEvidence) {
         let partialScroll: import("./motion-scroll.js").ScrollEvidenceRaw | undefined;
         try {

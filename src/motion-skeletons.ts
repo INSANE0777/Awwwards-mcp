@@ -55,11 +55,13 @@ const wired = (manifest: MotionManifest): SectionMotion[] =>
 // Next.js pages render rebuild sections inside <main>; structural selectors
 // captured from the source page (html>body>...) must insert that wrapper so
 // synthesized timelines and placeholder trigger literals still match.
-const remapNextSelector = (selector: string): string => {
-  if (selector === "html>body") return "html>body>main";
-  if (selector.startsWith("html>body>")) return "html>body>main>" + selector.slice("html>body>".length);
-  if (selector === "body") return "body>main";
-  if (selector.startsWith("body>")) return "body>main>" + selector.slice("body>".length);
+const remapNextSelector = (selector: string, fullBodyFallback = false): string => {
+  const wrapper = fullBodyFallback ? "main>div" : "main";
+  if (selector === "html>body") return `html>body>${wrapper}`;
+  if (selector.startsWith("html>body>"))
+    return `html>body>${wrapper}>` + selector.slice("html>body>".length);
+  if (selector === "body") return `body>${wrapper}`;
+  if (selector.startsWith("body>")) return `body>${wrapper}>` + selector.slice("body>".length);
   return selector;
 };
 
@@ -77,6 +79,8 @@ const remapNextTrigger = (trigger: MotionTrigger, remap: (selector: string) => s
 export interface NextMotionSkeletonOptions {
   /** True when the emitted Next page wraps sections in <main> (rebuild); rehost pages use a fragment. */
   wrapInMain?: boolean;
+  /** True when rebuild sections sit inside the synthetic full-body fallback <div> under <main>. */
+  fullBodyFallback?: boolean;
 }
 
 const partitionTriggers = (
@@ -521,7 +525,10 @@ export function nextMotionSkeletons(
   manifest: MotionManifest,
   options?: NextMotionSkeletonOptions,
 ): SkeletonFile[] {
-  const remap = options?.wrapInMain === false ? undefined : remapNextSelector;
+  const remap =
+    options?.wrapInMain === false
+      ? undefined
+      : (selector: string) => remapNextSelector(selector, options?.fullBodyFallback === true);
   const includeCss = hasEvidenceCss(manifest);
   const micro = synthesizeManifestMicro(remap ? remapMotionManifest(manifest, remap) : manifest);
   const hasMicroJs = micro.js.length > 0;

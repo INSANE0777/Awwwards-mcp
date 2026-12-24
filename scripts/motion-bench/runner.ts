@@ -130,12 +130,27 @@ const LONG_TASK_SNIPPET = `(() => {
       return;
     }
     g.__benchLongTaskSupported = true;
+    g.__benchLongTaskSeq = 0;
+    g.__benchLongTasks = [];
     const obs = new g.PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         const duration = Number(entry.duration) || 0;
-        if (duration > 0 && typeof g.__benchReportLongTask === "function") {
+        if (!(duration > 0)) continue;
+        let item = null;
+        try {
+          item = { id: ++g.__benchLongTaskSeq, duration, flushed: false };
+          g.__benchLongTasks.push(item);
+          if (g.__benchLongTasks.length > 200) g.__benchLongTasks.shift();
+        } catch {}
+        if (typeof g.__benchReportLongTask === "function") {
           try {
-            Promise.resolve(g.__benchReportLongTask(duration)).catch((err) => {
+            Promise.resolve(g.__benchReportLongTask(duration)).then(() => {
+              try {
+                const list = g.__benchLongTasks;
+                const idx = list && item ? list.indexOf(item) : -1;
+                if (idx !== -1) list.splice(idx, 1);
+              } catch {}
+            }).catch((err) => {
               fail("long-task report failed: " + String(err));
             });
           } catch (err) {
@@ -198,6 +213,32 @@ export async function instrumentContextForLongTasks(
   }
 }
 
+export async function drainBufferedLongTasks(page: any, tracker: LongTaskTracker): Promise<void> {
+  try {
+    if (!page || typeof page.evaluate !== "function") return;
+    const buffered = await page.evaluate(() => {
+      const g = globalThis as any;
+      const list = Array.isArray(g.__benchLongTasks) ? g.__benchLongTasks : [];
+      const out: number[] = [];
+      for (const item of list) {
+        if (!item || item.flushed === true) continue;
+        const duration = Number(item.duration);
+        if (Number.isFinite(duration) && duration > 0) {
+          out.push(duration);
+          item.flushed = true;
+        }
+      }
+      return out;
+    });
+    if (Array.isArray(buffered)) {
+      for (const raw of buffered) {
+        const duration = Number(raw);
+        if (Number.isFinite(duration) && duration > 0) tracker.tasks.push(duration);
+      }
+    }
+  } catch {}
+}
+
 export async function verifyLongTaskInstrumentation(
   page: any,
   tracker: LongTaskTracker,
@@ -244,6 +285,7 @@ export async function verifyLongTaskInstrumentation(
   } catch (err) {
     addLongTaskIssue(tracker, "long-task verification failed: " + errorText(err));
   }
+  await drainBufferedLongTasks(page, tracker);
 }
 
 type MetricBag = {
@@ -1887,6 +1929,7 @@ async function runNewFixture(
               else resolve();
             }),
         );
+        await drainBufferedLongTasks(page, tracker);
         selectorMap = {
           ...selectorMap,
           ...(await resolveQueriesInPage(page, expectedQueryList(fixture))),
@@ -2037,6 +2080,7 @@ async function runNewFixture(
       await page.goto(url, { waitUntil: "load", timeout: 30000 });
       await verifyLongTaskInstrumentation(page, tracker);
       await page.waitForTimeout(100);
+      await drainBufferedLongTasks(page, tracker);
       const queries = uniqueStrings([...expectedQueries, ...microSelectors]);
       selectorMap = { ...selectorMap, ...(await resolveQueriesInPage(page, queries)) };
       await context.close();

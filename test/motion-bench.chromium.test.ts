@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { MOTION_FIXTURE_CORPUS } from "../scripts/motion-bench/corpus.js";
 import {
   createLongTaskTracker,
+  drainBufferedLongTasks,
   instrumentContextForLongTasks,
   runBenchFixture,
   runToolPathObservation,
@@ -87,6 +88,41 @@ describe.skipIf(!available)("motion benchmark runner (Chromium)", () => {
       await verifyLongTaskInstrumentation(barePage, bareTracker);
       expect(bareTracker.issues.length).toBeGreaterThan(0);
       await bareContext.close();
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  it("drains buffered long tasks when the live report binding is unavailable", async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch();
+    try {
+      const context = await browser.newContext();
+      const tracker = createLongTaskTracker();
+      await instrumentContextForLongTasks(context, tracker);
+      const page = await context.newPage();
+      await page.goto("data:text/html,<h1>ok</h1>");
+      await verifyLongTaskInstrumentation(page, tracker);
+      await page.evaluate(() => {
+        const g = globalThis as any;
+        g.__benchReportLongTask = undefined;
+        setTimeout(() => {
+          const end = performance.now() + 260;
+          while (performance.now() < end) {}
+        }, 10);
+      });
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const pending = await page.evaluate(() => {
+          const list = (globalThis as any).__benchLongTasks;
+          return Array.isArray(list) ? list.length : 0;
+        });
+        if (pending > 0) break;
+        await page.waitForTimeout(50);
+      }
+      await drainBufferedLongTasks(page, tracker);
+      expect(tracker.tasks.some((ms) => ms >= 200)).toBe(true);
+      await context.close();
     } finally {
       await browser.close();
     }

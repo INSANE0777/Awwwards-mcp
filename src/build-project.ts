@@ -158,6 +158,7 @@ export interface Split {
   warnings: string[];
   assetRefs: string[]; // unique local refs in document order
   rehost: RehostSplit | null; // native generic split when a content container was proven
+  fullBodyFallback?: boolean; // synthetic <div> wraps body content when no section roots fit
   keptLinksAreBarriers?: boolean; // after inlineLocalStyles, every remaining head stylesheet link is kept
 }
 
@@ -2079,6 +2080,7 @@ export function splitBuild(
     warnings,
     assetRefs: collectAssetRefs(html),
     rehost,
+    ...(fallback ? { fullBodyFallback: true } : {}),
     ...(keptLinksAreBarriers ? { keptLinksAreBarriers: true } : {}),
   };
 }

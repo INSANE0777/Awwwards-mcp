@@ -1618,7 +1618,10 @@ export function emitNext(split: Split, outDir: string, name: string, motion?: Mo
   const authored = motion?.authored === true;
   if (authored) warnings.push(...authoredScriptWarnings(split));
   add("motion.manifest.json", motionManifestJson(manifest));
-  const motionFiles = nextMotionSkeletons(manifest, { wrapInMain: !split.rehost });
+  const motionFiles = nextMotionSkeletons(manifest, {
+    wrapInMain: !split.rehost,
+    fullBodyFallback: split.fullBodyFallback === true,
+  });
   for (const file of motionFiles) add(file.path, file.content);
   const motionRoot = motionFiles.some((f) => f.path === "components/MotionRoot.tsx");
   const sections = split.sections.sections ?? [];
