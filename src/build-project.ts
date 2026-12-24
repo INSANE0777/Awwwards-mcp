@@ -1557,15 +1557,31 @@ export async function copyAssets(html: string, srcDir: string, outDir: string, o
     if (JS_TEXT_ASSET.test(from) && VENDOR_JS.test(from)) continue;
     try {
       const text = await readFile(from, "utf8");
-      const found = collectTextAssetRefs(text, JS_TEXT_ASSET.test(from));
+      const isJs = JS_TEXT_ASSET.test(from);
+      const found = collectTextAssetRefs(text, isJs);
       found.rejected.forEach(addMissing);
       for (const ref of found.refs) {
         const path = refPathPart(ref);
-        jobs.push({
-          from: resolve(dirname(logicalFrom), path),
-          to: join(dirname(job.to), path.replace(/^\.\//, "")),
-          label: ref,
-        });
+        const relPath = path.replace(/^\.\//, "");
+        const scriptFrom = resolve(dirname(logicalFrom), path);
+        let nextFrom = scriptFrom;
+        let nextTo = join(dirname(job.to), relPath);
+        if (isJs) {
+          // JS string URLs are often document-relative (wasm loaders like
+          // "vendor/rive/rive.wasm"); fall back to the page root when the
+          // script-relative file does not exist.
+          let scriptExists = false;
+          try {
+            scriptExists = within(srcRootReal, await realpath(scriptFrom));
+          } catch {
+            scriptExists = false;
+          }
+          if (!scriptExists) {
+            nextFrom = resolve(srcRoot, path);
+            nextTo = join(root, relPath);
+          }
+        }
+        jobs.push({ from: nextFrom, to: nextTo, label: ref });
       }
     } catch {
       // unreadable text asset: the copy itself already succeeded

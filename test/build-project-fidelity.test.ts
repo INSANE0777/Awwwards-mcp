@@ -704,6 +704,28 @@ describe("srcset/poster/image-set asset collection and rewrite", () => {
 });
 
 describe("custom-element data-src and wasm/riv asset copying", () => {
+  it("falls back to the page root for document-relative wasm URLs in subdirectory JS", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rive-subdir-"));
+    try {
+      mkdirSync(join(dir, "js"), { recursive: true });
+      mkdirSync(join(dir, "vendor", "rive"), { recursive: true });
+      writeFileSync(join(dir, "vendor", "rive", "rive.wasm"), "wasm-root");
+      writeFileSync(
+        join(dir, "js", "app.js"),
+        'rive.RuntimeLoader.setWasmUrl("vendor/rive/rive.wasm");',
+      );
+      const out = join(dir, "out");
+      const res = await copyAssets('<script src="js/app.js"></script>', dir, out, {
+        into: "public",
+      });
+      expect(res.missing).toEqual([]);
+      expect(existsSync(join(out, "public", "vendor", "rive", "rive.wasm"))).toBe(true);
+      expect(existsSync(join(out, "public", "js", "vendor", "rive", "rive.wasm"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("copies Rive .riv data-src files and wasm referenced by page scripts for every target", async () => {
     const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rive-"));
     try {
