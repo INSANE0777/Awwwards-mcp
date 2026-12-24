@@ -48,5 +48,8 @@ describe("CI workflow routing and cost controls", () => {
     expect(ci).toContain("os: macos-15");
     expect(parserDrift).toContain("runs-on: namespace-profile-awwwards-mcp");
     expect(release).toContain("runs-on: namespace-profile-awwwards-mcp");
+    const publish = release.slice(release.indexOf("\n  publish:\n"));
+    expect(publish).toContain("runs-on: ubuntu-latest");
+    expect(publish).toContain("--provenance");
   });
 });

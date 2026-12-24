@@ -193,9 +193,11 @@ jobs:
           path: .release-artifact/
           if-no-files-found: error
 
+  # Provenance publication must stay on GitHub-hosted: npm --provenance needs
+  # GitHub OIDC, which Namespace self-hosted runners do not provide.
   publish:
     needs: [tests, artifacts]
-    runs-on: namespace-profile-awwwards-mcp
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
