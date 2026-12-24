@@ -3,6 +3,15 @@
 > **Versioning note:** every release through v1.6.0 was an **alpha**;
 > `v1.0.0-beta.1` was the beta. `v1.0.0` is the first **stable** release.
 
+## Unreleased
+
+### Fixes
+
+- `build_project` now copies Rive `.riv` files from custom-element `data-src`/`data-srcset`/`data-poster` attributes and `.wasm` assets referenced by page scripts instead of silently omitting them.
+- `verify_build` `compact=true` summarizes `fidelity` (drops the deltas array, adds `deltaCount`) and keeps `motionFidelity.metrics` plus `deltaCount`; `captureStable` now reflects per-capture stability only, not height or animation-count differences between rebuild and reference.
+- `verify_flow` skeleton cap raised from 800 to 4000 body nodes so large pages can be compared without forced `unknown` status.
+- `build_motion` manifest keeps up to 120 structural page-level triggers in `pageTriggers` instead of truncating at 24; section triggers remain capped at 24.
+
 ## v1.25.0 - 2026-12-24
 
 ### Animation learning and rebuilding

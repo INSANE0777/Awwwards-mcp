@@ -232,6 +232,22 @@ describe("motion.manifest.json", () => {
     expect(manifest.pageAnimatedSelectors).toEqual([".unknown"]);
   });
 
+  it("keeps up to 120 unattributed page triggers instead of truncating at the section cap", () => {
+    const parsed = normalizeScrollCensus({
+      anims: Array.from({ length: 130 }, (_, i) => ({
+        selector: `html>body>main>div:nth-of-type(${i + 1})>span`,
+        durationMs: 10,
+        easing: "linear",
+        scrub: false,
+        pin: false,
+      })),
+      gsapTriggers: [],
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    const manifest = buildMotionManifest(splitBuild(sample4()), parsed.census);
+    expect(manifest.pageTriggers).toHaveLength(120);
+  });
+
   it("keeps page-level scrub triggers from the fixture census", () => {
     const manifest = measuredManifest();
     expect(manifest.pageTriggers).toEqual([
