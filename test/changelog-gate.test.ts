@@ -43,9 +43,10 @@ describe("changelog section extraction", () => {
     expect(findSection(changelog, "1.16.0")).not.toContain("## v1.15.1");
   });
 
-  it("extracts only the Highlights block as short release notes", () => {
+  it("extracts only the Highlights bullets as T3-style short release notes", () => {
     const notes = extractReleaseNotes(findSection(changelog, "1.16.0"));
-    expect(notes).toBe("### Highlights\n\n- short item");
+    expect(notes).toBe("- short item");
+    expect(notes).not.toContain("Highlights");
     expect(notes).not.toContain("long detail");
   });
 
@@ -57,7 +58,7 @@ describe("changelog section extraction", () => {
     );
     expect(wrapped).toBe("Robots compliance, an opt-in consolidated v2 surface, and fixes.");
     const headings = extractReleaseNotes("### First area\n\n- long detail\n\n### Second area\n\n- more");
-    expect(headings).toBe("### Highlights\n- First area\n- Second area");
+    expect(headings).toBe("- **First area**\n- **Second area**");
     expect(extractReleaseNotes("x".repeat(3000), 100).length).toBeLessThanOrEqual(102);
   });
 
@@ -125,7 +126,7 @@ describe("changelog gate script", () => {
   it("prints only short release notes for --release-body", () => {
     const result = run("1.16.0", "--release-body");
     expect(result.status).toBe(0);
-    expect(result.stdout).toBe("### Highlights\n\n- short item\n");
+    expect(result.stdout).toBe("- short item\n");
     expect(result.stdout).not.toContain("long detail");
   });
 });

@@ -42,7 +42,8 @@ export function extractReleaseNotes(section, maxChars = MAX_RELEASE_NOTES_CHARS)
   if (start >= 0) {
     let end = start + 1;
     while (end < lines.length && !/^#{2,3}\s/.test(lines[end].trim())) end += 1;
-    notes = lines.slice(start, end).join("\n");
+    // Release notes start with the bullets directly (T3-style), not a heading.
+    notes = lines.slice(start + 1, end).join("\n");
   } else {
     const firstHeading = lines.findIndex((line) => /^#{2,3}\s/.test(line.trim()));
     const beforeHeading = firstHeading >= 0 ? lines.slice(0, firstHeading) : lines;
@@ -65,8 +66,8 @@ export function extractReleaseNotes(section, maxChars = MAX_RELEASE_NOTES_CHARS)
       const headings = lines
         .filter((line) => /^###\s+/.test(line.trim()))
         .slice(0, 5)
-        .map((line) => `- ${line.trim().replace(/^###\s+/, "")}`);
-      notes = headings.length > 0 ? `### Highlights\n${headings.join("\n")}` : (lines.find((line) => line.trim()) ?? "").trim();
+        .map((line) => `- **${line.trim().replace(/^###\s+/, "")}**`);
+      notes = headings.length > 0 ? headings.join("\n") : (lines.find((line) => line.trim()) ?? "").trim();
     }
   }
   return clipReleaseNotes(notes, maxChars);

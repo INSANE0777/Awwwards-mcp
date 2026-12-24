@@ -251,7 +251,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           node scripts/changelog-gate.mjs "$VERSION" --release-body > body.md
-          printf '\n\nFull changelog: [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> body.md
+          printf '\n\n**Full changelog:** [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> body.md
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             FLAGS="--prerelease"
           else
