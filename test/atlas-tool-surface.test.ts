@@ -115,16 +115,18 @@ function fakeAtlasHandlers() {
 
 describe("Atlas tool flag", () => {
   it("registers none of the four when the flag is off", () => {
-    const full = namesFor(undefined, false);
+    const full = namesFor("full", false);
     expect(full).toHaveLength(45);
     expect(full.some((name) => ATLAS_TOOLS.includes(name as any))).toBe(false);
     expect(serverNames("core", false)).toHaveLength(14);
     expect(namesFor("v2", false)).toHaveLength(15);
     expect(namesFor("v2", false)).not.toContain("export_evidence_pack");
+    expect(serverNames(undefined, false)).toHaveLength(15);
+    expect(serverNames(undefined, false)).not.toContain("search_atlas");
   });
 
   it("registers 49 full / 14 core / 16 v2 when the flag is on, without dual registration", () => {
-    const full = namesFor(undefined, true);
+    const full = namesFor("full", true);
     expect(full).toHaveLength(49);
     expect(new Set(full).size).toBe(49);
     expect(full.slice(-4)).toEqual([...ATLAS_TOOLS]);
@@ -146,14 +148,17 @@ describe("Atlas tool flag", () => {
     expect(v2ToolNames(false)).toHaveLength(15);
   });
 
-  it("reads the flag at server start and keeps old counts when off", () => {
-    expect(serverNames(undefined, false)).toHaveLength(45);
-    expect(serverNames(undefined, true)).toHaveLength(49);
+  it("reads the flag at server start and keeps expected counts per profile", () => {
+    expect(serverNames("full", false)).toHaveLength(45);
+    expect(serverNames("full", true)).toHaveLength(49);
+    expect(serverNames("legacy", true)).toHaveLength(49);
     expect(serverNames("core", true)).toHaveLength(14);
     expect(serverNames("v2", false)).toHaveLength(15);
     expect(serverNames("v2", true)).toHaveLength(16);
+    expect(serverNames(undefined, false)).toHaveLength(15);
+    expect(serverNames(undefined, true)).toHaveLength(16);
 
-    const off = serverNames(undefined, false);
+    const off = serverNames("full", false);
     for (const name of ATLAS_TOOLS) expect(off).not.toContain(name);
   });
 });
@@ -418,7 +423,7 @@ describe("atlas_status output contract", () => {
     const saved = process.env.AWWWARDS_MCP_ATLAS;
     process.env.AWWWARDS_MCP_ATLAS = "1";
     try {
-      const server = withProfile(undefined, () =>
+      const server = withProfile("full", () =>
         createServer({ handlers: {} as any, version: "0.0.0-test" }),
       ) as any;
       for (const name of ATLAS_TOOLS) {
@@ -445,8 +450,8 @@ describe("atlas_status output contract", () => {
         expect(core.server._instructions).not.toContain(name);
       }
 
-      // Full and v2 still advertise the flag-gated surface.
-      const full = withProfile(undefined, () =>
+      // Full, legacy and v2 still advertise the flag-gated surface.
+      const full = withProfile("full", () =>
         createServer({ handlers: {} as any, version: "0.0.0-test" }),
       ) as any;
       expect(Object.keys(full._registeredTools)).toHaveLength(49);
@@ -457,6 +462,11 @@ describe("atlas_status output contract", () => {
       ) as any;
       expect(v2.server._instructions).toContain("Experimental Atlas");
       expect(v2.server._instructions).toContain("16 tools");
+
+      const fallbackDefault = withProfile("legacy", () =>
+        createServer({ handlers: {} as any, version: "0.0.0-test" }),
+      ) as any;
+      expect(Object.keys(fallbackDefault._registeredTools)).toHaveLength(49);
     } finally {
       if (saved === undefined) delete process.env.AWWWARDS_MCP_ATLAS;
       else process.env.AWWWARDS_MCP_ATLAS = saved;

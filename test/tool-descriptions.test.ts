@@ -3,15 +3,15 @@ import { createServer } from "../src/server-instance.js";
 
 // TDQS scores tool definitions; descriptions are all an agent reads before
 // choosing a tool. Assert the published metadata without exercising handlers.
-// Built on first use, not at module load: with an ambient
-// AWWWARDS_MCP_PROFILE=core the guard would drop every non-core tool. Both
-// profile variables are cleared around creation and then restored.
+// Built on first use, not at module load: these assertions cover the legacy
+// 1.x tool metadata, so the full/legacy profile is forced around creation and
+// the ambient profile variables are restored.
 let cached: ReturnType<typeof createServer> | undefined;
 const getServer = (): ReturnType<typeof createServer> => {
   if (cached) return cached;
   const savedProfile = process.env.AWWWARDS_MCP_PROFILE;
   const savedLegacy = process.env.AWARDS_MCP_PROFILE;
-  delete process.env.AWWWARDS_MCP_PROFILE;
+  process.env.AWWWARDS_MCP_PROFILE = "full";
   delete process.env.AWARDS_MCP_PROFILE;
   try {
     cached = createServer({ handlers: {} as any, version: "0.0.0-test" });

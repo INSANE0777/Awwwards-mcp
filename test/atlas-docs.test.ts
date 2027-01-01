@@ -39,9 +39,9 @@ describe("Atlas documentation", () => {
     expect(ATLAS_DOC).toContain("AWWWARDS_MCP_ATLAS=1");
 
     for (const doc of [README_DOC, ATLAS_DOC]) {
-      expect(doc).toContain("| `full` (default) | 45 | 49 |");
+      expect(doc).toContain("| `v2` (default) | 15 | 16 |");
+      expect(doc).toContain("| `full` (alias `legacy`) | 45 | 49 |");
       expect(doc).toContain("| `core` | 14 | 14 |");
-      expect(doc).toContain("| `v2` | 15 | 16 |");
     }
   });
 
@@ -319,16 +319,16 @@ describe("Atlas documentation", () => {
   });
 
   it("adds flag-on counts to every unconditional README surface statement", () => {
-    expect(README_DOC).toContain("`full` keeps all 45 (49 with `AWWWARDS_MCP_ATLAS=1`)");
+    expect(README_DOC).toContain("v2 is the default surface");
+    expect(README_DOC).toContain("45-tool 1.x surface");
     expect(README_DOC).toContain(
       "15-tool consolidated surface (16 with `AWWWARDS_MCP_ATLAS=1`)",
     );
     expect(README_DOC).toContain(
-      "`full` = 45, `core` = 14, `v2` = 15 (49 / 14 / 16 with `AWWWARDS_MCP_ATLAS=1`)",
+      "`v2` = 15 (default), `full` / `legacy` = 45, `core` = 14 (16 / 49 / 14 with `AWWWARDS_MCP_ATLAS=1`)",
     );
-    expect(README_DOC).toContain("the flag-off 45 / 14 / 15 surface is unchanged");
+    expect(README_DOC).toContain("the flag-off 15 v2 (default) / 45 full / 14 core surface is unchanged");
     expect(README_DOC).toContain("`full` = 49 and `v2` = 16, `core` stays 14");
-    expect(README_DOC).toContain("default 45-tool surface (49 with");
     expect(README_DOC).toContain("15 tools (16 with `AWWWARDS_MCP_ATLAS=1`)");
     expect(README_DOC).toContain("the same check reports 49 tools");
   });

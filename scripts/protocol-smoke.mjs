@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Protocol smoke: both MCP eras, every profile surface for the current Atlas
-// flag, representative tool calls, typed failures, output-schema success/error
-// (core drives one real verify_build pair, so core sessions need Chromium),
-// annotations, cancellation (full/v2) and a clean stdout channel. Each session
+// flag (v2 runs with AWWWARDS_MCP_PROFILE unset to pin the default), representative
+// tool calls, typed failures, output-schema success/error (core drives one real
+// verify_build pair, so core sessions need Chromium), annotations, cancellation
+// (full/v2) and a clean stdout channel. Each session
 // runs against its own temp cache under the OS temp directory; the seeded
 // index:status timestamp is read back through a tool call, so a fallback to the
 // user's real cache fails the run. It also fails on stdout noise, trailing or
@@ -98,11 +99,16 @@ function startClient({ dir, profile, label, extraEnv = {} }) {
   const env = {
     ...process.env,
     AWWWARDS_CACHE_DIR: dir,
-    AWWWARDS_MCP_PROFILE: profile,
     AWWWARDS_AUTO_UPDATE: "0",
     AWWWARDS_MCP_DEBUG_MEMORY: "0",
     ...extraEnv,
   };
+  if (profile === undefined) {
+    delete env.AWWWARDS_MCP_PROFILE;
+    delete env.AWARDS_MCP_PROFILE;
+  } else {
+    env.AWWWARDS_MCP_PROFILE = profile;
+  }
   if (ATLAS) env.AWWWARDS_MCP_ATLAS = "1";
   else {
     delete env.AWWWARDS_MCP_ATLAS;
@@ -788,7 +794,8 @@ async function runSession(profile, era, expected) {
   const { dir, finishedAt } = prepareCache(`${profile}-${era}`);
   try {
     await seedCache(dir, finishedAt);
-    const client = startClient({ dir, profile, label });
+    // The v2 session leaves AWWWARDS_MCP_PROFILE unset to prove v2 is default.
+    const client = startClient({ dir, profile: profile === "v2" ? undefined : profile, label });
     try {
       await handshake(client, era);
       // The catalog is listed twice before any tool call: the first response
@@ -895,7 +902,7 @@ async function dumpCatalog() {
       try {
         // The cache module is this checkout's; the CLI may be a baseline build.
         await seedCache(dir, Date.now());
-        const client = startClient({ dir, profile, label });
+        const client = startClient({ dir, profile: profile === "v2" ? undefined : profile, label });
         try {
           await handshake(client, era);
           const list = await client.result("tools/list", era === "modern" ? META : {});

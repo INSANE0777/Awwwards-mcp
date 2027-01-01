@@ -63,7 +63,7 @@ export interface ToolRegistrationOptions {
   atlas?: boolean;
 }
 
-/** Registers the full MCP tool surface in its stable, historical order. */
+/** Registers the legacy 1.x full surface (45 tools) in its stable, historical order. */
 export function registerAllTools(
   ctx: ToolContext,
   options: ToolRegistrationOptions = {},

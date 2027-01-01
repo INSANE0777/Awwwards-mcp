@@ -30,7 +30,7 @@ function serverWith(handlers: Record<string, unknown> = {}): any {
   return createServer({ handlers: handlers as any, version: "0.0.0-test" });
 }
 
-function toolsFor(profile: string | undefined, handlers: Record<string, unknown> = {}) {
+function toolsFor(profile: string | undefined = "full", handlers: Record<string, unknown> = {}) {
   return withProfile(profile, () => serverWith(handlers)) as {
     _registeredTools: Record<string, ToolEntry>;
   };
@@ -43,13 +43,17 @@ const validInput = {
 };
 
 describe("shortlist_references registration", () => {
-  it("registers once in full and core, never in v2", () => {
-    for (const profile of [undefined, "core"]) {
+  it("registers once in full and core, never in the default v2 profile", () => {
+    for (const profile of ["full", "legacy", "core"]) {
       const names = Object.keys(toolsFor(profile)._registeredTools);
       expect(names.filter((name) => name === "shortlist_references")).toHaveLength(1);
     }
-    const v2 = Object.keys(toolsFor("v2")._registeredTools);
-    expect(v2).not.toContain("shortlist_references");
+    for (const profile of [undefined, "v2"]) {
+      const v2 = Object.keys(withProfile(profile, () => serverWith()) as {
+        _registeredTools: Record<string, ToolEntry>;
+      });
+      expect(v2).not.toContain("shortlist_references");
+    }
   });
 
   it("declares write-safe annotations", () => {

@@ -738,8 +738,8 @@ With `AWWWARDS_MCP_ATLAS=1` the same check reports 49 tools.
 `npm run qualify:installed` is the release-artifact qualification. It packs
 this checkout, installs the tarball into a throwaway prefix, gives every child
 server/CLI an isolated `HOME`/`USERPROFILE`/`APPDATA` and throwaway caches, then
-runs the profile surfaces (45/14/15 with the flag off, 49/14/16 with
-`AWWWARDS_MCP_ATLAS=1`), both protocol eras, Atlas branch schemas, annotations,
+runs the profile surfaces (15 v2 default / 45 full / 14 core with the flag off,
+16 / 49 / 14 with `AWWWARDS_MCP_ATLAS=1`), both protocol eras, Atlas branch schemas, annotations,
 CLI refusals and a real-Chromium fixture over MCP stdio. The machine-readable
 report goes to `.qualification/installed-report.json`.
 
@@ -811,7 +811,7 @@ All optional and read at startup:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `AWWWARDS_MCP_PROFILE` | `full` | `core` registers only the 14 build-loop tools, brief to verify (`search_sites`, `get_site_details`, `analyze_page_structure`, `analyze_scroll_map`, `capture_component`, `verify_build`, `build_project`, `get_motion_dna`, `analyze_stack`, `capture_live_site`, `get_annual_categories`, `get_annual_nominees`, `get_collections`, `shortlist_references`); `full` keeps all 45 (49 with `AWWWARDS_MCP_ATLAS=1`); `v2` (beta) replaces the list with the 15-tool consolidated surface (16 with `AWWWARDS_MCP_ATLAS=1`). The old → new v2 mapping is in [awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). |
+| `AWWWARDS_MCP_PROFILE` | `v2` | `v2` (default; explicit `v2` also accepted) registers the 15-tool consolidated surface (16 with `AWWWARDS_MCP_ATLAS=1`); `full` (alias `legacy`) restores the complete 45-tool 1.x surface (49 with `AWWWARDS_MCP_ATLAS=1`; 41 historical + `shortlist_references` + 3 rebuild probes); `core` registers only the 14 legacy build-loop tools, brief to verify (`search_sites`, `get_site_details`, `analyze_page_structure`, `analyze_scroll_map`, `capture_component`, `verify_build`, `build_project`, `get_motion_dna`, `analyze_stack`, `capture_live_site`, `get_annual_categories`, `get_annual_nominees`, `get_collections`, `shortlist_references`). The old → new v2 mapping is in [awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). |
 | `AWWWARDS_MCP_ATLAS` | off | `1` adds the experimental Atlas tools and v2 branches; `full` = 49 and `v2` = 16, `core` stays 14. Read once at startup. See [ATLAS.md](./ATLAS.md). |
 | `AWWWARDS_MCP_MAX_RESPONSE_BYTES` | `32000000` | Full serialized tool-result bytes (text, inline images, `structuredContent` and `_meta`). Every larger result is replaced by `isError: true` with only a `{truncated:true, tool, bytes, limit, note}` text notice - no `structuredContent`, payload or `_meta` survives. The notice is a fixed recovery envelope (about 200 bytes; at most 1 KiB for every registered tool name), so a configured limit below it still returns a slightly larger error envelope. |
 | `AWWWARDS_MCP_DATABASE_URL` | unset | `postgres://` or `postgresql://` URL. When set, `search_sites` and `get_index_status` read a shared Postgres index (read-only; publish with `awwwards-index --publish`). See [Shared index for teams](#shared-index-for-teams-postgres). |
@@ -821,14 +821,14 @@ All optional and read at startup:
 
 The v1.14.0 `AWARDS_MCP_*` spellings (one fewer W) are still accepted as a one-release fallback; the `AWWWARDS_MCP_*` name wins when both are set.
 
-`AWWWARDS_MCP_PROFILE=v2` is the opt-in beta surface: 15 tools (16 with `AWWWARDS_MCP_ATLAS=1`), never registered alongside the 1.x names. Ten consolidate the old surface (`search_references`, `get_reference`, `browse_awards`, `get_index`, `inspect_page`, `analyze_motion`, `capture_page`, `audit_page`, `build_motion`, `monitor_awards`) and five are retained (`create_design_brief`, `build_project`, `verify_build`, `verify_flow`, `analyze_network_capture`). Each consolidated tool takes exactly one `request` branch. `monitor_awards` `add_watch`/`remove_watch` require `kind` and `pattern` at the schema boundary (the 1.x handler rejected them later; the valid set is the same). Profiles are exclusive and read once at startup - `full` = 45, `core` = 14, `v2` = 15 (49 / 14 / 16 with `AWWWARDS_MCP_ATLAS=1`) - so changing the value requires a server restart. The complete 1.x → v2 mapping for all 36 replaced names is in [awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). The full surface has 40 legacy names: those 36 replaced names plus `shortlist_references`, which is v1-only with no v2 branch (also in `core`), and the three full-only rebuild probes `probe_page`, `dump_computed` and `capture_webgl_program`, which are v1-only with no v2 branch either.
+`v2` is the default surface: 15 tools (16 with `AWWWARDS_MCP_ATLAS=1`), selected when `AWWWARDS_MCP_PROFILE` is unset or `v2`, never registered alongside the 1.x names. Ten consolidate the old surface (`search_references`, `get_reference`, `browse_awards`, `get_index`, `inspect_page`, `analyze_motion`, `capture_page`, `audit_page`, `build_motion`, `monitor_awards`) and five are retained (`create_design_brief`, `build_project`, `verify_build`, `verify_flow`, `analyze_network_capture`). Each consolidated tool takes exactly one `request` branch. `monitor_awards` `add_watch`/`remove_watch` require `kind` and `pattern` at the schema boundary (the 1.x handler rejected them later; the valid set is the same). Profiles are exclusive and read once at startup - `v2` = 15 (default), `full` / `legacy` = 45, `core` = 14 (16 / 49 / 14 with `AWWWARDS_MCP_ATLAS=1`) - so changing the value requires a server restart. The complete 1.x → v2 mapping for all 36 replaced names is in [awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). The full surface has 40 legacy names: those 36 replaced names plus `shortlist_references`, which is v1-only with no v2 branch (also in `core`), and the three full-only rebuild probes `probe_page`, `dump_computed` and `capture_webgl_program`, which are v1-only with no v2 branch either.
 V2 parity options: `analyze_motion` `kind:"scroll"` accepts `motionEvidence` (measured evidence graph; `compact:true` drops it with `evidenceNote`), `kind:"hover"` accepts `interactions` and `actions` (`interactions:true` performs real Playwright input and can mutate DOM state, submit forms or navigate, so `analyze_motion` advertises `readOnlyHint: false` while `dna`, `scroll` and the default hover census stay read-only), and `build_motion` `kind:"manifest"` accepts an optional top-level `evidence` graph or `scrollCensus.evidence` normalized into `manifest.evidence`/`manifest.variants` and trigger evidence fields (legacy output without evidence is unchanged).
 
 `capture_live_site` also accepts `inline: false` to skip the base64 preview and `maxInlineBytes` to change the budget; captures whose base64 would exceed the budget (default 2.5 MB) are saved without an inline image, decided from the raw PNG size before conversion. Inline images from `capture_pose_3d` and `capture_component` count toward the same `AWWWARDS_MCP_MAX_RESPONSE_BYTES` budget. `analyze_network_capture` reads HAR files up to 20 MB (re-checked after reading) and 2000 entries. The `analyze_bundle` import graph supports import/reexport declarations up to 8 KB each.
 
 ### Experimental Atlas tools
 
-`AWWWARDS_MCP_ATLAS=1` (read once at startup) additionally registers `search_atlas`, `get_atlas`, `capture_atlas` and `export_evidence_pack` (in the `v2` profile only the last of those) together with the v2 branches `search_references` `kind:sections|components`, `get_reference` `kind:atlas_region|atlas_highlight|atlas_taxonomy`, `get_index` `kind:atlas_status` and `capture_page` `kind:atlas`. With the flag off those tools are not registered and the flag-off 45 / 14 / 15 surface is unchanged; the v2 branch values stay declared by their request schemas and answer with `FEATURE_DISABLED`. Atlas search is local only; candidate labels are uncalibrated hints and `empty_corpus` / `insufficient_coverage` mean not observed, never proven absent. Capture accepts a known site slug only and returns partial evidence without publication when publication is refused; `published` always reports the actual result. Exported packs stay in the local cache: `includeMedia:"references"` copies derived summaries only, while `permitted` copies an artifact only with a caller rights assertion and never overrides robots/destination refusals. See [ATLAS.md](./ATLAS.md) for the tool table, scopes, evidence modes and rights constraints.
+`AWWWARDS_MCP_ATLAS=1` (read once at startup) additionally registers `search_atlas`, `get_atlas`, `capture_atlas` and `export_evidence_pack` (in the `v2` profile only the last of those) together with the v2 branches `search_references` `kind:sections|components`, `get_reference` `kind:atlas_region|atlas_highlight|atlas_taxonomy`, `get_index` `kind:atlas_status` and `capture_page` `kind:atlas`. With the flag off those tools are not registered and the flag-off 15 v2 (default) / 45 full / 14 core surface is unchanged; the v2 branch values stay declared by their request schemas and answer with `FEATURE_DISABLED`. Atlas search is local only; candidate labels are uncalibrated hints and `empty_corpus` / `insufficient_coverage` mean not observed, never proven absent. Capture accepts a known site slug only and returns partial evidence without publication when publication is refused; `published` always reports the actual result. Exported packs stay in the local cache: `includeMedia:"references"` copies derived summaries only, while `permitted` copies an artifact only with a caller rights assertion and never overrides robots/destination refusals. See [ATLAS.md](./ATLAS.md) for the tool table, scopes, evidence modes and rights constraints.
 
 ### Attach to your own browser
 
@@ -887,7 +887,7 @@ the 1.25.0 routing (including the three full-profile v1-only probe tools),
 report, and the unchanged v2 surface. This is a one-time manual catalog/routing
 check, not an automated cross-repo test or a replay of every skill workflow;
 rerun it before a later release changes either side. Current surfaces are
-**45 / 14 / 15** (**49 / 14 / 16** with `AWWWARDS_MCP_ATLAS=1`).
+**15 v2 (default) / 45 full / 14 core** (**16 / 49 / 14** with `AWWWARDS_MCP_ATLAS=1`).
 
 The CLI detects your agents and lets you choose a project or user-level
 install, then links each skill into that agent's skills directory. Useful
@@ -1043,9 +1043,9 @@ AWWWARDS_MCP_ATLAS=1
 
 | Profile | Flag off | Flag on |
 |---|---:|---:|
-| `full` (default) | 45 | 49 |
+| `v2` (default) | 15 | 16 |
+| `full` (alias `legacy`) | 45 | 49 |
 | `core` | 14 | 14 |
-| `v2` | 15 | 16 |
 
 Flag on adds four full-profile tools: `search_atlas`, `get_atlas`,
 `capture_atlas` and `export_evidence_pack`. In the v2 surface the same
@@ -1054,7 +1054,7 @@ operations are branches of existing tools (`search_references`
 `kind:atlas_region|atlas_highlight|atlas_taxonomy`, `get_index`
 `kind:atlas_status`, `capture_page` `kind:atlas`) plus the one new flat tool
 `export_evidence_pack`. Flag off, the four tools are not registered, the v2
-branches return `FEATURE_DISABLED`, and the flag-off 45 / 14 / 15 surface is
+branches return `FEATURE_DISABLED`, and the flag-off 15 v2 (default) / 45 full / 14 core surface is
 unchanged. Atlas tables and files are additive and survive turning the flag
 off.
 
@@ -1193,12 +1193,11 @@ diff, not a grade.
 
 **Motion benchmark gate.** `npm run motion:bench` runs 18 deterministic local Chromium fixtures at 1440×900 through the new pipeline (`--legacy` runs the pre-existing observed-motion/hover path), writes `.motion-bench/summary.md` + `latest.json` (ignored), and compares against thresholds in `scripts/motion-bench/metrics.ts`: trigger start/end mean and p95 errors (px), scrub/enter accuracy, pin recall/precision, snap recall/precision (additive `snapPrecision` >= 0.95 counting captured snap positives; unexpected snap metadata on non-snap triggers fails the fixture; legacy baseline records 0), duration/easing errors, trajectory RMS/velocity correlation, track recall/precision/extra tracks, filmstrip similarity/component delta, micro property/reverse recall, and payload/runtime/in-page long-task p95 budgets. Ground truth is enforced per fixture: each trigger range error must stay within its declared `tolerancePx`; a trigger expecting `tolerancePx`, scrub behavior, or a non-zero range with a missing range or null endpoint fails with `trigger ... range missing` and adds a finite sentinel error to start/end denominators (so missing captures cannot shrink denominators or hide behind aggregate thresholds), captured `range.scrollMode` and resolved `range.scrollRoot` must match the declared document/element root, `smoothScroll` fixtures require detected lag > 24 px (declared non-smooth fixtures require no false positive), and the reduced-motion fixture records its paired `prefers-reduced-motion: reduce` variant and fails mismatches. Per-fixture budgets fail any fixture with `runtimeMs` > 45,000 or in-page long task > 200 ms; `inPageLongTaskMsP95` is the true p95 of raw in-page long-task task entries across all fixtures (not p95 of per-fixture maxima), with serialized `sampleCounts` and honest 0/no-task and null/instrumentation-failure handling. Library fixture results carry `workload: "library"`; real-handler tool-path observations (`analyze_scroll_map`/`analyze_hover_census` with injected loader/deps) validate the response contract — truncated evidence/interactions, missing or `unknown` reduced-motion variants, missing expected trigger/track selectors, and incomplete hover actions/targets/properties fail — and report `workload: "tool"` runtime/response bytes separately and are excluded from library p95/baseline comparison (tool runtime/bytes are not thresholded, but tool validity/contract failures count as fixture/tool failures and fail the gate). `npm run motion:bench -- --check` fails on threshold, per-fixture, or stale-baseline (`corpusHash` mismatch) failures and runs in CI on the ubuntu-22.04 Node 22 matrix row only; thresholds must not be lowered. The measured legacy baseline is committed at `scripts/motion-bench/baseline.json` and regenerated only on a clean worktree with `npm run motion:bench -- --legacy --write-baseline` (dirty worktrees refused; never hand-edited). `pinSpacingPx` is measured only from the GSAP registry; scroll-evidence tracks leave it null with an `unmeasured-pin` gap. `npm run motion:bench -- --live [urls]` (or `AWWWARDS_MOTION_LIVE_URLS`) adds unthresholded, redacted live-page evidence for later analysis and is never part of CI. Render-feedback workflow: `analyze_scroll_map(motionEvidence:true)` (+ `analyze_hover_census(interactions:true)` for micro interactions) → `build_motion_manifest` (with the evidence graph) / `build_gsap_stub` / `build_project --motion --authored` → build → `verify_build(motionFidelity:true)` → fix high-severity deltas → re-verify.
 
-**`v2` is opt-in, not the default and not a 2.0 release.**
-`AWWWARDS_MCP_PROFILE=v2` replaces the default 45-tool surface (49 with
-`AWWWARDS_MCP_ATLAS=1`) with the 15-tool consolidated surface (16 with
-`AWWWARDS_MCP_ATLAS=1`) described in
-[awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). The default stays `full`; there
-are no aliases between the surfaces, and switching requires a server restart.
+**`v2` is the default surface: 15 tools (16 with `AWWWARDS_MCP_ATLAS=1`).**
+The default (unset or `AWWWARDS_MCP_PROFILE=v2`) registers the 15-tool consolidated surface described in
+[awwwards-skills repository](https://github.com/INSANE0777/awwwards-skills). Set
+`AWWWARDS_MCP_PROFILE=full` (alias `legacy`) to restore the complete 45-tool 1.x surface (49 with `AWWWARDS_MCP_ATLAS=1`; 41 historical + `shortlist_references` + the three rebuild probes), or `AWWWARDS_MCP_PROFILE=core` for the 14-tool legacy loop. There
+are no tool-name aliases between the surfaces, and switching requires a server restart.
 
 **Third-party MCP directories are refreshed by their operators.** A listing
 such as Glama re-inspects this server on its own schedule; re-inspection there

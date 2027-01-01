@@ -285,7 +285,7 @@ describe("index output contracts", () => {
       indexStatsFn: async () => statsFixture,
     });
 
-    const full = withProfile(undefined, () =>
+    const full = withProfile("full", () =>
       createServer({ handlers: h, version: "0.0.0-test" }),
     ) as any;
     for (const name of ["get_index_status", "get_index_stats"]) {
@@ -328,7 +328,7 @@ describe("index output contracts", () => {
   });
 
   it("advertises outputSchema only on the contracted tools", async () => {
-    const full = await listedTools(undefined);
+    const full = await listedTools("full");
     expect(full).toHaveLength(45);
     expect(pilotNames(full)).toEqual([
       "create_design_brief",

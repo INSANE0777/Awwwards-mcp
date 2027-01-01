@@ -4,6 +4,7 @@ import {
   DEFAULT_MAX_RESPONSE_BYTES,
   isCoreTool,
   registerGuarded,
+  resolveToolProfile,
 } from "../src/tool-profile.js";
 import { registerAllTools } from "../src/tools/index.js";
 import { v2ToolNames } from "../src/v2/register.js";
@@ -37,6 +38,18 @@ function cliToolNames(atlas = false): string[] {
 }
 
 describe("tool profile", () => {
+  it("resolves v2 as default and full/legacy and core as explicit legacy profiles", () => {
+    expect(resolveToolProfile({})).toBe("v2");
+    expect(resolveToolProfile({ AWWWARDS_MCP_PROFILE: "v2" })).toBe("v2");
+    expect(resolveToolProfile({ AWWWARDS_MCP_PROFILE: "full" })).toBe("full");
+    expect(resolveToolProfile({ AWWWARDS_MCP_PROFILE: "legacy" })).toBe("full");
+    expect(resolveToolProfile({ AWWWARDS_MCP_PROFILE: "core" })).toBe("core");
+    expect(resolveToolProfile({ AWARDS_MCP_PROFILE: "legacy" })).toBe("full");
+    expect(
+      resolveToolProfile({ AWARDS_MCP_PROFILE: "legacy", AWWWARDS_MCP_PROFILE: "v2" }),
+    ).toBe("v2");
+  });
+
   it("core profile registers only the 14 core tools and skips the rest", () => {
     const { server, regs } = fakeServer();
     const env = { AWWWARDS_MCP_PROFILE: "core" };
@@ -50,8 +63,9 @@ describe("tool profile", () => {
     expect(regs.map((r) => r.name)).toEqual([...CORE_TOOL_NAMES]);
     expect(isCoreTool("search_sites", env)).toBe(true);
     expect(isCoreTool("compare_sites", env)).toBe(false);
-    expect(isCoreTool("compare_sites", {})).toBe(true); // full is the default
+    expect(isCoreTool("compare_sites", {})).toBe(true); // guard only filters core
     expect(isCoreTool("compare_sites", { AWWWARDS_MCP_PROFILE: "full" })).toBe(true);
+    expect(isCoreTool("compare_sites", { AWWWARDS_MCP_PROFILE: "legacy" })).toBe(true);
     // One-release legacy fallback; the canonical name wins when both are set.
     expect(isCoreTool("compare_sites", { AWARDS_MCP_PROFILE: "core" })).toBe(false);
     expect(

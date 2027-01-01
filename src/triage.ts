@@ -59,7 +59,7 @@ function profileFlags(env: NodeJS.ProcessEnv) {
   const flag = (raw: string | undefined) => raw === undefined ? "unset" : raw === "1" ? "1" : "off";
   return {
     AWWWARDS_MCP_PROFILE: profile === undefined ? "unset" :
-      ["full", "core", "v2"].includes(profile) ? profile : "unrecognized",
+      ["full", "legacy", "core", "v2"].includes(profile) ? profile : "unrecognized",
     AWWWARDS_MCP_ATLAS: flag(env.AWWWARDS_MCP_ATLAS),
     AWWWARDS_MCP_ATTACH: flag(env.AWWWARDS_MCP_ATTACH),
     AWWWARDS_AUTO_UPDATE: flag(env.AWWWARDS_AUTO_UPDATE),

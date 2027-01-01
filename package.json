@@ -63,6 +63,7 @@
     "perf:bench": "node scripts/perf-bench.mjs",
     "atlas:search:bench": "tsx scripts/atlas-search-bench.ts",
     "motion:bench": "tsx scripts/motion-bench.ts",
+    "parity:live": "node scripts/v2-live-parity.mjs",
     "bench:history": "node scripts/bench-history.mjs",
     "prepublishOnly": "npm run build"
   },
