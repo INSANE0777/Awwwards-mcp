@@ -149,6 +149,7 @@ const MAX_ANIMS = 300;
 const MAX_TRIGGERS = 120;
 const MAX_CURVES = 60;
 const MAX_SECTION_TRIGGERS = 24;
+const MAX_PAGE_TRIGGERS = 120;
 const MAX_HIDDEN = 24;
 const MAX_SELECTORS = 32;
 const MAX_ELEMENTS = 400;
@@ -706,8 +707,9 @@ const pushTrigger = (
   list: MotionTrigger[],
   trigger: MotionTrigger,
   allowSameRange = false,
+  limit = MAX_SECTION_TRIGGERS,
 ): void => {
-  if (list.length >= MAX_SECTION_TRIGGERS) return;
+  if (list.length >= limit) return;
   if (allowSameRange) {
     list.push(trigger);
     return;
@@ -774,7 +776,7 @@ export function buildMotionManifest(split: Split, census?: NormalizedCensus): Mo
   };
   const add = (index: number, trigger: MotionTrigger, allowSameRange = false) => {
     if (index === -1) {
-      pushTrigger(pageTriggers, trigger, allowSameRange);
+      pushTrigger(pageTriggers, trigger, allowSameRange, MAX_PAGE_TRIGGERS);
       if (pageAnimatedSelectors.length < MAX_SELECTORS && !pageAnimatedSeen.has(trigger.selector)) {
         pageAnimatedSeen.add(trigger.selector);
         pageAnimatedSelectors.push(trigger.selector);

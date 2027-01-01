@@ -703,6 +703,65 @@ describe("srcset/poster/image-set asset collection and rewrite", () => {
   });
 });
 
+describe("custom-element data-src and wasm/riv asset copying", () => {
+  it("falls back to the page root for document-relative wasm URLs in subdirectory JS", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rive-subdir-"));
+    try {
+      mkdirSync(join(dir, "js"), { recursive: true });
+      mkdirSync(join(dir, "vendor", "rive"), { recursive: true });
+      writeFileSync(join(dir, "vendor", "rive", "rive.wasm"), "wasm-root");
+      writeFileSync(
+        join(dir, "js", "app.js"),
+        'rive.RuntimeLoader.setWasmUrl("vendor/rive/rive.wasm");',
+      );
+      const out = join(dir, "out");
+      const res = await copyAssets('<script src="js/app.js"></script>', dir, out, {
+        into: "public",
+      });
+      expect(res.missing).toEqual([]);
+      expect(existsSync(join(out, "public", "vendor", "rive", "rive.wasm"))).toBe(true);
+      expect(existsSync(join(out, "public", "js", "vendor", "rive", "rive.wasm"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("copies Rive .riv data-src files and wasm referenced by page scripts for every target", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "awwwards-bp-rive-"));
+    try {
+      mkdirSync(join(dir, "assets", "rive"), { recursive: true });
+      mkdirSync(join(dir, "vendor"), { recursive: true });
+      writeFileSync(join(dir, "assets", "rive", "hero.riv"), "riv-hero");
+      writeFileSync(join(dir, "vendor", "rive.wasm"), "wasm-rive");
+      writeFileSync(
+        join(dir, "app.js"),
+        'window.rive.RuntimeLoader.setWasmUrl("vendor/rive.wasm");',
+      );
+      const html = `<!doctype html><html><body>
+<section class="c-0">
+<c-rive data-src="assets/rive/hero.riv"><canvas></canvas></c-rive>
+<script src="app.js"></script>
+</section>
+</body></html>`;
+      writeFileSync(join(dir, "index.html"), html);
+      expect(splitBuild(html).assetRefs).toEqual(
+        expect.arrayContaining(["assets/rive/hero.riv", "app.js"]),
+      );
+      for (const target of ["vite", "astro", "next"] as const) {
+        const out = join(dir, target);
+        const res = await buildProject({ html: join(dir, "index.html"), target, out });
+        if ("error" in res) throw new Error(res.error);
+        expect(res.warnings.filter((w) => w.includes("asset not found"))).toEqual([]);
+        const base = target === "vite" ? out : join(out, "public");
+        expect(existsSync(join(base, "assets", "rive", "hero.riv")), target).toBe(true);
+        expect(existsSync(join(base, "vendor", "rive.wasm")), target).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 const emitForTarget = (target: "vite" | "astro" | "next", source: string) => {
   const split = splitBuild(source);
   return target === "vite"

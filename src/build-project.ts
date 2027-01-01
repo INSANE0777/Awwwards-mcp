@@ -1287,11 +1287,12 @@ const cssImageSetStrings = (css: string): CssImageSetString[] => {
 // image-set() strings) in document order. Remote URLs, root-absolute paths and
 // refs containing ".." never enter the list, so copies can never climb out.
 const ASSET_TAG_NAMES = new Set(["link", "script", "img", "image", "source", "video", "audio", "track", "a"]);
-const ASSET_TAG_RE = /<(?:link|script|img|image|source|video|audio|track|a|meta)\b/gi;
+const ASSET_TAG_RE = /<([a-zA-Z][^\s/>]*)\b/g;
 const META_IMAGE_KEY = /^(?:og:image(?::url)?|twitter:image(?::src)?)$/i;
+const ASSET_DATA_SRC_ATTRS = new Set(["src", "data-src", "data-original", "data-lazy-src", "data-image"]);
 
 const ASSET_EXT =
-  /\.(?:css|js|mjs|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|m4a|jpg|jpeg|png|webp|avif|gif|svg|pdf|json)$/i;
+  /\.(?:css|js|mjs|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|m4a|jpg|jpeg|png|webp|avif|gif|svg|pdf|json|wasm|riv)$/i;
 const TEXT_ASSET = /\.(?:css|js|mjs)$/i;
 const JS_TEXT_ASSET = /\.(?:js|mjs)$/i;
 // Vendor bundles are compiled libraries: scanning their string table yields
@@ -1342,10 +1343,11 @@ const collectAssetRefs = (html: string): string[] => {
       continue;
     }
     for (const [name, value] of attrs) {
-      if ((name === "src" || name === "href") && ASSET_TAG_NAMES.has(tag)) add(at, value);
-      else if (name === "srcset" && (tag === "img" || tag === "source")) {
+      if (ASSET_DATA_SRC_ATTRS.has(name)) add(at, value);
+      else if (name === "href" && ASSET_TAG_NAMES.has(tag)) add(at, value);
+      else if ((name === "srcset" && (tag === "img" || tag === "source")) || name === "data-srcset") {
         for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
-      } else if (name === "poster" && tag === "video") add(at, value);
+      } else if ((name === "poster" && tag === "video") || name === "data-poster") add(at, value);
       else if (name === "imagesrcset" && tag === "link") {
         for (const candidate of parseSrcsetUrls(value)) add(at, candidate.url);
       }
@@ -1555,15 +1557,31 @@ export async function copyAssets(html: string, srcDir: string, outDir: string, o
     if (JS_TEXT_ASSET.test(from) && VENDOR_JS.test(from)) continue;
     try {
       const text = await readFile(from, "utf8");
-      const found = collectTextAssetRefs(text, JS_TEXT_ASSET.test(from));
+      const isJs = JS_TEXT_ASSET.test(from);
+      const found = collectTextAssetRefs(text, isJs);
       found.rejected.forEach(addMissing);
       for (const ref of found.refs) {
         const path = refPathPart(ref);
-        jobs.push({
-          from: resolve(dirname(logicalFrom), path),
-          to: join(dirname(job.to), path.replace(/^\.\//, "")),
-          label: ref,
-        });
+        const relPath = path.replace(/^\.\//, "");
+        const scriptFrom = resolve(dirname(logicalFrom), path);
+        let nextFrom = scriptFrom;
+        let nextTo = join(dirname(job.to), relPath);
+        if (isJs) {
+          // JS string URLs are often document-relative (wasm loaders like
+          // "vendor/rive/rive.wasm"); fall back to the page root when the
+          // script-relative file does not exist.
+          let scriptExists = false;
+          try {
+            scriptExists = within(srcRootReal, await realpath(scriptFrom));
+          } catch {
+            scriptExists = false;
+          }
+          if (!scriptExists) {
+            nextFrom = resolve(srcRoot, path);
+            nextTo = join(root, relPath);
+          }
+        }
+        jobs.push({ from: nextFrom, to: nextTo, label: ref });
       }
     } catch {
       // unreadable text asset: the copy itself already succeeded

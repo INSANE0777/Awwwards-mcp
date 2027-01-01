@@ -245,7 +245,10 @@ describe("verify_build output contract", () => {
       trajectoryRms: 0.1,
       missing: 1,
       extra: 0,
+      metrics: motionFidelity.metrics,
+      deltaCount: 1,
     });
+    expect((compact.structuredContent as any).motionFidelity.deltas).toBeUndefined();
     expect(verifyBuildOutputSchema.safeParse(compact.structuredContent).success).toBe(true);
     await expect(validate(serverFor(h), compact)).resolves.toBeUndefined();
   });
