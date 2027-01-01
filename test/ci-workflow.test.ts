@@ -66,6 +66,14 @@ describe("CI workflow routing and cost controls", () => {
     expect(parserDrift).toContain("overwrite: true");
   });
 
+  it("publishes short release notes and links to the full changelog", () => {
+    const releaseNotes = release.slice(release.indexOf("- name: GitHub Release from CHANGELOG"));
+    expect(releaseNotes).toContain("--release-body");
+    expect(releaseNotes).toContain("CHANGELOG.md");
+    expect(releaseNotes).toContain("GITHUB_REPOSITORY");
+    expect(releaseNotes).not.toContain("--body > body.md");
+  });
+
   it("pins GitHub Actions to commit SHAs", () => {
     const uses = [ci, release, parserDrift]
       .flatMap((workflow) => workflow.split("\n"))

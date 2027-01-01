@@ -170,6 +170,26 @@ Hard constraints the codebase enforces (keep them in new code):
   14 core / 15 v2**, keep Atlas off by default, and do not present candidate
   labels or the F9 component gate as settled.
 
+## Release notes
+
+Write GitHub Release notes like a T3 Code release: a short bullet list of the
+user-visible changes, each starting with a bold title and one plain sentence.
+Add a `### Highlights` block with 3-7 bullets at the top of each new
+`## vX.Y.Z` CHANGELOG section, for example:
+
+```markdown
+### Highlights
+
+- **Rebuild probes.** Added `probe_page`, `dump_computed` and `capture_webgl_program` for measured styles, rects and WebGL evidence.
+- **Motion learning.** Added opt-in observed motion, motion evidence graphs and runnable GSAP timelines.
+- **Plus 2 more fixes and performance improvements.**
+```
+
+The release workflow extracts only that block (no heading) for the GitHub
+Release and appends a `Full changelog: CHANGELOG.md` link for the details. Do
+not paste the whole changelog into the release body, and keep CHANGELOG entries
+concise.
+
 ## How to create a PR
 
 1. **Fork & branch.** Fork the repo, then from your fork:
